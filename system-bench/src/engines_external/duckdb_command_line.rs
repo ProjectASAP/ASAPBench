@@ -149,6 +149,10 @@ impl OneShotQueryEngine for DuckDbEngine {
         SqlDialect::new(DIALECT)
     }
 
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        Some("the duckdb shell's .timer: running the statement and printing its result, without starting the shell or opening the database")
+    }
+
     fn configuration(&self) -> serde_json::Value {
         serde_json::json!({
             "database": self.command_line.database,

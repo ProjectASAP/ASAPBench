@@ -55,6 +55,9 @@ impl OneShotQueryEngine for ScriptedEngine {
     fn dialect(&self) -> SqlDialect {
         SqlDialect::new("DuckDb")
     }
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        Some("the scripted seconds")
+    }
     fn table_rows(&mut self, _table: &str) -> Result<Option<u64>, EngineError> {
         Ok(self.rows)
     }
@@ -515,6 +518,10 @@ fn a_result_is_written_once_and_read_back() {
     )
     .unwrap();
     let path = run_directory.write_one_shot(&result).unwrap();
+    assert_eq!(
+        result.engine_time_covers.as_deref(),
+        Some("the scripted seconds")
+    );
     assert!(path.ends_with("results/scripted/clickbench__exact.one-shot.json"));
     assert!(run_directory.write_one_shot(&result).is_err());
     assert_eq!(run_directory.read_one_shot_results().unwrap(), vec![result]);

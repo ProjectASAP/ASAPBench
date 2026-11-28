@@ -149,6 +149,10 @@ impl OneShotQueryEngine for ClickHouseQueryTextEngine {
         SqlDialect::new(DIALECT)
     }
 
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        Some("elapsed_ns of the X-ClickHouse-Summary header: the server running the query, without the HTTP round trip")
+    }
+
     fn configuration(&self) -> serde_json::Value {
         serde_json::json!({
             "database": self.server.database,

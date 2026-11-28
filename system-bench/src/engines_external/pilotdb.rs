@@ -164,6 +164,10 @@ impl OneShotQueryEngine for PilotDbEngine {
         SqlDialect::new(super::duckdb_command_line::DIALECT)
     }
 
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        Some("execute_aqp in the driver: connecting to DuckDB, rewriting the query, the pilot query when there is one and the final query, without starting Python, importing PilotDB or reading the tables' columns and row counts")
+    }
+
     fn configuration(&self) -> serde_json::Value {
         serde_json::json!({
             "database": self.setup.database,

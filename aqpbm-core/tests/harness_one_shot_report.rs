@@ -84,6 +84,7 @@ fn result(
         error_target,
         query_variant: None,
         cold_first_run: true,
+        engine_time_covers: None,
         tables: vec![TableRecord {
             name: "hits".into(),
             rows: 10,

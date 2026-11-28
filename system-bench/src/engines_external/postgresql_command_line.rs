@@ -193,6 +193,10 @@ impl OneShotQueryEngine for PostgreSqlEngine {
         SqlDialect::new(DIALECT)
     }
 
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        Some("psql's \\timing: from sending the query to receiving the result, without starting psql or connecting")
+    }
+
     fn configuration(&self) -> serde_json::Value {
         serde_json::json!({
             "connection": self.command_line.connection,
