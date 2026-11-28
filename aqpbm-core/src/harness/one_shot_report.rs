@@ -140,10 +140,13 @@ pub struct OneShotReportRow {
     pub status: String,
     pub runs: usize,
     pub first_run_cold: bool,
-    pub time_source: &'static str,
-    pub first_run_seconds: Option<f64>,
-    pub hot_min_seconds: Option<f64>,
-    pub hot_median_seconds: Option<f64>,
+    pub engine_time_covers: Option<String>,
+    pub first_run_wall_seconds: Option<f64>,
+    pub hot_min_wall_seconds: Option<f64>,
+    pub hot_median_wall_seconds: Option<f64>,
+    pub first_run_engine_seconds: Option<f64>,
+    pub hot_min_engine_seconds: Option<f64>,
+    pub hot_median_engine_seconds: Option<f64>,
     pub hot_median_engine_cpu_seconds: Option<f64>,
     pub speedups: Vec<(ConfigurationName, Option<f64>)>,
     pub target_relative_error: Option<f64>,
@@ -174,65 +177,49 @@ pub struct TableRow {
     pub data_size_bytes: Option<u64>,
 }
 
-fn uses_engine_time(runs: &[&RunRecord]) -> bool {
-    !runs.is_empty() && runs.iter().all(|run| run.engine_reported_seconds.is_some())
-}
-
-fn seconds(run: &RunRecord, engine_time: bool) -> f64 {
-    if engine_time {
-        run.engine_reported_seconds.unwrap_or(run.wall_seconds)
-    } else {
-        run.wall_seconds
-    }
-}
-
-struct Timing {
-    engine_time: bool,
+struct Seconds {
     first: Option<f64>,
     hot_min: Option<f64>,
     hot_median: Option<f64>,
+}
+
+struct Timing {
+    wall: Seconds,
+    engine: Seconds,
     hot_cpu_median: Option<f64>,
 }
 
-fn timing_of(query: &QueryRecord) -> Timing {
-    let answered: Vec<&RunRecord> = query
-        .runs
-        .iter()
-        .filter(|run| run.error.is_none())
-        .collect();
-    let engine_time = uses_engine_time(&answered);
+fn every<'a>(
+    runs: impl Iterator<Item = &'a RunRecord>,
+    seconds: impl Fn(&RunRecord) -> Option<f64>,
+) -> Option<Vec<f64>> {
+    runs.map(seconds).collect()
+}
+
+fn hot_runs(query: &QueryRecord) -> impl Iterator<Item = &RunRecord> {
+    query.runs.iter().skip(1).filter(|run| run.error.is_none())
+}
+
+fn seconds_of(query: &QueryRecord, seconds: impl Fn(&RunRecord) -> Option<f64>) -> Seconds {
     let first = query
         .runs
         .first()
         .filter(|run| run.error.is_none())
-        .map(|run| seconds(run, engine_time));
-    let hot: Vec<f64> = query
-        .runs
-        .iter()
-        .skip(1)
-        .filter(|run| run.error.is_none())
-        .map(|run| seconds(run, engine_time))
-        .collect();
-    let hot_runs: Vec<&RunRecord> = query
-        .runs
-        .iter()
-        .skip(1)
-        .filter(|run| run.error.is_none())
-        .collect();
-    let hot_cpu: Vec<f64> = hot_runs
-        .iter()
-        .filter_map(|run| run.engine_reported_cpu_seconds)
-        .collect();
-    Timing {
-        engine_time,
+        .and_then(&seconds);
+    let hot = every(hot_runs(query), &seconds).unwrap_or_default();
+    Seconds {
         first,
         hot_min: hot.iter().copied().min_by(f64::total_cmp),
         hot_median: median_of(&hot),
-        hot_cpu_median: if hot_cpu.len() == hot_runs.len() {
-            median_of(&hot_cpu)
-        } else {
-            None
-        },
+    }
+}
+
+fn timing_of(query: &QueryRecord) -> Timing {
+    Timing {
+        wall: seconds_of(query, |run| Some(run.wall_seconds)),
+        engine: seconds_of(query, |run| run.engine_reported_seconds),
+        hot_cpu_median: every(hot_runs(query), |run| run.engine_reported_cpu_seconds)
+            .and_then(|hot_cpu| median_of(&hot_cpu)),
     }
 }
 
@@ -280,8 +267,8 @@ pub fn one_shot_report(
                 .map(|baseline| {
                     let speedup = find(baseline, &result.workload)
                         .and_then(|other| other.queries.iter().find(|other| other.id == query.id))
-                        .and_then(|other| timing_of(other).hot_median)
-                        .zip(timing.hot_median)
+                        .and_then(|other| timing_of(other).wall.hot_median)
+                        .zip(timing.wall.hot_median)
                         .map(|(baseline_seconds, seconds)| baseline_seconds / seconds);
                     (baseline.clone(), speedup)
                 })
@@ -293,10 +280,13 @@ pub fn one_shot_report(
                 status,
                 runs: query.runs.len(),
                 first_run_cold: result.cold_first_run,
-                time_source: if timing.engine_time { "engine" } else { "wall" },
-                first_run_seconds: timing.first,
-                hot_min_seconds: timing.hot_min,
-                hot_median_seconds: timing.hot_median,
+                engine_time_covers: result.engine_time_covers.clone(),
+                first_run_wall_seconds: timing.wall.first,
+                hot_min_wall_seconds: timing.wall.hot_min,
+                hot_median_wall_seconds: timing.wall.hot_median,
+                first_run_engine_seconds: timing.engine.first,
+                hot_min_engine_seconds: timing.engine.hot_min,
+                hot_median_engine_seconds: timing.engine.hot_median,
                 hot_median_engine_cpu_seconds: timing.hot_cpu_median,
                 speedups,
                 target_relative_error: result.error_target.map(|target| target.relative_error),
@@ -440,10 +430,13 @@ impl OneShotReport {
             "status",
             "runs",
             "first_run_cold",
-            "time_source",
-            "first_run_seconds",
-            "hot_min_seconds",
-            "hot_median_seconds",
+            "engine_time_covers",
+            "first_run_wall_seconds",
+            "hot_min_wall_seconds",
+            "hot_median_wall_seconds",
+            "first_run_engine_seconds",
+            "hot_min_engine_seconds",
+            "hot_median_engine_seconds",
             "hot_median_engine_cpu_seconds",
         ]
         .map(str::to_string)
@@ -479,10 +472,13 @@ impl OneShotReport {
                     row.status.clone(),
                     row.runs.to_string(),
                     row.first_run_cold.to_string(),
-                    row.time_source.to_string(),
-                    format_number(row.first_run_seconds),
-                    format_number(row.hot_min_seconds),
-                    format_number(row.hot_median_seconds),
+                    row.engine_time_covers.clone().unwrap_or_default(),
+                    format_number(row.first_run_wall_seconds),
+                    format_number(row.hot_min_wall_seconds),
+                    format_number(row.hot_median_wall_seconds),
+                    format_number(row.first_run_engine_seconds),
+                    format_number(row.hot_min_engine_seconds),
+                    format_number(row.hot_median_engine_seconds),
                     format_number(row.hot_median_engine_cpu_seconds),
                 ];
                 fields.extend(
@@ -541,13 +537,34 @@ impl OneShotReport {
         if let Some(truth) = &self.truth {
             text.push_str(&format!("Accuracy against {truth}.\n\n"));
         }
+        text.push_str(
+            "Wall time is measured by the harness around each run, from handing the query to the adapter to getting the parsed answer back, so it includes starting a process or connecting when the adapter does that for each run; speedups divide hot median wall times.\n\n",
+        );
+        let covers: BTreeMap<String, &str> = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.configuration.to_string(),
+                    row.engine_time_covers.as_deref()?,
+                ))
+            })
+            .collect();
+        if !covers.is_empty() {
+            text.push_str("Engine time:\n\n");
+            for (configuration, covers) in covers {
+                text.push_str(&format!("- {configuration}: {covers}\n"));
+            }
+            text.push('\n');
+        }
         let mut header = vec![
             "workload".to_string(),
             "engine/configuration".into(),
             "query".into(),
             "status".into(),
-            "first run s".into(),
-            "hot median s".into(),
+            "first run wall s".into(),
+            "hot median wall s".into(),
+            "hot median engine s".into(),
         ];
         header.extend(
             self.baselines
@@ -568,8 +585,9 @@ impl OneShotReport {
                 row.configuration.to_string(),
                 row.query.clone(),
                 row.status.replace('|', "\\|"),
-                format_for_reading(row.first_run_seconds),
-                format_for_reading(row.hot_median_seconds),
+                format_for_reading(row.first_run_wall_seconds),
+                format_for_reading(row.hot_median_wall_seconds),
+                format_for_reading(row.hot_median_engine_seconds),
             ];
             cells.extend(
                 row.speedups

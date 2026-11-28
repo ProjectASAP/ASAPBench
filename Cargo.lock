@@ -111,6 +111,7 @@ dependencies = [
  "aqpbm-core",
  "aqpbm-datagen",
  "clap",
+ "csv",
  "serde",
  "serde_json",
  "sketch-bench",

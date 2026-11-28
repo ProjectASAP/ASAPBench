@@ -109,7 +109,7 @@ fn the_report_times_hot_runs_scores_against_the_truth_and_counts_misses() {
         relative_error: 0.05,
         failure_probability: 0.05,
     };
-    let results = vec![
+    let mut results = vec![
         result(
             "duckdb",
             "exact",
@@ -132,16 +132,23 @@ fn the_report_times_hot_runs_scores_against_the_truth_and_counts_misses() {
             Some(target),
         ),
     ];
+    results[1].engine_time_covers = Some("the driver's timer".into());
     let truth = ConfigurationName::parse("duckdb/exact").unwrap();
     let report = one_shot_report(&results, Some(&truth), std::slice::from_ref(&truth)).unwrap();
     let pilotdb = &report.rows[1];
     assert_eq!(pilotdb.configuration.to_string(), "pilotdb/five-percent");
-    assert_eq!(pilotdb.time_source, "engine");
-    assert_eq!(pilotdb.first_run_seconds, Some(1.0));
-    assert_eq!(pilotdb.hot_min_seconds, Some(0.4));
-    assert_eq!(pilotdb.hot_median_seconds, Some(0.5));
+    assert_eq!(
+        pilotdb.engine_time_covers.as_deref(),
+        Some("the driver's timer")
+    );
+    assert_eq!(pilotdb.first_run_wall_seconds, Some(2.0));
+    assert_eq!(pilotdb.hot_min_wall_seconds, Some(1.4));
+    assert_eq!(pilotdb.hot_median_wall_seconds, Some(1.5));
+    assert_eq!(pilotdb.first_run_engine_seconds, Some(1.0));
+    assert_eq!(pilotdb.hot_min_engine_seconds, Some(0.4));
+    assert_eq!(pilotdb.hot_median_engine_seconds, Some(0.5));
     assert_eq!(pilotdb.hot_median_engine_cpu_seconds, Some(2.0));
-    assert!((pilotdb.speedups[0].1.unwrap() - 2.1 / 0.5).abs() < 1e-12);
+    assert!((pilotdb.speedups[0].1.unwrap() - 3.1 / 1.5).abs() < 1e-12);
     assert!((pilotdb.max_relative_error.unwrap() - 0.1).abs() < 1e-12);
     assert_eq!(pilotdb.runs_over_target, Some(1));
     assert_eq!(pilotdb.runs_answered_exactly, Some(1));
@@ -160,7 +167,11 @@ fn the_report_times_hot_runs_scores_against_the_truth_and_counts_misses() {
         "{csv}"
     );
     assert_eq!(csv.lines().count(), 3);
-    assert!(report.summary_markdown().contains("1/4 (target 0.05)"));
+    assert!(csv.lines().next().unwrap().contains("engine_time_covers"));
+    let markdown = report.summary_markdown();
+    assert!(markdown.contains("1/4 (target 0.05)"));
+    assert!(markdown.contains("- pilotdb/five-percent: the driver's timer"));
+    assert!(!markdown.contains("- duckdb/exact"));
     assert_eq!(
         report.tables_csv().lines().nth(1),
         Some("duckdb,exact,hits,10,3,100")
@@ -176,7 +187,8 @@ fn a_failed_query_and_an_unknown_truth_are_reported() {
     let results = vec![result("clickhouse", "exact", vec![failed], None)];
     let report = one_shot_report(&results, None, &[]).unwrap();
     assert_eq!(report.rows[0].status, "failed: timeout");
-    assert_eq!(report.rows[0].first_run_seconds, None);
+    assert_eq!(report.rows[0].first_run_wall_seconds, None);
+    assert_eq!(report.rows[0].first_run_engine_seconds, None);
     let missing = ConfigurationName::parse("duckdb/exact").unwrap();
     assert!(one_shot_report(&results, Some(&missing), &[]).is_err());
     assert!(ConfigurationName::parse("duckdb").is_err());
@@ -230,7 +242,7 @@ fn a_truth_whose_runs_differ_is_flagged_and_one_run_gives_no_speedup() {
     let report = one_shot_report(&results, Some(&truth), std::slice::from_ref(&truth)).unwrap();
     assert_eq!(report.rows[0].truth_runs_agree, Some(false));
     assert_eq!(report.rows[1].truth_runs_agree, Some(false));
-    assert_eq!(report.rows[1].hot_median_seconds, None);
+    assert_eq!(report.rows[1].hot_median_wall_seconds, None);
     assert_eq!(report.rows[1].speedups[0].1, None);
     assert!(report
         .summary_csv()
@@ -250,4 +262,36 @@ fn csv_fields_with_commas_and_quotes_are_quoted() {
     let mut reader = csv::Reader::from_reader(csv.as_bytes());
     let record = reader.records().next().unwrap().unwrap();
     assert_eq!(&record[4], "failed: Code: 62, \"syntax\"");
+}
+
+#[test]
+fn speedups_divide_wall_times_whatever_each_engine_reports() {
+    let mut without_engine_time = run(1.0, 100.0, None);
+    without_engine_time.engine_reported_seconds = None;
+    let results = vec![
+        result(
+            "duckdb",
+            "exact",
+            vec![run(4.0, 100.0, None), run(2.0, 100.0, None)],
+            None,
+        ),
+        result(
+            "druid",
+            "exact",
+            vec![
+                run(4.0, 100.0, None),
+                without_engine_time,
+                run(1.0, 100.0, None),
+            ],
+            None,
+        ),
+    ];
+    let baseline = ConfigurationName::parse("duckdb/exact").unwrap();
+    let report = one_shot_report(&results, None, std::slice::from_ref(&baseline)).unwrap();
+    let druid = &report.rows[1];
+    assert_eq!(druid.first_run_engine_seconds, Some(4.0));
+    assert_eq!(druid.hot_min_engine_seconds, None);
+    assert_eq!(druid.hot_median_engine_seconds, None);
+    assert_eq!(druid.hot_median_wall_seconds, Some(2.0));
+    assert_eq!(druid.speedups[0].1, Some(3.0 / 2.0));
 }
