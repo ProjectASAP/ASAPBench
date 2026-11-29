@@ -1,0 +1,67 @@
+use std::path::Path;
+
+use aqpbm_datagen::{series_stream_seed, DataDistribution, UniformParameter};
+use aqpbm_usecase::data::generate;
+use aqpbm_usecase::spec::Spec;
+use rand::{Rng, SeedableRng};
+use rand_xoshiro::Xoshiro256PlusPlus;
+
+fn spec(baseline_seed: u64, mix_seed: u64) -> Spec {
+    let spec: Spec = serde_json::from_value(serde_json::json!({
+        "use_case": "t", "start_ms": 0, "duration_ms": 100000, "seed": 5,
+        "metrics": [{"name": "m", "sample_interval_ms": 10, "series": [{
+            "labels": {"k": "a"},
+            "baseline": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 1.0, "seed": baseline_seed},
+            "phases": [{"start_offset_ms": 0, "end_offset_ms": 100001, "ramp_ms": 0,
+                "change": {"mix": {"share": 0.5, "distribution":
+                    {"kind": "uniform", "lower_bound": 10.0, "upper_bound": 11.0, "seed": mix_seed}}}}]}]}],
+        "queries": [{"id": "q", "promql": "m", "window_ms": 1000, "interval_ms": 1000, "unit": "x"}]
+    }))
+    .unwrap();
+    spec.check().unwrap();
+    spec
+}
+
+fn values(spec: &Spec) -> Vec<f64> {
+    let series = generate(spec, Path::new(".")).unwrap();
+    assert_eq!(series.len(), 1);
+    series[0].points.iter().map(|&(_, v)| v).collect()
+}
+
+fn uniform_draws(lower_bound: f64, upper_bound: f64, seed: u64, count: usize) -> Vec<f64> {
+    let sampler = DataDistribution::Uniform(UniformParameter {
+        lower_bound,
+        upper_bound,
+        seed,
+    })
+    .sampler()
+    .unwrap();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(seed, 0));
+    (0..count).map(|_| sampler.sample(&mut rng)).collect()
+}
+
+#[test]
+fn phase_choices_do_not_replay_a_baseline_stream_seeded_like_the_spec() {
+    let drawn = values(&spec(5, 99));
+    let mut stream = Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(5, 0));
+    let choices_from_the_baseline_stream: Vec<bool> = drawn
+        .iter()
+        .map(|_| stream.random::<f64>() >= 0.5)
+        .collect();
+    let baseline_picks: Vec<bool> = drawn.iter().map(|&v| v < 10.0).collect();
+    assert_ne!(baseline_picks, choices_from_the_baseline_stream);
+    let baseline: Vec<f64> = drawn.iter().copied().filter(|&v| v < 10.0).collect();
+    assert_eq!(baseline, uniform_draws(0.0, 1.0, 5, baseline.len()));
+    let at_least_half = baseline.iter().filter(|&&v| v >= 0.5).count() as f64;
+    assert!((0.45..0.55).contains(&(at_least_half / baseline.len() as f64)));
+}
+
+#[test]
+fn a_mix_distribution_with_the_baselines_seed_draws_its_own_values() {
+    let drawn = values(&spec(13, 13));
+    let baseline: Vec<f64> = drawn.iter().copied().filter(|&v| v < 10.0).collect();
+    let mixed: Vec<f64> = drawn.iter().copied().filter(|&v| v >= 10.0).collect();
+    assert_eq!(baseline, uniform_draws(0.0, 1.0, 13, baseline.len()));
+    let replayed = uniform_draws(10.0, 11.0, 13, mixed.len());
+    assert!(mixed.iter().zip(&replayed).all(|(a, b)| a != b));
+}

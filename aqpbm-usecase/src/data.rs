@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use aqpbm_datagen::{sample_offsets_ms, series_stream_seed, DataDistribution, Sampler};
+use aqpbm_datagen::{sample_offsets_ms, series_stream_seed, splitmix64, DataDistribution, Sampler};
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -46,6 +46,15 @@ pub fn intensity(phase: &Phase, offset_ms: i64, shift_ms: i64) -> f64 {
     rise.min(fall).min(1.0)
 }
 
+const PHASE_CHOICE_TAG: u64 = u64::MAX;
+
+fn tagged_seed(seed: u64, tag: u64) -> u64 {
+    match tag {
+        0 => seed,
+        tag => seed ^ splitmix64(tag),
+    }
+}
+
 struct Stream<'a> {
     metric: &'a MetricSpec,
     group: &'a SeriesGroup,
@@ -81,10 +90,14 @@ impl<'a> Stream<'a> {
         }
         let distributions = known
             .iter()
-            .map(|d| {
+            .zip(0u64..)
+            .map(|(d, tag)| {
                 Ok((
                     d.sampler()?,
-                    Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(d.seed(), stream)),
+                    Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(
+                        tagged_seed(d.seed(), tag),
+                        stream,
+                    )),
                 ))
             })
             .collect::<Result<_>>()?;
@@ -94,7 +107,10 @@ impl<'a> Stream<'a> {
             index,
             distributions,
             phase_distribution,
-            choice: Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(spec.seed, stream)),
+            choice: Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(
+                tagged_seed(spec.seed, PHASE_CHOICE_TAG),
+                stream,
+            )),
         })
     }
 
