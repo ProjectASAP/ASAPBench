@@ -1,11 +1,12 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 
 use aqpbm_usecase::accuracy::AnswerAt;
-use aqpbm_usecase::data::generate;
+use aqpbm_usecase::data::{generate, Series};
 use aqpbm_usecase::output::{
     PlanevalCost, PlanevalOutput, PlanevalQuery, PlannedQuery, UnsupportedQuery,
     OUTPUT_SCHEMA_VERSION,
@@ -71,8 +72,30 @@ struct Args {
     )]
     data_root: PathBuf,
 
+    #[arg(
+        long,
+        help = "Also write every generated series to this file: one JSON line per series with its labels, sample times (ms) and values"
+    )]
+    samples_out: Option<PathBuf>,
+
     #[arg(long)]
     out: PathBuf,
+}
+
+fn write_samples(path: &Path, series: &[Series]) -> Result<()> {
+    let file =
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut out = std::io::BufWriter::new(file);
+    for s in series {
+        let (times, values): (Vec<i64>, Vec<f64>) = s.points.iter().copied().unzip();
+        serde_json::to_writer(
+            &mut out,
+            &serde_json::json!({"labels": s.labels, "times": times, "values": values}),
+        )?;
+        out.write_all(b"\n")?;
+    }
+    out.flush()
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -95,6 +118,9 @@ async fn main() -> Result<()> {
         series.len(),
         generated.elapsed().as_secs_f64()
     );
+    if let Some(path) = &args.samples_out {
+        write_samples(path, &series)?;
+    }
     let mut queries = Vec::new();
     for query in &spec.queries {
         if !args.queries.is_empty() && !args.queries.contains(&query.id) {
