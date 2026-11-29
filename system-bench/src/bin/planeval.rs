@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 
 use aqpbm_core::harness::data::workload_series;
@@ -67,6 +67,12 @@ struct Args {
 
     #[arg(
         long,
+        help = "Plan and run nothing: score the answers in this file (planeval's output layout, such as another system's answers) against --exact and the queries' declared truth, and write the file back with the scores"
+    )]
+    score_answers: Option<PathBuf>,
+
+    #[arg(
+        long,
         env = "ASAP_DATASETS",
         default_value = "datasets",
         help = "Directory that imported tables' dataset paths are relative to"
@@ -121,6 +127,38 @@ async fn main() -> Result<()> {
     );
     if let Some(path) = &args.samples_out {
         write_samples(path, &series)?;
+    }
+    if let Some(path) = &args.score_answers {
+        let Some(exact) = exact.as_ref() else {
+            bail!("--score-answers needs --exact");
+        };
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut document: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let answered = read_answers(path)?;
+        for entry in document["queries"].as_array_mut().into_iter().flatten() {
+            if entry.get("unsupported").is_some() {
+                continue;
+            }
+            let Some(id) = entry["id"].as_str().map(str::to_string) else {
+                continue;
+            };
+            let query = spec.query(&id).with_context(|| {
+                format!(
+                    "{} answers query {id}, which the spec has not",
+                    path.display()
+                )
+            })?;
+            let times = spec.evaluation_times(query);
+            let given = answered.get(&id).map_or(&[][..], Vec::as_slice);
+            let scored = score(query, &series, &times, given, Some(exact))?;
+            entry["answers"] = serde_json::to_value(scored.answers)?;
+            entry["computed_truth"] = serde_json::to_value(scored.computed_truth)?;
+        }
+        std::fs::write(&args.out, serde_json::to_string(&document)?)
+            .with_context(|| format!("writing {}", args.out.display()))?;
+        return Ok(());
     }
     let mut queries = Vec::new();
     for query in &spec.queries {

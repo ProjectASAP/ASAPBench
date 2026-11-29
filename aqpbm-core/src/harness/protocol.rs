@@ -973,7 +973,7 @@ pub fn load_probe_for(
             })
         }
         CpuAccounting::Cgroup(source) => Box::new(ServerCoresProbe {
-            cores: parse_cpu_list(&source.read("cpuset.cpus.effective")?)?,
+            cores: parse_cpu_list(&source.cpus_effective()?)?,
             sample_interval,
             host: ServerHost::Cgroup(source.clone()),
         }),

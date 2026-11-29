@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 
+import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
 import run_use_case
 import run_use_case_on_systems
-from run_use_case_on_systems import (backend_arms, cpu_seconds, describe_backend_plan, evaluation_counts, latency,
-                                     merged_exact, merged_groups, plan_groups, truth_errors, workload)
+from run_use_case_on_systems import (answered_query, backend_arms, cell_of, cpu_seconds, describe_backend_plan,
+                                     evaluation_counts, latency, merged_exact, merged_groups, plan_groups,
+                                     run_directory, truth_errors, workload, workload_name)
 
 SPEC = {
     "metrics": [
@@ -169,6 +173,51 @@ class EvaluationCountsTest(unittest.TestCase):
                  "costs": [{"series_returned": 0}, {"series_returned": 2}, {"series_returned": None}]}
         self.assertEqual(evaluation_counts(query),
                          {"evaluations": 3, "failed evaluations": 1, "empty evaluations": 1})
+
+
+class BenchmarkExternalTest(unittest.TestCase):
+    def test_each_query_is_its_own_workload_of_the_spec(self):
+        spec = {"name": "uc", "start_ms": 0, "duration_ms": 60000, "seed": 1, "metrics": [],
+                "queries": [QUERY, {**QUERY, "id": "p99 canary"}]}
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "run")
+            names = run_directory(path, spec, spec["queries"], "noraw-eps0.05")
+            self.assertEqual(names, {"p95": "p95", "p99 canary": "p99-canary"})
+            with open(os.path.join(path, "workloads", "p99-canary.json")) as f:
+                written = json.load(f)
+            self.assertEqual((written["name"], [q["id"] for q in written["queries"]]), ("p99-canary", ["p99 canary"]))
+            self.assertEqual(written["seed"], 1)
+            with open(os.path.join(path, "plans", "noraw-eps0.05", "variant.json")) as f:
+                self.assertEqual(json.load(f), {"substitutions_allowed": True, "plans": False})
+            self.assertEqual(sorted(os.listdir(path)), ["data", "plans", "results", "workloads"])
+
+    def test_a_cell_gives_its_result_or_why_it_did_not_run(self):
+        with tempfile.TemporaryDirectory() as path:
+            results = os.path.join(path, "results", "victoriametrics")
+            os.makedirs(results)
+            for name, outcome in (("a", "Ran"), ("b", {"NotRun": {"error": "query b: unsupported"}})):
+                with open(os.path.join(results, f"{name}__v.cell.json"), "w") as f:
+                    json.dump({"engine": "victoriametrics", "workload": name, "variant": "v", "outcome": outcome}, f)
+            with open(os.path.join(results, "a__v.json"), "w") as f:
+                json.dump({"answers": []}, f)
+            self.assertEqual(cell_of(path, "victoriametrics", "a", "v"), ({"answers": []}, None))
+            self.assertEqual(cell_of(path, "victoriametrics", "b", "v"), (None, "query b: unsupported"))
+
+    def test_an_arm_result_becomes_answers_and_per_evaluation_costs(self):
+        result = {"answers": [[60000, {"p95": [[{"host": "a"}, 2.0], [{"host": "b"}, None]]}],
+                              [120000, {"p95": []}]],
+                  "evaluate": [{"median": {"wall_ns": 2_000_000}}, {"median": {"wall_ns": 1_000_000}}]}
+        self.assertEqual(answered_query({**QUERY, "threshold": 3000}, result)["threshold"], 3000.0)
+        self.assertIsInstance(answered_query({**QUERY, "threshold": 3000}, result)["threshold"], float)
+        query = answered_query({**QUERY, "unit": "s", "threshold": 1.5}, result)
+        self.assertEqual(query["answers"], [{"time": 60000, "series": {"host": "a"}, "value": 2.0}])
+        self.assertEqual(query["not_finite_answers"], 1)
+        self.assertEqual(query["costs"], [{"time": 60000, "query_seconds": 0.002, "series_returned": 2},
+                                          {"time": 120000, "query_seconds": 0.001, "series_returned": 0}])
+        self.assertEqual((query["promql"], query["unit"], query["threshold"], query["evaluations"]),
+                         ("quantile_over_time(0.95, cpu[5m])", "s", 1.5, 2))
+        self.assertEqual(workload_name("a/b__c"), "a-b_c")
+        self.assertEqual(workload_name("top10_clients"), "top10_clients")
 
 
 if __name__ == "__main__":

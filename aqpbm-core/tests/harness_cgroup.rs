@@ -585,3 +585,21 @@ fn a_file_on_the_server_host_is_replaced_locally_and_over_ssh() {
         Err(CgroupError::Write { .. })
     ));
 }
+
+#[test]
+fn a_group_without_cpuset_files_runs_on_its_nearest_ancestors_cores() {
+    let temp = TempDir::new("cpuset-ancestor");
+    let parent = temp.0.join("user.slice");
+    let scope = parent.join("app.slice").join("run-1.scope");
+    std::fs::create_dir_all(&scope).unwrap();
+    std::fs::write(parent.join("cpuset.cpus.effective"), "0-7\n").unwrap();
+    assert_eq!(
+        CgroupSource::Local(scope.clone()).cpus_effective().unwrap(),
+        "0-7\n"
+    );
+    std::fs::write(scope.join("cpuset.cpus.effective"), "2-3\n").unwrap();
+    assert_eq!(
+        CgroupSource::Local(scope).cpus_effective().unwrap(),
+        "2-3\n"
+    );
+}

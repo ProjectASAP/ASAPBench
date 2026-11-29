@@ -56,36 +56,36 @@ impl CgroupSource {
         if !CGROUP_FILES.contains(&file) && file != PROC_STAT {
             return Err(CgroupError::NotACgroupFile(file.into()));
         }
+        if file == PROC_STAT {
+            return self.read_path(Path::new("/proc/stat"));
+        }
+        self.read_path(&self.directory().join(file))
+    }
+
+    fn directory(&self) -> &Path {
         match self {
-            CgroupSource::Local(dir) => {
-                let path = if file == PROC_STAT {
-                    PathBuf::from("/proc/stat")
-                } else {
-                    dir.join(file)
-                };
-                std::fs::read_to_string(&path).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        CgroupError::NotFound(path.display().to_string())
-                    } else {
-                        CgroupError::Read {
-                            file: path.display().to_string(),
-                            message: error.to_string(),
-                        }
-                    }
-                })
-            }
+            CgroupSource::Local(dir) => dir,
             CgroupSource::Remote {
-                ssh_program,
-                host,
-                cgroup_directory,
-            } => {
-                let path = if file == PROC_STAT {
-                    PathBuf::from("/proc/stat")
+                cgroup_directory, ..
+            } => cgroup_directory,
+        }
+    }
+
+    fn read_path(&self, path: &Path) -> Result<String, CgroupError> {
+        match self {
+            CgroupSource::Local(_) => std::fs::read_to_string(path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    CgroupError::NotFound(path.display().to_string())
                 } else {
-                    cgroup_directory.join(file)
-                };
-                ssh_read(ssh_program, host, &path)
-            }
+                    CgroupError::Read {
+                        file: path.display().to_string(),
+                        message: error.to_string(),
+                    }
+                }
+            }),
+            CgroupSource::Remote {
+                ssh_program, host, ..
+            } => ssh_read(ssh_program, host, path),
         }
     }
 
@@ -96,6 +96,20 @@ impl CgroupSource {
                 ssh_program, host, ..
             } => ssh_replace(ssh_program, host, path, text),
         }
+    }
+
+    pub fn cpus_effective(&self) -> Result<String, CgroupError> {
+        let mut missing = None;
+        for group in self.directory().ancestors() {
+            match self.read_path(&group.join("cpuset.cpus.effective")) {
+                Err(error @ CgroupError::NotFound(_)) => {
+                    missing.get_or_insert(error);
+                }
+                found => return found,
+            }
+        }
+        Err(missing
+            .unwrap_or_else(|| CgroupError::NotFound(self.directory().display().to_string())))
     }
 
     /// `cpu.stat` read once.
