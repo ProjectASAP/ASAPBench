@@ -92,30 +92,69 @@ pub struct RunArgs {
 }
 
 #[derive(Parser, Debug)]
+#[command(next_line_help = true)]
 pub struct WriteThroughputArgs {
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The run directory: the workload is read from its workloads/, and the result is appended to results/<engine>/write-throughput.jsonl"
+    )]
     pub run_directory: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "The engine to load: asapquery-precompute-engine")]
     pub engine: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The workload whose series are written, by name: the run directory holds it as workloads/<name>.json"
+    )]
     pub workload: String,
-    #[arg(long, default_value = "write-only")]
+    #[arg(
+        long,
+        default_value = "write-only",
+        help = "The arm name the result is recorded under"
+    )]
     pub arm: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "How many writers write at the same time, each with one request in flight, for example 16"
+    )]
     pub writers: usize,
-    #[arg(long, default_value_t = 2000)]
+    #[arg(
+        long,
+        default_value_t = 2000,
+        help = "At most this many samples in one Remote Write request"
+    )]
     pub samples_per_request: usize,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The rate all writers together aim for, in samples per second, for example 500000; omitted: write as fast as the engine acknowledges"
+    )]
     pub target_samples_per_second: Option<f64>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "How far a writer may run ahead of the slowest writer, in milliseconds of event time, for example 2000; keep it below the engine's allowed lateness, or the engine drops the slowest writer's samples while acknowledging them"
+    )]
     pub max_event_time_lead_ms: u64,
-    #[arg(long, default_value_t = 15)]
+    #[arg(
+        long,
+        default_value_t = 15,
+        help = "How long the writers write before the measurement starts, in seconds"
+    )]
     pub warmup_seconds: u64,
-    #[arg(long, default_value_t = 30)]
+    #[arg(
+        long,
+        default_value_t = 30,
+        help = "How long the measurement lasts, in seconds"
+    )]
     pub measure_seconds: u64,
-    #[arg(long, default_value_t = 10)]
+    #[arg(
+        long,
+        default_value_t = 10,
+        help = "How long the writers have after the measurement to finish their requests in flight, in seconds; a writer still running then fails the measurement"
+    )]
     pub stop_grace_seconds: u64,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A CPU frequency governor held on every CPU during the measurement and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
+    )]
     pub cpu_frequency_governor: Option<String>,
     #[command(flatten)]
     pub systems: SystemOptions<WriteThroughput>,
@@ -123,27 +162,62 @@ pub struct WriteThroughputArgs {
 
 #[derive(Parser, Debug)]
 pub struct OneShotQueriesArgs {
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The run directory: the workload is read from its workloads/, and the result is written under results/<engine>/"
+    )]
     pub run_directory: PathBuf,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The engine to run the queries on: duckdb, clickhouse, pilotdb, postgresql or druid"
+    )]
     pub engine: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The workload whose one-shot queries run, by name: the run directory holds it as workloads/<name>.json"
+    )]
     pub workload: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The name the result is written under, as results/<engine>/<workload>__<configuration>.one-shot.json, for example exact; letters, digits, '.', '-' and '_'"
+    )]
     pub configuration: String,
-    #[arg(long = "query")]
+    #[arg(
+        long = "query",
+        help = "Run only the query with this id in the workload, for example q1 (repeatable); every query by default"
+    )]
     pub queries: Vec<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Run only the queries that have a text in this variant of the workload, with that text, for example approximate; every query with its plain text by default"
+    )]
     pub query_variant: Option<String>,
-    #[arg(long, default_value_t = 3)]
+    #[arg(
+        long,
+        default_value_t = 3,
+        help = "How many times each query runs, for example 6 for one first run and 5 warm runs"
+    )]
     pub runs: u32,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Before each query's first run, restart a server engine with its restart command and drop the page cache, as ClickBench's cold runs; needs root"
+    )]
     pub cold_first_run: bool,
-    #[arg(long, default_value = LINUX_DROP_CACHES)]
+    #[arg(
+        long,
+        default_value = LINUX_DROP_CACHES,
+        help = "The file that 3 is written to, to drop the page cache before a cold first run"
+    )]
     pub drop_caches_file: PathBuf,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The directory that holds each table's source file, named by the workload's file_name, for loading a table the engine does not hold yet, for example /data/clickbench"
+    )]
     pub data_directory: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A CPU frequency governor held on every CPU during the run and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
+    )]
     pub cpu_frequency_governor: Option<String>,
     #[command(flatten)]
     pub systems: SystemOptions<OneShotQueries>,

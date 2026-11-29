@@ -214,19 +214,32 @@ impl OneShotQueryEngine for DuckDbEngine {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct DuckDbOptions {
-    #[arg(long, default_value = "duckdb")]
+    #[arg(
+        long,
+        default_value = "duckdb",
+        help = "The DuckDB command-line program, for example /opt/duckdb/duckdb"
+    )]
     pub duckdb_program: PathBuf,
     #[command(flatten)]
     pub database: DuckDbDatabaseOptions,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The storage version DuckDB creates the database with, for example latest, as ClickBench; omitted: DuckDB's default"
+    )]
     pub duckdb_storage_version: Option<String>,
 }
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct DuckDbDatabaseOptions {
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The DuckDB database file, for example runs/mine/hits.duckdb; engine duckdb creates it and loads the tables on first use, and engine pilotdb reads it"
+    )]
     pub duckdb_database: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "DuckDB's threads setting, for example 16 (engines duckdb and pilotdb); omitted: DuckDB's default"
+    )]
     pub duckdb_threads: Option<u32>,
 }
 

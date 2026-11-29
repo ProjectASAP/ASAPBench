@@ -257,17 +257,39 @@ impl OneShotQueryEngine for ClickHouseQueryTextEngine {
 pub struct ClickHouseQueryTextOptions {
     #[command(flatten)]
     pub connection: ClickHouseConnectionOptions,
-    #[arg(long, default_value = "default")]
+    #[arg(
+        long,
+        default_value = "default",
+        help = "The ClickHouse database that holds the tables"
+    )]
     pub clickhouse_database: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "ClickHouse's max_threads setting for every query, for example 16; omitted: the server's default"
+    )]
     pub clickhouse_max_threads: Option<u32>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A shell command that restarts the ClickHouse server, for example `docker restart extbench-clickhouse`; needed for --cold-first-run"
+    )]
     pub clickhouse_restart_command: Option<String>,
-    #[arg(long, default_value_t = 120)]
+    #[arg(
+        long,
+        default_value_t = 120,
+        help = "How long to wait for the ClickHouse server to answer after its restart command, in seconds"
+    )]
     pub clickhouse_ready_timeout_seconds: u64,
-    #[arg(long, default_value_t = 3600)]
+    #[arg(
+        long,
+        default_value_t = 3600,
+        help = "How long to wait for ClickHouse's background merges to finish before the queries run, in seconds"
+    )]
     pub clickhouse_idle_timeout_seconds: u64,
-    #[arg(long = "clickhouse-setting", value_parser = super::parse_setting)]
+    #[arg(
+        long = "clickhouse-setting",
+        value_parser = super::parse_setting,
+        help = "A ClickHouse setting for every statement, as name=value, for example use_query_condition_cache=0 (repeatable)"
+    )]
     pub clickhouse_settings: Vec<(String, String)>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,

@@ -236,13 +236,25 @@ impl OneShotQueryEngine for PilotDbEngine {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct PilotDbOptions {
-    #[arg(long, default_value = "python3")]
+    #[arg(
+        long,
+        default_value = "python3",
+        help = "A Python interpreter that imports pilotdb and duckdb, for example ~/pilotdb/.venv/bin/python"
+    )]
     pub pilotdb_python: PathBuf,
     #[command(flatten)]
     pub database: DuckDbDatabaseOptions,
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(
+        long,
+        default_value_t = 0.05,
+        help = "The relative error PilotDB targets for each answer, as a fraction: 0.05 is 5%"
+    )]
     pub pilotdb_relative_error: f64,
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(
+        long,
+        default_value_t = 0.05,
+        help = "The probability PilotDB allows that an answer misses the relative error target, as a fraction: 0.05 is 5%"
+    )]
     pub pilotdb_failure_probability: f64,
 }
 

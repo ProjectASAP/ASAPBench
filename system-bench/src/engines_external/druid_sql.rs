@@ -380,19 +380,45 @@ impl OneShotQueryEngine for DruidEngine {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct DruidOptions {
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The Druid router's HTTP address, for example http://127.0.0.1:8888"
+    )]
     pub druid_url: Option<String>,
-    #[arg(long = "druid-context", value_parser = super::parse_setting)]
+    #[arg(
+        long = "druid-context",
+        value_parser = super::parse_setting,
+        help = "A Druid query context entry for every query and ingestion, as name=value, for example useApproximateCountDistinct=false (repeatable)"
+    )]
     pub druid_context: Vec<(String, String)>,
-    #[arg(long, default_value_t = 600)]
+    #[arg(
+        long,
+        default_value_t = 600,
+        help = "How long one Druid query may run, in seconds"
+    )]
     pub druid_statement_timeout_seconds: u64,
-    #[arg(long, default_value_t = 21600)]
+    #[arg(
+        long,
+        default_value_t = 21600,
+        help = "How long one Druid ingestion task that loads a table may run, in seconds"
+    )]
     pub druid_load_timeout_seconds: u64,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A shell command that restarts Druid, for example `docker restart extbench-druid`; needed for --cold-first-run"
+    )]
     pub druid_restart_command: Option<String>,
-    #[arg(long, default_value_t = 600)]
+    #[arg(
+        long,
+        default_value_t = 600,
+        help = "How long to wait after the restart command for Druid to serve every segment again, in seconds"
+    )]
     pub druid_ready_timeout_seconds: u64,
-    #[arg(long, default_value_t = 3600)]
+    #[arg(
+        long,
+        default_value_t = 3600,
+        help = "How long to wait for Druid to finish loading segments before the queries run, in seconds"
+    )]
     pub druid_idle_timeout_seconds: u64,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,

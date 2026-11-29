@@ -273,15 +273,33 @@ impl OneShotQueryEngine for PostgreSqlEngine {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct PostgreSqlOptions {
-    #[arg(long, default_value = "psql")]
+    #[arg(
+        long,
+        default_value = "psql",
+        help = "The psql command-line program, for example /usr/bin/psql"
+    )]
     pub postgresql_program: PathBuf,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A PostgreSQL connection string for psql, for example \"host=127.0.0.1 port=5432 dbname=bench\"; engine postgresql connects any system that speaks the PostgreSQL protocol this way, which is how TimescaleDB is connected"
+    )]
     pub postgresql_connection: Option<String>,
-    #[arg(long = "postgresql-setting", value_parser = super::parse_setting)]
+    #[arg(
+        long = "postgresql-setting",
+        value_parser = super::parse_setting,
+        help = "A setting applied with SET before every query, as name=value, for example max_parallel_workers_per_gather=0 (repeatable)"
+    )]
     pub postgresql_settings: Vec<(String, String)>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A shell command that restarts the PostgreSQL server, for example `docker restart extbench-timescaledb`; needed for --cold-first-run"
+    )]
     pub postgresql_restart_command: Option<String>,
-    #[arg(long, default_value_t = 120)]
+    #[arg(
+        long,
+        default_value_t = 120,
+        help = "How long to wait for the PostgreSQL server to answer after its restart command, in seconds"
+    )]
     pub postgresql_ready_timeout_seconds: u64,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,

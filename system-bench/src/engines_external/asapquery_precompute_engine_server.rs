@@ -226,15 +226,32 @@ impl SampleWriter for RemoteWriteSampleWriter {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct AsapqueryPrecomputeEngineOptions {
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The ASAPQuery precompute engine's ingest address, for example http://127.0.0.1:8081"
+    )]
     pub asapquery_precompute_engine_url: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The streaming configuration file the precompute engine was started with, for example kll.yaml; every metric of the workload needs an aggregation in it"
+    )]
     pub asapquery_precompute_engine_streaming_config: Option<PathBuf>,
-    #[arg(long = "server-pid")]
+    #[arg(
+        long = "server-pid",
+        help = "The process id of the precompute engine, whose CPU and memory are read from /proc (repeatable, for an engine of several processes)"
+    )]
     pub server_pids: Vec<u32>,
-    #[arg(long, default_value = "unreported")]
+    #[arg(
+        long,
+        default_value = "unreported",
+        help = "The precompute engine's version, recorded in the result as given, for example a git commit"
+    )]
     pub server_version: String,
-    #[arg(long, default_value_t = 60)]
+    #[arg(
+        long,
+        default_value_t = 60,
+        help = "How long one HTTP request to the precompute engine may take, in seconds"
+    )]
     pub request_timeout_seconds: u64,
 }
 
