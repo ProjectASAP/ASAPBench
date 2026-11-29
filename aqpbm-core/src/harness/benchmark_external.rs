@@ -35,7 +35,7 @@ use crate::harness::data::{workload_chunks, SeriesLabels};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineUnderTest, WorkloadSpec,
 };
-use crate::harness::protocol::{LoadProbe, MeasurementClocks, Protocol};
+use crate::harness::protocol::{JobRecord, LoadProbe, MeasurementClocks, Protocol};
 use crate::harness::records::ArmResult;
 use crate::harness::run_directory::{
     check_result_name, write_json, RunDirectory, RunDirectoryError,
@@ -434,6 +434,12 @@ pub struct ReportRow {
     pub accuracy: Option<PointErrors>,
     pub substitutions: Vec<String>,
     pub sharing_lost: Vec<String>,
+    pub ingest_cpu_ns_per_sample_measured_runs: Option<usize>,
+    pub ingest_cpu_ns_per_sample_min: Option<f64>,
+    pub ingest_cpu_ns_per_sample_max: Option<f64>,
+    pub query_cpu_ms_per_evaluation_measured_runs: Option<usize>,
+    pub query_cpu_ms_per_evaluation_min: Option<f64>,
+    pub query_cpu_ms_per_evaluation_max: Option<f64>,
 }
 
 /// Relative errors of answers against the truth over a set of points.
@@ -694,6 +700,12 @@ pub fn report(
             accuracy: None,
             substitutions: Vec::new(),
             sharing_lost: Vec::new(),
+            ingest_cpu_ns_per_sample_measured_runs: None,
+            ingest_cpu_ns_per_sample_min: None,
+            ingest_cpu_ns_per_sample_max: None,
+            query_cpu_ms_per_evaluation_measured_runs: None,
+            query_cpu_ms_per_evaluation_min: None,
+            query_cpu_ms_per_evaluation_max: None,
         };
         if let Some(result) = result {
             fill_measurements(&mut row, result);
@@ -926,8 +938,23 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
         .iter()
         .map(|job| step_cpu_ns(&job.median))
         .sum();
+    let measured_runs = |jobs: &[JobRecord]| jobs.iter().map(|job| job.samples.len()).min();
+    let sum_of_step = |jobs: &[JobRecord], least: bool| -> u64 {
+        jobs.iter()
+            .map(|job| {
+                let samples = job.samples.iter().map(step_cpu_ns);
+                if least { samples.min() } else { samples.max() }.unwrap_or(0)
+            })
+            .sum()
+    };
     row.ingest_cpu_ns_per_sample =
         (result.ingested_samples > 0).then(|| ingest_ns as f64 / result.ingested_samples as f64);
+    if result.ingested_samples > 0 {
+        let per_sample = |ns: u64| Some(ns as f64 / result.ingested_samples as f64);
+        row.ingest_cpu_ns_per_sample_measured_runs = measured_runs(&result.ingest);
+        row.ingest_cpu_ns_per_sample_min = per_sample(sum_of_step(&result.ingest, true));
+        row.ingest_cpu_ns_per_sample_max = per_sample(sum_of_step(&result.ingest, false));
+    }
     let evaluations = result.evaluate.len();
     if evaluations > 0 {
         let query_ns: u64 = result
@@ -936,6 +963,10 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
             .map(|job| step_cpu_ns(&job.median))
             .sum();
         row.query_cpu_ms_per_evaluation = Some(query_ns as f64 / 1e6 / evaluations as f64);
+        let per_evaluation = |ns: u64| Some(ns as f64 / 1e6 / evaluations as f64);
+        row.query_cpu_ms_per_evaluation_measured_runs = measured_runs(&result.evaluate);
+        row.query_cpu_ms_per_evaluation_min = per_evaluation(sum_of_step(&result.evaluate, true));
+        row.query_cpu_ms_per_evaluation_max = per_evaluation(sum_of_step(&result.evaluate, false));
         row.engine_counter_cpu_ms_per_evaluation = result
             .evaluate
             .iter()
@@ -970,7 +1001,7 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
 }
 
 /// The `summary.csv` header.
-pub const SUMMARY_CSV_HEADER: &str = "workload,engine,variant,status,cpu_accounting,ingest_cpu_ns_per_sample,query_cpu_ms_per_evaluation,engine_counter_cpu_ms_per_evaluation,server_cpu_ms_whole_arm,server_memory_before_bytes,server_memory_after_bytes,server_lifetime_peak_bytes,server_process_proportional_set_size_before_bytes,server_process_proportional_set_size_after_bytes,server_process_peak_resident_set_size_bytes,installs_held,stored_bytes_last_install,max_relative_error,median_relative_error,points,missing_points,extra_points,substitutions,sharing_lost";
+pub const SUMMARY_CSV_HEADER: &str = "workload,engine,variant,status,cpu_accounting,ingest_cpu_ns_per_sample,query_cpu_ms_per_evaluation,engine_counter_cpu_ms_per_evaluation,server_cpu_ms_whole_arm,server_memory_before_bytes,server_memory_after_bytes,server_lifetime_peak_bytes,server_process_proportional_set_size_before_bytes,server_process_proportional_set_size_after_bytes,server_process_peak_resident_set_size_bytes,installs_held,stored_bytes_last_install,max_relative_error,median_relative_error,points,missing_points,extra_points,substitutions,sharing_lost,ingest_cpu_ns_per_sample_measured_runs,ingest_cpu_ns_per_sample_min,ingest_cpu_ns_per_sample_max,query_cpu_ms_per_evaluation_measured_runs,query_cpu_ms_per_evaluation_min,query_cpu_ms_per_evaluation_max";
 
 pub const SCORES_CSV_HEADER: &str = "workload,engine,variant,query,score,max,median,points";
 
@@ -1011,7 +1042,7 @@ impl Report {
         let mut text = format!("{SUMMARY_CSV_HEADER}\n");
         for row in &self.rows {
             text.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 csv_text(&row.workload),
                 csv_text(&row.engine),
                 csv_text(&row.variant),
@@ -1032,6 +1063,12 @@ impl Report {
                 error_fields(row.accuracy.as_ref()),
                 csv_text(&row.substitutions.join(";")),
                 csv_text(&row.sharing_lost.join(";")),
+                field(row.ingest_cpu_ns_per_sample_measured_runs),
+                field(row.ingest_cpu_ns_per_sample_min),
+                field(row.ingest_cpu_ns_per_sample_max),
+                field(row.query_cpu_ms_per_evaluation_measured_runs),
+                field(row.query_cpu_ms_per_evaluation_min),
+                field(row.query_cpu_ms_per_evaluation_max),
             ));
         }
         text
