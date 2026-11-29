@@ -29,6 +29,9 @@ pub trait EngineUnderTest {
     fn calibration(&mut self) -> Option<&mut dyn Calibratable> {
         None
     }
+    fn holds_one_install_at_a_time(&self) -> bool {
+        false
+    }
 }
 
 /// Which engine and which build a measurement ran on.

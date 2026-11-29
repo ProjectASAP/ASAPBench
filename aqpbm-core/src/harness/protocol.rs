@@ -1163,6 +1163,31 @@ impl Protocol {
     }
 }
 
+pub(crate) fn job_over_runs(jobs: &[&JobRecord], clock: &EngineClock) -> JobRecord {
+    let samples: Vec<StepCost> = jobs
+        .iter()
+        .flat_map(|job| job.samples.iter().cloned())
+        .collect();
+    let median_run = median_run(&samples, clock);
+    let highest =
+        |value: fn(&JobRecord) -> f64| jobs.iter().map(|job| value(job)).fold(0.0, f64::max);
+    let highest_loadavg = |at: usize| {
+        jobs.iter()
+            .filter_map(|job| job.loadavg[at])
+            .reduce(f64::max)
+    };
+    JobRecord {
+        core: jobs.first().map_or(0, |job| job.core),
+        busy_before: highest(|job| job.busy_before),
+        busy_after: highest(|job| job.busy_after),
+        loadavg: [highest_loadavg(0), highest_loadavg(1)],
+        marks: jobs.iter().flat_map(|job| job.marks.clone()).collect(),
+        median: samples[median_run].clone(),
+        samples,
+        median_run,
+    }
+}
+
 /// The sample in the middle of an odd number of samples, ordered by the CPU
 /// `clock` measures the engine by; ties keep run order, so the choice is
 /// deterministic.

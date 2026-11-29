@@ -1,13 +1,16 @@
 //! The fake engine: step costs from the harness clock, a whole harness run,
 //! node profiles from the operator timing hook, and engine-reported CPU.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use aqpbm_core::harness::arm_run::ArmRunError;
 use aqpbm_core::harness::arm_run::{run_arm, ArmSchedule};
 use aqpbm_core::harness::conformance::probe_workloads;
 use aqpbm_core::harness::data::{DataRecord, Sample, SampleChunk, SeriesLabels};
 use aqpbm_core::harness::engine::{
-    ArmSpec, CpuAccounting, EngineUnderTest, QueryLanguage, QueryText, StepReport, WorkloadQuery,
-    WorkloadSpec,
+    Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
+    InstalledArm, PlanSummary, QueryLanguage, QueryText, StepReport, WorkloadQuery, WorkloadSpec,
 };
 use aqpbm_core::harness::fake::{FakeEngine, FakeServer};
 use aqpbm_core::harness::protocol::{
@@ -492,4 +495,105 @@ fn a_calling_thread_engine_records_no_server_memory() {
     let result = run_probe(&FakeEngine::default(), 7);
     assert_eq!(result.server_process_memory_before, None);
     assert_eq!(result.server_process_memory_after, None);
+}
+
+struct OneInstallAtATime {
+    fake: FakeEngine,
+    held: Rc<Cell<u32>>,
+}
+
+struct HeldInstall {
+    arm: Box<dyn InstalledArm>,
+    held: Rc<Cell<u32>>,
+}
+
+impl Drop for HeldInstall {
+    fn drop(&mut self) {
+        self.held.set(self.held.get() - 1);
+    }
+}
+
+impl InstalledArm for HeldInstall {
+    fn plan_summary(&self) -> PlanSummary {
+        self.arm.plan_summary()
+    }
+    fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
+        self.arm.ingest(chunk)
+    }
+    fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
+        self.arm.evaluate(at_ms)
+    }
+    fn footprint(&self) -> Result<Footprint, EngineError> {
+        self.arm.footprint()
+    }
+}
+
+impl EngineUnderTest for OneInstallAtATime {
+    fn description(&self) -> EngineDescription {
+        self.fake.description()
+    }
+    fn cpu_accounting(&self) -> CpuAccounting {
+        self.fake.cpu_accounting()
+    }
+    fn install(
+        &self,
+        workload: &WorkloadSpec,
+        arm: &ArmSpec,
+    ) -> Result<Box<dyn InstalledArm>, EngineError> {
+        if self.held.get() > 0 {
+            return Err(EngineError("an install is still held".into()));
+        }
+        let arm = self.fake.install(workload, arm)?;
+        self.held.set(self.held.get() + 1);
+        Ok(Box::new(HeldInstall {
+            arm,
+            held: Rc::clone(&self.held),
+        }))
+    }
+    fn holds_one_install_at_a_time(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_engine_that_holds_one_install_at_a_time_runs_the_arm_once_per_run() {
+    let at_once = run_probe(&FakeEngine::default(), 7);
+    let engine = OneInstallAtATime {
+        fake: FakeEngine::default(),
+        held: Rc::default(),
+    };
+    let clock = engine.fake.clock.clone();
+    let mut probe = CountingProbe(0);
+    let workload = probe_workload(7);
+    let protocol = Protocol::default();
+    let result = run_arm(
+        &engine,
+        &workload,
+        &arm(),
+        &probe_schedule(&workload),
+        &protocol,
+        0,
+        &mut probe,
+        &MeasurementClocks::with_calling_thread(&clock),
+    )
+    .unwrap();
+    let runs = protocol.warmup_runs + protocol.measured_runs;
+    assert_eq!(engine.fake.installs.get(), runs);
+    assert_eq!(engine.held.get(), 0);
+    assert_eq!(result.installs_held, 1);
+    assert_eq!(at_once.installs_held, runs);
+    let jobs = result.ingest.len() + result.evaluate.len();
+    assert_eq!(probe.0, (jobs + 1) * runs as usize);
+    for (one, all) in result
+        .ingest
+        .iter()
+        .chain(&result.evaluate)
+        .zip(at_once.ingest.iter().chain(&at_once.evaluate))
+    {
+        assert_eq!(one.samples.len(), protocol.measured_runs as usize);
+        assert_eq!(one.samples, all.samples);
+        assert_eq!(one.median, all.median);
+    }
+    assert_eq!(result.answers, at_once.answers);
+    assert_eq!(result.ingested_samples, at_once.ingested_samples);
 }

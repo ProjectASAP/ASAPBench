@@ -2,14 +2,15 @@
 //! refresh chunk, evaluate at every time, and record the costs the harness
 //! measured.
 
+use crate::harness::cgroup::CgroupSource;
 use crate::harness::data::{workload_chunks, DataError};
 use crate::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineError, EngineUnderTest, InstalledArm, MeasuredUsage,
     WorkloadSpec,
 };
 use crate::harness::protocol::{
-    processes_memory, CoreLoad, EngineClock, JobRecord, LoadProbe, MeasurementClocks, Protocol,
-    ProtocolError,
+    job_over_runs, processes_memory, CoreLoad, EngineClock, JobRecord, LoadProbe,
+    MeasurementClocks, Protocol, ProtocolError,
 };
 use crate::harness::records::ArmResult;
 
@@ -151,11 +152,13 @@ pub enum ScheduleError {
 /// `Processes(pids)` a clock over the server pids under `clocks.process_cpu_files` that
 /// `run_arm` builds itself, never the harness process.
 ///
-/// Every run gets its own install up front, and each step (one refresh
-/// chunk, or one evaluation) is one protocol job whose k-th call goes to
-/// install k. Example: warm-up 1 and 5 runs install 6 arms; the job of chunk
-/// 3 ingests chunk 3 into each of them in turn and records the 5 measured
-/// calls. An evaluation time runs after the chunk that ends at or after it.
+/// Every run gets its own install up front (an engine that holds one
+/// install at a time runs the arm once per run, one install after
+/// another), and each step (one refresh chunk, or one evaluation) is one
+/// protocol job whose k-th call goes to install k. Example: warm-up 1 and
+/// 5 runs install 6 arms; the job of chunk 3 ingests chunk 3 into each of
+/// them in turn and records the 5 measured calls. An evaluation time runs
+/// after the chunk that ends at or after it.
 ///
 /// Memory: all `warmup_runs + measured_runs` installs are held at once, so a
 /// run needs that many times the memory of one arm (6× with the default
@@ -197,7 +200,6 @@ pub fn run_arm(
         });
     }
     let clock = clocks.clock_for(&engine.cpu_accounting())?;
-    let runs = (protocol.warmup_runs + protocol.measured_runs) as usize;
     let server_cgroup = match engine.cpu_accounting() {
         CpuAccounting::Cgroup(source) => Some(source),
         _ => None,
@@ -217,55 +219,32 @@ pub fn run_arm(
             .transpose()
     };
     let process_memory_before = read_process_memory()?;
-    let mut installs: Vec<Box<dyn InstalledArm>> = (0..runs)
-        .map(|_| engine.install(workload, arm))
-        .collect::<Result<_, _>>()?;
-
-    let mut ingest = Vec::new();
-    let mut ingested_samples: u64 = 0;
-    let mut evaluate = Vec::new();
-    let mut answers = Vec::new();
-    // The after-sample of the last job, the before-sample of the next.
-    let mut load: Option<CoreLoad> = None;
-    let mut pending_evaluations = schedule.evaluate_at_ms.iter().copied().peekable();
-    let mut evaluate_at = |at_ms: i64,
-                           installs: &mut Vec<Box<dyn InstalledArm>>,
-                           probe: &mut dyn LoadProbe,
-                           load: &mut Option<CoreLoad>|
-     -> Result<(), ArmRunError> {
-        // Every call's answers, reserved up front so the timed calls only
-        // move into it; freed after the job, outside every timed window.
-        let mut answers_per_call: Vec<Answers> = Vec::with_capacity(runs);
-        let job = protocol.run_next_job(core, probe, *load, &clock, &mut || {
-            let (step_answers, report) = installs[answers_per_call.len()].evaluate(at_ms)?;
-            answers_per_call.push(step_answers);
-            Ok(report)
-        })?;
-        *load = Some(job.load_after());
-        evaluate.push(job);
-        let last_answers = answers_per_call.pop().expect("at least one measured run");
-        drop(answers_per_call);
-        answers.push((at_ms, last_answers));
-        Ok(())
+    let Steps {
+        mut installs,
+        ingest,
+        evaluate,
+        answers,
+        ingested_samples,
+        server_cpu_ns_of_earlier_installs,
+        server_cpu_ns_at_last_install,
+    } = if engine.holds_one_install_at_a_time() {
+        steps_one_install_at_a_time(
+            engine,
+            workload,
+            arm,
+            schedule,
+            protocol,
+            core,
+            probe,
+            &clock,
+            server_cgroup.as_ref(),
+            server_before.map(|(before_ns, _)| before_ns),
+        )?
+    } else {
+        steps_on_every_install_at_once(
+            engine, workload, arm, schedule, protocol, core, probe, &clock,
+        )?
     };
-    for chunk in workload_chunks(&workload.data, schedule.refresh_ms)? {
-        let chunk = chunk?;
-        ingested_samples += chunk.samples.len() as u64;
-        let mut call = 0;
-        let job = protocol.run_next_job(core, probe, load, &clock, &mut || {
-            let report = installs[call].ingest(&chunk);
-            call += 1;
-            report
-        })?;
-        load = Some(job.load_after());
-        ingest.push(job);
-        while let Some(at_ms) = pending_evaluations.next_if(|&at_ms| at_ms <= chunk.end_ms) {
-            evaluate_at(at_ms, &mut installs, probe, &mut load)?;
-        }
-    }
-    for at_ms in pending_evaluations {
-        evaluate_at(at_ms, &mut installs, probe, &mut load)?;
-    }
 
     let last = installs.last_mut().expect("at least one measured run");
     let footprint = last.footprint()?;
@@ -297,11 +276,202 @@ pub fn run_arm(
         server_memory_after: server_after.map(|(_, memory)| memory),
         server_process_memory_before: process_memory_before,
         server_process_memory_after: process_memory_after,
-        server_cpu_ns_whole_arm: server_before
-            .zip(server_after)
-            .map(|((before_ns, _), (after_ns, _))| after_ns.saturating_sub(before_ns)),
+        server_cpu_ns_whole_arm: server_before.zip(server_after).map(
+            |((before_ns, _), (after_ns, _))| {
+                server_cpu_ns_of_earlier_installs
+                    + after_ns.saturating_sub(server_cpu_ns_at_last_install.unwrap_or(before_ns))
+            },
+        ),
         cpu_source: clock.cpu_source(),
-        installs_held: runs as u32,
+        installs_held: installs.len() as u32,
+    })
+}
+
+struct Steps {
+    installs: Vec<Box<dyn InstalledArm>>,
+    ingest: Vec<JobRecord>,
+    evaluate: Vec<JobRecord>,
+    answers: Vec<(i64, Answers)>,
+    ingested_samples: u64,
+    server_cpu_ns_of_earlier_installs: u64,
+    server_cpu_ns_at_last_install: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn steps_on_every_install_at_once(
+    engine: &dyn EngineUnderTest,
+    workload: &WorkloadSpec,
+    arm: &ArmSpec,
+    schedule: &ArmSchedule,
+    protocol: &Protocol,
+    core: usize,
+    probe: &mut dyn LoadProbe,
+    clock: &EngineClock,
+) -> Result<Steps, ArmRunError> {
+    let runs = (protocol.warmup_runs + protocol.measured_runs) as usize;
+    let mut installs: Vec<Box<dyn InstalledArm>> = (0..runs)
+        .map(|_| engine.install(workload, arm))
+        .collect::<Result<_, _>>()?;
+
+    let mut ingest = Vec::new();
+    let mut ingested_samples: u64 = 0;
+    let mut evaluate = Vec::new();
+    let mut answers = Vec::new();
+    // The after-sample of the last job, the before-sample of the next.
+    let mut load: Option<CoreLoad> = None;
+    let mut pending_evaluations = schedule.evaluate_at_ms.iter().copied().peekable();
+    let mut evaluate_at = |at_ms: i64,
+                           installs: &mut Vec<Box<dyn InstalledArm>>,
+                           probe: &mut dyn LoadProbe,
+                           load: &mut Option<CoreLoad>|
+     -> Result<(), ArmRunError> {
+        // Every call's answers, reserved up front so the timed calls only
+        // move into it; freed after the job, outside every timed window.
+        let mut answers_per_call: Vec<Answers> = Vec::with_capacity(runs);
+        let job = protocol.run_next_job(core, probe, *load, clock, &mut || {
+            let (step_answers, report) = installs[answers_per_call.len()].evaluate(at_ms)?;
+            answers_per_call.push(step_answers);
+            Ok(report)
+        })?;
+        *load = Some(job.load_after());
+        evaluate.push(job);
+        let last_answers = answers_per_call.pop().expect("at least one measured run");
+        drop(answers_per_call);
+        answers.push((at_ms, last_answers));
+        Ok(())
+    };
+    for chunk in workload_chunks(&workload.data, schedule.refresh_ms)? {
+        let chunk = chunk?;
+        ingested_samples += chunk.samples.len() as u64;
+        let mut call = 0;
+        let job = protocol.run_next_job(core, probe, load, clock, &mut || {
+            let report = installs[call].ingest(&chunk);
+            call += 1;
+            report
+        })?;
+        load = Some(job.load_after());
+        ingest.push(job);
+        while let Some(at_ms) = pending_evaluations.next_if(|&at_ms| at_ms <= chunk.end_ms) {
+            evaluate_at(at_ms, &mut installs, probe, &mut load)?;
+        }
+    }
+    for at_ms in pending_evaluations {
+        evaluate_at(at_ms, &mut installs, probe, &mut load)?;
+    }
+    Ok(Steps {
+        installs,
+        ingest,
+        evaluate,
+        answers,
+        ingested_samples,
+        server_cpu_ns_of_earlier_installs: 0,
+        server_cpu_ns_at_last_install: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn steps_one_install_at_a_time(
+    engine: &dyn EngineUnderTest,
+    workload: &WorkloadSpec,
+    arm: &ArmSpec,
+    schedule: &ArmSchedule,
+    protocol: &Protocol,
+    core: usize,
+    probe: &mut dyn LoadProbe,
+    clock: &EngineClock,
+    server_cgroup: Option<&CgroupSource>,
+    server_cpu_ns_before: Option<u64>,
+) -> Result<Steps, ArmRunError> {
+    let one_call = Protocol {
+        warmup_runs: 0,
+        measured_runs: 1,
+        ..protocol.clone()
+    };
+    let server_cpu_ns = || {
+        server_cgroup
+            .map(|source| source.cpu().map(|cpu| cpu.usage_ns))
+            .transpose()
+            .map_err(ProtocolError::from)
+    };
+    let mut measured_ingest: Vec<Vec<JobRecord>> = Vec::new();
+    let mut measured_evaluate: Vec<Vec<JobRecord>> = Vec::new();
+    let mut last: Option<Box<dyn InstalledArm>> = None;
+    let mut answers = Vec::new();
+    let mut ingested_samples = 0;
+    let mut server_cpu_ns_of_earlier_installs = 0;
+    let mut server_cpu_ns_at_last_install = server_cpu_ns_before;
+    for run in 0..protocol.warmup_runs + protocol.measured_runs {
+        if let Some(previous) = last.take() {
+            if let (Some(started_ns), Some(ended_ns)) =
+                (server_cpu_ns_at_last_install, server_cpu_ns()?)
+            {
+                server_cpu_ns_of_earlier_installs += ended_ns.saturating_sub(started_ns);
+            }
+            drop(previous);
+        }
+        let mut install = engine.install(workload, arm)?;
+        if run > 0 {
+            server_cpu_ns_at_last_install = server_cpu_ns()?;
+        }
+        answers.clear();
+        ingested_samples = 0;
+        let mut ingest = Vec::new();
+        let mut evaluate = Vec::new();
+        let mut load: Option<CoreLoad> = None;
+        let mut pending_evaluations = schedule.evaluate_at_ms.iter().copied().peekable();
+        let mut evaluate_at = |at_ms: i64,
+                               install: &mut Box<dyn InstalledArm>,
+                               probe: &mut dyn LoadProbe,
+                               load: &mut Option<CoreLoad>|
+         -> Result<(), ArmRunError> {
+            let mut step_answers = None;
+            let job = one_call.run_next_job(core, probe, *load, clock, &mut || {
+                let (call_answers, report) = install.evaluate(at_ms)?;
+                step_answers = Some(call_answers);
+                Ok(report)
+            })?;
+            *load = Some(job.load_after());
+            evaluate.push(job);
+            answers.push((at_ms, step_answers.expect("one measured call")));
+            Ok(())
+        };
+        for chunk in workload_chunks(&workload.data, schedule.refresh_ms)? {
+            let chunk = chunk?;
+            ingested_samples += chunk.samples.len() as u64;
+            let job =
+                one_call.run_next_job(core, probe, load, clock, &mut || install.ingest(&chunk))?;
+            load = Some(job.load_after());
+            ingest.push(job);
+            while let Some(at_ms) = pending_evaluations.next_if(|&at_ms| at_ms <= chunk.end_ms) {
+                evaluate_at(at_ms, &mut install, probe, &mut load)?;
+            }
+        }
+        for at_ms in pending_evaluations {
+            evaluate_at(at_ms, &mut install, probe, &mut load)?;
+        }
+        if run >= protocol.warmup_runs {
+            measured_ingest.push(ingest);
+            measured_evaluate.push(evaluate);
+        }
+        last = Some(install);
+    }
+    let over_runs = |runs: Vec<Vec<JobRecord>>| -> Vec<JobRecord> {
+        let steps = runs.iter().map(Vec::len).min().unwrap_or(0);
+        (0..steps)
+            .map(|step| {
+                let calls: Vec<&JobRecord> = runs.iter().map(|jobs| &jobs[step]).collect();
+                job_over_runs(&calls, clock)
+            })
+            .collect()
+    };
+    Ok(Steps {
+        installs: last.into_iter().collect(),
+        ingest: over_runs(measured_ingest),
+        evaluate: over_runs(measured_evaluate),
+        answers,
+        ingested_samples,
+        server_cpu_ns_of_earlier_installs,
+        server_cpu_ns_at_last_install,
     })
 }
 

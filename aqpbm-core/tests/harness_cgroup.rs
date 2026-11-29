@@ -8,8 +8,8 @@ use aqpbm_core::harness::arm_run::{run_arm, ArmSchedule};
 use aqpbm_core::harness::cgroup::{CgroupCpu, CgroupError, CgroupMemory, CgroupSource};
 use aqpbm_core::harness::data::DataRecord;
 use aqpbm_core::harness::engine::{
-    ArmSpec, CpuAccounting, EngineUnderTest, QueryLanguage, QueryText, StepReport, WorkloadQuery,
-    WorkloadSpec,
+    ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, InstalledArm,
+    QueryLanguage, QueryText, StepReport, WorkloadQuery, WorkloadSpec,
 };
 use aqpbm_core::harness::fake::{FakeEngine, FakeServer};
 use aqpbm_core::harness::protocol::{
@@ -357,6 +357,84 @@ fn an_arm_on_a_cgroup_server_records_cpu_memory_and_samples() {
         .map(|cost| cost.process_cpu_ns)
         .sum();
     assert_eq!(result.server_cpu_ns_whole_arm, Some(steps_ns + 3 * 500_000));
+}
+
+struct OneInstallAtATime(FakeEngine);
+
+impl EngineUnderTest for OneInstallAtATime {
+    fn description(&self) -> EngineDescription {
+        self.0.description()
+    }
+    fn cpu_accounting(&self) -> CpuAccounting {
+        self.0.cpu_accounting()
+    }
+    fn install(
+        &self,
+        workload: &WorkloadSpec,
+        arm: &ArmSpec,
+    ) -> Result<Box<dyn InstalledArm>, EngineError> {
+        self.0.install(workload, arm)
+    }
+    fn holds_one_install_at_a_time(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn installs_one_after_another_count_the_server_cpu_from_each_install() {
+    let temp = TempDir::new("one-at-a-time");
+    let server =
+        FakeServer::start_in_cgroup(&temp.0.join("proc"), 4244, &temp.0.join("group")).unwrap();
+    let engine = OneInstallAtATime(FakeEngine {
+        server: Some(server),
+        ns_per_install: 500_000,
+        ns_per_series: 500,
+        ..FakeEngine::default()
+    });
+    let workload = two_series_workload();
+    let schedule = ArmSchedule {
+        refresh_ms: 10_000,
+        evaluate_at_ms: vec![61_000],
+    };
+    let protocol = Protocol {
+        warmup_runs: 1,
+        measured_runs: 3,
+        max_core_busy_fraction: 1.0,
+    };
+    let arm = ArmSpec {
+        name: "exact".into(),
+        raw_data_retained: true,
+        engine_options: serde_json::Value::Null,
+    };
+    let result = run_arm(
+        &engine,
+        &workload,
+        &arm,
+        &schedule,
+        &protocol,
+        0,
+        &mut IdleProbe,
+        &MeasurementClocks::with_calling_thread(&OsCpuClock),
+    )
+    .unwrap();
+    assert_eq!(engine.0.installs.get(), 4);
+    assert_eq!(result.installs_held, 1);
+    assert_eq!(result.ingest.len(), 6);
+    for job in result.ingest.iter().chain(&result.evaluate) {
+        assert_eq!(job.samples.len(), 3);
+    }
+    let measured_steps_ns: u64 = result
+        .ingest
+        .iter()
+        .chain(&result.evaluate)
+        .flat_map(|job| &job.samples)
+        .map(|cost| cost.process_cpu_ns)
+        .sum();
+    let warmup_steps_ns = measured_steps_ns / 3;
+    assert_eq!(
+        result.server_cpu_ns_whole_arm,
+        Some(warmup_steps_ns + measured_steps_ns + 500_000)
+    );
 }
 
 /// The server's cores come from its cpu list; the idle check takes the
