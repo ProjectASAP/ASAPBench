@@ -151,6 +151,10 @@ fn the_report_times_hot_runs_scores_against_the_truth_and_counts_misses() {
     assert_eq!(pilotdb.hot_min_engine_seconds, Some(0.4));
     assert_eq!(pilotdb.hot_median_engine_seconds, Some(0.5));
     assert_eq!(pilotdb.hot_median_engine_cpu_seconds, Some(2.0));
+    assert_eq!(pilotdb.hot_max_wall_seconds, Some(1.6));
+    assert_eq!(pilotdb.hot_max_engine_seconds, Some(0.6));
+    assert_eq!(pilotdb.hot_min_engine_cpu_seconds, Some(1.6));
+    assert_eq!(pilotdb.hot_max_engine_cpu_seconds, Some(2.4));
     assert!((pilotdb.speedups[0].1.unwrap() - 3.1 / 1.5).abs() < 1e-12);
     assert!((pilotdb.max_relative_error.unwrap() - 0.1).abs() < 1e-12);
     assert_eq!(pilotdb.runs_over_target, Some(1));
@@ -383,9 +387,30 @@ fn harness_cpu_and_peak_memory_are_reported_after_the_existing_columns() {
     );
     assert_eq!(field(0, "hot_median_harness_cpu_seconds"), "4");
     assert_eq!(field(0, "hot_max_peak_memory_bytes"), "300");
-    for name in &header[SUMMARY_COLUMNS_BEFORE_HARNESS_CPU.len()..] {
+    for name in [
+        "cpu_and_memory_source",
+        "first_run_harness_cpu_seconds",
+        "hot_min_harness_cpu_seconds",
+        "hot_median_harness_cpu_seconds",
+        "hot_max_harness_cpu_seconds",
+        "first_run_peak_memory_bytes",
+        "hot_min_peak_memory_bytes",
+        "hot_median_peak_memory_bytes",
+        "hot_max_peak_memory_bytes",
+    ] {
         assert_eq!(field(1, name), "", "{name}");
     }
+    assert_eq!(
+        header[header.len() - 4..],
+        [
+            "hot_max_wall_seconds",
+            "hot_max_engine_seconds",
+            "hot_min_engine_cpu_seconds",
+            "hot_max_engine_cpu_seconds"
+        ]
+    );
+    assert_eq!(field(0, "hot_max_wall_seconds"), "4");
+    assert_eq!(field(0, "hot_max_engine_cpu_seconds"), "12");
 
     let markdown = report.summary_markdown();
     assert!(markdown.contains("- duckdb/exact: the processes of each run"));

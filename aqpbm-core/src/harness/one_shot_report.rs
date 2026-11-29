@@ -157,6 +157,10 @@ pub struct OneShotReportRow {
     pub hot_min_peak_memory_bytes: Option<f64>,
     pub hot_median_peak_memory_bytes: Option<f64>,
     pub hot_max_peak_memory_bytes: Option<f64>,
+    pub hot_max_wall_seconds: Option<f64>,
+    pub hot_max_engine_seconds: Option<f64>,
+    pub hot_min_engine_cpu_seconds: Option<f64>,
+    pub hot_max_engine_cpu_seconds: Option<f64>,
     pub speedups: Vec<(ConfigurationName, Option<f64>)>,
     pub target_relative_error: Option<f64>,
     pub max_relative_error: Option<f64>,
@@ -196,7 +200,7 @@ struct FirstAndHot {
 struct Timing {
     wall: FirstAndHot,
     engine: FirstAndHot,
-    hot_cpu_median: Option<f64>,
+    engine_cpu: FirstAndHot,
     harness_cpu: FirstAndHot,
     peak_memory: FirstAndHot,
 }
@@ -231,8 +235,7 @@ fn timing_of(query: &QueryRecord) -> Timing {
     Timing {
         wall: first_and_hot(query, |run| Some(run.wall_seconds)),
         engine: first_and_hot(query, |run| run.engine_reported_seconds),
-        hot_cpu_median: every(hot_runs(query), |run| run.engine_reported_cpu_seconds)
-            .and_then(|hot_cpu| median_of(&hot_cpu)),
+        engine_cpu: first_and_hot(query, |run| run.engine_reported_cpu_seconds),
         harness_cpu: first_and_hot(query, |run| run.harness_cpu_seconds),
         peak_memory: first_and_hot(query, |run| run.peak_memory_bytes.map(|bytes| bytes as f64)),
     }
@@ -302,7 +305,7 @@ pub fn one_shot_report(
                 first_run_engine_seconds: timing.engine.first,
                 hot_min_engine_seconds: timing.engine.hot_min,
                 hot_median_engine_seconds: timing.engine.hot_median,
-                hot_median_engine_cpu_seconds: timing.hot_cpu_median,
+                hot_median_engine_cpu_seconds: timing.engine_cpu.hot_median,
                 cpu_and_memory_source: result.cpu_and_memory_source.clone(),
                 first_run_harness_cpu_seconds: timing.harness_cpu.first,
                 hot_min_harness_cpu_seconds: timing.harness_cpu.hot_min,
@@ -312,6 +315,10 @@ pub fn one_shot_report(
                 hot_min_peak_memory_bytes: timing.peak_memory.hot_min,
                 hot_median_peak_memory_bytes: timing.peak_memory.hot_median,
                 hot_max_peak_memory_bytes: timing.peak_memory.hot_max,
+                hot_max_wall_seconds: timing.wall.hot_max,
+                hot_max_engine_seconds: timing.engine.hot_max,
+                hot_min_engine_cpu_seconds: timing.engine_cpu.hot_min,
+                hot_max_engine_cpu_seconds: timing.engine_cpu.hot_max,
                 speedups,
                 target_relative_error: result.error_target.map(|target| target.relative_error),
                 max_relative_error: None,
@@ -490,6 +497,10 @@ impl OneShotReport {
                 "hot_min_peak_memory_bytes",
                 "hot_median_peak_memory_bytes",
                 "hot_max_peak_memory_bytes",
+                "hot_max_wall_seconds",
+                "hot_max_engine_seconds",
+                "hot_min_engine_cpu_seconds",
+                "hot_max_engine_cpu_seconds",
             ]
             .map(str::to_string),
         );
@@ -538,6 +549,10 @@ impl OneShotReport {
                     format_number(row.hot_min_peak_memory_bytes),
                     format_number(row.hot_median_peak_memory_bytes),
                     format_number(row.hot_max_peak_memory_bytes),
+                    format_number(row.hot_max_wall_seconds),
+                    format_number(row.hot_max_engine_seconds),
+                    format_number(row.hot_min_engine_cpu_seconds),
+                    format_number(row.hot_max_engine_cpu_seconds),
                 ]);
                 fields
             })
