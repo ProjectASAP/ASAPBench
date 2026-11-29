@@ -69,12 +69,12 @@ use super::victoriametrics::{
 };
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, queries_to_ask, write_chunk, QueryToAsk,
+    ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
 };
 use aqpbm_core::harness::protocol::Protocol;
 
 /// How to reach the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VictoriaMetricsServer {
     /// The HTTP interface, e.g. `http://10.0.0.1:8428`.
     pub url: String,
@@ -86,6 +86,7 @@ pub struct VictoriaMetricsServer {
     pub stream_aggregation_config: Option<PathBuf>,
     /// How long one request may take, e.g. 600 s.
     pub request_timeout: Duration,
+    pub speed: Option<f64>,
 }
 
 /// A VictoriaMetrics server; see the module docs.
@@ -166,6 +167,10 @@ impl VictoriaMetricsEngine {
             queries,
             metrics: workload.metric_names(),
             data_bytes_at_install: 0,
+            replay: self
+                .server
+                .speed
+                .map(|speed| Replay::new(speed, data_start_ms(workload))),
         };
         installed.delete_series()?;
         installed.http.force_flush()?;
@@ -200,6 +205,13 @@ impl EngineUnderTest for VictoriaMetricsEngine {
             return Err(EngineError(
                 "an arm with a plan file feeds its data on the wall clock, so it runs once: run \
                  it with --warmup 0 --runs 1"
+                    .into(),
+            ));
+        }
+        if self.server.speed.is_some() {
+            return Err(EngineError(
+                "--speed replays an arm without a plan file; an arm with a plan file is fed in \
+                 real time"
                     .into(),
             ));
         }
@@ -926,6 +938,7 @@ struct VictoriaMetricsQueryTextArm {
     queries: Vec<QueryToAsk>,
     metrics: Vec<String>,
     data_bytes_at_install: u64,
+    replay: Option<Replay>,
 }
 
 impl VictoriaMetricsQueryTextArm {
@@ -960,7 +973,15 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(&self.http.agent, &self.http.url, chunk)?;
+        write_chunk(
+            &self.http.agent,
+            &self.http.url,
+            chunk,
+            self.replay.as_mut(),
+        )?;
+        if let Some(replay) = &mut self.replay {
+            replay.wait_until(chunk.end_ms);
+        }
         self.http.force_flush()?;
         Ok(StepReport::default())
     }
@@ -1083,6 +1104,11 @@ pub struct VictoriaMetricsOptions {
     /// for each arm with a plan file (engine `victoriametrics`).
     #[arg(long)]
     pub victoriametrics_stream_aggregation_config: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Replay the data at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); omitted writes as fast as the server accepts"
+    )]
+    pub speed: Option<f64>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,
 }
@@ -1097,11 +1123,13 @@ pub fn periodic_queries(
             "engine victoriametrics needs --victoriametrics-url and --server-cgroup-directory"
         );
     };
+    check_speed(options.speed)?;
     let mut engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url,
         cgroup,
         stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
         request_timeout: Duration::from_secs(600),
+        speed: options.speed,
     })?;
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
     Ok(Box::new(engine))

@@ -264,6 +264,7 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
         url,
         cgroup: cgroup(),
         request_timeout: Duration::from_secs(5),
+        speed: None,
     })
     .unwrap();
     let with_plan = ArmSpec {
@@ -376,6 +377,7 @@ fn two_answers_for_one_series_are_refused() {
         cgroup: cgroup(),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
+        speed: None,
     })
     .unwrap();
     let mut arm = engine
@@ -393,6 +395,7 @@ fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
         cgroup: cgroup(),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
+        speed: None,
     })
     .unwrap();
     let with_plan = ArmSpec {

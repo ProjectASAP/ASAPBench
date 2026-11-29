@@ -253,12 +253,13 @@ fn fake_engine(matches: &ArgMatches, _: &Protocol) -> Result<Box<dyn EngineUnder
         "victoriametrics_stream_aggregation_config",
         "server_cgroup_directory",
         "server_ssh_host",
+        "speed",
     ]
     .into_iter()
     .any(given)
     {
         bail!(
-            "--clickhouse-url, --victoriametrics-url, --victoriametrics-stream-aggregation-config, --asapquery-backend-url, --server-cgroup-directory and --server-ssh-host are for the server engines only"
+            "--clickhouse-url, --victoriametrics-url, --victoriametrics-stream-aggregation-config, --asapquery-backend-url, --server-cgroup-directory, --server-ssh-host and --speed are for the server engines only"
         );
     }
     Ok(Box::new(FakeEngine::default()))

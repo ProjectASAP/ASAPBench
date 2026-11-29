@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
@@ -9,6 +10,45 @@ use super::query::ask_with_parameters;
 use super::remote_write::{encode, request_of, send_until_accepted};
 
 pub const BATCH_SAMPLES: usize = 10_000;
+
+pub const REPLAY_REQUEST_SPAN_MS: i64 = 1000;
+
+#[derive(Debug, Clone)]
+pub struct Replay {
+    speed: f64,
+    data_start_ms: i64,
+    started: Option<Instant>,
+}
+
+impl Replay {
+    pub fn new(speed: f64, data_start_ms: i64) -> Replay {
+        Replay {
+            speed,
+            data_start_ms,
+            started: None,
+        }
+    }
+
+    pub fn wait_until(&mut self, data_ms: i64) {
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let due = Duration::from_secs_f64(
+            (data_ms - self.data_start_ms).max(0) as f64 / 1e3 / self.speed,
+        );
+        let elapsed = started.elapsed();
+        if due > elapsed {
+            std::thread::sleep(due - elapsed);
+        }
+    }
+}
+
+pub fn check_speed(speed: Option<f64>) -> anyhow::Result<()> {
+    match speed {
+        Some(speed) if !(speed.is_finite() && speed > 0.0) => {
+            anyhow::bail!("--speed must be a positive number, not {speed}")
+        }
+        _ => Ok(()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryToAsk {
@@ -59,12 +99,32 @@ pub fn write_chunk(
     agent: &ureq::Agent,
     base: &str,
     chunk: &SampleChunk,
+    replay: Option<&mut Replay>,
 ) -> Result<(), EngineError> {
     let mut samples = chunk.samples.clone();
     samples.sort_by_key(|sample| sample.ts_ms);
-    for batch in samples.chunks(BATCH_SAMPLES) {
+    let send = |batch: &[aqpbm_core::harness::data::Sample]| {
         send_until_accepted(agent, base, &encode(&request_of(batch)))
-            .map_err(|error| EngineError(format!("{error:#}")))?;
+            .map(|_| ())
+            .map_err(|error| EngineError(format!("{error:#}")))
+    };
+    let Some(replay) = replay else {
+        for batch in samples.chunks(BATCH_SAMPLES) {
+            send(batch)?;
+        }
+        return Ok(());
+    };
+    let mut rest = &samples[..];
+    while let Some(first) = rest.first() {
+        let count = rest
+            .iter()
+            .take(BATCH_SAMPLES)
+            .take_while(|sample| sample.ts_ms - first.ts_ms < REPLAY_REQUEST_SPAN_MS)
+            .count();
+        let (batch, after) = rest.split_at(count);
+        replay.wait_until(batch[count - 1].ts_ms);
+        send(batch)?;
+        rest = after;
     }
     Ok(())
 }

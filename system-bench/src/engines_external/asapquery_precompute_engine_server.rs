@@ -173,7 +173,7 @@ impl InstalledArm for AsapqueryPrecomputeEngineArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(&self.agent, &self.base, chunk)?;
+        write_chunk(&self.agent, &self.base, chunk, None)?;
         Ok(StepReport::default())
     }
 

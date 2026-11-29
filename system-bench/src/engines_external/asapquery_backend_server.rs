@@ -11,15 +11,16 @@ use aqpbm_core::harness::engine::{
 use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, queries_to_ask, write_chunk, QueryToAsk,
+    ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
 };
 use aqpbm_core::harness::protocol::Protocol;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AsapqueryBackendServer {
     pub url: String,
     pub cgroup: CgroupSource,
     pub request_timeout: Duration,
+    pub speed: Option<f64>,
 }
 
 pub struct AsapqueryBackendEngine {
@@ -158,6 +159,10 @@ impl EngineUnderTest for AsapqueryBackendEngine {
         Ok(Box::new(AsapqueryBackendArm {
             connection: self.connection.clone(),
             queries,
+            replay: self
+                .server
+                .speed
+                .map(|speed| Replay::new(speed, workload.data_start_ms().unwrap_or(0))),
         }))
     }
 }
@@ -165,6 +170,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
 struct AsapqueryBackendArm {
     connection: AsapqueryBackendConnection,
     queries: Vec<QueryToAsk>,
+    replay: Option<Replay>,
 }
 
 impl InstalledArm for AsapqueryBackendArm {
@@ -173,7 +179,15 @@ impl InstalledArm for AsapqueryBackendArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(&self.connection.agent, &self.connection.base, chunk)?;
+        write_chunk(
+            &self.connection.agent,
+            &self.connection.base,
+            chunk,
+            self.replay.as_mut(),
+        )?;
+        if let Some(replay) = &mut self.replay {
+            replay.wait_until(chunk.end_ms);
+        }
         self.connection
             .make_visible(chunk.end_ms)
             .map_err(|error| EngineError(format!("{error:#}")))?;
@@ -204,6 +218,11 @@ pub struct AsapqueryBackendOptions {
     /// `http://10.0.0.1:8080` (engine `asapquery-backend`).
     #[arg(long)]
     pub asapquery_backend_url: Option<String>,
+    #[arg(
+        long,
+        help = "Replay the data at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); omitted writes as fast as the server accepts"
+    )]
+    pub speed: Option<f64>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,
     #[arg(
@@ -230,10 +249,12 @@ pub fn periodic_queries(
             "engine asapquery-backend runs one arm per server start: pass --warmup 0 --runs 1, or give --asapquery-backend-restart-command"
         );
     }
+    check_speed(options.speed)?;
     let mut engine = AsapqueryBackendEngine::new(AsapqueryBackendServer {
         url,
         cgroup,
         request_timeout: Duration::from_secs(600),
+        speed: options.speed,
     })?;
     engine.restart_command = options.asapquery_backend_restart_command;
     Ok(Box::new(engine))

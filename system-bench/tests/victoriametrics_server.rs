@@ -317,6 +317,7 @@ fn one_arm_at_a_time_and_its_config_reaches_the_server() {
         cgroup: fake_cgroup(&dir),
         stream_aggregation_config: Some(dir.join("stream-aggregation.yaml")),
         request_timeout: Duration::from_secs(10),
+        speed: None,
     })
     .unwrap();
     assert_eq!(engine.description().id, "victoriametrics");
@@ -366,6 +367,7 @@ fn plans_are_checked_against_the_workload_before_anything_loads() {
         cgroup: fake_cgroup(&dir),
         stream_aggregation_config: Some(dir.join("stream-aggregation.yaml")),
         request_timeout: Duration::from_secs(10),
+        speed: None,
     })
     .unwrap();
     let plan = fixture_value_public(
@@ -407,6 +409,7 @@ fn a_query_time_arm_ingests_then_evaluates() {
         cgroup: fake_cgroup(&dir),
         stream_aggregation_config: Some(dir.join("stream-aggregation.yaml")),
         request_timeout: Duration::from_secs(10),
+        speed: None,
     })
     .unwrap();
     let plan = fixture_value_public(
