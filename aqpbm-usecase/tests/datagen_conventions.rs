@@ -4,11 +4,11 @@
 
 use std::path::Path;
 
+use aqpbm_core::harness::data::metric_series as generate;
+use aqpbm_core::harness::engine::WorkloadSpec;
 use aqpbm_datagen::{
     series_stream_seed, DataDistribution, NormalParameter, SeriesLabelSpec, TimeSeriesDescription,
 };
-use aqpbm_usecase::data::generate;
-use aqpbm_usecase::spec::Spec;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -24,9 +24,9 @@ fn normal() -> DataDistribution {
 
 /// Three series sampled every 500 ms for 5 s from Normal(0.45, 0.08) with
 /// seed 22, no phases.
-fn spec() -> Spec {
-    let spec: Spec = serde_json::from_value(serde_json::json!({
-        "use_case": "conventions",
+fn spec() -> WorkloadSpec {
+    let spec: WorkloadSpec = serde_json::from_value(serde_json::json!({
+        "name": "conventions",
         "start_ms": START_MS,
         "duration_ms": 5000,
         "seed": 1,
@@ -40,7 +40,7 @@ fn spec() -> Spec {
             }]
         }],
         "queries": [
-            {"id": "q", "promql": "avg_over_time(cpu[1s])", "window_ms": 1000, "interval_ms": 1000, "unit": "ratio"}
+            {"id": "q", "texts": [{"language": "PromQl", "text": "avg_over_time(cpu[1s])"}], "window_ms": 1000, "evaluation_interval_ms": 1000, "unit": "ratio"}
         ]
     }))
     .unwrap();

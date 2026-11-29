@@ -5,14 +5,15 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::Parser;
 
+use aqpbm_core::harness::data::workload_series;
+use aqpbm_core::harness::engine::QueryLanguage;
 use aqpbm_usecase::accuracy::AnswerAt;
-use aqpbm_usecase::data::{generate, Series};
+use aqpbm_usecase::data::{read_workload, Series};
 use aqpbm_usecase::output::{
     PlanevalCost, PlanevalOutput, PlanevalQuery, PlannedQuery, UnsupportedQuery,
     OUTPUT_SCHEMA_VERSION,
 };
 use aqpbm_usecase::score::{read_answers, score};
-use aqpbm_usecase::spec::Spec;
 use system_bench::planeval::plan::{plan, summary, Arm};
 use system_bench::planeval::run::Driver;
 
@@ -101,7 +102,7 @@ fn write_samples(path: &Path, series: &[Series]) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let spec = Spec::read(&args.spec)?;
+    let spec = read_workload(&args.spec)?;
     let arm = Arm {
         max_error: args.max_error,
         failure_probability: args.failure_probability,
@@ -110,7 +111,7 @@ async fn main() -> Result<()> {
     };
     let exact = args.exact.as_deref().map(read_answers).transpose()?;
     let generated = Instant::now();
-    let series = generate(&spec, &args.data_root)?;
+    let series = workload_series(&spec, &args.data_root)?;
     let samples: usize = series.iter().map(|s| s.points.len()).sum();
     eprintln!(
         "generated {} samples in {} series in {:.1} s",
@@ -126,13 +127,17 @@ async fn main() -> Result<()> {
         if !args.queries.is_empty() && !args.queries.contains(&query.id) {
             continue;
         }
+        let promql = query
+            .text_in(QueryLanguage::PromQl)
+            .unwrap_or_default()
+            .to_string();
         let planned = match plan(&spec, query, &arm).await {
             Ok(planned) => planned,
             Err(reason) => {
                 eprintln!("{}: unsupported: {reason}", query.id);
                 queries.push(PlanevalQuery::Unsupported(UnsupportedQuery {
                     id: query.id.clone(),
-                    promql: query.promql.clone(),
+                    promql,
                     unsupported: reason,
                 }));
                 continue;
@@ -194,8 +199,8 @@ async fn main() -> Result<()> {
         );
         queries.push(PlanevalQuery::Ran(PlannedQuery {
             id: query.id.clone(),
-            promql: query.promql.clone(),
-            unit: query.unit.clone(),
+            promql,
+            unit: query.unit.clone().unwrap_or_default(),
             threshold: query.threshold,
             plan: plan_summary,
             evaluations: times.len(),
@@ -209,7 +214,7 @@ async fn main() -> Result<()> {
     }
     let document = PlanevalOutput {
         schema_version: OUTPUT_SCHEMA_VERSION,
-        use_case: spec.use_case.clone(),
+        use_case: spec.name.clone(),
         arm: arm.describe(),
         planner_rev: env!("ASAP_PLANNER_REV").to_string(),
         samples,

@@ -1,5 +1,5 @@
 {
- "use_case": "ddos_syn_flood",
+ "name": "ddos_syn_flood",
  "start_ms": 1767225600000,
  "duration_ms": 1800000,
  "seed": 11,
@@ -28,44 +28,44 @@
  "queries": [
   {
    "id": "entropy_10s",
-   "promql": "entropy_over_time(src_ip{vm=\"instance1\"}[10s])",
+   "texts": [{"language": "PromQl", "text": "entropy_over_time(src_ip{vm=\"instance1\"}[10s])"}],
    "window_ms": 10000,
-   "interval_ms": 5000,
+   "evaluation_interval_ms": 5000,
    "threshold": 8.5,
    "unit": "entropy",
    "truth": {"statistic": "entropy", "metric": "src_ip", "matchers": {"vm": "instance1"}}
   },
   {
    "id": "distinct_10s",
-   "promql": "distinct_over_time(src_ip{vm=\"instance1\"}[10s])",
+   "texts": [{"language": "PromQl", "text": "distinct_over_time(src_ip{vm=\"instance1\"}[10s])"}],
    "window_ms": 10000,
-   "interval_ms": 5000,
+   "evaluation_interval_ms": 5000,
    "threshold": 3000,
    "unit": "addresses",
    "truth": {"statistic": "distinct", "metric": "src_ip", "matchers": {"vm": "instance1"}}
   },
   {
    "id": "distinct_5s",
-   "promql": "distinct_over_time(src_ip{vm=\"instance1\"}[5s])",
+   "texts": [{"language": "PromQl", "text": "distinct_over_time(src_ip{vm=\"instance1\"}[5s])"}],
    "window_ms": 5000,
-   "interval_ms": 5000,
+   "evaluation_interval_ms": 5000,
    "threshold": 1700,
    "unit": "addresses",
    "truth": {"statistic": "distinct", "metric": "src_ip", "matchers": {"vm": "instance1"}}
   },
   {
    "id": "packets_5s",
-   "promql": "count_over_time(src_ip{vm=\"instance1\"}[5s])",
+   "texts": [{"language": "PromQl", "text": "count_over_time(src_ip{vm=\"instance1\"}[5s])"}],
    "window_ms": 5000,
-   "interval_ms": 5000,
+   "evaluation_interval_ms": 5000,
    "threshold": 100000,
    "unit": "packets"
   },
   {
    "id": "distinct_1m",
-   "promql": "distinct_over_time(src_ip{vm=\"instance1\"}[1m])",
+   "texts": [{"language": "PromQl", "text": "distinct_over_time(src_ip{vm=\"instance1\"}[1m])"}],
    "window_ms": 60000,
-   "interval_ms": 5000,
+   "evaluation_interval_ms": 5000,
    "threshold": 18000,
    "unit": "addresses",
    "truth": {"statistic": "distinct", "metric": "src_ip", "matchers": {"vm": "instance1"}}

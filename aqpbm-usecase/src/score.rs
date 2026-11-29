@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::accuracy::{keyed, without_name, AnswerAt, Labels, Scores};
 use crate::data::Series;
 use crate::output::{Answer, TruthCell};
-use crate::spec::QuerySpec;
+use aqpbm_core::harness::engine::WorkloadQuery;
 
 pub fn read_answers(path: &Path) -> Result<BTreeMap<String, Vec<AnswerAt>>> {
     let text =
@@ -43,7 +43,7 @@ pub struct Scored {
 }
 
 pub fn score(
-    query: &QuerySpec,
+    query: &WorkloadQuery,
     series: &[Series],
     times: &[i64],
     answered: &[AnswerAt],

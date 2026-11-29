@@ -8,9 +8,10 @@ description = "System level: runs ASAPPlanner's plans on its executor (feature p
 
 [features]
 default = ["systemeval"]
-systemeval = ["dep:aqpbm-usecase"]
+systemeval = ["dep:aqpbm-usecase", "aqpbm-core/import"]
 planeval = [
     "dep:aqpbm-usecase",
+    "aqpbm-core/import",
     "dep:asap-planner",
     "dep:asap-executor",
     "dep:asap-types",

@@ -16,8 +16,8 @@ SPEC = {
          "series": [{"labels": {}, "baseline": {}}]},
     ],
 }
-QUERY = {"id": "p95", "promql": "quantile_over_time(0.95, cpu[5m])", "interval_ms": 60000,
-         "accuracy_metric": "rank"}
+QUERY = {"id": "p95", "texts": [{"language": "PromQl", "text": "quantile_over_time(0.95, cpu[5m])"}],
+         "evaluation_interval_ms": 60000, "accuracy_metric": "rank"}
 
 
 class WorkloadTest(unittest.TestCase):

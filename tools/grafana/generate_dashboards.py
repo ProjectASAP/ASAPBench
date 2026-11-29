@@ -558,7 +558,7 @@ def data_markdown(module):
 def query_lines(spec):
     lines = ["| query | PromQL | computed |", "|---|---|---|"]
     for q in spec["queries"]:
-        lines.append(f"| {q['id']} | `{cell(q['promql'])}` | every {number(q['interval_ms'] / 1000)} s over "
+        lines.append(f"| {q['id']} | `{cell(cases.promql(q))}` | every {number(q['evaluation_interval_ms'] / 1000)} s over "
                      f"the last {number(q['window_ms'] / 1000)} s |")
     return lines
 
@@ -1364,7 +1364,7 @@ def systems_dashboard(uid, use_case):
 
 
 def parts_of(module, phase3=False, figure=True):
-    use_case = cases.spec_of(module)["use_case"]
+    use_case = cases.spec_of(module)["name"]
     board = module.DASHBOARD
     rule_error = board.get("rule_error", {})
     builders = {

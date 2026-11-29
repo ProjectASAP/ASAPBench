@@ -1,5 +1,5 @@
 {
- "use_case": "top_clients",
+ "name": "top_clients",
  "start_ms": 1767225600000,
  "duration_ms": 895000,
  "seed": 51,
@@ -25,17 +25,17 @@
  "queries": [
   {
    "id": "top10_clients",
-   "promql": "topk(10, sum by (client_id) (count_over_time(requests[5m])))",
+   "texts": [{"language": "PromQl", "text": "topk(10, sum by (client_id) (count_over_time(requests[5m])))"}],
    "window_ms": 300000,
-   "interval_ms": 60000,
+   "evaluation_interval_ms": 60000,
    "unit": "requests",
    "truth": {"statistic": {"top_k": {"k": 10, "by": "client_id"}}, "metric": "requests"}
   },
   {
    "id": "top10_clients_1m",
-   "promql": "topk(10, sum by (client_id) (count_over_time(requests[1m])))",
+   "texts": [{"language": "PromQl", "text": "topk(10, sum by (client_id) (count_over_time(requests[1m])))"}],
    "window_ms": 60000,
-   "interval_ms": 60000,
+   "evaluation_interval_ms": 60000,
    "unit": "requests",
    "truth": {"statistic": {"top_k": {"k": 10, "by": "client_id"}}, "metric": "requests"}
   }

@@ -3,6 +3,7 @@
 import unittest
 
 import bounds
+import cases
 from bounds import Bounded
 
 
@@ -51,10 +52,10 @@ class JudgeTest(unittest.TestCase):
 
 class WidenTest(unittest.TestCase):
     def test_quantile_queries_get_both_ends(self):
-        spec = {"queries": [{"id": "p99", "promql": "quantile_over_time(0.99, m[5m])"},
-                            {"id": "n", "promql": "count_over_time(m[5m])"}]}
+        spec = {"queries": [{"id": "p99", "texts": [{"language": "PromQl", "text": "quantile_over_time(0.99, m[5m])"}]},
+                            {"id": "n", "texts": [{"language": "PromQl", "text": "count_over_time(m[5m])"}]}]}
         out = bounds.with_bound_queries(spec, 0.05)
-        self.assertEqual([(q["id"], q["promql"]) for q in out["queries"][2:]],
+        self.assertEqual([(q["id"], cases.promql(q)) for q in out["queries"][2:]],
                          [("p99_lower_bound", "quantile_over_time(0.94, m[5m])"),
                           ("p99_upper_bound", "quantile_over_time(1, m[5m])")])
 

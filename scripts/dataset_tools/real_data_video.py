@@ -108,7 +108,7 @@ def spec(converted, directory, minutes, out_root):
                 "source": "custom", "dataset": os.path.relpath(os.path.join(directory, f"{name}.csv.gz"), out_root),
                 "mode": "grouped", "group_columns": ["city", "isp", "cdn", "device"], "value_column": name,
                 "timestamp_column": "time", "timestamp_unit": "nanoseconds"}}})
-    return {"use_case": "video_experience", "start_ms": WINDOW_START_MS, "duration_ms": minutes * MINUTE,
+    return {"name": "video_experience", "start_ms": WINDOW_START_MS, "duration_ms": minutes * MINUTE,
             "seed": 31, "metrics": metrics, "queries": video_spec.queries()}
 
 

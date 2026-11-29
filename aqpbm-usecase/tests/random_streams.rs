@@ -1,28 +1,28 @@
 use std::path::Path;
 
+use aqpbm_core::harness::data::metric_series as generate;
+use aqpbm_core::harness::engine::WorkloadSpec;
 use aqpbm_datagen::{series_stream_seed, DataDistribution, UniformParameter};
-use aqpbm_usecase::data::generate;
-use aqpbm_usecase::spec::Spec;
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-fn spec(baseline_seed: u64, mix_seed: u64) -> Spec {
-    let spec: Spec = serde_json::from_value(serde_json::json!({
-        "use_case": "t", "start_ms": 0, "duration_ms": 100000, "seed": 5,
+fn spec(baseline_seed: u64, mix_seed: u64) -> WorkloadSpec {
+    let spec: WorkloadSpec = serde_json::from_value(serde_json::json!({
+        "name": "t", "start_ms": 0, "duration_ms": 100000, "seed": 5,
         "metrics": [{"name": "m", "sample_interval_ms": 10, "series": [{
             "labels": {"k": "a"},
             "baseline": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 1.0, "seed": baseline_seed},
             "phases": [{"start_offset_ms": 0, "end_offset_ms": 100001, "ramp_ms": 0,
                 "change": {"mix": {"share": 0.5, "distribution":
                     {"kind": "uniform", "lower_bound": 10.0, "upper_bound": 11.0, "seed": mix_seed}}}}]}]}],
-        "queries": [{"id": "q", "promql": "m", "window_ms": 1000, "interval_ms": 1000, "unit": "x"}]
+        "queries": [{"id": "q", "texts": [{"language": "PromQl", "text": "m"}], "window_ms": 1000, "evaluation_interval_ms": 1000, "unit": "x"}]
     }))
     .unwrap();
     spec.check().unwrap();
     spec
 }
 
-fn values(spec: &Spec) -> Vec<f64> {
+fn values(spec: &WorkloadSpec) -> Vec<f64> {
     let series = generate(spec, Path::new(".")).unwrap();
     assert_eq!(series.len(), 1);
     series[0].points.iter().map(|&(_, v)| v).collect()

@@ -3,13 +3,15 @@ name = "aqpbm-usecase"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Use-case specs: the recurring queries, the samples they run over, each query's declared truth, and the scoring of answers against it."
+description = "Use-case workloads (WorkloadSpec files under workloads/) and the scoring of answers against each query's declared truth and an exact run's answers."
 
 [dependencies]
 aqpbm-core.workspace = true
-aqpbm-datagen = { workspace = true, features = ["import"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+aqpbm-datagen.workspace = true
 rand.workspace = true
 rand_xoshiro.workspace = true

@@ -1,12 +1,14 @@
 use std::path::Path;
 
+use aqpbm_core::accuracy::declared_truth::{Statistic, Truth};
+use aqpbm_core::harness::data::metric_series as generate;
+use aqpbm_core::harness::engine::WorkloadSpec;
 use aqpbm_usecase::accuracy::Labels;
-use aqpbm_usecase::data::{generate, Series};
-use aqpbm_usecase::spec::{Spec, Statistic, Truth};
+use aqpbm_usecase::data::{read_workload, Series};
 
-fn small_spec() -> Spec {
-    let spec: Spec = serde_json::from_value(serde_json::json!({
-        "use_case": "test",
+fn small_spec() -> WorkloadSpec {
+    let spec: WorkloadSpec = serde_json::from_value(serde_json::json!({
+        "name": "test",
         "start_ms": 1767225600000i64,
         "duration_ms": 60000,
         "seed": 1,
@@ -24,8 +26,8 @@ fn small_spec() -> Spec {
             }]
         }],
         "queries": [
-            {"id": "distinct_10s", "promql": "distinct_over_time(src_ip{vm=\"instance1\"}[10s])",
-             "window_ms": 10000, "interval_ms": 5000, "threshold": 300, "unit": "addresses"}
+            {"id": "distinct_10s", "texts": [{"language": "PromQl", "text": "distinct_over_time(src_ip{vm=\"instance1\"}[10s])"}],
+             "window_ms": 10000, "evaluation_interval_ms": 5000, "threshold": 300, "unit": "addresses"}
         ]
     }))
     .unwrap();
@@ -37,8 +39,8 @@ fn small_spec() -> Spec {
 fn evaluation_times_start_one_window_in_and_stay_on_the_grid() {
     let spec = small_spec();
     let times = spec.evaluation_times(&spec.queries[0]);
-    assert_eq!(times.first(), Some(&(spec.start_ms + 10000)));
-    assert_eq!(times.last(), Some(&spec.end_ms()));
+    assert_eq!(times.first(), Some(&(spec.start_ms.unwrap() + 10000)));
+    assert_eq!(times.last(), spec.data_end_ms().as_ref());
     assert!(times.windows(2).all(|w| w[1] - w[0] == 5000));
 }
 
@@ -46,7 +48,7 @@ fn evaluation_times_start_one_window_in_and_stay_on_the_grid() {
 /// hash pins the values drawn under `aqpbm_datagen::series_stream_seed`.
 #[test]
 fn the_use_case_1_spec_draws_a_fixed_sample_stream() {
-    let spec = Spec::read(Path::new("workloads/uc1_syn_flood.json")).unwrap();
+    let spec = read_workload(Path::new("workloads/uc1_syn_flood.json")).unwrap();
     let series = generate(&spec, std::path::Path::new(".")).unwrap();
     assert_eq!(series.len(), 1);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -80,7 +82,7 @@ fn a_quantile_answer_is_scored_by_rank_within_its_window_and_series() {
     ];
     let mut spec = small_spec();
     spec.metrics[0].name = "m".into();
-    spec.queries[0].promql = "quantile_over_time(0.5, m[4ms])".into();
+    spec.queries[0].texts[0].text = "quantile_over_time(0.5, m[4ms])".into();
     spec.queries[0].window_ms = 4;
     spec.queries[0].truth = Some(Truth {
         statistic: Statistic::Quantile(0.5),
@@ -114,10 +116,11 @@ fn a_rate_phase_writes_more_samples_while_it_holds_and_none_change_elsewhere() {
     let points = generate(&spec, std::path::Path::new(".")).unwrap()[0]
         .points
         .clone();
+    let start_ms = spec.start_ms.unwrap();
     let count = |points: &[(i64, f64)], from: i64, to: i64| {
         points
             .iter()
-            .filter(|(t, _)| *t > spec.start_ms + from && *t <= spec.start_ms + to)
+            .filter(|(t, _)| *t > start_ms + from && *t <= start_ms + to)
             .count()
     };
     assert_eq!(count(&baseline, 0, 20000), 2000);

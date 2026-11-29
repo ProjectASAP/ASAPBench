@@ -84,8 +84,8 @@ def workload(spec, queries, max_error, failure_probability):
         "query_workload": {
             "language": "promql",
             "repeating_queries": [{
-                "query": q["promql"],
-                "demand": {"fixed_interval": q["interval_ms"]},
+                "query": cases.promql(q),
+                "demand": {"fixed_interval": q["evaluation_interval_ms"]},
                 "requirements": requirements(q, max_error, failure_probability),
                 "predictability": {"predictable": {"known_at": None}},
             } for q in queries],
@@ -516,7 +516,7 @@ def query_report(spec, victoriametrics, approx, unsupported, plans):
     out = {}
     for q in spec["queries"]:
         exact = exact_by_id[q["id"]]
-        row = {"promql": q["promql"], VICTORIAMETRICS: evaluation_counts(exact)}
+        row = {"promql": cases.promql(q), VICTORIAMETRICS: evaluation_counts(exact)}
         if "unsupported" in exact:
             row[VICTORIAMETRICS]["unsupported"] = exact["unsupported"]
         if q["id"] in unsupported or q["id"] not in approx_by_id:
@@ -526,7 +526,7 @@ def query_report(spec, victoriametrics, approx, unsupported, plans):
             answered = approx_by_id[q["id"]]
             expected = returned_by_time(exact)
             row[BACKEND] = {"supported": True, **evaluation_counts(answered),
-                            "plan": describe_backend_plan(plans[q["id"]], q["promql"]),
+                            "plan": describe_backend_plan(plans[q["id"]], cases.promql(q)),
                             "evaluations returning a different series count":
                                 sum(expected.get(t) != n for t, n in returned_by_time(answered).items()),
                             "answers against VictoriaMetrics": agreement.get(q["id"])}
@@ -571,7 +571,7 @@ def run_spec_arm(args, spec_path, spec, name, workdir, write_flags, exact_path, 
     groups = (approx.get("groups") or [{"queries": [q["id"] for q in approx["queries"]]}]) if approx else []
     report = {
         "spec": spec_path,
-        "use_case": spec["use_case"],
+        "use_case": spec["name"],
         "start_ms": spec["start_ms"],
         "duration_ms": spec["duration_ms"],
         "queries": len(spec["queries"]),
@@ -682,7 +682,7 @@ def main(argv=None):
                       if q["id"] not in unsupported},
             "unsupported": {q: f"not supported by {BACKEND}: {reason}" for q, reason in unsupported.items()},
             "exact_plans": {q: source for q, source in sources.items()},
-            "promql": {q["id"]: q["promql"] for q in spec["queries"]},
+            "promql": {q["id"]: cases.promql(q) for q in spec["queries"]},
             "planner_rev": planner_pin,
             "backend_rev": rev,
             "dashboard": case["dashboard"],

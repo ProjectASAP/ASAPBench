@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
+use aqpbm_core::harness::engine::{QueryLanguage, WorkloadQuery};
 use aqpbm_usecase::accuracy::AnswerAt;
 use aqpbm_usecase::data::Series;
 use aqpbm_usecase::output::{Failure, SystemevalCost, SystemevalOutcome, SystemevalQuery};
 use aqpbm_usecase::score::score;
-use aqpbm_usecase::spec::QuerySpec;
 
 use crate::prometheus_api::query::Asked;
 
@@ -56,7 +56,7 @@ impl Collected {
 
     pub fn finish(
         self,
-        query: &QuerySpec,
+        query: &WorkloadQuery,
         series: &[Series],
         exact: Option<&BTreeMap<String, Vec<AnswerAt>>>,
     ) -> Result<SystemevalQuery> {
@@ -77,8 +77,11 @@ impl Collected {
         };
         Ok(SystemevalQuery {
             id: query.id.clone(),
-            promql: query.promql.clone(),
-            unit: query.unit.clone(),
+            promql: query
+                .text_in(QueryLanguage::PromQl)
+                .unwrap_or_default()
+                .to_string(),
+            unit: query.unit.clone().unwrap_or_default(),
             threshold: query.threshold,
             evaluations: self.times.len(),
             failed_evaluations: self.failed,

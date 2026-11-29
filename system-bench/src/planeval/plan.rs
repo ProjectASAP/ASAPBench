@@ -8,7 +8,7 @@ use asap_planner::{
 use serde_json::{json, Value};
 
 use super::sketch_analytics::{analytics, statistics};
-use aqpbm_usecase::spec::{QuerySpec, Spec};
+use aqpbm_core::harness::engine::{QueryLanguage, WorkloadQuery, WorkloadSpec};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Arm {
@@ -29,7 +29,10 @@ impl Arm {
     }
 }
 
-pub fn workload(spec: &Spec, query: &QuerySpec, arm: &Arm) -> Result<PlanningWorkload> {
+pub fn workload(spec: &WorkloadSpec, query: &WorkloadQuery, arm: &Arm) -> Result<PlanningWorkload> {
+    let promql = query
+        .text_in(QueryLanguage::PromQl)
+        .with_context(|| format!("query {} has no PromQL text", query.id))?;
     let requirements = match arm.max_error {
         None => json!({}),
         Some(max_error) => {
@@ -43,8 +46,25 @@ pub fn workload(spec: &Spec, query: &QuerySpec, arm: &Arm) -> Result<PlanningWor
             json!({"accuracy": accuracy})
         }
     };
-    let rows_per_second: f64 = spec.metrics.iter().map(|m| m.rows_per_second()).sum();
+    let rows_per_second: f64 = spec
+        .metrics
+        .iter()
+        .map(|m| m.rows_per_second())
+        .chain(spec.data.iter().map(|record| {
+            record.description.series_num as f64 * 1000.0
+                / record.description.sample_interval_ms as f64
+        }))
+        .sum();
     let mut sources = serde_json::Map::new();
+    for record in &spec.data {
+        sources.insert(
+            record.metric.clone(),
+            json!({
+                "series_count": record.description.series_num,
+                "sample_interval": record.description.sample_interval_ms,
+            }),
+        );
+    }
     for metric in &spec.metrics {
         let mut source = json!({
             "series_count": metric.series_count(),
@@ -62,8 +82,8 @@ pub fn workload(spec: &Spec, query: &QuerySpec, arm: &Arm) -> Result<PlanningWor
         "query_workload": {
             "language": "promql",
             "repeating_queries": [{
-                "query": query.promql,
-                "demand": {"fixed_interval": query.interval_ms},
+                "query": promql,
+                "demand": {"fixed_interval": query.evaluation_interval_ms},
                 "requirements": requirements,
                 "predictability": {"predictable": {"known_at": null}},
             }],
@@ -82,7 +102,11 @@ pub struct Planned {
     pub planning_ms: f64,
 }
 
-pub async fn plan(spec: &Spec, query: &QuerySpec, arm: &Arm) -> Result<Planned, String> {
+pub async fn plan(
+    spec: &WorkloadSpec,
+    query: &WorkloadQuery,
+    arm: &Arm,
+) -> Result<Planned, String> {
     let workload = workload(spec, query, arm).map_err(|e| format!("{e:#}"))?;
     let capabilities = DeploymentCapabilities {
         raw_data_retained: arm.raw_data_retained,

@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
 
-use aqpbm_usecase::data::generate;
-use aqpbm_usecase::spec::Spec;
+use aqpbm_core::harness::data::workload_series as generate;
+use aqpbm_core::harness::engine::WorkloadSpec;
 use system_bench::planeval::plan::{plan, Arm};
 use system_bench::planeval::run::Driver;
 
-fn small_spec() -> Spec {
-    let spec: Spec = serde_json::from_value(serde_json::json!({
-        "use_case": "test",
+fn small_spec() -> WorkloadSpec {
+    let spec: WorkloadSpec = serde_json::from_value(serde_json::json!({
+        "name": "test",
         "start_ms": 1767225600000i64,
         "duration_ms": 60000,
         "seed": 1,
@@ -25,8 +25,8 @@ fn small_spec() -> Spec {
             }]
         }],
         "queries": [
-            {"id": "distinct_10s", "promql": "distinct_over_time(src_ip{vm=\"instance1\"}[10s])",
-             "window_ms": 10000, "interval_ms": 5000, "threshold": 300, "unit": "addresses"}
+            {"id": "distinct_10s", "texts": [{"language": "PromQl", "text": "distinct_over_time(src_ip{vm=\"instance1\"}[10s])"}],
+             "window_ms": 10000, "evaluation_interval_ms": 5000, "threshold": 300, "unit": "addresses"}
         ]
     }))
     .unwrap();

@@ -18,3 +18,7 @@ def load():
 def spec_of(module):
     with open(os.path.join(WORKLOADS, module.CASE["spec"])) as f:
         return json.load(f)
+
+
+def promql(query):
+    return next(text["text"] for text in query["texts"] if text["language"] == "PromQl")
