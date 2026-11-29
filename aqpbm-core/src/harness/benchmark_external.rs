@@ -35,6 +35,7 @@ use crate::harness::data::{workload_sample_chunks, SeriesLabels};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineUnderTest, WorkloadSpec,
 };
+use crate::harness::machine::MachineDescription;
 use crate::harness::protocol::{JobRecord, LoadProbe, MeasurementClocks, Protocol};
 use crate::harness::records::ArmResult;
 use crate::harness::run_directory::{
@@ -112,6 +113,10 @@ pub enum CellOutcome {
 #[serde(deny_unknown_fields)]
 pub struct EngineRunRecord {
     pub engine: EngineDescription,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineDescription>,
     pub cpu_accounting: CpuAccounting,
     pub protocol: Protocol,
     pub core: usize,
@@ -250,6 +255,8 @@ pub struct EngineRunSetup<'a> {
     pub probe: &'a mut dyn LoadProbe,
     pub clocks: &'a MeasurementClocks<'a>,
     pub args: Vec<String>,
+    pub harness_version: String,
+    pub machine: Option<MachineDescription>,
 }
 
 /// Runs every (workload, variant) cell of `run_directory` on `engine`, the
@@ -302,6 +309,8 @@ pub fn run_engine(
         )),
         &EngineRunRecord {
             engine: engine.description(),
+            harness_version: Some(setup.harness_version.clone()),
+            machine: setup.machine.clone(),
             cpu_accounting: engine.cpu_accounting(),
             protocol: setup.protocol.clone(),
             core: setup.core,

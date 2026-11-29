@@ -3,8 +3,10 @@ use std::path::Path;
 use aqpbm_core::accuracy::declared_truth::{Statistic, Truth};
 use aqpbm_core::harness::data::metric_series as generate;
 use aqpbm_core::harness::engine::WorkloadSpec;
+use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_usecase::accuracy::Labels;
 use aqpbm_usecase::data::{read_workload, Series};
+use aqpbm_usecase::output::PlanevalOutput;
 
 fn small_spec() -> WorkloadSpec {
     let spec: WorkloadSpec = serde_json::from_value(serde_json::json!({
@@ -138,4 +140,36 @@ fn a_rate_phase_needs_a_positive_factor() {
     ]))
     .unwrap();
     assert!(spec.check().is_err());
+}
+
+#[test]
+fn a_planeval_output_records_the_harness_version_and_machine_and_one_without_them_reads() {
+    let old: PlanevalOutput = serde_json::from_str(
+        r#"{"schema_version":1,"use_case":"count","arm":{"failure_probability":null,"ignore_guarantees":false,"max_error":null,"raw_data_retained":true},"planner_rev":"b822553f1ea7e5fc60940dd23536d1f6c99c5334","samples":600000,"queries":[{"id":"q1","promql":"sum(m)","unsupported":"no plan"}]}"#,
+    )
+    .unwrap();
+    assert_eq!((&old.harness_version, &old.machine), (&None, &None));
+    let mut new = old.clone();
+    new.harness_version = Some("0.1.0+test".into());
+    new.machine = Some(MachineDescription {
+        cpu_architecture: "x86_64".into(),
+        cpu_model: "Test CPU".into(),
+        logical_cores: 4,
+        memory_type: "unknown-memory".into(),
+        memory_kib: 1024,
+        os: "Linux 6.8.0".into(),
+    });
+    let written = serde_json::to_value(&new).unwrap();
+    assert_eq!(written["harness_version"], "0.1.0+test");
+    assert_eq!(written["machine"]["cpu_model"], "Test CPU");
+    assert_eq!(
+        written["planner_rev"],
+        "b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+    );
+    let read: PlanevalOutput = serde_json::from_value(written).unwrap();
+    assert_eq!(read.machine, new.machine);
+    assert!(serde_json::to_value(&old)
+        .unwrap()
+        .get("harness_version")
+        .is_none());
 }

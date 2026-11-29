@@ -14,6 +14,7 @@ use aqpbm_core::harness::benchmark_external::{
 use aqpbm_core::harness::cpu_frequency::{governors, HeldGovernor, LINUX_CPU_ROOT};
 use aqpbm_core::harness::engine::ArmSpec;
 use aqpbm_core::harness::engine::WorkloadSpec;
+use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_core::harness::one_shot::{
     run_one_shot_queries, OneShotSchedule, OneShotSetup, LINUX_DROP_CACHES,
 };
@@ -301,6 +302,7 @@ fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
         held.restore_on_interrupt_or_panic();
     }
     let in_effect = governors(cpu_root).unwrap_or_default();
+    let machine = this_machine();
     let measured = run_one_shot_queries(engine.as_mut(), &workload, &setup, &mut |line| {
         eprintln!("{line}")
     });
@@ -310,6 +312,8 @@ fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
     }
     let mut result = measured?;
     result.cpu_frequency_governors = in_effect;
+    result.harness_version = Some(system_bench::HARNESS_VERSION.to_string());
+    result.machine = machine;
     let path = run_directory.write_one_shot(&result)?;
     println!("{}", path.display());
     restored?;
@@ -380,6 +384,7 @@ fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
         held.restore_on_interrupt_or_panic();
     }
     let in_effect = governors(cpu_root).unwrap_or_default();
+    let machine = this_machine();
     let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
     let measured = run_write_throughput(engine.as_ref(), &workload, &arm, &load, &clocks);
     let restored = held.map_or(Ok(()), HeldGovernor::restore);
@@ -388,6 +393,8 @@ fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
     }
     let mut result = measured?;
     result.cpu_frequency_governors = in_effect;
+    result.harness_version = Some(system_bench::HARNESS_VERSION.to_string());
+    result.machine = machine;
     run_directory.append_write_throughput(&result)?;
     println!("{}", serde_json::to_string(&result)?);
     restored?;
@@ -426,6 +433,8 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
             probe: probe.as_mut(),
             clocks: &clocks,
             args: std::env::args().collect(),
+            harness_version: system_bench::HARNESS_VERSION.to_string(),
+            machine: this_machine(),
         },
     )?;
     for cell in cells {
@@ -444,6 +453,12 @@ fn report_cmd(args: ReportArgs) -> Result<()> {
     write_report(&run_directory, &report)?;
     print!("{}", report.summary_markdown());
     Ok(())
+}
+
+fn this_machine() -> Option<MachineDescription> {
+    system_bench::this_machine()
+        .inspect_err(|error| eprintln!("the result records no machine description: {error}"))
+        .ok()
 }
 
 fn workloads(run_directory: &RunDirectory) -> Result<BTreeMap<String, WorkloadSpec>> {

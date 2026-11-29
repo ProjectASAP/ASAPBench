@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use aqpbm_core::accuracy::declared_truth::{Statistic, Truth};
 use aqpbm_core::harness::benchmark_external::{
     read_variants, read_workloads, report, run_engine, write_report, CellOutcome, EngineRunCell,
-    EngineRunSetup, PlanEntry, ReportTruth, SUMMARY_CSV_HEADER,
+    EngineRunRecord, EngineRunSetup, PlanEntry, ReportTruth, SUMMARY_CSV_HEADER,
 };
 use aqpbm_core::harness::cgroup::CgroupMemory;
 use aqpbm_core::harness::data::{DataRecord, SeriesLabels};
@@ -15,6 +15,7 @@ use aqpbm_core::harness::engine::{
     WorkloadSpec,
 };
 use aqpbm_core::harness::fake::FakeEngine;
+use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_core::harness::protocol::{
     JobRecord, LoadProbe, MeasurementClocks, ProcessesMemory, Protocol, ProtocolError,
 };
@@ -154,9 +155,22 @@ fn run_fake(run: &RunDirectory, only: Option<&[String]>) -> Result<Vec<EngineRun
             probe: &mut IdleProbe,
             clocks: &clocks,
             args: vec!["test".into()],
+            harness_version: "0.1.0+test".into(),
+            machine: Some(test_machine()),
         },
     )
     .map_err(|error| error.to_string())
+}
+
+fn test_machine() -> MachineDescription {
+    MachineDescription {
+        cpu_architecture: "x86_64".into(),
+        cpu_model: "Test CPU".into(),
+        logical_cores: 4,
+        memory_type: "unknown-memory".into(),
+        memory_kib: 1024,
+        os: "Linux 6.8.0".into(),
+    }
 }
 
 fn outcomes(cells: &[EngineRunCell]) -> Vec<(String, String, CellOutcome)> {
@@ -222,17 +236,38 @@ fn an_engine_run_runs_every_cell_and_passes_the_plan_file() {
             .is_file());
     }
     assert!(!run.path().join("results/fake/w2__v1.json").exists());
-    let engine_run_records = std::fs::read_dir(run.path().join("results/fake"))
+    let engine_run_records: Vec<PathBuf> = std::fs::read_dir(run.path().join("results/fake"))
         .unwrap()
-        .filter(|e| {
-            e.as_ref()
+        .map(|e| e.unwrap().path())
+        .filter(|path| {
+            path.file_name()
                 .unwrap()
-                .file_name()
                 .to_string_lossy()
                 .starts_with("engine-run-")
         })
-        .count();
-    assert_eq!(engine_run_records, 1);
+        .collect();
+    assert_eq!(engine_run_records.len(), 1);
+    let record: EngineRunRecord =
+        serde_json::from_str(&std::fs::read_to_string(&engine_run_records[0]).unwrap()).unwrap();
+    assert_eq!(record.harness_version.as_deref(), Some("0.1.0+test"));
+    assert_eq!(record.machine, Some(test_machine()));
+}
+
+#[test]
+fn an_engine_run_record_without_harness_version_and_machine_reads() {
+    let record: EngineRunRecord = serde_json::from_str(
+        r#"{
+  "engine": {"id": "fake", "version": "0.1.0", "version_dirty": false, "build_profile": "release"},
+  "cpu_accounting": "CallingThread",
+  "protocol": {"warmup_runs": 1, "measured_runs": 3, "max_core_busy_fraction": 1.0},
+  "core": 0,
+  "args": ["approxbench", "benchmark-external", "run"]
+}"#,
+    )
+    .unwrap();
+    assert_eq!(record.harness_version, None);
+    assert_eq!(record.machine, None);
+    assert_eq!(record.args.len(), 3);
 }
 
 /// L2 + L5: an engine run can go variant by variant; a cell is never rerun.
@@ -1021,6 +1056,8 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
             probe: probe.as_mut(),
             clocks: &clocks,
             args: vec!["test".into()],
+            harness_version: "0.1.0+test".into(),
+            machine: None,
         },
     )
     .unwrap();

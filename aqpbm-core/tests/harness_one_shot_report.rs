@@ -80,6 +80,8 @@ fn result(
             version_dirty: false,
             build_profile: String::new(),
         },
+        harness_version: None,
+        machine: None,
         workload: "clickbench".into(),
         configuration: configuration.into(),
         configuration_options: serde_json::Value::Null,

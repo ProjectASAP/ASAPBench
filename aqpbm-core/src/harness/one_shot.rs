@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::harness::cgroup::CgroupSource;
 use crate::harness::engine::{EngineDescription, EngineError, SqlDialect, WorkloadSpec};
+use crate::harness::machine::MachineDescription;
 use crate::harness::protocol::{CgroupCpuClock, ChildProcesses, CpuClock, ProtocolError};
 
 pub const LINUX_DROP_CACHES: &str = "/proc/sys/vm/drop_caches";
@@ -205,6 +206,10 @@ pub struct OneShotSchedule {
 #[serde(deny_unknown_fields)]
 pub struct OneShotResult {
     pub engine: EngineDescription,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineDescription>,
     pub workload: String,
     pub configuration: String,
     pub configuration_options: serde_json::Value,
@@ -623,6 +628,8 @@ pub fn run_one_shot_queries(
     }
     Ok(OneShotResult {
         engine: engine.description(),
+        harness_version: None,
+        machine: None,
         workload: workload.name.clone(),
         configuration: setup.configuration.to_string(),
         configuration_options: engine.configuration(),

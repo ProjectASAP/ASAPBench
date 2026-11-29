@@ -14,6 +14,7 @@ use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, SampleWriter,
     WorkloadSpec,
 };
+use crate::harness::machine::MachineDescription;
 use crate::harness::protocol::{
     processes_memory, CpuClock, MeasurementClocks, OsCpuClock, ProcessesMemory, ProtocolError,
 };
@@ -37,6 +38,10 @@ pub struct WriteLoad {
 #[serde(deny_unknown_fields)]
 pub struct WriteThroughputResult {
     pub engine: EngineDescription,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineDescription>,
     pub workload: String,
     pub arm: String,
     pub series: u64,
@@ -581,6 +586,8 @@ pub fn run_write_throughput(
     };
     Ok(WriteThroughputResult {
         engine: description,
+        harness_version: None,
+        machine: None,
         workload: workload.name.clone(),
         arm: arm.name.clone(),
         series: series.count as u64,

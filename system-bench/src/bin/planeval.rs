@@ -160,6 +160,9 @@ async fn main() -> Result<()> {
             .with_context(|| format!("writing {}", args.out.display()))?;
         return Ok(());
     }
+    let machine = system_bench::this_machine()
+        .inspect_err(|error| eprintln!("the output records no machine description: {error}"))
+        .ok();
     let mut queries = Vec::new();
     for query in &spec.queries {
         if !args.queries.is_empty() && !args.queries.contains(&query.id) {
@@ -255,6 +258,8 @@ async fn main() -> Result<()> {
         use_case: spec.name.clone(),
         arm: arm.describe(),
         planner_rev: env!("ASAP_PLANNER_REV").to_string(),
+        harness_version: Some(system_bench::HARNESS_VERSION.to_string()),
+        machine,
         samples,
         queries,
     };

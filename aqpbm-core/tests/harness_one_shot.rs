@@ -7,6 +7,7 @@ use aqpbm_core::harness::engine::{
     EngineDescription, EngineError, LoadStatements, OneShotQuery, QueryLanguage, QueryText,
     SqlDialect, TableSource, WorkloadSpec,
 };
+use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_core::harness::one_shot::{
     run_one_shot_queries, OneShotCpuAccounting, OneShotError, OneShotQueryEngine, OneShotSchedule,
     OneShotSetup, QueryRun, ResultTable, ResultValue,
@@ -528,6 +529,57 @@ fn a_result_is_written_once_and_read_back() {
     assert!(path.ends_with("results/scripted/clickbench__exact.one-shot.json"));
     assert!(run_directory.write_one_shot(&result).is_err());
     assert_eq!(run_directory.read_one_shot_results().unwrap(), vec![result]);
+}
+
+#[test]
+fn a_result_records_the_harness_version_and_machine_and_one_without_them_reads() {
+    let directory = TempDirectory::new("provenance");
+    let run = directory.0.join("run");
+    for sub in ["workloads", "data", "plans", "results"] {
+        std::fs::create_dir_all(run.join(sub)).unwrap();
+    }
+    let run_directory = RunDirectory::open(&run).unwrap();
+    let drop_caches = directory.0.join("drop_caches");
+    let schedule = schedule(1, false);
+    let mut engine = ScriptedEngine {
+        rows: Some(10),
+        ..ScriptedEngine::default()
+    };
+    let mut result = run_one_shot_queries(
+        &mut engine,
+        &workload(),
+        &setup(&schedule, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((&result.harness_version, &result.machine), (&None, &None));
+    let mut old = serde_json::to_value(&result).unwrap();
+    old["configuration"] = "old".into();
+    std::fs::create_dir_all(run.join("results/scripted")).unwrap();
+    std::fs::write(
+        run.join("results/scripted/clickbench__old.one-shot.json"),
+        serde_json::to_string_pretty(&old).unwrap(),
+    )
+    .unwrap();
+    result.harness_version = Some("0.1.0+test".into());
+    result.machine = Some(MachineDescription {
+        cpu_architecture: "x86_64".into(),
+        cpu_model: "Test CPU".into(),
+        logical_cores: 4,
+        memory_type: "unknown-memory".into(),
+        memory_kib: 1024,
+        os: "Linux 6.8.0".into(),
+    });
+    let path = run_directory.write_one_shot(&result).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(written["harness_version"], "0.1.0+test");
+    assert_eq!(written["machine"]["logical_cores"], 4);
+    let read = run_directory.read_one_shot_results().unwrap();
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0], result);
+    assert_eq!(read[1].configuration, "old");
+    assert_eq!((&read[1].harness_version, &read[1].machine), (&None, &None));
 }
 
 struct ChildProcessEngine {

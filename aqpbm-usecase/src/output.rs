@@ -1,3 +1,4 @@
+use aqpbm_core::harness::machine::MachineDescription;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,6 +28,10 @@ pub struct PlanevalOutput {
     pub use_case: String,
     pub arm: Value,
     pub planner_rev: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineDescription>,
     pub samples: usize,
     pub queries: Vec<PlanevalQuery>,
 }

@@ -117,6 +117,24 @@ fn a_fake_engine_runs_and_reports() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let engine_run = std::fs::read_dir(run.join("results/fake"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("engine-run-")
+        })
+        .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(engine_run).unwrap()).unwrap();
+    assert_eq!(record["harness_version"], system_bench::HARNESS_VERSION);
+    assert!(system_bench::HARNESS_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+    assert!(
+        record["machine"]["logical_cores"].as_u64().unwrap() > 0,
+        "{record}"
+    );
     let out = approxbench(&[
         "benchmark-external",
         "report",
