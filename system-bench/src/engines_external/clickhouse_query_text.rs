@@ -2,12 +2,16 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
-use aqpbm_core::harness::one_shot::{OneShotQueryEngine, QueryRun, ResultTable};
+use aqpbm_core::harness::one_shot::{
+    OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable,
+};
 
 use super::clickhouse_connection::ClickHouseConnectionOptions;
 use super::clickhouse_connection::{ClickHouseConnection, Http};
 use super::restart_command::restart_and_wait;
+use super::server_cgroup::ServerCgroupOptions;
 
 pub const DIALECT: &str = "ClickHouse";
 
@@ -27,6 +31,7 @@ pub struct ClickHouseQueryTextEngine {
     http: Http,
     version: String,
     last_query_id: Option<String>,
+    server_cgroup: Option<CgroupSource>,
 }
 
 static QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -45,9 +50,15 @@ impl ClickHouseQueryTextEngine {
             http,
             version: String::new(),
             last_query_id: None,
+            server_cgroup: None,
         };
         engine.version = engine.text("SELECT version()")?.trim().to_string();
         Ok(engine)
+    }
+
+    pub fn with_server_cgroup(mut self, server_cgroup: Option<CgroupSource>) -> Self {
+        self.server_cgroup = server_cgroup;
+        self
     }
 
     fn settings(&self) -> Vec<(&'static str, String)> {
@@ -236,6 +247,10 @@ impl OneShotQueryEngine for ClickHouseQueryTextEngine {
         let query_id = self.last_query_id.take()?;
         self.query_cpu_seconds(&query_id)
     }
+
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        self.server_cgroup.clone().map(OneShotCpuAccounting::Cgroup)
+    }
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -254,6 +269,8 @@ pub struct ClickHouseQueryTextOptions {
     pub clickhouse_idle_timeout_seconds: u64,
     #[arg(long = "clickhouse-setting", value_parser = super::parse_setting)]
     pub clickhouse_settings: Vec<(String, String)>,
+    #[command(flatten)]
+    pub cgroup: ServerCgroupOptions,
 }
 
 pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn OneShotQueryEngine>> {
@@ -261,8 +278,8 @@ pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn On
     let Some(connection) = options.connection.connection() else {
         anyhow::bail!("engine clickhouse needs --clickhouse-url");
     };
-    Ok(Box::new(ClickHouseQueryTextEngine::new(
-        ClickHouseQueryTextServer {
+    Ok(Box::new(
+        ClickHouseQueryTextEngine::new(ClickHouseQueryTextServer {
             connection,
             database: options.clickhouse_database,
             max_threads: options.clickhouse_max_threads,
@@ -270,6 +287,7 @@ pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn On
             ready_timeout: Duration::from_secs(options.clickhouse_ready_timeout_seconds),
             idle_timeout: Duration::from_secs(options.clickhouse_idle_timeout_seconds),
             settings: options.clickhouse_settings,
-        },
-    )?))
+        })?
+        .with_server_cgroup(options.cgroup.source()),
+    ))
 }

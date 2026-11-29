@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::duckdb_command_line::DuckDbDatabaseOptions;
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
-    ErrorTarget, OneShotQueryEngine, QueryRun, ResultTable, ResultValue,
+    ErrorTarget, OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable, ResultValue,
 };
+use aqpbm_core::harness::protocol::ChildProcesses;
 use serde::Deserialize;
 
 const DRIVER: &str = include_str!("pilotdb_duckdb.py");
@@ -30,6 +31,7 @@ pub struct PilotDbOnDuckDb {
 pub struct PilotDbEngine {
     setup: PilotDbOnDuckDb,
     version: String,
+    children: ChildProcesses,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,7 +108,11 @@ impl PilotDbEngine {
             )));
         }
         let version = last_line(&String::from_utf8_lossy(&output.stdout)).to_string();
-        Ok(PilotDbEngine { setup, version })
+        Ok(PilotDbEngine {
+            setup,
+            version,
+            children: ChildProcesses::default(),
+        })
     }
 
     fn driver(&self, arguments: &[&str]) -> Result<String, EngineError> {
@@ -117,12 +123,15 @@ impl PilotDbEngine {
         )));
         std::fs::create_dir_all(&scratch.0)
             .map_err(|error| EngineError(format!("{}: {error}", scratch.0.display())))?;
-        let output = Command::new(&self.setup.python)
-            .arg("-c")
-            .arg(DRIVER)
-            .args(arguments)
-            .current_dir(&scratch.0)
-            .output()
+        let output = self
+            .children
+            .output(
+                Command::new(&self.setup.python)
+                    .arg("-c")
+                    .arg(DRIVER)
+                    .args(arguments)
+                    .current_dir(&scratch.0),
+            )
             .map_err(|error| EngineError(format!("{}: {error}", self.setup.python.display())))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -218,6 +227,10 @@ impl OneShotQueryEngine for PilotDbEngine {
             &threads,
         ])?;
         parse_driver_answer(&line)
+    }
+
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        Some(OneShotCpuAccounting::ChildProcesses(self.children.clone()))
     }
 }
 

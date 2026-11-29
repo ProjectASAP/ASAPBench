@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::harness::cgroup::CgroupSource;
 use crate::harness::engine::{EngineDescription, EngineError, SqlDialect, WorkloadSpec};
+use crate::harness::protocol::{CgroupCpuClock, ChildProcesses, CpuClock, ProtocolError};
 
 pub const LINUX_DROP_CACHES: &str = "/proc/sys/vm/drop_caches";
 
@@ -150,6 +152,12 @@ pub struct QueryRun {
     pub details: BTreeMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone)]
+pub enum OneShotCpuAccounting {
+    Cgroup(CgroupSource),
+    ChildProcesses(ChildProcesses),
+}
+
 pub trait OneShotQueryEngine {
     fn description(&self) -> EngineDescription;
     fn dialect(&self) -> SqlDialect;
@@ -180,6 +188,9 @@ pub trait OneShotQueryEngine {
     fn wait_until_idle(&mut self) -> Result<(), EngineError> {
         Ok(())
     }
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,6 +215,8 @@ pub struct OneShotResult {
     pub cold_first_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_time_covers: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_and_memory_source: Option<String>,
     pub tables: Vec<TableRecord>,
     pub queries: Vec<QueryRecord>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -244,6 +257,10 @@ pub struct RunRecord {
     pub engine_reported_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_reported_cpu_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_cpu_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_memory_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -281,6 +298,8 @@ pub enum OneShotError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("reading the engine's CPU and memory: {0}")]
+    Measurement(#[from] ProtocolError),
 }
 
 fn root_hint(source: &std::io::Error) -> &'static str {
@@ -300,6 +319,95 @@ pub fn drop_page_cache(drop_caches: &Path) -> Result<(), OneShotError> {
         path: drop_caches.to_path_buf(),
         source,
     })
+}
+
+enum CpuAndMemory {
+    Cgroup {
+        source: CgroupSource,
+        clock: Box<CgroupCpuClock>,
+    },
+    ChildProcesses(ChildProcesses),
+}
+
+struct RunUsage {
+    cpu_seconds: Option<f64>,
+    peak_memory_bytes: Option<u64>,
+}
+
+const NOT_MEASURED: RunUsage = RunUsage {
+    cpu_seconds: None,
+    peak_memory_bytes: None,
+};
+
+impl CpuAndMemory {
+    fn new(accounting: OneShotCpuAccounting) -> Result<CpuAndMemory, ProtocolError> {
+        Ok(match accounting {
+            OneShotCpuAccounting::Cgroup(source) => CpuAndMemory::Cgroup {
+                clock: Box::new(CgroupCpuClock::new(source.clone())?),
+                source,
+            },
+            OneShotCpuAccounting::ChildProcesses(children) => {
+                CpuAndMemory::ChildProcesses(children)
+            }
+        })
+    }
+
+    fn source(&self) -> String {
+        let group = match self {
+            CpuAndMemory::Cgroup {
+                source: CgroupSource::Local(directory),
+                ..
+            } => directory.display().to_string(),
+            CpuAndMemory::Cgroup {
+                source:
+                    CgroupSource::Remote {
+                        host,
+                        cgroup_directory,
+                        ..
+                    },
+                ..
+            } => format!("{host}:{} over SSH", cgroup_directory.display()),
+            CpuAndMemory::ChildProcesses(_) => {
+                return "the processes the adapter started for each run: their user and system CPU and largest resident set size, from wait4".into();
+            }
+        };
+        format!("cgroup {group}: cpu.stat around each run, memory.peak since the group started")
+    }
+
+    fn before_run(&self) -> u64 {
+        match self {
+            CpuAndMemory::Cgroup { clock, .. } => clock.process_cpu_ns(),
+            CpuAndMemory::ChildProcesses(children) => {
+                children.take();
+                0
+            }
+        }
+    }
+
+    fn after_run(&self, cpu_ns_before: u64) -> Result<RunUsage, ProtocolError> {
+        match self {
+            CpuAndMemory::Cgroup { source, clock } => {
+                let cpu_ns = clock.process_cpu_ns().saturating_sub(cpu_ns_before);
+                if let Some(error) = clock.take_read_error() {
+                    return Err(error);
+                }
+                Ok(RunUsage {
+                    cpu_seconds: Some(cpu_ns as f64 / 1e9),
+                    peak_memory_bytes: source.memory()?.lifetime_peak_bytes,
+                })
+            }
+            CpuAndMemory::ChildProcesses(children) => {
+                let usage = children.take();
+                Ok(match usage.processes {
+                    0 => NOT_MEASURED,
+                    _ => RunUsage {
+                        cpu_seconds: Some(usage.cpu_ns as f64 / 1e9),
+                        peak_memory_bytes: Some(usage.peak_resident_set_size_bytes),
+                    },
+                })
+            }
+        }
+    }
 }
 
 pub struct OneShotSetup<'a> {
@@ -347,6 +455,7 @@ pub fn run_one_shot_queries(
             });
         }
     }
+    let cpu_and_memory = engine.cpu_accounting().map(CpuAndMemory::new).transpose()?;
     let dialect = engine.dialect();
     let mut tables = Vec::with_capacity(workload.tables.len());
     for table in &workload.tables {
@@ -445,15 +554,22 @@ pub fn run_one_shot_queries(
                     wall_seconds: 0.0,
                     engine_reported_seconds: None,
                     engine_reported_cpu_seconds: None,
+                    harness_cpu_seconds: None,
+                    peak_memory_bytes: None,
                     details: BTreeMap::new(),
                     result: None,
                     error: Some(error),
                 });
                 break;
             }
+            let cpu_ns_before = cpu_and_memory.as_ref().map(CpuAndMemory::before_run);
             let start = Instant::now();
             let outcome = engine.run_query(sql);
             let wall_seconds = start.elapsed().as_secs_f64();
+            let usage = match (&cpu_and_memory, cpu_ns_before) {
+                (Some(cpu_and_memory), Some(before)) => cpu_and_memory.after_run(before)?,
+                _ => NOT_MEASURED,
+            };
             match outcome {
                 Ok(answer) => runs.push(RunRecord {
                     cold,
@@ -462,6 +578,8 @@ pub fn run_one_shot_queries(
                     engine_reported_cpu_seconds: answer
                         .engine_reported_cpu_seconds
                         .or_else(|| engine.last_query_cpu_seconds()),
+                    harness_cpu_seconds: usage.cpu_seconds,
+                    peak_memory_bytes: usage.peak_memory_bytes,
                     details: answer.details,
                     result: Some(answer.table),
                     error: None,
@@ -472,6 +590,8 @@ pub fn run_one_shot_queries(
                         wall_seconds,
                         engine_reported_seconds: None,
                         engine_reported_cpu_seconds: None,
+                        harness_cpu_seconds: usage.cpu_seconds,
+                        peak_memory_bytes: usage.peak_memory_bytes,
                         details: BTreeMap::new(),
                         result: None,
                         error: Some(error.0),
@@ -510,6 +630,7 @@ pub fn run_one_shot_queries(
         query_variant: schedule.query_variant.clone(),
         cold_first_run: schedule.cold_first_run,
         engine_time_covers: engine.engine_time_covers().map(str::to_string),
+        cpu_and_memory_source: cpu_and_memory.as_ref().map(CpuAndMemory::source),
         tables,
         queries,
         cpu_frequency_governors: BTreeSet::new(),

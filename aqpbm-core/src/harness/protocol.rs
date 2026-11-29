@@ -7,7 +7,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use crate::metrics::{CpuTimeSampler, ThreadCpuTime};
@@ -399,6 +400,97 @@ pub fn processes_memory(proc_root: &Path, pids: &[u32]) -> Result<ProcessesMemor
         }
     }
     Ok(memory)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChildUsage {
+    pub processes: u32,
+    pub cpu_ns: u64,
+    pub peak_resident_set_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChildProcesses(Arc<Mutex<ChildUsage>>);
+
+impl ChildProcesses {
+    pub fn output(&self, command: &mut Command) -> std::io::Result<Output> {
+        let (output, usage) = output_with_usage(command)?;
+        let mut total = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(usage) = usage {
+            total.processes += 1;
+            total.cpu_ns += usage.cpu_ns;
+            total.peak_resident_set_size_bytes = total
+                .peak_resident_set_size_bytes
+                .max(usage.peak_resident_set_size_bytes);
+        }
+        Ok(output)
+    }
+
+    pub fn take(&self) -> ChildUsage {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+#[cfg(unix)]
+fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<ChildUsage>)> {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr_pipe.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let mut stdout = Vec::new();
+    let stdout_read = stdout_pipe.read_to_end(&mut stdout);
+    drop(stdout_pipe);
+    let stderr = stderr_reader
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("reading stderr panicked")));
+    let pid = child.id() as libc::pid_t;
+    let mut status = 0;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    loop {
+        let reaped = unsafe { libc::wait4(pid, &mut status, 0, usage.as_mut_ptr()) };
+        if reaped == pid {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    let usage = unsafe { usage.assume_init() };
+    stdout_read?;
+    let stderr = stderr?;
+    let microseconds = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
+    let resident_set_size_unit: u64 = if cfg!(target_vendor = "apple") {
+        1
+    } else {
+        1024
+    };
+    Ok((
+        Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout,
+            stderr,
+        },
+        Some(ChildUsage {
+            processes: 1,
+            cpu_ns: (microseconds(usage.ru_utime) + microseconds(usage.ru_stime)) * 1_000,
+            peak_resident_set_size_bytes: usage.ru_maxrss.max(0) as u64 * resident_set_size_unit,
+        }),
+    ))
+}
+
+#[cfg(not(unix))]
+fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<ChildUsage>)> {
+    Ok((command.output()?, None))
 }
 
 fn proc_file_bytes(pid: u32, path: &Path, field: &str) -> Result<u64, ProtocolError> {

@@ -57,6 +57,8 @@ fn run(seconds: f64, value: f64, exact: Option<bool>) -> RunRecord {
         wall_seconds: seconds + 1.0,
         engine_reported_seconds: Some(seconds),
         engine_reported_cpu_seconds: Some(seconds * 4.0),
+        harness_cpu_seconds: None,
+        peak_memory_bytes: None,
         details: exact
             .map(|exact| BTreeMap::from([("answered_exactly".to_string(), exact.into())]))
             .unwrap_or_default(),
@@ -85,6 +87,7 @@ fn result(
         query_variant: None,
         cold_first_run: true,
         engine_time_covers: None,
+        cpu_and_memory_source: None,
         tables: vec![TableRecord {
             name: "hits".into(),
             rows: 10,
@@ -294,4 +297,97 @@ fn speedups_divide_wall_times_whatever_each_engine_reports() {
     assert_eq!(druid.hot_median_engine_seconds, None);
     assert_eq!(druid.hot_median_wall_seconds, Some(2.0));
     assert_eq!(druid.speedups[0].1, Some(3.0 / 2.0));
+}
+
+const SUMMARY_COLUMNS_BEFORE_HARNESS_CPU: [&str; 24] = [
+    "workload",
+    "engine",
+    "configuration",
+    "query",
+    "status",
+    "runs",
+    "first_run_cold",
+    "engine_time_covers",
+    "first_run_wall_seconds",
+    "hot_min_wall_seconds",
+    "hot_median_wall_seconds",
+    "first_run_engine_seconds",
+    "hot_min_engine_seconds",
+    "hot_median_engine_seconds",
+    "hot_median_engine_cpu_seconds",
+    "target_relative_error",
+    "max_relative_error",
+    "median_max_relative_error",
+    "runs_over_target",
+    "max_missing_groups",
+    "max_extra_groups",
+    "differing_text_cells",
+    "truth_runs_agree",
+    "runs_answered_exactly",
+];
+
+#[test]
+fn harness_cpu_and_peak_memory_are_reported_after_the_existing_columns() {
+    let mut runs = vec![
+        run(4.0, 100.0, None),
+        run(2.0, 100.0, None),
+        run(3.0, 100.0, None),
+        run(1.0, 100.0, None),
+    ];
+    for (run, (cpu, memory)) in
+        runs.iter_mut()
+            .zip([(8.0, 400), (2.0, 100), (6.0, 300), (4.0, 200)])
+    {
+        run.harness_cpu_seconds = Some(cpu);
+        run.peak_memory_bytes = Some(memory);
+    }
+    let mut measured = result("duckdb", "exact", runs, None);
+    measured.cpu_and_memory_source = Some("the processes of each run".into());
+    let unmeasured = result("clickhouse", "exact", vec![run(1.0, 100.0, None)], None);
+    let report = one_shot_report(&[measured, unmeasured], None, &[]).unwrap();
+    let row = &report.rows[0];
+    assert_eq!(row.first_run_harness_cpu_seconds, Some(8.0));
+    assert_eq!(
+        (
+            row.hot_min_harness_cpu_seconds,
+            row.hot_median_harness_cpu_seconds,
+            row.hot_max_harness_cpu_seconds
+        ),
+        (Some(2.0), Some(4.0), Some(6.0))
+    );
+    assert_eq!(row.first_run_peak_memory_bytes, Some(400.0));
+    assert_eq!(
+        (
+            row.hot_min_peak_memory_bytes,
+            row.hot_median_peak_memory_bytes,
+            row.hot_max_peak_memory_bytes
+        ),
+        (Some(100.0), Some(200.0), Some(300.0))
+    );
+
+    let csv = report.summary_csv();
+    let mut reader = csv::Reader::from_reader(csv.as_bytes());
+    let header: Vec<String> = reader.headers().unwrap().iter().map(String::from).collect();
+    assert_eq!(
+        header[..SUMMARY_COLUMNS_BEFORE_HARNESS_CPU.len()],
+        SUMMARY_COLUMNS_BEFORE_HARNESS_CPU
+    );
+    let records: Vec<csv::StringRecord> = reader.records().map(Result::unwrap).collect();
+    let field = |record: usize, name: &str| {
+        let column = header.iter().position(|known| known == name).unwrap();
+        records[record][column].to_string()
+    };
+    assert_eq!(
+        field(0, "cpu_and_memory_source"),
+        "the processes of each run"
+    );
+    assert_eq!(field(0, "hot_median_harness_cpu_seconds"), "4");
+    assert_eq!(field(0, "hot_max_peak_memory_bytes"), "300");
+    for name in &header[SUMMARY_COLUMNS_BEFORE_HARNESS_CPU.len()..] {
+        assert_eq!(field(1, name), "", "{name}");
+    }
+
+    let markdown = report.summary_markdown();
+    assert!(markdown.contains("- duckdb/exact: the processes of each run"));
+    assert!(!markdown.contains("- clickhouse/exact:"));
 }

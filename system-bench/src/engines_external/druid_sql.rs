@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
-use aqpbm_core::harness::one_shot::{OneShotQueryEngine, QueryRun, ResultTable, ResultValue};
+use aqpbm_core::harness::one_shot::{
+    OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable, ResultValue,
+};
 use serde_json::{json, Map, Value};
 
 use super::restart_command::restart_and_wait;
+use super::server_cgroup::ServerCgroupOptions;
 
 pub const DIALECT: &str = "Druid";
 
@@ -27,6 +31,7 @@ pub struct DruidEngine {
     agent: ureq::Agent,
     url: String,
     version: String,
+    server_cgroup: Option<CgroupSource>,
 }
 
 pub fn context_value(text: &str) -> Value {
@@ -115,6 +120,11 @@ fn quoted_name(name: &str) -> String {
 }
 
 impl DruidEngine {
+    pub fn with_server_cgroup(mut self, server_cgroup: Option<CgroupSource>) -> Self {
+        self.server_cgroup = server_cgroup;
+        self
+    }
+
     pub fn new(server: DruidServer) -> Result<DruidEngine, EngineError> {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
@@ -126,6 +136,7 @@ impl DruidEngine {
             agent,
             url,
             version: String::new(),
+            server_cgroup: None,
         };
         let status = engine.get("/status")?;
         engine.version = status
@@ -361,6 +372,10 @@ impl OneShotQueryEngine for DruidEngine {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        self.server_cgroup.clone().map(OneShotCpuAccounting::Cgroup)
+    }
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -379,6 +394,8 @@ pub struct DruidOptions {
     pub druid_ready_timeout_seconds: u64,
     #[arg(long, default_value_t = 3600)]
     pub druid_idle_timeout_seconds: u64,
+    #[command(flatten)]
+    pub cgroup: ServerCgroupOptions,
 }
 
 pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn OneShotQueryEngine>> {
@@ -386,17 +403,20 @@ pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn On
     let Some(url) = options.druid_url else {
         anyhow::bail!("engine druid needs --druid-url");
     };
-    Ok(Box::new(DruidEngine::new(DruidServer {
-        url,
-        context: options
-            .druid_context
-            .iter()
-            .map(|(name, value)| (name.clone(), context_value(value)))
-            .collect(),
-        statement_timeout: Duration::from_secs(options.druid_statement_timeout_seconds),
-        load_timeout: Duration::from_secs(options.druid_load_timeout_seconds),
-        restart_command: options.druid_restart_command,
-        ready_timeout: Duration::from_secs(options.druid_ready_timeout_seconds),
-        idle_timeout: Duration::from_secs(options.druid_idle_timeout_seconds),
-    })?))
+    Ok(Box::new(
+        DruidEngine::new(DruidServer {
+            url,
+            context: options
+                .druid_context
+                .iter()
+                .map(|(name, value)| (name.clone(), context_value(value)))
+                .collect(),
+            statement_timeout: Duration::from_secs(options.druid_statement_timeout_seconds),
+            load_timeout: Duration::from_secs(options.druid_load_timeout_seconds),
+            restart_command: options.druid_restart_command,
+            ready_timeout: Duration::from_secs(options.druid_ready_timeout_seconds),
+            idle_timeout: Duration::from_secs(options.druid_idle_timeout_seconds),
+        })?
+        .with_server_cgroup(options.cgroup.source()),
+    ))
 }

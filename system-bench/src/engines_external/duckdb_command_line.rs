@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
-use aqpbm_core::harness::one_shot::{OneShotQueryEngine, QueryRun, ResultTable};
+use aqpbm_core::harness::one_shot::{
+    OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable,
+};
+use aqpbm_core::harness::protocol::ChildProcesses;
 
 pub const DIALECT: &str = "DuckDb";
 
@@ -18,6 +21,7 @@ pub struct DuckDbCommandLine {
 pub struct DuckDbEngine {
     command_line: DuckDbCommandLine,
     version: String,
+    children: ChildProcesses,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,6 +76,7 @@ impl DuckDbEngine {
         Ok(DuckDbEngine {
             command_line,
             version,
+            children: ChildProcesses::default(),
         })
     }
 
@@ -92,7 +97,7 @@ impl DuckDbEngine {
         for statement in statements {
             command.arg("-c").arg(statement);
         }
-        let output = command.output().map_err(|error| {
+        let output = self.children.output(&mut command).map_err(|error| {
             EngineError(format!("{}: {error}", self.command_line.program.display()))
         })?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -200,6 +205,10 @@ impl OneShotQueryEngine for DuckDbEngine {
             engine_reported_cpu_seconds: timer.map(|timer| timer.cpu_seconds),
             details: BTreeMap::new(),
         })
+    }
+
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        Some(OneShotCpuAccounting::ChildProcesses(self.children.clone()))
     }
 }
 

@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::engine::{
     EngineDescription, EngineError, LoadStatements, OneShotQuery, QueryLanguage, QueryText,
     SqlDialect, TableSource, WorkloadSpec,
 };
 use aqpbm_core::harness::one_shot::{
-    run_one_shot_queries, OneShotError, OneShotQueryEngine, OneShotSchedule, OneShotSetup,
-    QueryRun, ResultTable, ResultValue,
+    run_one_shot_queries, OneShotCpuAccounting, OneShotError, OneShotQueryEngine, OneShotSchedule,
+    OneShotSetup, QueryRun, ResultTable, ResultValue,
 };
+use aqpbm_core::harness::protocol::ChildProcesses;
 use aqpbm_core::harness::run_directory::RunDirectory;
 
 struct TempDirectory(PathBuf);
@@ -525,4 +528,245 @@ fn a_result_is_written_once_and_read_back() {
     assert!(path.ends_with("results/scripted/clickbench__exact.one-shot.json"));
     assert!(run_directory.write_one_shot(&result).is_err());
     assert_eq!(run_directory.read_one_shot_results().unwrap(), vec![result]);
+}
+
+struct ChildProcessEngine {
+    children: ChildProcesses,
+}
+
+impl OneShotQueryEngine for ChildProcessEngine {
+    fn description(&self) -> EngineDescription {
+        EngineDescription {
+            id: "children".into(),
+            version: "1".into(),
+            version_dirty: false,
+            build_profile: "test".into(),
+        }
+    }
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::new("DuckDb")
+    }
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        None
+    }
+    fn table_rows(&mut self, _table: &str) -> Result<Option<u64>, EngineError> {
+        self.children
+            .output(Command::new("sh").args(["-c", "exit 0"]))
+            .map_err(|error| EngineError(error.to_string()))?;
+        Ok(Some(10))
+    }
+    fn restart(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn run_query(&mut self, _sql: &str) -> Result<QueryRun, EngineError> {
+        let output = self
+            .children
+            .output(Command::new("sh").args([
+                "-c",
+                "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo n; echo $i; echo done >&2",
+            ]))
+            .map_err(|error| EngineError(error.to_string()))?;
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "done\n");
+        Ok(QueryRun {
+            table: ResultTable::from_csv_with_header(&String::from_utf8_lossy(&output.stdout))?,
+            engine_reported_seconds: None,
+            engine_reported_cpu_seconds: None,
+            details: BTreeMap::new(),
+        })
+    }
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        Some(OneShotCpuAccounting::ChildProcesses(self.children.clone()))
+    }
+}
+
+#[test]
+fn the_harness_reads_the_cpu_and_peak_memory_of_each_runs_child_processes() {
+    let directory = TempDirectory::new("children");
+    let drop_caches = directory.0.join("drop_caches");
+    let schedule = schedule(2, false);
+    let mut engine = ChildProcessEngine {
+        children: ChildProcesses::default(),
+    };
+    let result = run_one_shot_queries(
+        &mut engine,
+        &workload(),
+        &setup(&schedule, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(result
+        .cpu_and_memory_source
+        .as_deref()
+        .unwrap()
+        .contains("wait4"));
+    let runs: Vec<_> = result
+        .queries
+        .iter()
+        .flat_map(|query| &query.runs)
+        .collect();
+    assert_eq!(runs.len(), 4);
+    for run in runs {
+        assert_eq!(
+            run.result.as_ref().unwrap().rows,
+            vec![vec![ResultValue::Integer(20000)]]
+        );
+        assert!(run.harness_cpu_seconds.unwrap() > 0.0, "{run:?}");
+        assert!(run.peak_memory_bytes.unwrap() > 0, "{run:?}");
+    }
+
+    let mut unmeasured = ScriptedEngine {
+        rows: Some(10),
+        ..ScriptedEngine::default()
+    };
+    let result = run_one_shot_queries(
+        &mut unmeasured,
+        &workload(),
+        &setup(&schedule, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(result.cpu_and_memory_source, None);
+    assert!(result
+        .queries
+        .iter()
+        .flat_map(|query| &query.runs)
+        .all(|run| run.harness_cpu_seconds.is_none() && run.peak_memory_bytes.is_none()));
+}
+
+struct CgroupServerEngine {
+    group: PathBuf,
+    usage_usec: u64,
+    throttle_on_call: Option<u32>,
+    calls: u32,
+}
+
+fn write_group(group: &Path, usage_usec: u64, nr_throttled: u64, peak_bytes: u64) {
+    std::fs::write(
+        group.join("cpu.stat"),
+        format!("usage_usec {usage_usec}\nnr_throttled {nr_throttled}\n"),
+    )
+    .unwrap();
+    std::fs::write(group.join("memory.current"), "1048576\n").unwrap();
+    std::fs::write(group.join("memory.peak"), format!("{peak_bytes}\n")).unwrap();
+    std::fs::write(group.join("memory.stat"), "anon 524288\nfile 262144\n").unwrap();
+}
+
+impl OneShotQueryEngine for CgroupServerEngine {
+    fn description(&self) -> EngineDescription {
+        EngineDescription {
+            id: "server".into(),
+            version: "1".into(),
+            version_dirty: false,
+            build_profile: "test".into(),
+        }
+    }
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::new("DuckDb")
+    }
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        None
+    }
+    fn table_rows(&mut self, _table: &str) -> Result<Option<u64>, EngineError> {
+        Ok(Some(10))
+    }
+    fn restart(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn run_query(&mut self, _sql: &str) -> Result<QueryRun, EngineError> {
+        self.calls += 1;
+        self.usage_usec += 1_500;
+        let throttled = u64::from(self.throttle_on_call == Some(self.calls));
+        write_group(
+            &self.group,
+            self.usage_usec,
+            throttled,
+            4_000_000 + u64::from(self.calls),
+        );
+        Ok(QueryRun {
+            table: ResultTable {
+                columns: vec!["n".into()],
+                rows: vec![vec![ResultValue::Integer(1)]],
+            },
+            engine_reported_seconds: None,
+            engine_reported_cpu_seconds: None,
+            details: BTreeMap::new(),
+        })
+    }
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        Some(OneShotCpuAccounting::Cgroup(CgroupSource::Local(
+            self.group.clone(),
+        )))
+    }
+}
+
+#[test]
+fn the_harness_reads_a_servers_cgroup_around_each_run_and_refuses_a_throttled_one() {
+    let directory = TempDirectory::new("cgroup");
+    let drop_caches = directory.0.join("drop_caches");
+    let group = directory.0.join("group");
+    std::fs::create_dir_all(&group).unwrap();
+    write_group(&group, 10_000, 0, 4_000_000);
+    let mut chosen = schedule(2, false);
+    chosen.queries = vec!["1".into()];
+    let mut engine = CgroupServerEngine {
+        group: group.clone(),
+        usage_usec: 10_000,
+        throttle_on_call: None,
+        calls: 0,
+    };
+    let result = run_one_shot_queries(
+        &mut engine,
+        &workload(),
+        &setup(&chosen, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap();
+    let source = result.cpu_and_memory_source.unwrap();
+    assert!(
+        source.starts_with(&format!("cgroup {}", group.display())),
+        "{source}"
+    );
+    let runs = &result.queries[0].runs;
+    assert_eq!(
+        runs.iter()
+            .map(|run| (run.harness_cpu_seconds, run.peak_memory_bytes))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(0.0015), Some(4_000_001)),
+            (Some(0.0015), Some(4_000_002))
+        ]
+    );
+
+    let mut throttled = CgroupServerEngine {
+        group: group.clone(),
+        usage_usec: 10_000,
+        throttle_on_call: Some(2),
+        calls: 0,
+    };
+    write_group(&group, 10_000, 0, 4_000_000);
+    let error = run_one_shot_queries(
+        &mut throttled,
+        &workload(),
+        &setup(&chosen, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(error, OneShotError::Measurement(_)), "{error}");
+
+    let mut missing = CgroupServerEngine {
+        group: directory.0.join("no-such-group"),
+        usage_usec: 0,
+        throttle_on_call: None,
+        calls: 0,
+    };
+    let error = run_one_shot_queries(
+        &mut missing,
+        &workload(),
+        &setup(&chosen, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(error, OneShotError::Measurement(_)), "{error}");
+    assert_eq!(missing.calls, 0);
 }

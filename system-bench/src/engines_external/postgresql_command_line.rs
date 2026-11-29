@@ -4,10 +4,14 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
-use aqpbm_core::harness::one_shot::{OneShotQueryEngine, QueryRun, ResultTable};
+use aqpbm_core::harness::one_shot::{
+    OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable,
+};
 
 use super::restart_command::restart_and_wait;
+use super::server_cgroup::ServerCgroupOptions;
 
 pub const DIALECT: &str = "PostgreSql";
 
@@ -23,6 +27,7 @@ pub struct PostgreSqlCommandLine {
 pub struct PostgreSqlEngine {
     command_line: PostgreSqlCommandLine,
     client_version: String,
+    server_cgroup: Option<CgroupSource>,
 }
 
 pub fn split_timing_lines(output: &str) -> (String, Option<f64>) {
@@ -75,9 +80,15 @@ impl PostgreSqlEngine {
         let engine = PostgreSqlEngine {
             command_line,
             client_version,
+            server_cgroup: None,
         };
         engine.text("SELECT 1")?;
         Ok(engine)
+    }
+
+    pub fn with_server_cgroup(mut self, server_cgroup: Option<CgroupSource>) -> Self {
+        self.server_cgroup = server_cgroup;
+        self
     }
 
     fn psql(&self, arguments: &[&str], script: Option<&str>) -> Result<String, EngineError> {
@@ -254,6 +265,10 @@ impl OneShotQueryEngine for PostgreSqlEngine {
             details: BTreeMap::new(),
         })
     }
+
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        self.server_cgroup.clone().map(OneShotCpuAccounting::Cgroup)
+    }
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -268,6 +283,8 @@ pub struct PostgreSqlOptions {
     pub postgresql_restart_command: Option<String>,
     #[arg(long, default_value_t = 120)]
     pub postgresql_ready_timeout_seconds: u64,
+    #[command(flatten)]
+    pub cgroup: ServerCgroupOptions,
 }
 
 pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn OneShotQueryEngine>> {
@@ -275,11 +292,14 @@ pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn On
     let Some(connection) = options.postgresql_connection else {
         anyhow::bail!("engine postgresql needs --postgresql-connection");
     };
-    Ok(Box::new(PostgreSqlEngine::new(PostgreSqlCommandLine {
-        program: options.postgresql_program,
-        connection,
-        settings: options.postgresql_settings,
-        restart_command: options.postgresql_restart_command,
-        ready_timeout: Duration::from_secs(options.postgresql_ready_timeout_seconds),
-    })?))
+    Ok(Box::new(
+        PostgreSqlEngine::new(PostgreSqlCommandLine {
+            program: options.postgresql_program,
+            connection,
+            settings: options.postgresql_settings,
+            restart_command: options.postgresql_restart_command,
+            ready_timeout: Duration::from_secs(options.postgresql_ready_timeout_seconds),
+        })?
+        .with_server_cgroup(options.cgroup.source()),
+    ))
 }

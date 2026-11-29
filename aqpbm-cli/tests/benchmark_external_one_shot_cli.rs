@@ -271,6 +271,16 @@ fn duckdb_loads_runs_and_reports_against_itself() {
         assert_eq!(row["max_relative_error"], "0", "{row:?}");
         assert!(row["engine_time_covers"].contains(".timer"), "{row:?}");
         assert!(!row["hot_median_wall_seconds"].is_empty(), "{row:?}");
+        assert!(row["cpu_and_memory_source"].contains("wait4"), "{row:?}");
+        for column in [
+            "hot_median_harness_cpu_seconds",
+            "hot_median_peak_memory_bytes",
+        ] {
+            assert!(
+                row[column].parse::<f64>().is_ok_and(|value| value > 0.0),
+                "{column}: {row:?}"
+            );
+        }
     }
     assert!(run.join("one-shot-summary.md").is_file());
     assert!(std::fs::read_to_string(run.join("one-shot-tables.csv"))
