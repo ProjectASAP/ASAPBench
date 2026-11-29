@@ -36,3 +36,6 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 tikv-jemallocator = { workspace = true, optional = true }
+
+[dev-dependencies]
+csv.workspace = true

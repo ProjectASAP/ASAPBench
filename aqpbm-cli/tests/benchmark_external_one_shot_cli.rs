@@ -259,12 +259,18 @@ fn duckdb_loads_runs_and_reports_against_itself() {
         String::from_utf8_lossy(&output.stderr)
     );
     let summary = std::fs::read_to_string(run.join("one-shot-summary.csv")).unwrap();
-    assert_eq!(summary.lines().count(), 6, "{summary}");
-    for line in summary.lines().skip(1) {
-        let fields: Vec<&str> = line.split(',').collect();
-        assert_eq!(fields[4], "ok", "{line}");
-        assert_eq!(fields[13], "", "{line}");
-        assert_eq!(fields[14], "0", "{line}");
+    let rows: Vec<std::collections::HashMap<String, String>> =
+        csv::Reader::from_reader(summary.as_bytes())
+            .deserialize()
+            .collect::<Result<_, _>>()
+            .unwrap();
+    assert_eq!(rows.len(), 5, "{summary}");
+    for row in &rows {
+        assert_eq!(row["status"], "ok", "{row:?}");
+        assert_eq!(row["target_relative_error"], "", "{row:?}");
+        assert_eq!(row["max_relative_error"], "0", "{row:?}");
+        assert!(row["engine_time_covers"].contains(".timer"), "{row:?}");
+        assert!(!row["hot_median_wall_seconds"].is_empty(), "{row:?}");
     }
     assert!(run.join("one-shot-summary.md").is_file());
     assert!(std::fs::read_to_string(run.join("one-shot-tables.csv"))

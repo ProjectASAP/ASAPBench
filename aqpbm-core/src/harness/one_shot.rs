@@ -153,6 +153,7 @@ pub struct QueryRun {
 pub trait OneShotQueryEngine {
     fn description(&self) -> EngineDescription;
     fn dialect(&self) -> SqlDialect;
+    fn engine_time_covers(&self) -> Option<&'static str>;
     fn configuration(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
@@ -201,6 +202,8 @@ pub struct OneShotResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_variant: Option<String>,
     pub cold_first_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_time_covers: Option<String>,
     pub tables: Vec<TableRecord>,
     pub queries: Vec<QueryRecord>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -506,6 +509,7 @@ pub fn run_one_shot_queries(
         error_target: engine.error_target(),
         query_variant: schedule.query_variant.clone(),
         cold_first_run: schedule.cold_first_run,
+        engine_time_covers: engine.engine_time_covers().map(str::to_string),
         tables,
         queries,
         cpu_frequency_governors: BTreeSet::new(),

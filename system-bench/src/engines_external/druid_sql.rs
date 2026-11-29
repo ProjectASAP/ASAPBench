@@ -285,6 +285,10 @@ impl OneShotQueryEngine for DruidEngine {
         SqlDialect::new(DIALECT)
     }
 
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        None
+    }
+
     fn configuration(&self) -> Value {
         json!({
             "url": self.server.url,
