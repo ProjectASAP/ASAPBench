@@ -3,5 +3,3 @@ pub mod engines_external;
 pub mod planeval;
 pub mod prometheus_api;
 pub mod registry;
-#[cfg(feature = "systemeval")]
-pub mod systemeval;
