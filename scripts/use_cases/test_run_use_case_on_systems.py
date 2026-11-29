@@ -10,7 +10,8 @@ import run_use_case
 import run_use_case_on_systems
 from run_use_case_on_systems import (answered_query, backend_arms, cell_of, describe_backend_plan,
                                      evaluation_counts, harness_measurements, latency, merged_exact, merged_groups,
-                                     plan_groups, run_directory, truth_errors, workload, workload_name)
+                                     plan_groups, run_directory, trial_name, truth_errors, workload,
+                                     workload_name)
 
 SPEC = {
     "metrics": [
@@ -234,6 +235,18 @@ class BenchmarkExternalTest(unittest.TestCase):
                          ("quantile_over_time(0.95, cpu[5m])", "s", 1.5, 2))
         self.assertEqual(workload_name("a/b__c"), "a-b_c")
         self.assertEqual(workload_name("top10_clients"), "top10_clients")
+
+
+class TrialsTest(unittest.TestCase):
+    def test_runs_after_the_first_are_named_as_run_use_case_names_them(self):
+        self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 1), "uc1-systems-bulk-noraw-eps0.05")
+        self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 3), "uc1-systems-bulk-noraw-eps0.05-trial3")
+        self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 3),
+                         run_use_case.run_name("uc1-systems-bulk", "noraw-eps0.05", 3, "plain"))
+
+    def test_at_least_one_trial(self):
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            run_use_case_on_systems.main(["5", "--trials", "0"])
 
 
 if __name__ == "__main__":

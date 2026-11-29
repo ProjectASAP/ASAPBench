@@ -690,14 +690,23 @@ def run_reference(args, spec_path, spec, workdir, truth_path):
     return run_system(args, args.reference, spec_path, spec, REFERENCE_ARM, workdir, truth_path)
 
 
+def trial_name(name, trial):
+    return name if trial == 1 else f"{name}-trial{trial}"
+
+
 def run_spec(args):
     spec_path = os.path.abspath(args.spec)
     with open(spec_path) as f:
         spec = json.load(f)
     mode = "bulk" if args.speed is None else f"speed{args.speed:g}"
     name = os.path.splitext(os.path.basename(spec_path))[0]
-    workdir = os.path.join(args.raw_out, f"{name}-systems-{mode}")
-    os.makedirs(workdir, exist_ok=True)
+    for trial in range(1, args.trials + 1):
+        workdir = os.path.join(args.raw_out, trial_name(f"{name}-systems-{mode}", trial))
+        os.makedirs(workdir, exist_ok=True)
+        run_spec_trial(args, spec_path, spec, name, workdir)
+
+
+def run_spec_trial(args, spec_path, spec, name, workdir):
     reference, reference_summary, _, _ = run_reference(args, spec_path, spec, workdir, None)
     exact_path = os.path.join(workdir, f"{args.reference}.json")
     with open(exact_path, "w") as f:
@@ -771,7 +780,12 @@ def main(argv=None):
     parser.add_argument("--data-root", default=data_root.default(),
                         help=f"default ${data_root.ENV}, else datasets/ in the repository")
     parser.add_argument("--keep-data", action="store_true", help=f"keep {VICTORIAMETRICS}'s data directory")
+    parser.add_argument("--trials", type=int, default=1,
+                        help="runs of both systems; each starts both systems afresh and writes the data again, "
+                             "and runs after the first are named -trialN, as run_use_case.py names them")
     args = parser.parse_args(argv)
+    if args.trials < 1:
+        parser.error("--trials must be at least 1")
     if (args.use_case is None) == (args.spec is None):
         parser.error("give either a use case or --spec")
     if args.reference == args.candidate:
@@ -811,6 +825,13 @@ def main(argv=None):
     truth_path = os.path.join(workdir, "truth.json")
     truth = in_process.run_binary(args.planeval, spec_path, truth_path,
                                   case.get("planeval_flags", []) + ["--data-root", args.data_root])
+    for trial in range(1, args.trials + 1):
+        trial_workdir = workdir if trial == 1 else os.path.join(args.raw_out, trial_name(run_prefix, trial))
+        os.makedirs(trial_workdir, exist_ok=True)
+        run_case_trial(args, case, arms, spec_path, spec, run_prefix, trial_workdir, truth, truth_path, trial)
+
+
+def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth, truth_path, trial):
     reference, reference_summary, _, _ = run_reference(args, spec_path, spec, workdir, truth_path)
     names = (NAMES[args.reference], NAMES[args.candidate])
     exact, sources = merged_exact(reference, truth, names[0])
@@ -821,13 +842,13 @@ def main(argv=None):
     for arm in arms:
         approx, candidate_summary, plans, unsupported = run_system(args, args.candidate, spec_path, spec, arm,
                                                                    workdir, exact_path)
-        run_id = f"{run_prefix}-{arm}"
+        run_id = trial_name(f"{run_prefix}-{arm}", trial)
         if approx is None:
             print(f"{run_id}: no query is supported by {names[1]}: {unsupported}", file=sys.stderr)
             continue
         details = {
             "arm": arm_details(args, arm),
-            "trial": 1,
+            "trial": trial,
             "plans": {q["id"]: plan_text(plans, q) for q in spec["queries"] if q["id"] not in unsupported},
             "unsupported": {q: f"not supported by {names[1]}: {reason}" for q, reason in unsupported.items()},
             "exact_plans": {q: source for q, source in sources.items()},
