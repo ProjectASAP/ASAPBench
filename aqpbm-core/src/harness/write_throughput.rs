@@ -571,7 +571,7 @@ pub fn run_write_throughput(
         CpuAccounting::Cgroup(source) => {
             (Some(source.memory().map_err(ProtocolError::from)?), None)
         }
-        CpuAccounting::CallingThread => (None, None),
+        CpuAccounting::CallingThread | CpuAccounting::NotMeasured => (None, None),
     };
     drop(installed);
 

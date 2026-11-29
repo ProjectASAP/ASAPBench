@@ -45,8 +45,10 @@
 //! keeps it (as the other engines key their answers).
 //!
 //! CPU: the server runs in its own cgroup, read over SSH or on this host, the
-//! same way the server's `-streamAggr.config` file is replaced. VictoriaMetrics
-//! keeps no per-query CPU counter, so [`StepReport`] carries none.
+//! same way the server's `-streamAggr.config` file is replaced; without a
+//! cgroup the harness reads no CPU or memory, and an arm with a plan file is
+//! refused. VictoriaMetrics keeps no per-query CPU counter, so [`StepReport`]
+//! carries none.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -78,8 +80,9 @@ use aqpbm_core::harness::protocol::Protocol;
 pub struct VictoriaMetricsServer {
     /// The HTTP interface, e.g. `http://10.0.0.1:8428`.
     pub url: String,
-    /// Where the server's cgroup is read, e.g. over SSH from `bench@10.0.0.1`.
-    pub cgroup: CgroupSource,
+    /// Where the server's cgroup is read, e.g. over SSH from `bench@10.0.0.1`;
+    /// `None` when the harness reads no CPU or memory.
+    pub cgroup: Option<CgroupSource>,
     /// The server's `-streamAggr.config` file on the server host, replaced
     /// for each arm with a plan file through `cgroup`'s host access; such an
     /// arm is refused without it.
@@ -186,7 +189,10 @@ impl EngineUnderTest for VictoriaMetricsEngine {
     }
 
     fn cpu_accounting(&self) -> CpuAccounting {
-        CpuAccounting::Cgroup(self.server.cgroup.clone())
+        match &self.server.cgroup {
+            Some(source) => CpuAccounting::Cgroup(source.clone()),
+            None => CpuAccounting::NotMeasured,
+        }
     }
 
     fn holds_one_install_at_a_time(&self) -> bool {
@@ -215,7 +221,13 @@ impl EngineUnderTest for VictoriaMetricsEngine {
                     .into(),
             ));
         }
-        let cgroup = self.server.cgroup.clone();
+        let Some(cgroup) = self.server.cgroup.clone() else {
+            return Err(EngineError(
+                "an arm with a plan file replaces the server's stream-aggregation config through \
+                 its cgroup source: it needs --server-cgroup-directory"
+                    .into(),
+            ));
+        };
         let Some(stream_aggregation_config) = self.server.stream_aggregation_config.clone() else {
             return Err(EngineError(
                 "an arm with a plan file replaces the server's stream-aggregation config: it \
@@ -1118,11 +1130,10 @@ pub fn periodic_queries(
     protocol: &Protocol,
 ) -> anyhow::Result<Box<dyn EngineUnderTest>> {
     let options = <VictoriaMetricsOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
-    let (Some(url), Some(cgroup)) = (options.victoriametrics_url, options.cgroup.source()) else {
-        anyhow::bail!(
-            "engine victoriametrics needs --victoriametrics-url and --server-cgroup-directory"
-        );
+    let Some(url) = options.victoriametrics_url else {
+        anyhow::bail!("engine victoriametrics needs --victoriametrics-url");
     };
+    let cgroup = options.cgroup.source();
     check_speed(options.speed)?;
     let mut engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url,

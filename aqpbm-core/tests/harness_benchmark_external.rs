@@ -993,3 +993,62 @@ fn a_workload_of_series_groups_runs_and_answers_over_its_generated_samples() {
         }
     }
 }
+
+#[test]
+fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
+    use aqpbm_core::harness::engine::CpuAccounting;
+    use aqpbm_core::harness::protocol::{load_probe_for, JobMark, ProcessCpuFiles, PINS_THREADS};
+    let temp = TempDir::new("not-measured");
+    let run = fixture(&temp, "{}", "{}");
+    let engine = FakeEngine {
+        cpu_accounting: CpuAccounting::NotMeasured,
+        ..FakeEngine::default()
+    };
+    let clocks = MeasurementClocks::with_calling_thread(&engine.clock);
+    let mut probe = load_probe_for(&CpuAccounting::NotMeasured, &ProcessCpuFiles::os()).unwrap();
+    let protocol = Protocol {
+        max_core_busy_fraction: 0.1,
+        ..protocol()
+    };
+    let cells = run_engine(
+        &run,
+        &engine,
+        Some(&["v1".to_string()]),
+        EngineRunSetup {
+            data_root: Path::new("."),
+            protocol: &protocol,
+            core: 0,
+            probe: probe.as_mut(),
+            clocks: &clocks,
+            args: vec!["test".into()],
+        },
+    )
+    .unwrap();
+    assert_eq!(cells[0].outcome, CellOutcome::Ran);
+    let result = read_result(&run, "w1", "v1");
+    assert_eq!(result.cpu_source, "not measured");
+    assert!(result.server_memory_after.is_none() && result.server_cpu_ns_whole_arm.is_none());
+    assert!(result
+        .ingest
+        .iter()
+        .chain(&result.evaluate)
+        .all(|job| job.marks.contains(&JobMark::IdleNotChecked)
+            && job.marks.contains(&JobMark::NotPinned) != PINS_THREADS));
+    let csv = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "fake".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap()
+    .summary_csv();
+    let row: Vec<&str> = csv
+        .lines()
+        .find(|line| line.starts_with("w1,fake,v1,"))
+        .unwrap()
+        .split(',')
+        .collect();
+    assert_eq!(&row[4..9], ["not measured", "", "", "", ""]);
+}

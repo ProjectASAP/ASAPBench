@@ -541,7 +541,33 @@ impl<'a> MeasurementClocks<'a> {
             CpuAccounting::Cgroup(source) => {
                 EngineClock::Cgroup(CgroupCpuClock::new(source.clone())?)
             }
+            CpuAccounting::NotMeasured => EngineClock::NotMeasured(WallClockOnly::default()),
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WallClockOnly {
+    origin: Instant,
+}
+
+impl Default for WallClockOnly {
+    fn default() -> Self {
+        WallClockOnly {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl CpuClock for WallClockOnly {
+    fn thread_cpu_ns(&self) -> u64 {
+        0
+    }
+    fn process_cpu_ns(&self) -> u64 {
+        0
+    }
+    fn wall_ns(&self) -> u64 {
+        self.origin.elapsed().as_nanos() as u64
     }
 }
 
@@ -552,6 +578,7 @@ pub enum EngineClock<'a> {
     CallingThread(&'a dyn CpuClock),
     Processes(ProcessesCpuClock),
     Cgroup(CgroupCpuClock),
+    NotMeasured(WallClockOnly),
 }
 
 impl EngineClock<'_> {
@@ -560,6 +587,7 @@ impl EngineClock<'_> {
             EngineClock::CallingThread(clock) => *clock,
             EngineClock::Processes(clock) => clock,
             EngineClock::Cgroup(clock) => clock,
+            EngineClock::NotMeasured(clock) => clock,
         }
     }
 
@@ -581,6 +609,7 @@ impl EngineClock<'_> {
                     cgroup_directory.join("cpu.stat").display()
                 ),
             },
+            EngineClock::NotMeasured(_) => NOT_MEASURED.into(),
         }
     }
 
@@ -589,7 +618,9 @@ impl EngineClock<'_> {
     pub fn engine_cpu_ns(&self, cost: &StepCost) -> u64 {
         match self {
             EngineClock::CallingThread(_) => cost.thread_cpu_ns.unwrap_or(0),
-            EngineClock::Processes(_) | EngineClock::Cgroup(_) => cost.process_cpu_ns,
+            EngineClock::Processes(_) | EngineClock::Cgroup(_) | EngineClock::NotMeasured(_) => {
+                cost.process_cpu_ns
+            }
         }
     }
 }
@@ -636,13 +667,11 @@ fn check_core_allowed(core: usize) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Pinning needs Linux's `sched_setaffinity`; elsewhere it is refused.
+/// Pinning needs Linux's `sched_setaffinity`; elsewhere the thread runs
+/// unpinned, and each job is marked [`JobMark::NotPinned`].
 #[cfg(not(target_os = "linux"))]
-fn check_core_allowed(core: usize) -> Result<(), ProtocolError> {
-    Err(ProtocolError::Pin {
-        core,
-        message: "thread pinning is supported on Linux only".into(),
-    })
+fn check_core_allowed(_core: usize) -> Result<(), ProtocolError> {
+    Ok(())
 }
 
 /// Pins the calling thread to `core` with `sched_setaffinity`. A core outside
@@ -668,11 +697,16 @@ pub fn pin_current_thread(core: usize) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Pinning needs Linux's `sched_setaffinity`; elsewhere it is refused.
+/// Pinning needs Linux's `sched_setaffinity`; elsewhere the thread runs
+/// unpinned, and each job is marked [`JobMark::NotPinned`].
 #[cfg(not(target_os = "linux"))]
 pub fn pin_current_thread(core: usize) -> Result<(), ProtocolError> {
     check_core_allowed(core)
 }
+
+pub const PINS_THREADS: bool = cfg!(target_os = "linux");
+
+pub const NOT_MEASURED: &str = "not measured";
 
 /// Ascending cores as ranges, as `taskset` writes them: `[0, 1, 2, 5]` is `0-2,5`.
 #[cfg(target_os = "linux")]
@@ -742,6 +776,24 @@ pub trait LoadProbe {
     fn core_busy_fraction(&mut self, core: usize) -> Result<f64, ProtocolError>;
     /// The 1-minute load average.
     fn loadavg(&mut self) -> f64;
+    fn checks_idle(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoIdleCheck;
+
+impl LoadProbe for NoIdleCheck {
+    fn core_busy_fraction(&mut self, _core: usize) -> Result<f64, ProtocolError> {
+        Ok(0.0)
+    }
+    fn loadavg(&mut self) -> f64 {
+        f64::NAN
+    }
+    fn checks_idle(&self) -> bool {
+        false
+    }
 }
 
 /// The OS load probe: two `/proc/stat` reads `sample_interval` apart, and the
@@ -972,6 +1024,7 @@ pub fn load_probe_for(
                 },
             })
         }
+        CpuAccounting::NotMeasured => Box::new(NoIdleCheck),
         CpuAccounting::Cgroup(source) => Box::new(ServerCoresProbe {
             cores: parse_cpu_list(&source.cpus_effective()?)?,
             sample_interval,
@@ -1037,7 +1090,11 @@ impl JobRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JobMark {
     /// The core was busier than the limit after the job.
-    BusyAfter { busy_fraction: f64 },
+    BusyAfter {
+        busy_fraction: f64,
+    },
+    NotPinned,
+    IdleNotChecked,
 }
 
 /// One idle-check sample of a core: its busy fraction over the sampling
@@ -1135,6 +1192,12 @@ impl Protocol {
         }
         let after = CoreLoad::sample(probe, core)?;
         let mut marks = Vec::new();
+        if !PINS_THREADS {
+            marks.push(JobMark::NotPinned);
+        }
+        if !probe.checks_idle() {
+            marks.push(JobMark::IdleNotChecked);
+        }
         if after.busy_fraction > self.max_core_busy_fraction {
             marks.push(JobMark::BusyAfter {
                 busy_fraction: after.busy_fraction,

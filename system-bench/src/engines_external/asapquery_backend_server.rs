@@ -18,7 +18,7 @@ use aqpbm_core::harness::protocol::Protocol;
 #[derive(Debug, Clone, PartialEq)]
 pub struct AsapqueryBackendServer {
     pub url: String,
-    pub cgroup: CgroupSource,
+    pub cgroup: Option<CgroupSource>,
     pub request_timeout: Duration,
     pub speed: Option<f64>,
 }
@@ -120,7 +120,10 @@ impl EngineUnderTest for AsapqueryBackendEngine {
     }
 
     fn cpu_accounting(&self) -> CpuAccounting {
-        CpuAccounting::Cgroup(self.server.cgroup.clone())
+        match &self.server.cgroup {
+            Some(source) => CpuAccounting::Cgroup(source.clone()),
+            None => CpuAccounting::NotMeasured,
+        }
     }
 
     fn holds_one_install_at_a_time(&self) -> bool {
@@ -237,11 +240,10 @@ pub fn periodic_queries(
     protocol: &Protocol,
 ) -> anyhow::Result<Box<dyn EngineUnderTest>> {
     let options = <AsapqueryBackendOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
-    let (Some(url), Some(cgroup)) = (options.asapquery_backend_url, options.cgroup.source()) else {
-        anyhow::bail!(
-            "engine asapquery-backend needs --asapquery-backend-url and --server-cgroup-directory"
-        );
+    let Some(url) = options.asapquery_backend_url else {
+        anyhow::bail!("engine asapquery-backend needs --asapquery-backend-url");
     };
+    let cgroup = options.cgroup.source();
     if protocol.warmup_runs + protocol.measured_runs != 1
         && options.asapquery_backend_restart_command.is_none()
     {

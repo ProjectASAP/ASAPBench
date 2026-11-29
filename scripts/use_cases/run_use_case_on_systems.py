@@ -28,6 +28,7 @@ VICTORIAMETRICS = "VictoriaMetrics"
 BACKEND = "ASAPQuery-backend"
 NAMES = {"victoriametrics": VICTORIAMETRICS, "asapquery-backend": BACKEND}
 PLANNED = {"asapquery-backend"}
+NOT_MEASURED = "not measured"
 SPEC_ARM = "noraw"
 REFERENCE_ARM = "noraw"
 BACKEND_ENV = "ASAPQUERY_BACKEND_DIR"
@@ -104,19 +105,6 @@ def free_port():
         return s.getsockname()[1]
 
 
-def cpu_seconds(text):
-    parts = [float(p) for p in re.split("[:-]", text.strip())]
-    seconds = 0.0
-    for p in parts:
-        seconds = seconds * 60 + p
-    return seconds
-
-
-def snapshot(pid):
-    out = subprocess.run(["ps", "-o", "rss=,time=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
-    return {"resident_bytes": int(out[0]) * 1024, "cpu_seconds": cpu_seconds(out[1])}
-
-
 def directory_bytes(path):
     total = 0
     for root, _, files in os.walk(path):
@@ -177,11 +165,8 @@ class Server:
 
     def stop(self):
         self.proc.send_signal(signal.SIGTERM)
-        _, status, usage = os.wait4(self.proc.pid, 0)
+        self.proc.wait()
         self.log.close()
-        return {"peak_resident_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
-                "cpu_seconds": usage.ru_utime + usage.ru_stime,
-                "wall_seconds": time.monotonic() - self.started}
 
 
 def workload_name(query_id):
@@ -303,14 +288,28 @@ def latency(document):
             "evaluations": len(seconds)}
 
 
-def system_summary(asked, at_end, process, disk_bytes=None):
+def harness_measurements(results):
+    ran = [r for r in results if r]
+    sources = sorted({r["cpu_source"] for r in ran})
+    measured = bool(ran) and NOT_MEASURED not in sources
+    cpu = [r.get("server_cpu_ns_whole_arm") for r in ran]
+    after = [r.get("server_memory_after") for r in ran]
+    peaks = [m.get("lifetime_peak_bytes") for m in after if m]
+    return {"cpu and memory": ", ".join(sources) if ran else None,
+            "cpu seconds": sum(cpu) / 1e9 if measured and None not in cpu else None,
+            "peak resident bytes": max(peaks) if measured and peaks else None,
+            "resident bytes at end": after[-1]["current_bytes"] if measured and after and after[-1] else None,
+            "harness thread pinned": not any("NotPinned" in job["marks"] for r in ran
+                                             for job in r["ingest"] + r["evaluate"])}
+
+
+def system_summary(asked, results, disk_bytes=None):
     stats = asked["write"]
     out = {"insert samples per second": stats["samples_per_second"], "samples": stats["samples"],
            "write seconds": stats["send_seconds"], "visibility seconds": stats["barrier_seconds"],
-           "write retries": stats["retries"], "resident bytes at end": at_end["resident_bytes"],
-           "peak resident bytes": process["peak_resident_bytes"], "cpu seconds": process["cpu_seconds"],
-           "disk bytes": disk_bytes, "max replay lag seconds": stats.get("max_lag_seconds"),
-           "data writes": stats.get("cells")}
+           "write retries": stats["retries"], "disk bytes": disk_bytes,
+           "max replay lag seconds": stats.get("max_lag_seconds"), "data writes": stats.get("cells")}
+    out.update(harness_measurements(results))
     out.update(latency(asked))
     out["unsupported"] = {q["id"]: q["unsupported"] for q in asked["queries"] if "unsupported" in q}
     out["failed evaluations"] = {q["id"]: q["failed_evaluations"] for q in asked["queries"]
@@ -525,10 +524,9 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
     server, flags, data = start_victoriametrics(args, workdir, name)
     try:
         benchmark_external(args, engine, path, flags, server)
-        at_end = snapshot(server.proc.pid)
         disk = directory_bytes(data)
     finally:
-        process = server.stop()
+        server.stop()
     outcomes = {q["id"]: cell_of(path, engine, names[q["id"]], "query-text") for q in spec["queries"]}
     document = asked_document(spec, NAMES[system], spec["queries"], outcomes, args.speed)
     if truth_path:
@@ -536,14 +534,15 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
     else:
         with open(os.path.join(workdir, f"{name}.json"), "w") as f:
             json.dump(document, f)
-    summary = system_summary(document, at_end, process, max(disk, directory_bytes(data)))
+    summary = system_summary(document, [outcomes[q["id"]][0] for q in spec["queries"]],
+                             max(disk, directory_bytes(data)))
     if not args.keep_data:
         shutil.rmtree(data, ignore_errors=True)
     return document, summary
 
 
 def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path):
-    outcomes, at_end, process = {}, {"resident_bytes": 0}, {"peak_resident_bytes": 0, "cpu_seconds": 0.0}
+    outcomes = {}
     for q in members:
         query_name = f"{name}-{workload_name(q['id'])}"
         path = os.path.join(workdir, f"{query_name}-run")
@@ -555,16 +554,12 @@ def run_group(args, system, spec_path, spec, planned, members, name, workdir, ex
             return None, f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
         try:
             benchmark_external(args, system, path, flags, server)
-            ended = snapshot(server.proc.pid)
         finally:
-            stopped = server.stop()
-        at_end = ended
-        process = {"peak_resident_bytes": max(process["peak_resident_bytes"], stopped["peak_resident_bytes"]),
-                   "cpu_seconds": process["cpu_seconds"] + stopped["cpu_seconds"]}
+            server.stop()
         outcomes[q["id"]] = cell_of(path, system, names[q["id"]], name)
     document = asked_document(spec, NAMES[system], members, outcomes, args.speed)
     document = scored(args, spec_path, document, exact_path, os.path.join(workdir, f"{name}.json"))
-    return document, system_summary(document, at_end, process, 0)
+    return document, system_summary(document, [outcomes[q["id"]][0] for q in members], 0)
 
 
 def merged_groups(spec, ran):
@@ -576,9 +571,11 @@ def merged_groups(spec, ran):
              "groups": [{"queries": [q["id"] for q in a["queries"]], "write": a["write"],
                          "run_seconds": a["run_seconds"]} for a, _ in ran]}
     summaries = [s for _, s in ran]
+    cpu = [s["cpu seconds"] for s in summaries]
+    peaks = [s["peak resident bytes"] for s in summaries if s["peak resident bytes"] is not None]
     summary = {"instances": len(ran), "per instance": summaries,
-               "cpu seconds": sum(s["cpu seconds"] for s in summaries),
-               "peak resident bytes": max(s["peak resident bytes"] for s in summaries)}
+               "cpu seconds": None if None in cpu else sum(cpu),
+               "peak resident bytes": max(peaks) if peaks else None}
     summary.update(latency(asked))
     summary["failed evaluations"] = {k: v for s in summaries for k, v in s["failed evaluations"].items()}
     return asked, summary
@@ -780,6 +777,9 @@ def main(argv=None):
     if args.reference == args.candidate:
         parser.error("--reference and --candidate name the same system")
     args.own_cgroup = own_cgroup_available()
+    if not args.own_cgroup:
+        print("the servers run without a cgroup v2 group of their own (systemd-run --user is not available "
+              "here), so their CPU and memory are not measured", file=sys.stderr)
     if args.spec:
         run_spec(args)
         return

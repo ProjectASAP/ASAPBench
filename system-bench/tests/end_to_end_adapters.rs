@@ -262,7 +262,7 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     let (url, seen) = recording_server();
     let engine = AsapqueryBackendEngine::new(AsapqueryBackendServer {
         url,
-        cgroup: cgroup(),
+        cgroup: Some(cgroup()),
         request_timeout: Duration::from_secs(5),
         speed: None,
     })
@@ -374,7 +374,7 @@ fn two_answers_for_one_series_are_refused() {
     let (url, _) = recording_server();
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url,
-        cgroup: cgroup(),
+        cgroup: Some(cgroup()),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
         speed: None,
@@ -392,7 +392,7 @@ fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
     let (url, seen) = recording_server();
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url,
-        cgroup: cgroup(),
+        cgroup: Some(cgroup()),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
         speed: None,
@@ -555,4 +555,41 @@ fn asapquery_precompute_engine_refuses_a_metric_its_streaming_config_does_not_ag
         .err()
         .unwrap();
     assert!(error.0.contains("no aggregation"), "{error}");
+}
+
+#[test]
+fn a_server_without_a_cgroup_is_run_with_cpu_and_memory_not_measured() {
+    use aqpbm_core::harness::engine::CpuAccounting;
+    let (url, _) = recording_server();
+    let victoriametrics = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        url: url.clone(),
+        cgroup: None,
+        stream_aggregation_config: Some(std::env::temp_dir().join("stream-aggregation.yaml")),
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+    })
+    .unwrap();
+    assert_eq!(victoriametrics.cpu_accounting(), CpuAccounting::NotMeasured);
+    let with_plan = ArmSpec {
+        engine_options: json!({ "plan_file": "p.plan.json" }),
+        ..query_text_arm()
+    };
+    let error = victoriametrics
+        .install(&workload(), &with_plan)
+        .err()
+        .unwrap();
+    assert!(error.0.contains("--server-cgroup-directory"), "{error}");
+    let mut arm = victoriametrics
+        .install(&workload(), &query_text_arm())
+        .unwrap();
+    arm.ingest(&chunk()).unwrap();
+    drop(arm);
+    let backend = AsapqueryBackendEngine::new(AsapqueryBackendServer {
+        url,
+        cgroup: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+    })
+    .unwrap();
+    assert_eq!(backend.cpu_accounting(), CpuAccounting::NotMeasured);
 }

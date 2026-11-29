@@ -64,6 +64,7 @@ pub enum CpuAccounting {
     /// `cpu.stat` and memory files the harness reads, on this host or over
     /// SSH on the server host ([`crate::harness::cgroup::CgroupSource`]).
     Cgroup(crate::harness::cgroup::CgroupSource),
+    NotMeasured,
 }
 
 /// One arm of a workload: how the engine is asked to run it.

@@ -8,9 +8,9 @@ from unittest import mock
 
 import run_use_case
 import run_use_case_on_systems
-from run_use_case_on_systems import (answered_query, backend_arms, cell_of, cpu_seconds, describe_backend_plan,
-                                     evaluation_counts, latency, merged_exact, merged_groups, plan_groups,
-                                     run_directory, truth_errors, workload, workload_name)
+from run_use_case_on_systems import (answered_query, backend_arms, cell_of, describe_backend_plan,
+                                     evaluation_counts, harness_measurements, latency, merged_exact, merged_groups,
+                                     plan_groups, run_directory, truth_errors, workload, workload_name)
 
 SPEC = {
     "metrics": [
@@ -47,11 +47,27 @@ class ArmsTest(unittest.TestCase):
                          ["noraw-eps0.1", "noraw-eps0.05", "noraw-eps0.01", "noraw-eps0.005"])
 
 
-class CpuSecondsTest(unittest.TestCase):
-    def test_ps_time_formats(self):
-        self.assertAlmostEqual(cpu_seconds("0:01.25"), 1.25)
-        self.assertAlmostEqual(cpu_seconds("2:03.00"), 123.0)
-        self.assertAlmostEqual(cpu_seconds("1:00:00"), 3600.0)
+def arm_result(cpu_source, cpu_ns, memory, marks=()):
+    job = {"marks": list(marks)}
+    return {"cpu_source": cpu_source, "server_cpu_ns_whole_arm": cpu_ns, "server_memory_after": memory,
+            "ingest": [job], "evaluate": [job]}
+
+
+class HarnessMeasurementsTest(unittest.TestCase):
+    def test_a_cgroup_server_adds_up_its_cells(self):
+        memory = {"current_bytes": 100, "anon_bytes": 0, "file_bytes": 0, "lifetime_peak_bytes": 300}
+        out = harness_measurements([arm_result("cgroup /g/cpu.stat", 2_000_000_000, memory),
+                                    None,
+                                    arm_result("cgroup /g/cpu.stat", 500_000_000,
+                                               {**memory, "current_bytes": 150, "lifetime_peak_bytes": 400})])
+        self.assertEqual(out, {"cpu and memory": "cgroup /g/cpu.stat", "cpu seconds": 2.5,
+                               "peak resident bytes": 400, "resident bytes at end": 150,
+                               "harness thread pinned": True})
+
+    def test_a_server_without_a_group_is_not_measured(self):
+        out = harness_measurements([arm_result("not measured", None, None, ["NotPinned", "IdleNotChecked"])])
+        self.assertEqual(out, {"cpu and memory": "not measured", "cpu seconds": None, "peak resident bytes": None,
+                               "resident bytes at end": None, "harness thread pinned": False})
 
 
 def answers(*values):

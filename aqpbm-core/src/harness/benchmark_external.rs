@@ -407,7 +407,8 @@ pub struct ReportRow {
     /// `ok`, `no plan: <reason>` or `not run: <error>`.
     pub status: String,
     /// `thread` (in-process, the calling thread's CPU), `processes` or
-    /// `cgroup` (a server's whole process or group, background threads included).
+    /// `cgroup` (a server's whole process or group, background threads
+    /// included), or `not measured` (no CPU or memory read).
     pub cpu_accounting: Option<&'static str>,
     /// Sum over refresh chunks of the median ingest CPU, per ingested sample.
     pub ingest_cpu_ns_per_sample: Option<f64>,
@@ -938,8 +939,10 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
     row.cpu_accounting = Some(match result.cpu_source.as_str() {
         "calling-thread" => "thread",
         "schedstat" => "processes",
+        crate::harness::protocol::NOT_MEASURED => crate::harness::protocol::NOT_MEASURED,
         _ => "cgroup",
     });
+    let measured = result.cpu_source != crate::harness::protocol::NOT_MEASURED;
     let ingest_ns: u64 = result
         .ingest
         .iter()
@@ -954,16 +957,16 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
             })
             .sum()
     };
-    row.ingest_cpu_ns_per_sample =
-        (result.ingested_samples > 0).then(|| ingest_ns as f64 / result.ingested_samples as f64);
-    if result.ingested_samples > 0 {
+    row.ingest_cpu_ns_per_sample = (measured && result.ingested_samples > 0)
+        .then(|| ingest_ns as f64 / result.ingested_samples as f64);
+    if measured && result.ingested_samples > 0 {
         let per_sample = |ns: u64| Some(ns as f64 / result.ingested_samples as f64);
         row.ingest_cpu_ns_per_sample_measured_runs = measured_runs(&result.ingest);
         row.ingest_cpu_ns_per_sample_min = per_sample(sum_of_step(&result.ingest, true));
         row.ingest_cpu_ns_per_sample_max = per_sample(sum_of_step(&result.ingest, false));
     }
     let evaluations = result.evaluate.len();
-    if evaluations > 0 {
+    if measured && evaluations > 0 {
         let query_ns: u64 = result
             .evaluate
             .iter()
