@@ -46,6 +46,32 @@ and defaults.
 
 Needs python3 and a DuckDB command line of the version PilotDB's duckdb package reads.
 
+A comparison file, <run-directory>/comparison.json, replaces the configurations above: when it
+exists, the script runs the configurations it lists, in order, then reports with its truth and
+baselines. DuckDB is then needed only to read the group columns of a query that does not declare
+them, and the engine options in the environment do not apply; APPROXBENCH, DUCKDB, RUNS,
+ENGINE_CPUS, COLD_FIRST_RUN and CPU_FREQUENCY_GOVERNOR still do.
+  {"configurations": [
+     {"system": "duckdb", "configuration": "exact",
+      "arguments": ["--duckdb-program", "/opt/duckdb/duckdb",
+                    "--duckdb-database", "{run_directory}/{workload}.duckdb"]},
+     {"system": "druid", "configuration": "exact", "runs": 5,
+      "arguments": ["--druid-url", "http://127.0.0.1:8888",
+                    "--druid-context", "useApproximateCountDistinct=false"]},
+     {"system": "duckdb", "configuration": "approximate", "query_variant": "approximate",
+      "arguments": ["--duckdb-program", "/opt/duckdb/duckdb",
+                    "--duckdb-database", "{run_directory}/{workload}.duckdb"]}],
+   "truth": "duckdb/exact", "baselines": ["duckdb/exact", "druid/exact"]}
+  system          an engine of approxbench benchmark-external one-shot-queries --engine
+  configuration   the name its result is written under: letters, digits, '.', '-' and '_'
+  arguments       passed to one-shot-queries after --engine and --configuration, such as the
+                  engine's options; {run_directory} and {workload} are replaced [none]
+  query_variant   only the queries with a text in this variant of the workload [every query]
+  runs            runs per query [RUNS, else 3]
+  truth           the configuration, as <system>/<configuration>, answers are compared with
+                  [none]
+  baselines       the configurations speedups are computed over [none]
+
 Environment (defaults in brackets):
   APPROXBENCH                  the approxbench binary [approxbench]
   DUCKDB                       the duckdb command line [duckdb]
@@ -102,7 +128,10 @@ command -v python3 >/dev/null || { echo "needs python3" >&2; exit 1; }
 approxbench=${APPROXBENCH:-approxbench}
 command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; set APPROXBENCH" >&2; exit 1; }
 duckdb=${DUCKDB:-duckdb}
-command -v "$duckdb" >/dev/null || { echo "no $duckdb on PATH; set DUCKDB" >&2; exit 1; }
+comparison=$run/comparison.json
+if [ ! -f "$comparison" ]; then
+  command -v "$duckdb" >/dev/null || { echo "no $duckdb on PATH; set DUCKDB" >&2; exit 1; }
+fi
 clickhouse_url=${CLICKHOUSE_URL-http://127.0.0.1:8123}
 postgresql_connection=${POSTGRESQL_CONNECTION:-}
 druid_url=${DRUID_URL:-}
@@ -197,6 +226,9 @@ def parsed(sql):
 
 
 def group_by_column_positions(query_id, sql):
+    if not duckdb:
+        sys.exit(f"query {query_id}: declare group_by_column_positions, or set DUCKDB to a DuckDB "
+                 "command line that reads them from its SQL")
     tree = parsed(sql)
     if tree.get("error"):
         sys.exit(f"query {query_id}: DuckDB cannot parse it: {tree.get('error_message')}")
@@ -284,13 +316,6 @@ fi
 if [ -n "${CPU_FREQUENCY_GOVERNOR:-}" ]; then
   common+=(--cpu-frequency-governor "$CPU_FREQUENCY_GOVERNOR")
 fi
-duckdb_options=(--duckdb-program "$(command -v "$duckdb")" --duckdb-database "$database")
-if [ -n "${DUCKDB_STORAGE_VERSION-latest}" ]; then
-  duckdb_options+=(--duckdb-storage-version "${DUCKDB_STORAGE_VERSION-latest}")
-fi
-if [ -n "${THREADS:-}" ]; then
-  duckdb_options+=(--duckdb-threads "$THREADS")
-fi
 
 one_shot() {
   local result=$run/results/$1/${name}__$2.one-shot.json
@@ -301,6 +326,109 @@ one_shot() {
   ${prefix[@]+"${prefix[@]}"} "$(command -v "$approxbench")" benchmark-external one-shot-queries \
     "${common[@]}" --engine "$1" --configuration "$2" "${@:3}"
 }
+
+if [ -f "$comparison" ]; then
+  configurations=$(python3 - "$comparison" "$run" "$name" "${RUNS:-3}" <<'PY'
+import json, re, shlex, sys
+
+source, run, name, default_runs = sys.argv[1:]
+with open(source) as file:
+    comparison = json.load(file)
+with open(f"{run}/workloads/{name}.json") as file:
+    workload = json.load(file)
+variants = {variant for query in workload["one_shot_queries"] for variant in query.get("variants", {})}
+
+
+def check(what, value, required, optional):
+    if not isinstance(value, dict):
+        sys.exit(f"{source}: {what} must be a JSON object")
+    missing = required - value.keys()
+    unknown = value.keys() - required - optional
+    if missing or unknown:
+        sys.exit(f"{source}: {what} missing {sorted(missing)}, unknown {sorted(unknown)}")
+
+
+def result_name(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value) and "__" not in value
+
+
+check("the comparison", comparison, {"configurations"}, {"truth", "baselines"})
+if not isinstance(comparison["configurations"], list) or not comparison["configurations"]:
+    sys.exit(f"{source}: configurations must be a non-empty list")
+lines = []
+listed = []
+for configuration in comparison["configurations"]:
+    check("a configuration", configuration, {"system", "configuration"}, {"arguments", "query_variant", "runs"})
+    system, label = configuration["system"], configuration["configuration"]
+    if not result_name(system) or not result_name(label):
+        sys.exit(f"{source}: system and configuration are letters, digits, '.', '-' and '_', not starting "
+                 f"with '.' and without '__': {system!r}/{label!r}")
+    if f"{system}/{label}" in listed:
+        sys.exit(f"{source}: {system}/{label} is listed twice")
+    listed.append(f"{system}/{label}")
+    variant = configuration.get("query_variant", "")
+    if variant and variant not in variants:
+        sys.exit(f"{source}: {system}/{label}: workload {name} has no variant {variant!r}; it has {sorted(variants)}")
+    runs = configuration.get("runs", int(default_runs))
+    if not isinstance(runs, int) or isinstance(runs, bool) or runs < 1:
+        sys.exit(f"{source}: {system}/{label}: runs must be a positive integer")
+    arguments = configuration.get("arguments", [])
+    if not isinstance(arguments, list) or not all(isinstance(a, str) and "\n" not in a for a in arguments):
+        sys.exit(f"{source}: {system}/{label}: arguments must be a list of strings, each on one line")
+    arguments = [a.replace("{run_directory}", run).replace("{workload}", name) for a in arguments]
+    lines.append(shlex.join([system, label, str(runs), variant] + arguments))
+report = []
+truth = comparison.get("truth")
+if truth is not None:
+    if truth not in listed:
+        sys.exit(f"{source}: the truth {truth!r} is not one of the configurations {listed}")
+    report += ["--truth", truth]
+baselines = comparison.get("baselines", [])
+if not isinstance(baselines, list):
+    sys.exit(f"{source}: baselines must be a list")
+for baseline in baselines:
+    if baseline not in listed:
+        sys.exit(f"{source}: the baseline {baseline!r} is not one of the configurations {listed}")
+    report += ["--baseline", baseline]
+print(shlex.join(report))
+print("\n".join(lines))
+PY
+)
+  lines=()
+  {
+    read -r report_line
+    while IFS= read -r line; do
+      lines+=("$line")
+    done
+  } <<<"$configurations"
+  eval "report=($report_line)"
+  status=0
+  for line in "${lines[@]}"; do
+    eval "words=($line)"
+    variant=()
+    if [ -n "${words[3]}" ]; then
+      variant=(--query-variant "${words[3]}")
+    fi
+    if [ "$status" -eq 0 ]; then
+      one_shot "${words[0]}" "${words[1]}" ${variant[@]+"${variant[@]}"} --runs "${words[2]}" \
+        "${words[@]:4}" || status=$?
+    fi
+  done
+  if [ ${#prefix[@]} -gt 0 ] && [ "${prefix[0]}" = sudo ]; then
+    sudo chown -R "$(id -u):$(id -g)" "$run"
+  fi
+  [ "$status" -eq 0 ] || exit "$status"
+  "$approxbench" benchmark-external one-shot-report --run-directory "$run" ${report[@]+"${report[@]}"}
+  exit 0
+fi
+
+duckdb_options=(--duckdb-program "$(command -v "$duckdb")" --duckdb-database "$database")
+if [ -n "${DUCKDB_STORAGE_VERSION-latest}" ]; then
+  duckdb_options+=(--duckdb-storage-version "${DUCKDB_STORAGE_VERSION-latest}")
+fi
+if [ -n "${THREADS:-}" ]; then
+  duckdb_options+=(--duckdb-threads "$THREADS")
+fi
 
 variant_runs() {
   local engine=$1 dialect=$2 line variant dialects
