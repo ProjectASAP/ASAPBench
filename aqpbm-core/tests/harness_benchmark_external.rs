@@ -68,6 +68,9 @@ fn workload(name: &str) -> WorkloadSpec {
             window_ms: 10_000,
             evaluation_interval_ms: 10_000,
             truth: None,
+            threshold: None,
+            unit: None,
+            accuracy_metric: None,
         }],
         vec![DataRecord {
             metric: "m".into(),
@@ -145,6 +148,7 @@ fn run_fake(run: &RunDirectory, only: Option<&[String]>) -> Result<Vec<EngineRun
         &engine,
         only,
         EngineRunSetup {
+            data_root: std::path::Path::new("."),
             protocol: &protocol,
             core: 0,
             probe: &mut IdleProbe,
@@ -537,6 +541,7 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
             engine: "a".into(),
             variant: "v1".into(),
         },
+        std::path::Path::new("."),
     )
     .unwrap();
     let csv = report.summary_csv();
@@ -596,6 +601,7 @@ fn report_error(run: &RunDirectory, engine: &str, variant: &str) -> String {
             engine: engine.into(),
             variant: variant.into(),
         },
+        std::path::Path::new("."),
     )
     .unwrap_err()
     .to_string()
@@ -822,7 +828,7 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
     let mut w2 = result("e", "w2", "v", vec![(10_000, answers_of_sum())]);
     w2.ingested_samples = generated;
     put(&run, "e", "w2", "v", CellOutcome::Ran, Some(w2));
-    let report = report(&run, &ReportTruth::Declared).unwrap();
+    let report = report(&run, &ReportTruth::Declared, std::path::Path::new(".")).unwrap();
     assert_eq!(report.truth, "declared");
     let distinct: Vec<_> = report
         .accuracy
@@ -863,9 +869,13 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
         &run.path().join("workloads/w1.json"),
         &serde_json::to_string(&edited).unwrap(),
     );
-    let error = aqpbm_core::harness::benchmark_external::report(&run, &ReportTruth::Declared)
-        .unwrap_err()
-        .to_string();
+    let error = aqpbm_core::harness::benchmark_external::report(
+        &run,
+        &ReportTruth::Declared,
+        std::path::Path::new("."),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("generates"), "{error}");
     assert!(scores.starts_with("workload,engine,variant,query,score,max,median,points\n"));
     assert!(
@@ -923,6 +933,7 @@ fn the_summary_has_a_processes_engine_memory_in_its_own_columns() {
             engine: "a".into(),
             variant: "v1".into(),
         },
+        std::path::Path::new("."),
     )
     .unwrap()
     .summary_csv();
@@ -934,4 +945,51 @@ fn the_summary_has_a_processes_engine_memory_in_its_own_columns() {
         .collect();
     assert_eq!(row[4], "processes");
     assert_eq!(&row[9..15], ["", "", "", "1048576", "3145728", "5242880"]);
+}
+
+#[test]
+fn a_workload_of_series_groups_runs_and_answers_over_its_generated_samples() {
+    let temp = TempDir::new("series-groups");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let workload: WorkloadSpec = serde_json::from_value(serde_json::json!({
+        "name": "groups",
+        "start_ms": 0,
+        "duration_ms": 60000,
+        "seed": 7,
+        "metrics": [{"name": "m", "sample_interval_ms": 1000, "series": [
+            {"count": 2, "labels": {"s": "s{i}"},
+             "baseline": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 10.0, "seed": 1},
+             "phases": [{"start_offset_ms": 20000, "end_offset_ms": 40000, "ramp_ms": 0,
+                 "change": {"scale": {"factor": 3.0}}}]}]}],
+        "queries": [{"id": "sum", "texts": [{"language": "PromQl", "text": "sum_over_time(m[10s])"}],
+            "window_ms": 10000, "evaluation_interval_ms": 10000}]
+    }))
+    .unwrap();
+    write(
+        &run.path().join("workloads/groups.json"),
+        &serde_json::to_string(&workload).unwrap(),
+    );
+    write(
+        &run.path().join("plans/text/variant.json"),
+        r#"{"substitutions_allowed": false, "plans": false}"#,
+    );
+    let cells = run_fake(&run, None).unwrap();
+    assert_eq!(
+        outcomes(&cells),
+        vec![("groups".into(), "text".into(), CellOutcome::Ran)]
+    );
+    let result = read_result(&run, "groups", "text");
+    let series = aqpbm_core::harness::data::metric_series(&workload, Path::new(".")).unwrap();
+    assert_eq!(result.ingested_samples, 120);
+    let times: Vec<i64> = result.answers.iter().map(|(t, _)| *t).collect();
+    assert_eq!(times, workload.evaluation_times(&workload.queries[0]));
+    for (t, answers) in &result.answers {
+        for generated in &series {
+            let mut labels = generated.labels.clone();
+            labels.remove("__name__");
+            let sum: f64 = generated.between(t - 10_000, *t).iter().map(|p| p.1).sum();
+            let answer = answers.get("sum", &labels).unwrap();
+            assert!((answer - sum).abs() < 1e-9, "{t} {labels:?}");
+        }
+    }
 }

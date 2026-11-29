@@ -258,6 +258,9 @@ fn two_series_workload() -> WorkloadSpec {
             window_ms: 10_000,
             evaluation_interval_ms: 10_000,
             truth: None,
+            threshold: None,
+            unit: None,
+            accuracy_metric: None,
         }],
         vec![DataRecord {
             metric: "m".into(),
@@ -321,6 +324,7 @@ fn an_arm_on_a_cgroup_server_records_cpu_memory_and_samples() {
     let result = run_arm(
         &engine,
         &workload,
+        std::path::Path::new("."),
         &arm,
         &schedule,
         &protocol,
@@ -409,6 +413,7 @@ fn installs_one_after_another_count_the_server_cpu_from_each_install() {
     let result = run_arm(
         &engine,
         &workload,
+        std::path::Path::new("."),
         &arm,
         &schedule,
         &protocol,

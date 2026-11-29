@@ -16,6 +16,9 @@ fn query(id: &str, window_ms: u64, evaluation_interval_ms: u64) -> WorkloadQuery
         window_ms,
         evaluation_interval_ms,
         truth: None,
+        threshold: None,
+        unit: None,
+        accuracy_metric: None,
     }
 }
 

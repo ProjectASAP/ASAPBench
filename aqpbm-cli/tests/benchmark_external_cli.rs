@@ -21,6 +21,9 @@ fn workload(name: &str) -> WorkloadSpec {
             window_ms: 10_000,
             evaluation_interval_ms: 10_000,
             truth: None,
+            threshold: None,
+            unit: None,
+            accuracy_metric: None,
         }],
         vec![DataRecord {
             metric: "m".into(),

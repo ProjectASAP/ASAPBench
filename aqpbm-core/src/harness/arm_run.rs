@@ -2,8 +2,10 @@
 //! refresh chunk, evaluate at every time, and record the costs the harness
 //! measured.
 
+use std::path::Path;
+
 use crate::harness::cgroup::CgroupSource;
-use crate::harness::data::{workload_chunks, DataError};
+use crate::harness::data::{workload_sample_chunks, DataError};
 use crate::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineError, EngineUnderTest, InstalledArm, MeasuredUsage,
     WorkloadSpec,
@@ -60,20 +62,10 @@ impl ArmSchedule {
             .map(|q| q.window_ms)
             .max()
             .unwrap_or(0);
-        let start_ms = workload
-            .data
-            .iter()
-            .map(|record| record.description.start_ms)
-            .min()
-            .ok_or(ScheduleError::NoData {
-                workload: workload.name.clone(),
-            })?;
-        let end_ms = workload
-            .data
-            .iter()
-            .map(|record| record.description.start_ms + record.description.duration_ms as i64)
-            .max()
-            .unwrap_or(start_ms);
+        let start_ms = workload.data_start_ms().ok_or(ScheduleError::NoData {
+            workload: workload.name.clone(),
+        })?;
+        let end_ms = workload.data_end_ms().unwrap_or(start_ms);
         let interval = interval_ms as i64;
         // Chunks end at `start + k * refresh`; with an unaligned start an
         // evaluation would run after a chunk holding later samples.
@@ -180,6 +172,7 @@ pub enum ScheduleError {
 pub fn run_arm(
     engine: &dyn EngineUnderTest,
     workload: &WorkloadSpec,
+    data_root: &Path,
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
@@ -188,12 +181,7 @@ pub fn run_arm(
     clocks: &MeasurementClocks,
 ) -> Result<ArmResult, ArmRunError> {
     protocol.check_run_count()?;
-    let data_ms = workload
-        .data
-        .iter()
-        .map(|record| record.description.duration_ms)
-        .max()
-        .unwrap_or(0);
+    let data_ms = workload.data_duration_ms();
     if data_ms == 0 {
         return Err(ArmRunError::NoData {
             workload: workload.name.clone(),
@@ -231,6 +219,7 @@ pub fn run_arm(
         steps_one_install_at_a_time(
             engine,
             workload,
+            data_root,
             arm,
             schedule,
             protocol,
@@ -242,7 +231,7 @@ pub fn run_arm(
         )?
     } else {
         steps_on_every_install_at_once(
-            engine, workload, arm, schedule, protocol, core, probe, &clock,
+            engine, workload, data_root, arm, schedule, protocol, core, probe, &clock,
         )?
     };
 
@@ -301,6 +290,7 @@ struct Steps {
 fn steps_on_every_install_at_once(
     engine: &dyn EngineUnderTest,
     workload: &WorkloadSpec,
+    data_root: &Path,
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
@@ -340,7 +330,7 @@ fn steps_on_every_install_at_once(
         answers.push((at_ms, last_answers));
         Ok(())
     };
-    for chunk in workload_chunks(&workload.data, schedule.refresh_ms)? {
+    for chunk in workload_sample_chunks(workload, data_root, schedule.refresh_ms)? {
         let chunk = chunk?;
         ingested_samples += chunk.samples.len() as u64;
         let mut call = 0;
@@ -373,6 +363,7 @@ fn steps_on_every_install_at_once(
 fn steps_one_install_at_a_time(
     engine: &dyn EngineUnderTest,
     workload: &WorkloadSpec,
+    data_root: &Path,
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
@@ -435,7 +426,7 @@ fn steps_one_install_at_a_time(
             answers.push((at_ms, step_answers.expect("one measured call")));
             Ok(())
         };
-        for chunk in workload_chunks(&workload.data, schedule.refresh_ms)? {
+        for chunk in workload_sample_chunks(workload, data_root, schedule.refresh_ms)? {
             let chunk = chunk?;
             ingested_samples += chunk.samples.len() as u64;
             let job =

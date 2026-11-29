@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::harness::data::{DataRecord, Sample, SampleChunk, SeriesLabels};
+pub use crate::harness::data::{
+    Change, DataRecord, Import, MetricSpec, Phase, Sample, SampleChunk, SeriesGroup, SeriesLabels,
+};
 
 /// An engine the harness can measure: the Planner's executor, a fake, or an
 /// external server such as ClickHouse.
@@ -83,11 +85,20 @@ pub struct ArmSpec {
 pub struct WorkloadSpec {
     pub name: String,
     pub queries: Vec<WorkloadQuery>,
+    #[serde(default)]
     pub data: Vec<DataRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<TableSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub one_shot_queries: Vec<OneShotQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<MetricSpec>,
 }
 
 impl WorkloadSpec {
@@ -102,6 +113,10 @@ impl WorkloadSpec {
             data,
             tables: Vec::new(),
             one_shot_queries: Vec::new(),
+            start_ms: None,
+            duration_ms: None,
+            seed: None,
+            metrics: Vec::new(),
         }
     }
 
@@ -116,7 +131,119 @@ impl WorkloadSpec {
             data: Vec::new(),
             tables,
             one_shot_queries,
+            start_ms: None,
+            duration_ms: None,
+            seed: None,
+            metrics: Vec::new(),
         }
+    }
+
+    pub fn data_start_ms(&self) -> Option<i64> {
+        self.data
+            .iter()
+            .map(|record| record.description.start_ms)
+            .chain(self.metrics_span().map(|(start_ms, _)| start_ms))
+            .min()
+    }
+
+    pub fn data_end_ms(&self) -> Option<i64> {
+        self.data
+            .iter()
+            .map(|record| record.description.start_ms + record.description.duration_ms as i64)
+            .chain(self.metrics_span().map(|(_, end_ms)| end_ms))
+            .max()
+    }
+
+    pub fn data_duration_ms(&self) -> u64 {
+        self.data
+            .iter()
+            .map(|record| record.description.duration_ms)
+            .chain(
+                self.metrics_span()
+                    .map(|(start_ms, end_ms)| (end_ms - start_ms).max(0) as u64),
+            )
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn metrics_span(&self) -> Option<(i64, i64)> {
+        if self.metrics.is_empty() {
+            return None;
+        }
+        let start_ms = self.start_ms.unwrap_or(0);
+        Some((start_ms, start_ms + self.duration_ms.unwrap_or(0)))
+    }
+
+    pub fn metric_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for name in self
+            .data
+            .iter()
+            .map(|record| &record.metric)
+            .chain(self.metrics.iter().map(|metric| &metric.name))
+        {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    pub fn query(&self, id: &str) -> Option<&WorkloadQuery> {
+        self.queries.iter().find(|query| query.id == id)
+    }
+
+    pub fn evaluation_times(&self, query: &WorkloadQuery) -> Vec<i64> {
+        let (Some(start_ms), Some(end_ms)) = (self.data_start_ms(), self.data_end_ms()) else {
+            return Vec::new();
+        };
+        let interval_ms = query.evaluation_interval_ms as i64;
+        if interval_ms <= 0 {
+            return Vec::new();
+        }
+        let first = start_ms + query.window_ms as i64;
+        let first = first + (interval_ms - first.rem_euclid(interval_ms)) % interval_ms;
+        (0..)
+            .map(|i| first + i * interval_ms)
+            .take_while(|&t| t <= end_ms)
+            .collect()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        for query in &self.queries {
+            if query.window_ms == 0 || query.evaluation_interval_ms == 0 {
+                return Err(format!(
+                    "query {} needs a positive window and interval",
+                    query.id
+                ));
+            }
+        }
+        if self.metrics.is_empty() {
+            return Ok(());
+        }
+        let (Some(start_ms), Some(duration_ms), Some(_)) =
+            (self.start_ms, self.duration_ms, self.seed)
+        else {
+            return Err(format!(
+                "workload {} has metrics, so it needs start_ms, duration_ms and seed",
+                self.name
+            ));
+        };
+        if duration_ms <= 0 {
+            return Err("duration_ms must be positive".into());
+        }
+        for metric in &self.metrics {
+            metric.check()?;
+        }
+        for query in &self.queries {
+            if start_ms.rem_euclid(query.evaluation_interval_ms as i64) != 0 {
+                return Err(format!(
+                    "start_ms is not on query {}'s interval grid",
+                    query.id
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn dialects(&self) -> impl Iterator<Item = &SqlDialect> {
@@ -213,6 +340,28 @@ pub struct WorkloadQuery {
     pub evaluation_interval_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truth: Option<crate::accuracy::declared_truth::Truth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_metric: Option<String>,
+}
+
+impl WorkloadQuery {
+    pub fn text_in(&self, language: QueryLanguage) -> Option<&str> {
+        self.texts
+            .iter()
+            .find(|text| text.language == language)
+            .map(|text| text.text.as_str())
+    }
+
+    pub fn declared_truth(&self) -> Option<crate::accuracy::declared_truth::QueryTruth> {
+        Some(crate::accuracy::declared_truth::QueryTruth::new(
+            self.truth.as_ref()?,
+            self.window_ms as i64,
+        ))
+    }
 }
 
 /// A query text in one language.

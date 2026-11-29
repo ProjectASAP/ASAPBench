@@ -164,11 +164,7 @@ impl VictoriaMetricsEngine {
             http: self.http.clone(),
             arm_installed: Arc::clone(&self.arm_installed),
             queries,
-            metrics: workload
-                .data
-                .iter()
-                .map(|record| record.metric.clone())
-                .collect(),
+            metrics: workload.metric_names(),
             data_bytes_at_install: 0,
         };
         installed.delete_series()?;
@@ -364,12 +360,7 @@ fn check_time_steps(
 /// The workload's data start, or 0 when the spec carries no data (the
 /// samples then come from the caller).
 fn data_start_ms(workload: &WorkloadSpec) -> i64 {
-    workload
-        .data
-        .iter()
-        .map(|record| record.description.start_ms)
-        .min()
-        .unwrap_or(0)
+    workload.data_start_ms().unwrap_or(0)
 }
 
 /// The offset from data time to wall time: the smallest multiple of

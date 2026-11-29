@@ -173,6 +173,7 @@ fn answers_are_freed_outside_the_timed_window() {
     let result = run_arm(
         &MarkerEngine,
         &workload,
+        std::path::Path::new("."),
         &arm,
         &schedule,
         &Protocol::default(),

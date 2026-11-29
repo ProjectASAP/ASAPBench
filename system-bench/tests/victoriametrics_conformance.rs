@@ -95,6 +95,9 @@ fn workload(plan: &Value, interval_ms: u64) -> WorkloadSpec {
                 window_ms: 60_000,
                 evaluation_interval_ms: interval_ms,
                 truth: None,
+                threshold: None,
+                unit: None,
+                accuracy_metric: None,
             })
             .collect(),
         vec![],

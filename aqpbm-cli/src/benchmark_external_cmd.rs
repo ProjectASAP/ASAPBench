@@ -80,6 +80,13 @@ pub struct RunArgs {
     /// A core busier than this fraction before a step refuses it.
     #[arg(long, default_value_t = Protocol::default().max_core_busy_fraction)]
     pub max_core_busy: f64,
+    #[arg(
+        long,
+        env = "ASAP_DATASETS",
+        default_value = "datasets",
+        help = "Directory that imported tables' dataset paths are relative to"
+    )]
+    pub data_root: PathBuf,
     #[command(flatten)]
     pub systems: SystemOptions<PeriodicQueries>,
 }
@@ -161,6 +168,13 @@ pub struct ReportArgs {
     /// `<engine>/<variant>`.
     #[arg(long)]
     pub truth: String,
+    #[arg(
+        long,
+        env = "ASAP_DATASETS",
+        default_value = "datasets",
+        help = "Directory that imported tables' dataset paths are relative to"
+    )]
+    pub data_root: PathBuf,
 }
 
 pub fn run(args: BenchmarkExternalArgs) -> Result<()> {
@@ -332,6 +346,7 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
         engine.as_ref(),
         only,
         EngineRunSetup {
+            data_root: &args.data_root,
             protocol: &protocol,
             core: args.core,
             probe: probe.as_mut(),
@@ -351,7 +366,7 @@ fn report_cmd(args: ReportArgs) -> Result<()> {
     if truth == ReportTruth::Declared {
         workloads(&run_directory)?;
     }
-    let report = report(&run_directory, &truth)?;
+    let report = report(&run_directory, &truth, &args.data_root)?;
     write_report(&run_directory, &report)?;
     print!("{}", report.summary_markdown());
     Ok(())

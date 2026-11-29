@@ -77,6 +77,9 @@ fn sum_query(id: &str, metric: &str, window_s: u64) -> WorkloadQuery {
         window_ms: window_s * 1_000,
         evaluation_interval_ms: 10_000,
         truth: None,
+        threshold: None,
+        unit: None,
+        accuracy_metric: None,
     }
 }
 
@@ -145,6 +148,7 @@ fn run_probe_on(
     run_arm(
         engine,
         &workload,
+        std::path::Path::new("."),
         &arm(),
         &probe_schedule(&workload),
         &Protocol::default(),
@@ -376,6 +380,7 @@ fn consecutive_jobs_share_one_idle_sample() {
     let result = run_arm(
         &engine,
         &workload,
+        std::path::Path::new("."),
         &arm(),
         &probe_schedule(&workload),
         &Protocol::default(),
@@ -436,6 +441,7 @@ fn a_workload_without_data_is_refused() {
     let error = run_arm(
         &engine,
         &workload,
+        std::path::Path::new("."),
         &arm(),
         &ArmSchedule {
             refresh_ms: 10_000,
@@ -569,6 +575,7 @@ fn an_engine_that_holds_one_install_at_a_time_runs_the_arm_once_per_run() {
     let result = run_arm(
         &engine,
         &workload,
+        std::path::Path::new("."),
         &arm(),
         &probe_schedule(&workload),
         &protocol,

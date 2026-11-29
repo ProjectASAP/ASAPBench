@@ -29,6 +29,7 @@ heap-track = []
 # of the embedded build: nothing at runtime needs it. Forwards to
 # aqpbm-datagen, whose `TableDescription` is the record's `workload`.
 schema = ["dep:schemars", "aqpbm-datagen/schema"]
+import = ["aqpbm-datagen/import"]
 
 [dependencies]
 aqpbm-datagen.workspace = true

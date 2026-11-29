@@ -199,12 +199,7 @@ impl EngineUnderTest for ClickHouseEngine {
 /// interval and the data start. Refused at install, not at the first
 /// evaluation.
 fn check_evaluation_times(workload: &WorkloadSpec, steps_ms: &[u64]) -> Result<(), EngineError> {
-    let data_start_ms = workload
-        .data
-        .iter()
-        .map(|record| record.description.start_ms)
-        .min()
-        .unwrap_or(0);
+    let data_start_ms = workload.data_start_ms().unwrap_or(0);
     for (query, &step_ms) in workload.queries.iter().zip(steps_ms) {
         let step = step_ms as i64;
         if (query.evaluation_interval_ms as i64) % step != 0 || data_start_ms % step != 0 {

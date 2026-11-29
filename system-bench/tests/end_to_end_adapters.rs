@@ -123,6 +123,9 @@ fn workload() -> WorkloadSpec {
                 window_ms: 60_000,
                 evaluation_interval_ms: 60_000,
                 truth: None,
+                threshold: None,
+                unit: None,
+                accuracy_metric: None,
             })
             .collect(),
         vec![aqpbm_core::harness::data::DataRecord {

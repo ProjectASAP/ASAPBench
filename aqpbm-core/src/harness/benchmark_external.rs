@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::accuracy::declared_truth::{without_name, AnswerAt, QueryTruth, Series, Statistic};
 use crate::harness::arm_run::{run_arm, ArmSchedule};
-use crate::harness::data::{workload_chunks, SeriesLabels};
+use crate::harness::data::{workload_sample_chunks, SeriesLabels};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineUnderTest, WorkloadSpec,
 };
@@ -244,6 +244,7 @@ pub fn read_variants(
 
 /// How one engine run measures.
 pub struct EngineRunSetup<'a> {
+    pub data_root: &'a Path,
     pub protocol: &'a Protocol,
     pub core: usize,
     pub probe: &'a mut dyn LoadProbe,
@@ -372,6 +373,7 @@ fn run_cell(
     let result = run_arm(
         engine,
         workload,
+        setup.data_root,
         &arm,
         &schedule,
         setup.protocol,
@@ -611,6 +613,7 @@ fn errors_against(
 pub fn report(
     run_directory: &RunDirectory,
     truth: &ReportTruth,
+    data_root: &Path,
 ) -> Result<Report, BenchmarkExternalError> {
     let results = run_directory.path().join("results");
     let mut cells: Vec<(EngineRunCell, Option<ArmResult>)> = Vec::new();
@@ -717,7 +720,10 @@ pub fn report(
                     ))
                 })?;
                 if !series_of.contains_key(&cell.workload) {
-                    series_of.insert(cell.workload.clone(), series_of_workload(workload)?);
+                    series_of.insert(
+                        cell.workload.clone(),
+                        series_of_workload(workload, data_root)?,
+                    );
                 }
                 let (series, generated) = &series_of[&cell.workload];
                 if *generated != result.ingested_samples {
@@ -786,13 +792,14 @@ pub fn report(
 
 fn series_of_workload(
     workload: &WorkloadSpec,
+    data_root: &Path,
 ) -> Result<(Vec<Series>, u64), BenchmarkExternalError> {
     let refresh_ms = ArmSchedule::for_workload(workload)
         .map_err(|e| BenchmarkExternalError::Report(format!("workload {}: {e}", workload.name)))?
         .refresh_ms;
     let mut points: BTreeMap<SeriesLabels, Vec<(i64, f64)>> = BTreeMap::new();
     let mut generated = 0u64;
-    let chunks = workload_chunks(&workload.data, refresh_ms)
+    let chunks = workload_sample_chunks(workload, data_root, refresh_ms)
         .map_err(|e| BenchmarkExternalError::Report(format!("workload {}: {e}", workload.name)))?;
     for chunk in chunks {
         let chunk = chunk.map_err(|e| {
