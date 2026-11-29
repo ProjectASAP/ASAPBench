@@ -8,15 +8,15 @@ RULES = rollout.RULES
 QUERY_COLORS = {"p99_canary": "orange", "p99_stable": "blue", "success_rate_canary": "green", "p95_canary": "purple"}
 
 
-def derive(rows, queries, policy=bounds.PLAIN, widen=None):
-    return rollout.derive(rows, RULES, policy, widen)
+def derive(rows, queries, policy=bounds.PLAIN, widen=None, rules=RULES, tolerance=rollout.TOLERANCE):
+    return rollout.derive(rows, rules, policy, widen, tolerance)
 
 
-def stage2(derived, errors):
+def stage2(derived, errors, rules=RULES):
     ranked = {r["labels"]["query"] for r in errors}
     relative = [r for r in derived if r["kind"] == "low_level" and r["metric"] == "relative_error"
                 and r["labels"]["query"] not in ranked]
-    return rollout.rollout_errors(derived, errors + relative, RULES)
+    return rollout.rollout_errors(derived, errors + relative, rules)
 
 
 DASHBOARD = {"uid": "canary-release", "title": "4 · Canary release", "figure": "uc4-canary-release.svg",

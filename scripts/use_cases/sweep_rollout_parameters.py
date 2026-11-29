@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+
+import argparse
+import csv
+import json
+import os
+import sys
+from functools import partial
+
+import bounds
+import cases
+import rollout
+import run_use_case as in_process
+from approx_rows import read_index
+from cases import uc4_canary_release as uc4
+
+REPO = in_process.REPO
+USE_CASE = uc4.ID
+PREFIX = f"uc{USE_CASE}"
+THRESHOLDS = (0.8, 0.9, 1.0, 1.1, 1.25)
+COUNTS = (0.5, 1.0, 2.0)
+
+
+def parameter_suffix(threshold, count):
+    return "" if threshold == 1 and count == 1 else f"-threshold{threshold:g}x-count{count:g}x"
+
+
+def swept_case(case, changed):
+    rules = rollout.rule_set(changed)
+    tolerance = changed.get("tolerance", rollout.TOLERANCE)
+    return {**case, "derive": partial(case["derive"], rules=rules, tolerance=tolerance),
+            "stage2": partial(case["stage2"], rules=rules)}
+
+
+def raw_path(raw_out, arm, trial):
+    return os.path.join(raw_out, f"{PREFIX}-{arm if trial == 1 else f'{arm}-trial{trial}'}.json")
+
+
+def read(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def sweep(data, case, exact, approx, arm, trial, policies, groups, spec):
+    max_error = in_process.max_error_of(arm)
+    widen = bounds.Widen(approx, max_error) if max_error is not None else None
+    written = []
+    for policy in policies:
+        if policy != bounds.PLAIN and not (widen and widen.bounded_queries()):
+            print(f"{in_process.run_name(PREFIX, arm, trial, policy)}: no plan has an error bound; not written",
+                  file=sys.stderr)
+            continue
+        for threshold, count in groups:
+            changed = rollout.scaled(threshold, count)
+            label = arm + parameter_suffix(threshold, count)
+            extra = None if threshold == 1 and count == 1 else {
+                "rule_parameters": changed, "rule_multipliers": {"threshold": threshold, "count": count}}
+            in_process.write_arm(data, swept_case(case, changed), PREFIX, label, exact, approx, trial, policy,
+                                 widen if policy != bounds.PLAIN else None, spec, extra)
+            written.append({"run_id": in_process.run_name(PREFIX, label, trial, policy), "arm": arm,
+                            "trial": trial, "policy": policy, "threshold": threshold, "count": count})
+    return written
+
+
+def agreement_table(data, written):
+    fidelity = {e["run_id"]: e["details"]["fidelity"] for e in read_index(data)}
+    table = []
+    for w in written:
+        for signal, found in sorted(fidelity.get(w["run_id"], {}).items()):
+            table.append({**w, "rule": signal, "agreement": found["agreement"]})
+    return table
+
+
+def grid_text(table, thresholds, counts):
+    lines = []
+    for run in sorted({(r["arm"], r["trial"], r["policy"]) for r in table}):
+        at = {(r["rule"], r["threshold"], r["count"]): r["agreement"] for r in table
+              if (r["arm"], r["trial"], r["policy"]) == run}
+        lines.append(f"{run[0]} trial {run[1]} {run[2]}: agreement at count x " + "/".join(f"{c:g}" for c in counts))
+        lines.append("  rule".ljust(16) + "".join(f"threshold x{t:g}".ljust(18) for t in thresholds))
+        for rule in sorted({key[0] for key in at}):
+            lines.append(f"  {rule}".ljust(16) + "".join(
+                "/".join(f"{at[(rule, t, c)]:.2f}" if (rule, t, c) in at else "-" for c in counts).ljust(18)
+                for t in thresholds))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=f"Score use case {USE_CASE}'s approximate arms again for each set of rule parameters: every "
+                    "rule's check thresholds and failure counts scaled by a multiplier, on the planeval outputs "
+                    f"run_use_case.py {USE_CASE} wrote, so every set scores the same answers"
+    )
+    parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "planeval"),
+                        help=f"where run_use_case.py {USE_CASE} wrote {PREFIX}-exact.json and one output per arm")
+    parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data", "rollout-parameters"))
+    parser.add_argument("--arm", action="append",
+                        help=f"repeatable; default every arm of use case {USE_CASE} with an output in --raw-out")
+    parser.add_argument("--trials", type=int, default=1,
+                        help="trials of each arm to score, as run_use_case.py --trials wrote them")
+    parser.add_argument("--policy", action="append", choices=bounds.POLICIES,
+                        help="repeatable; default every policy an arm's output supports")
+    parser.add_argument("--threshold", type=float, action="append",
+                        help="repeatable; multiplier on each threshold's distance from where a check surely "
+                             f"passes: tolerance 1 + {rollout.TOLERANCE - 1:g} x, success rate 1 - "
+                             f"{1 - rollout.FLAGGER_MIN_SUCCESS_RATE:g} x, p99 limit {rollout.MAX_P99:g} s x; "
+                             f"default {', '.join(f'{t:g}' for t in THRESHOLDS)}")
+    parser.add_argument("--count", type=float, action="append",
+                        help="repeatable; multiplier on the failed checks each rule rolls back after (CloudWatch's "
+                             "M and the N it counts them in), rounded half up and at least 1; default "
+                             f"{', '.join(f'{c:g}' for c in COUNTS)}")
+    args = parser.parse_args(argv)
+    if any(t <= 0 for t in args.threshold or []) or any(c <= 0 for c in args.count or []):
+        parser.error("multipliers must be positive")
+    case = in_process.USE_CASES[USE_CASE]
+    exact_path = os.path.join(args.raw_out, f"{PREFIX}-exact.json")
+    if not os.path.exists(exact_path):
+        parser.error(f"no {exact_path}: run run_use_case.py {USE_CASE} first")
+    arms = args.arm or [arm for arm in case["arms"] if os.path.exists(raw_path(args.raw_out, arm, 1))]
+    for arm in arms:
+        if arm not in case["arms"]:
+            parser.error(f"arm {arm} is not one of {case['arms']}")
+        for trial in range(1, args.trials + 1):
+            if not os.path.exists(raw_path(args.raw_out, arm, trial)):
+                parser.error(f"no {raw_path(args.raw_out, arm, trial)}: run run_use_case.py {USE_CASE} first")
+    if not arms:
+        parser.error(f"no arm of use case {USE_CASE} has an output in {args.raw_out}")
+    with open(os.path.join(cases.WORKLOADS, case["spec"])) as f:
+        spec = json.load(f)
+    exact = read(exact_path)
+    thresholds, counts = args.threshold or list(THRESHOLDS), args.count or list(COUNTS)
+    groups = [(t, c) for t in thresholds for c in counts]
+    written = []
+    for arm in arms:
+        for trial in range(1, args.trials + 1):
+            written += sweep(args.data, case, exact, read(raw_path(args.raw_out, arm, trial)), arm, trial,
+                             args.policy or bounds.POLICIES, groups, spec)
+    table = agreement_table(args.data, written)
+    out = os.path.join(args.data, f"{PREFIX}-rollout-parameters.csv")
+    with open(out, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["run_id", "arm", "trial", "policy", "threshold", "count", "rule",
+                                               "agreement"])
+        writer.writeheader()
+        writer.writerows(table)
+    print(f"decision agreement of approx with exact ({out}):")
+    print(grid_text(table, thresholds, counts))
+
+
+if __name__ == "__main__":
+    main()
