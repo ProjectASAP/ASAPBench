@@ -98,6 +98,7 @@ pub struct VictoriaMetricsEngine {
     /// The wall time of the newest sample any arm of this engine sent, in
     /// ms (0 before any).
     newest_sample_wall_ms: Arc<AtomicI64>,
+    runs_per_arm: u32,
 }
 
 /// Installs so far in this process, for each install's config nonce.
@@ -139,6 +140,7 @@ impl VictoriaMetricsEngine {
             http,
             arm_installed: Arc::new(AtomicBool::new(false)),
             newest_sample_wall_ms: Arc::new(AtomicI64::new(0)),
+            runs_per_arm: 1,
         })
     }
 
@@ -186,6 +188,10 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         CpuAccounting::Cgroup(self.server.cgroup.clone())
     }
 
+    fn holds_one_install_at_a_time(&self) -> bool {
+        true
+    }
+
     fn install(
         &self,
         workload: &WorkloadSpec,
@@ -194,6 +200,13 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         let Some(path) = arm.engine_options.get("plan_file").and_then(|p| p.as_str()) else {
             return self.install_query_text(workload);
         };
+        if self.runs_per_arm != 1 {
+            return Err(EngineError(
+                "an arm with a plan file feeds its data on the wall clock, so it runs once: run \
+                 it with --warmup 0 --runs 1"
+                    .into(),
+            ));
+        }
         let cgroup = self.server.cgroup.clone();
         let Some(stream_aggregation_config) = self.server.stream_aggregation_config.clone() else {
             return Err(EngineError(
@@ -1093,16 +1106,12 @@ pub fn periodic_queries(
             "engine victoriametrics needs --victoriametrics-url and --server-cgroup-directory"
         );
     };
-    // Wall-clock data runs one arm at a time.
-    if protocol.warmup_runs != 0 || protocol.measured_runs != 1 {
-        anyhow::bail!("engine victoriametrics runs one arm at a time: pass --warmup 0 --runs 1");
-    }
-    Ok(Box::new(VictoriaMetricsEngine::new(
-        VictoriaMetricsServer {
-            url,
-            cgroup,
-            stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
-            request_timeout: Duration::from_secs(600),
-        },
-    )?))
+    let mut engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        url,
+        cgroup,
+        stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
+        request_timeout: Duration::from_secs(600),
+    })?;
+    engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
+    Ok(Box::new(engine))
 }

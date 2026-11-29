@@ -8,6 +8,7 @@ use aqpbm_core::harness::engine::{
     InstalledArm, PlanSummary, QueryLanguage, StepReport, WorkloadSpec,
 };
 
+use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use crate::prometheus_api::query_text_arm::{
     ask_every_query, queries_to_ask, write_chunk, QueryToAsk,
@@ -25,7 +26,10 @@ pub struct AsapqueryBackendEngine {
     server: AsapqueryBackendServer,
     connection: AsapqueryBackendConnection,
     installed_once: AtomicBool,
+    restart_command: Option<String>,
 }
+
+const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub struct AsapqueryBackendConnection {
@@ -99,6 +103,7 @@ impl AsapqueryBackendEngine {
             server,
             connection,
             installed_once: AtomicBool::new(false),
+            restart_command: None,
         })
     }
 }
@@ -117,6 +122,10 @@ impl EngineUnderTest for AsapqueryBackendEngine {
         CpuAccounting::Cgroup(self.server.cgroup.clone())
     }
 
+    fn holds_one_install_at_a_time(&self) -> bool {
+        true
+    }
+
     fn install(
         &self,
         workload: &WorkloadSpec,
@@ -131,11 +140,20 @@ impl EngineUnderTest for AsapqueryBackendEngine {
         }
         let queries = queries_to_ask(workload, &[QueryLanguage::PromQl])?;
         if self.installed_once.swap(true, Ordering::SeqCst) {
-            return Err(EngineError(
-                "ASAPQuery-backend keeps every sample written to it: restart the server before \
-                 the next arm, and run this engine with --warmup 0 --runs 1"
-                    .into(),
-            ));
+            let Some(command) = self.restart_command.as_deref() else {
+                return Err(EngineError(
+                    "ASAPQuery-backend keeps every sample written to it: restart the server before \
+                     the next arm, and run this engine with --warmup 0 --runs 1, or give \
+                     --asapquery-backend-restart-command"
+                        .into(),
+                ));
+            };
+            restart_and_wait(
+                "ASAPQuery-backend",
+                Some(command),
+                RESTART_READY_TIMEOUT,
+                || self.connection.status().is_ok(),
+            )?;
         }
         Ok(Box::new(AsapqueryBackendArm {
             connection: self.connection.clone(),
@@ -188,6 +206,11 @@ pub struct AsapqueryBackendOptions {
     pub asapquery_backend_url: Option<String>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,
+    #[arg(
+        long,
+        help = "A shell command that restarts the ASAPQuery-backend server, e.g. `docker restart asapquery-backend`, run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
+    )]
+    pub asapquery_backend_restart_command: Option<String>,
 }
 
 pub fn periodic_queries(
@@ -200,16 +223,18 @@ pub fn periodic_queries(
             "engine asapquery-backend needs --asapquery-backend-url and --server-cgroup-directory"
         );
     };
-    if protocol.warmup_runs != 0 || protocol.measured_runs != 1 {
+    if protocol.warmup_runs + protocol.measured_runs != 1
+        && options.asapquery_backend_restart_command.is_none()
+    {
         anyhow::bail!(
-            "engine asapquery-backend runs one arm per server start: pass --warmup 0 --runs 1"
+            "engine asapquery-backend runs one arm per server start: pass --warmup 0 --runs 1, or give --asapquery-backend-restart-command"
         );
     }
-    Ok(Box::new(AsapqueryBackendEngine::new(
-        AsapqueryBackendServer {
-            url,
-            cgroup,
-            request_timeout: Duration::from_secs(600),
-        },
-    )?))
+    let mut engine = AsapqueryBackendEngine::new(AsapqueryBackendServer {
+        url,
+        cgroup,
+        request_timeout: Duration::from_secs(600),
+    })?;
+    engine.restart_command = options.asapquery_backend_restart_command;
+    Ok(Box::new(engine))
 }

@@ -189,10 +189,11 @@ fn the_clickhouse_engine_needs_its_server() {
 }
 
 /// X4: engine `victoriametrics` needs its server, cgroup directory and
-/// config file, and runs one arm at a time (wall-clock data): only with
-/// `--warmup 0 --runs 1`.
+/// config file; it takes any warm-up and run count, since it runs one
+/// install at a time and an arm with a plan file is refused more than one
+/// run when it installs.
 #[test]
-fn the_victoriametrics_engine_needs_its_server_and_one_run() {
+fn the_victoriametrics_engine_needs_its_server() {
     let run = fixture("x4");
     let base = [
         "benchmark-external",
@@ -218,7 +219,8 @@ fn the_victoriametrics_engine_needs_its_server_and_one_run() {
     let out = approxbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(!stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(stderr.contains("127.0.0.1:1"), "{stderr}");
     let _ = std::fs::remove_dir_all(run.parent().unwrap());
 }
 
@@ -248,6 +250,12 @@ fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    with_server.extend(["--asapquery-backend-restart-command", "true"]);
+    let out = approxbench(&with_server);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(stderr.contains("127.0.0.1:1"), "{stderr}");
     let _ = std::fs::remove_dir_all(run.parent().unwrap());
 }
 

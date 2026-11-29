@@ -8,17 +8,19 @@ use aqpbm_core::harness::engine::{
     ArmSpec, EngineUnderTest, QueryLanguage, QueryText, SampleChunk, SeriesLabels, WorkloadQuery,
     WorkloadSpec,
 };
+use aqpbm_core::harness::protocol::Protocol;
 use aqpbm_datagen::{DataDistribution, SeriesLabelSpec, TimeSeriesDescription, UniformParameter};
+use clap::Args;
 use prost::Message;
 use serde_json::json;
 use system_bench::engines_external::asapquery_backend_server::{
-    AsapqueryBackendEngine, AsapqueryBackendServer,
+    self, AsapqueryBackendEngine, AsapqueryBackendOptions, AsapqueryBackendServer,
 };
 use system_bench::engines_external::asapquery_precompute_engine_server::{
     AsapqueryPrecomputeEngine, AsapqueryPrecomputeEngineServer,
 };
 use system_bench::engines_external::victoriametrics_server::{
-    VictoriaMetricsEngine, VictoriaMetricsServer,
+    self, VictoriaMetricsEngine, VictoriaMetricsOptions, VictoriaMetricsServer,
 };
 use system_bench::prometheus_api::remote_write::WriteRequest;
 
@@ -292,6 +294,75 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     drop(requests);
     drop(arm);
     assert!(engine.install(&workload(), &query_text_arm()).is_err());
+}
+
+fn periodic_options<O: Args>(arguments: &[&str]) -> clap::ArgMatches {
+    O::augment_args(clap::Command::new("run"))
+        .try_get_matches_from(std::iter::once("run").chain(arguments.iter().copied()))
+        .unwrap()
+}
+
+#[test]
+fn repeated_runs_install_one_after_another_and_a_plan_file_runs_once() {
+    let (url, _) = recording_server();
+    let group = std::env::temp_dir();
+    let group = group.to_str().unwrap();
+    let with_plan = ArmSpec {
+        engine_options: json!({ "plan_file": "p.plan.json" }),
+        ..query_text_arm()
+    };
+
+    let matches = periodic_options::<VictoriaMetricsOptions>(&[
+        "--victoriametrics-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+    ]);
+    let engine = victoriametrics_server::periodic_queries(&matches, &Protocol::default()).unwrap();
+    assert!(engine.holds_one_install_at_a_time());
+    let refused = engine.install(&workload(), &with_plan).err().unwrap();
+    assert!(refused.0.contains("--warmup 0 --runs 1"), "{}", refused.0);
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+
+    let without_restart = periodic_options::<AsapqueryBackendOptions>(&[
+        "--asapquery-backend-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+    ]);
+    let refused =
+        asapquery_backend_server::periodic_queries(&without_restart, &Protocol::default())
+            .err()
+            .unwrap();
+    assert!(
+        refused
+            .to_string()
+            .contains("--asapquery-backend-restart-command"),
+        "{refused}"
+    );
+    let restarted = std::env::temp_dir().join(format!(
+        "system-bench-asapquery-backend-restarted-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&restarted);
+    let restart_command = format!("touch '{}'", restarted.display());
+    let with_restart = periodic_options::<AsapqueryBackendOptions>(&[
+        "--asapquery-backend-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+        "--asapquery-backend-restart-command",
+        &restart_command,
+    ]);
+    let engine =
+        asapquery_backend_server::periodic_queries(&with_restart, &Protocol::default()).unwrap();
+    assert!(engine.holds_one_install_at_a_time());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(!restarted.exists());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(restarted.exists());
+    let _ = std::fs::remove_file(&restarted);
 }
 
 #[test]
