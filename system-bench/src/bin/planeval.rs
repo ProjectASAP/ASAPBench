@@ -7,13 +7,13 @@ use clap::Parser;
 
 use aqpbm_core::harness::data::workload_series;
 use aqpbm_core::harness::engine::QueryLanguage;
-use aqpbm_usecase::accuracy::AnswerAt;
-use aqpbm_usecase::data::{read_workload, Series};
-use aqpbm_usecase::output::{
+use usecase_study::accuracy::AnswerAt;
+use usecase_study::data::{read_workload, Series};
+use usecase_study::output::{
     PlanevalCost, PlanevalOutput, PlanevalQuery, PlannedQuery, UnsupportedQuery,
     OUTPUT_SCHEMA_VERSION,
 };
-use aqpbm_usecase::score::{read_answers, score};
+use usecase_study::score::{read_answers, score};
 use system_bench::planeval::plan::{plan, summary, Arm};
 use system_bench::planeval::run::Driver;
 

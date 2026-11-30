@@ -4,7 +4,7 @@ This page has two parts:
 
 - **Conclusions** across three studies:
   - Task 1–2: worst-case data parameters from real traces (ProjectASAP/ASAPQuery#746).
-  - Task 3: the sketch saturation and cost study (this PR).
+  - Task 3: the sketch saturation and cost study.
   - Accuracy after merging (#131).
 - **The math** behind three of the results.
 
@@ -23,6 +23,8 @@ Notation:
 | k | KLL size parameter |
 | w | CMS / CountSketch width (cols) |
 | m | HLL register count (2^lg_k) when talking about HLL; otherwise the number of shards merged |
+| S | the query's range (lookback), e.g. 5 minutes |
+| x | the span of data one sketch instance covers, the step; a query over S merges m = S/x instances |
 
 ## Conclusions
 
@@ -79,7 +81,7 @@ Notation:
       - Quantile sketches pass 100× from 1e5–1e6 items, because exact computation sorts.
       - Top-k at high skew is slower per item than exact; its benefit is memory only.
     - Real windows hold millions of items, so sketches save at least one to two orders of magnitude of memory.
-13. **Worst-case parameters → configuration is automated** in `scripts/recommend_config.py`. Examples:
+13. **Worst-case parameters → configuration is automated** in `scripts/studies/recommend_config.py`. Examples:
 
     | Query | Recommendation |
     |---|---|

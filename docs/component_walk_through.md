@@ -15,10 +15,10 @@ members = [
     "aqpbm-core",
     "sketch-bench",
     "aqpbm-cli",
+    "usecase-study",
+    "system-bench",
 ]
 ```
-
-Notice: the `sketch-runtime` is a placeholder, which doesn't contain anything essential or meaningful or executable or understandable at this moment.
 
 ### Idea to keep in mind
 
@@ -72,36 +72,34 @@ aqpbm-datagen --->|"5:generated data"| cli
 cli --->|"6: necessary components"| aqpbm-core
 aqpbm-core --->|"7: benchmark result"| cli
 
-aqpbm-usecase["`**aqpbm-usecase**
-- use case spec: data, queries, declared truth
-- sample generation
+usecase-study["`**usecase-study**
+- use case workloads: data, queries, declared truth
 - answer scoring`"]
 
-aqpbm-planeval["`**aqpbm-planeval**
+planeval["`**system-bench: planeval**
 - ASAPPlanner planner and executor in process
 - recurring queries at every evaluation time`"]
 
-aqpbm-systemeval["`**aqpbm-systemeval**
-- Prometheus Remote Write to a time series system
-- recurring queries at every evaluation time`"]
+system-bench["`**system-bench**
+- registry of external systems
+- adapters: ClickHouse, VictoriaMetrics, DuckDB, ...`"]
 
-aqpbm-usecase --->|"data generation requirement"| aqpbm-datagen
-aqpbm-usecase --->|"necessary components"| aqpbm-core
+usecase-study --->|"declared truth scoring"| aqpbm-core
+aqpbm-core --->|"time series generation"| aqpbm-datagen
 
-aqpbm-planeval ---> aqpbm-usecase
-aqpbm-systemeval ---> aqpbm-usecase
+planeval ---> usecase-study
 
-class aqp-bench,runtime future
+cli --->|"benchmark-external"| system-bench
+system-bench --->|"harness: timing, CPU, memory"| aqpbm-core
 
 spacer~~~cli
 
 end
 
-commandline_input --->|"benchmark setup"| aqpbm-planeval
-commandline_input --->|"benchmark setup"| aqpbm-systemeval
+commandline_input --->|"benchmark setup"| planeval
 
-aqpbm-planeval ---->|"result"| output
-aqpbm-systemeval ---->|"result"| output
+planeval ---->|"result"| output
+system-bench ---->|"result: run directory"| output
 
 classDef future stroke-dasharray: 5 5
 classDef invisible fill:none,stroke:none,color:transparent

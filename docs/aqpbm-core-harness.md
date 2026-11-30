@@ -23,15 +23,19 @@ engine arm; core's `benchmark_result` records stay per sketch.
 
 | Module (`aqpbm_core::harness::…`) | What it holds |
 |---|---|
-| `engine` | The traits an engine implements (`EngineUnderTest`, `InstalledArm`, `Calibratable`) and the records it exchanges with the harness (`StepReport`, `Answers`, `Footprint`, ...). |
+| `engine` | The traits an engine implements (`EngineUnderTest`, `InstalledArm`, `Calibratable`, `SampleWriter`) and the records it exchanges with the harness (`StepReport`, `Answers`, `Footprint`, ...). Write throughput is built on `InstalledArm::sample_writers`, which returns `None` unless the engine overrides it. |
 | `protocol` | The clocks, pinning, the idle check, `Protocol::run_job`, `measure_sizes`, the median and the noise band. |
 | `arm_run` | `run_arm`: one arm of one workload under the protocol. |
 | `data`, `data_stats` | Workload data as `aqpbm-datagen` descriptions, cut into refresh chunks; per-metric statistics (series count, sample interval, distinct label values, value range and sign). |
 | `fit` | Relative-weighted least squares over named cost constants, and leave-one-setting-out validation. |
 | `error_quantiles` | Error quantiles and the worst accuracy curve over merge counts. Core's `accuracy` comparators produce the per-trial errors it takes. |
-| `machine`, `records`, `rundir` | The machine key, the JSON records of a run, and the run directory they are written to. |
+| `machine`, `records`, `run_directory` | The machine key, the JSON records of a run, and the run directory they are written to. |
 | `gate`, `sweep` | The gate verdict (selected arm against exact) and sweep arithmetic (regret, ranking agreement). |
 | `fake`, `conformance` | A deterministic fake engine on a fake clock, and the checks every engine adapter must pass. |
+| `benchmark_external` | Engine runs over one run directory (`approxbench benchmark-external run`), and the report that joins them. |
+| `one_shot`, `one_shot_report` | One-shot queries: the `OneShotQueryEngine` trait, `run_one_shot_queries`, and the report that compares each configuration with the truth and the baselines. |
+| `write_throughput` | `run_write_throughput`: concurrent sample writers against one engine, and the acknowledged samples per second. |
+| `cgroup`, `cpu_frequency` | CPU and memory of a server in its own cgroup v2 group, on this host or over SSH; holding a CPU frequency governor during a run. |
 
 ## The measurement protocol
 
@@ -54,17 +58,27 @@ The engine's CPU is read where its `cpu_accounting()` says
 
 - `CallingThread` (in-process): the calling thread's CPU clock; the median is
   over thread CPU.
-- `Processes(pids)` (external servers): the servers' own CPU, never the
-  harness process's, at µs or ns resolution. When every pid is in one cgroup
-  v2 group of its own (not the harness's, not the root), the group's
-  `cpu.stat` `usage_usec`, which also counts exited threads and children;
-  otherwise the sum of `/proc/<pid>/task/*/schedstat` (ns on CPU of the live
-  threads). A pid that is missing or a zombie fails the job. The median is
-  over process CPU.
+- `Processes(pids)` (the ASAPQuery precompute engine): the servers' own CPU,
+  never the harness process's, at µs or ns resolution. When every pid is in
+  one cgroup v2 group of its own (not the harness's, not the root), the
+  group's `cpu.stat` `usage_usec`, which also counts exited threads and
+  children; otherwise the sum of `/proc/<pid>/task/*/schedstat` (ns on CPU of
+  the live threads). A pid that is missing or a zombie fails the job. The
+  median is over process CPU.
+- `Cgroup(CgroupSource)` (ClickHouse; VictoriaMetrics and ASAPQuery-backend
+  when given a cgroup): a server in its own cgroup v2 group, read on this
+  host or over SSH on the server host. CPU is the group's `cpu.stat`
+  `usage_usec`. A reading whose `nr_throttled` grew since the baseline fails
+  the job, because a CPU quota stopped the server. The median is over
+  process CPU.
+- `NotMeasured` (VictoriaMetrics and ASAPQuery-backend without a cgroup):
+  wall clock only; CPU reads 0.
 
 `run_arm` holds `warmup_runs + measured_runs` installs at once (6× one arm's
 memory by default), so that each step is one job whose k-th call goes to
-install k and every measured ingest is a first ingest. Each call's answers
+install k and every measured ingest is a first ingest. An engine whose
+`holds_one_install_at_a_time()` is true (the VictoriaMetrics and
+ASAPQuery-backend servers) instead runs the arm once per run, one install at a time. Each call's answers
 are moved out of the timed call and freed after the job; the answers of the
 last run are recorded.
 
@@ -87,6 +101,7 @@ pub trait EngineUnderTest {
     fn cpu_accounting(&self) -> CpuAccounting;
     fn install(&self, workload: &WorkloadSpec, arm: &ArmSpec) -> Result<Box<dyn InstalledArm>, EngineError>;
     fn calibration(&mut self) -> Option<&mut dyn Calibratable> { None }
+    fn holds_one_install_at_a_time(&self) -> bool { false }
 }
 
 impl Protocol {
@@ -94,7 +109,7 @@ impl Protocol {
         job: &mut dyn FnMut() -> Result<StepReport, EngineError>) -> Result<JobRecord, ProtocolError>;
 }
 
-pub fn run_arm(engine: &dyn EngineUnderTest, workload: &WorkloadSpec, arm: &ArmSpec,
+pub fn run_arm(engine: &dyn EngineUnderTest, workload: &WorkloadSpec, data_root: &Path, arm: &ArmSpec,
     schedule: &ArmSchedule, protocol: &Protocol, core: usize, probe: &mut dyn LoadProbe,
     clocks: &MeasurementClocks) -> Result<ArmResult, ArmRunError>;
 
@@ -108,5 +123,14 @@ pub fn check(engine: &mut dyn EngineUnderTest, clocks: &MeasurementClocks)
 
 A run directory is
 `<root>/runs/<machine key>/<UTC>-<subcommand>-<label>/` with `run.json`,
-`data/<metric>.datagen.json`, `results/<engine>/<workload>__<arm>.json` and
-`status.log`; an existing directory or result file is never overwritten.
+`workloads/`, `data/<metric>.datagen.json`, `plans/`,
+`results/<engine>/<workload>__<arm>.json` (one-shot queries:
+`<workload>__<configuration>.one-shot.json`) and `status.log`; an existing directory or result file is never overwritten.
+`approxbench benchmark-external run` also writes
+`results/<engine>/<workload>__<variant>.cell.json` per cell and
+`results/<engine>/engine-run-<UTC>.json` per run; write throughput appends to
+`results/<engine>/write-throughput.jsonl`.
+The reports write their files at the root of the run directory, replacing
+earlier ones: `summary.csv`, `summary.md`, `accuracy.csv` and `scores.csv`
+(`report`), and `one-shot-summary.csv`, `one-shot-summary.md` and
+`one-shot-tables.csv` (`one-shot-report`).

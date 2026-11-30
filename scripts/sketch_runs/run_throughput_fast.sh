@@ -25,7 +25,6 @@
 #   RUNS             measured trials per algorithm      (default 10)
 #   WARMUP_RUNS      discarded trials per algorithm     (default 2)
 #   SIZE             items per trial                 (default 1_000_000)
-#   INPUT            override workload file          (default: generate)
 
 set -euo pipefail
 
@@ -39,7 +38,6 @@ WARMUP_SECONDS="${WARMUP_SECONDS:-2}"
 RUNS="${RUNS:-10}"
 WARMUP_RUNS="${WARMUP_RUNS:-2}"
 SIZE="${SIZE:-1000000}"
-INPUT="${INPUT:-${REPO_ROOT}/input/benchmark_data_1m_int64.bin}"
 
 ALGORITHMS=("$@")
 if [[ ${#ALGORITHMS[@]} -eq 0 ]]; then
@@ -101,15 +99,7 @@ if [[ -r "${sibling_file}" ]]; then
     echo "# core=${PIN_CORE} smt_siblings=$(cat ${sibling_file})" >&2
 fi
 
-# Build the input flag once. If the canonical 1M file is missing,
-# fall back to the CLI's built-in uniform generator at SIZE.
-INPUT_FLAG=()
-if [[ -f "${INPUT}" ]]; then
-    INPUT_FLAG=(--input "${INPUT}")
-else
-    echo "# input file ${INPUT} not found; using generated uniform workload size=${SIZE}" >&2
-    INPUT_FLAG=(--dataset uniform --size "${SIZE}" --cardinality 100000)
-fi
+INPUT_FLAG=(--dataset uniform --size "${SIZE}" --cardinality 100000 --dtype i64)
 
 run_one() {
     local algorithm="$1"
@@ -128,6 +118,7 @@ while [ \$SECONDS -lt \$end ]; do :; done
 exec '${BIN_PATH}' sketchbench \
   --variant '${variant}' \
   --library '${impl}' \
+  --operations insert \
   --metrics throughput \
   --config '${params}' \
   --runs ${RUNS} \

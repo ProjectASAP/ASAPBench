@@ -86,7 +86,7 @@ Caveat on N_sat: the rule compares against the mean of the last three points. Wh
 - Use the lower θ bound.
 - Top-k with θ ≤ 0.5 is not meaningful.
 - For large K near θ ≈ 1, precision degrades as the per-window N approaches K. Either widen w or shorten the window.
-- Separately, insert CPU rises steeply with θ: about 150 → 2,100 ns/item (see the cost figure).
+- Separately, insert CPU rises steeply with θ: about 100 → 2,100 ns/item (see the cost figure).
 
 ---
 

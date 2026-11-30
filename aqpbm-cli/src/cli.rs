@@ -1,7 +1,5 @@
 //! CLI surface: the clap argument structs; the logic consuming them is in
-//! `sketchbench.rs` and the subcommand modules. Option help and grouping track
-//! `docs/aqpbm-cli-reference.md`, which `scripts/sketch_runs/dump_cli_reference.sh`
-//! diffs the built binary against.
+//! `sketchbench.rs` and the subcommand modules.
 
 use aqpbm_core::{MergeSplit, TrialMode};
 use clap::builder::TypedValueParser;
@@ -13,8 +11,7 @@ use crate::flatten_cmd;
 
 #[derive(Parser, Debug)]
 // `max_term_width` is pinned so `--help` renders identically under any
-// terminal. `docs/aqpbm-cli-reference.md` is a checked-in expectation, and a
-// reference that reflowed with the operator's window could never be diffed.
+// terminal.
 #[command(
     name = "approxbench",
     version,

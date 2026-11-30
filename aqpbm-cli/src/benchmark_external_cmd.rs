@@ -41,7 +41,7 @@ pub struct BenchmarkExternalArgs {
 pub enum BenchmarkExternalCmd {
     /// Run every (workload, variant) cell of the run directory on one engine.
     Run(Box<RunArgs>),
-    /// Join every engine run's cells into summary.csv, summary.md and accuracy.csv.
+    /// Join every engine run's cells into summary.csv, summary.md, accuracy.csv and scores.csv.
     Report(ReportArgs),
     #[command(
         about = "Load one engine through concurrent sample writers and append its acknowledged samples per second, CPU and memory to results/<engine>/write-throughput.jsonl"

@@ -1,5 +1,5 @@
 [package]
-name = "aqpbm-usecase"
+name = "usecase-study"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

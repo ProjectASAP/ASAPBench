@@ -48,14 +48,16 @@ A stored read is right only at a window end, so a query that reads stored window
 
 ## VictoriaMetrics
 
-The VictoriaMetrics translator comes in a later PR. Until then, these files are the planned capabilities and are checked only by the planner run in the PR's manual check.
+`victoriametrics.rs` translates a plan file into VictoriaMetrics stream aggregation and MetricsQL queries, and `public_plans_translate` translates the public plans made with both VictoriaMetrics files.
+
+One rule cannot be written in a capability file: VictoriaMetrics stores a stream output at its flush time in whole seconds, so the translator takes only a window of whole seconds, at least 2 s, that divides a day, and refuses any other, and the planner, which has no window-width restriction, can still choose one. This is why two public plans are refused (`mixed-08` and `mixed-09` with `victoriametrics.with-substitutes`, a 1000 ms window).
 
 | Plan element | Class | VictoriaMetrics | Guarantee difference | Evidence |
 |---|---|---|---|---|
 | Stored windows, exact Sum / Count / Min / Max | a | stream aggregation outputs `sum_samples` / `count_samples` / `min` / `max`, `enable_windows: true` | — | `lib/streamaggr/streamaggr.go` |
 | Counter reset handling | b | `removeCounterResets` | A drop smaller than prev/8 adds only prev − v. A staleness gap clears the correction. `increase` with no earlier sample starts the counter at 0. | `app/vmselect/promql/rollup.go` |
 | Counter extrapolation | b | none: `rate` / `increase` are not extrapolated | The increase over the samples, not extrapolated to the range's ends | `app/vmselect/promql/rollup.go` |
-| IRate | b | MetricsQL `irate`, query time only | VictoriaMetrics' look-behind rule | `app/vmselect/promql/rollup.go` |
+| IRate, stored or at query time (also the `i_rate` measure) | c | — | — | not written: the translator has no rule for it; excluded in both files |
 | KLL / DDSketch quantile | b | stream output `histogram_bucket` (VictoriaMetrics histogram), `histogram_quantile` | Relative error ≤ 10^(1/18) − 1 ≈ 0.136 | `lib/streamaggr/histogram_bucket.go` |
 | Hll / Kmv distinct count, top-k | b | exact `count(count by (…))` / `topk` over raw samples, query time only | Exact, but no stored state | `app/vmselect/promql/aggr.go` |
 | Raw samples retained | a | the raw series (`-streamAggr.keepInput`) | — | `app/vminsert/common/streamaggr.go` |

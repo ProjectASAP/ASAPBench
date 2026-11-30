@@ -159,19 +159,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aqpbm-usecase"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aqpbm-core",
- "aqpbm-datagen",
- "rand 0.9.4",
- "rand_xoshiro",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ar_archive_writer"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4181,7 +4168,6 @@ dependencies = [
  "anyhow",
  "aqpbm-core",
  "aqpbm-datagen",
- "aqpbm-usecase",
  "asap-executor",
  "asap-frontend-promql",
  "asap-planner",
@@ -4197,6 +4183,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "ureq",
+ "usecase-study",
 ]
 
 [[package]]
@@ -4520,6 +4507,19 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+]
+
+[[package]]
+name = "usecase-study"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aqpbm-core",
+ "aqpbm-datagen",
+ "rand 0.9.4",
+ "rand_xoshiro",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

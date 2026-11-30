@@ -5,10 +5,15 @@ This study measures that length, N_sat, per sketch, config and data shape,
 records the cost of the sketch at the largest N measured, and finds the stream
 length N* past which an exact answer costs 10x (100x) more than the sketch.
 
-It is stacked on PR #129 (`dev-milind-turboprom`) and does not change
-`rqe-optimizer` (now in ASAPQuery) or its atomic-cost table; it only adds a Pareto generator
-(`--dataset pareto`, at `--dtype f64` or `i64`) and
-`scripts/study_saturation.py`.
+The study is `scripts/studies/study_saturation.py`, in phases: `accuracy`,
+`cost`, `crossover`, `hydra` (Hydra grids, below) and `optimizer-cost` (the
+cost table the optimizer in ASAPQuery reads). Around it,
+`scripts/studies/merge_study_parts.py` joins the outputs of runs split across
+machines, `scripts/studies/recommend_config.py` turns data parameters into a
+configuration, and four scripts draw the figures:
+`plot_saturation_curves.py`, `plot_saturation_cost.py`,
+`plot_saturation_merge.py` and `plot_saturation_crossover.py`. The value
+queries read Pareto data (`--dataset pareto`, at `--dtype f64` or `i64`).
 
 ## Definition of N_sat
 
@@ -160,7 +165,7 @@ really gets expensive a bit sooner).
 
 ## From data parameters to a configuration
 
-`scripts/recommend_config.py` turns the worst case each query's data shows
+`scripts/studies/recommend_config.py` turns the worst case each query's data shows
 into a recommended config per sketch family, writing `out/recommendations.csv`
 (`dataset, query_id, range, family, config, est_error, target, meets_target,
 n_sat, flags`, the cost columns `memory_bytes, insert_ns_per_item,
@@ -182,8 +187,8 @@ Inputs:
   phase has run, cost. Without cost the cost columns stay empty and configs
   are ordered by nominal size (rows·cols, k, 1/α); rows=5 without cost takes
   5/3 of rows=3.
-- Optional `--merge-curves saturation_merge_curve.csv` (branch
-  `merged-accuracy`).
+- Optional `--merge-curves saturation_merge_curve.csv`, written by
+  `study_saturation.py --phase accuracy --merge-shards-list 1,4,16,64`.
 
 Families: key queries → CMS, CountSketch, CMS-heap top-k; value queries →
 KLL, DDSketch. No query is a count-distinct, so HLL is not a candidate.
@@ -206,10 +211,16 @@ used), `N below grid`, `not saturated` (never saturated in the grid),
 rows=3`, `target not met`.
 
 ```bash
-python3 scripts/recommend_config.py \
-  --merge-curves ../sketch-bench-merged/out_merge/saturation_merge_curve.csv
-python3 scripts/test_recommend_config.py
+python3 scripts/studies/study_saturation.py --phase accuracy --n-max 1e7 --seeds 3 \
+    --merge-shards-list 1,4,16,64 --jobs 16 --out out_merge
+python3 scripts/studies/recommend_config.py \
+  --summary path/to/ASAPQuery/asap-tools/dataset-analysis/results/skew_summary.csv \
+  --merge-curves out_merge/saturation_merge_curve.csv
+python3 scripts/studies/test_recommend_config.py
 ```
+
+All paths are relative to the repository root; `--summary` names the
+`skew_summary.csv` of an ASAPQuery checkout.
 
 ## Running
 
@@ -237,21 +248,40 @@ works as is); it exits if a listed point is outside the grid.
 cargo build -p aqpbm-cli --release
 
 # Full grid to 1e7 (the run below): accuracy now, cost later on a quiet machine.
-python3 scripts/study_saturation.py --phase accuracy --n-max 1e7 --seeds 3 \
+python3 scripts/studies/study_saturation.py --phase accuracy --n-max 1e7 --seeds 3 \
     --jobs 16 --out out_grid_1e7            # add --resume after an interruption
-python3 scripts/study_saturation.py --phase cost --n-max 1e7 --seeds 3 \
+python3 scripts/studies/study_saturation.py --phase cost --n-max 1e7 --seeds 3 \
     --cost-rows 3 --out out_grid_1e7
 
 # 1e9 subset: the points listed in out_1e9/points.csv (see Results).
-python3 scripts/study_saturation.py --phase accuracy --n-max 1e9 --seeds 3 \
+python3 scripts/studies/study_saturation.py --phase accuracy --n-max 1e9 --seeds 3 \
     --jobs 8 --points-from out_1e9/points.csv --out out_1e9
 
-python3 scripts/test_study_saturation.py
+python3 scripts/studies/test_study_saturation.py
 
 # Figures (need matplotlib, pandas, numpy).
-python3 scripts/plot_saturation_curves.py out/saturation_curve.csv out/
-python3 scripts/plot_saturation_curves.py out_1e9/saturation_curve.csv out_1e9/
-python3 scripts/plot_saturation_cost.py out/cost_cpu_memory.png out/saturation_cost.jsonl
+python3 scripts/studies/plot_saturation_curves.py out/saturation_curve.csv out/
+python3 scripts/studies/plot_saturation_curves.py out_1e9/saturation_curve.csv out_1e9/
+python3 scripts/studies/plot_saturation_cost.py out/cost_cpu_memory.png out/saturation_cost.jsonl
+python3 scripts/studies/plot_saturation_crossover.py out/ out/crossover.png
+python3 scripts/studies/plot_saturation_merge.py out_merge/saturation_merge_curve.csv out_merge/
+```
+
+`plot_saturation_crossover.py` draws exact and sketch memory and CPU against
+N, with N\*, from the cost phase's `exact_cost.jsonl` and
+`saturation_cost.jsonl`. `plot_saturation_merge.py` draws error against N,
+one line per shard count m, from `saturation_merge_curve.csv`.
+
+A grid split across machines (each runs `--phase accuracy --points-from` with
+its own disjoint list of points, into its own `--out`) is joined with
+`merge_study_parts.py`, which writes `saturation.csv`,
+`saturation_curve.csv` and, when present, `saturation_merge_curve.csv` into
+one directory with one header each, and exits if two parts hold the same
+point:
+
+```sh
+python3 scripts/studies/merge_study_parts.py out_grid_1e7 out_part_0 out_part_1 out_part_2
+python3 scripts/studies/test_merge_study_parts.py
 ```
 
 Restrict the grid with `--families`, `--thetas`, `--cardinalities`,
@@ -311,7 +341,7 @@ and rerun by the next `--resume`.
 
 ```sh
 # Node i of 5 (0-based), 48 parallel runs:
-python3 scripts/study_saturation.py --phase hydra --jobs 48 \
+python3 scripts/studies/study_saturation.py --phase hydra --jobs 48 \
     --hydra-shard i/5 --out out_hydra_i         # add --resume after an interruption
 # Then, in one place:
 awk 'FNR > 1 || NR == 1' out_hydra_*/hydra_saturation.csv > hydra_saturation.csv
@@ -605,9 +635,9 @@ Crossover at theta = 1, K = 1e5 (frequency, top-k, HLL) and Pareto alpha 1.5
   O(K) memory) would move the frequency memory crossover to N where the
   table of K keys outgrows the sketch.
 
-### Not covered yet
+### Accuracy after merging
 
-- **Accuracy after merging** is now measured (`--operations merge --metrics
+- **Accuracy after merging** is measured (`--operations merge --metrics
   accuracy --merge-shards m`, or `--merge-shards-list 1,4,16,64` here, into
   `saturation_merge_curve.csv`): the N-item stream is split into m contiguous
   shards (approxbench `--merge-split interleaved` deals it round-robin), one
@@ -635,5 +665,7 @@ Crossover at theta = 1, K = 1e5 (frequency, top-k, HLL) and Pareto alpha 1.5
     k = 50/200, 1.12–1.32x at k = 800 at N = 1e7, and up to 3–4x at
     N = 1e4–1e5 for k = 800, m = 4). `recommend_config.py --merge-curves`
     now covers every top-k and KLL config.
+### Not covered yet
+
 - **HLL lg_k 10.** asap_sketchlib has register types for lg_k 12, 14, 16
   (and 18 for the bucket list) only, so the HLL grid starts at 12.

@@ -27,17 +27,45 @@ If user want to know what sketches are supported, user can do:
 approxbench sketchbench --list-impls
 ```
 
+Besides `sketchbench`, the binary has three more subcommands:
+
+- `benchmark-external`: the system level, run through `system-bench` (see [system-bench](./system-bench.md))
+- `atomic-costs`: reduce a `--flat` JSONL stream to ASAPQuery's atomic-cost table
+- `flatten`: fold raw JSONL from several invocations of the same cell into `--flat`-shaped rows
+
+### Repetition
+
+One invocation measures one sketch on one dataset.
+How many times it is measured is set by:
+
+- `--runs` and `--warmup-runs`: measured runs and discarded runs, in one process
+- `--repeat-experiment`: re-run the whole invocation in that many processes, and report a 95% confidence interval over their means
+- `--trials`: independent accuracy trials, each over a fresh sketch and written as its own record
+  - `--trial-mode` says what a trial draws again: `fresh` draws new data, `relabel` keeps the data and only changes the keys, `reseed` keeps the data and sets the row's `seed` config field to mix(seed, t) for trial t
+  - `--trial-start` is the first trial's index, so a grid of trials can be split across processes
+
+### Comparator
+
+Accuracy is scored by a comparator.
+`--comparator` picks one by name, among those the sketch's capability can answer; omitted takes the sketch's default.
+For a quantile sketch scored by rank error, `--quantiles` gives the fractions it is asked at; omitted asks 101 fractions from 0 to 1.
+
 ### Binding
 
-For CLI to recognize what sketches are registered in `sketch-bench`, CLI maintains a `binding()` about which sketch can be selected.
-User input (a raw string) is translated to a function pointer that points to the actual `wrapper` struct.
+For CLI to recognize what sketches are registered in `sketch-bench`, CLI looks up the `registry` in `sketch-bench` (`registry::find`, `registry::check`).
+User input (a raw string) is translated to the registry entry, whose `row` is a function pointer that builds the actual `wrapper` and returns one entry per (operation, metric) measurement.
+Each measurement is one primed pass per run.
 
 ## Output
 
 User can specify the benchmark result are printed on screen or to a JSONL file.
 User specify this by the `--report` flag.
 The output file will be a JSONL.
-Each line in the JSONL stands for one execution.
+Each line in the JSONL stands for one (operation, metric) measurement.
+With `--trials`, each trial is its own record.
+With `--flat`, the whole invocation is one line.
+`--pretty-print` indents each record over several lines instead; the output is then not a JSONL stream.
+`--per-group-out <file>` also writes a subpopulation row's per-group errors to a CSV, one row per group.
 Example is:
 
 ```sh
@@ -54,6 +82,7 @@ approxbench sketchbench \
 
 User define how input data looks like through command line.
 CLI will process that spec and call corresponding functions in `aqpbm-datagen`, and receives the data.
+`--spec <file>` reads a datagen spec file instead (examples in `configs/datagen/`); it overrides the inline options.
 
 ### External workloads
 
@@ -62,14 +91,16 @@ External traces can be selected with `--workload-spec` and `--data-root`:
 ```sh
 approxbench sketchbench \
     --workload-spec configs/workloads/google/task-usage-cpu.yaml \
-    --data-root ../../benchmarks/metrics_observability/data \
+    --data-root <dataset-dir> \
     --variant hll --library oxide --config 'lg_k=12' --dtype f64 \
     --operations insert --metrics throughput
 ```
 
-The first adapter slice supports BOOM Arrow, Google Cluster `task_usage`, and
-Alibaba microservice metrics. Each invocation loads one half-open window before
-measurement; the sweep helper in `scripts/run_external_sweep.py` runs complete
+`--data-root` defaults to `$ASAP_DATASETS`, else the relative path `datasets` (relative to the current directory).
+
+The first adapter slice supports BOOM Arrow, Google Cluster `task_usage`,
+Alibaba microservice metrics, and `custom` (a user CSV, optionally gzip-compressed). Each invocation loads one half-open window before
+measurement; the sweep helper in `scripts/dataset_tools/run_external_sweep.py` runs complete
 tumbling windows. Rows crossing an interval boundary are excluded, and empty
 windows are skipped. Missing selected values, malformed rows, NaN, and infinite
 values fail loudly. Keyed external input is tracked separately in issue #122.
@@ -77,7 +108,7 @@ values fail loudly. Keyed external input is tracked separately in issue #122.
 ## Interaction with sketch-bench
 
 User specify the `operation`, `metrics` and sketch to run in benchmark.
-CLI will check against `registry` in `sketch-bench` crate.
+CLI will check against `registry` in `sketch-bench` crate, and the entry's row builds the wrapper.
 Once CLI receives the wrapper of benchmark components, CLI will pass a package containing the wrapper and data received previously to `aqpbm-core` for execution.
 
 ## Interaction with `aqpbm-core`

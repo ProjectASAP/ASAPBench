@@ -49,9 +49,10 @@ ERROR_KEY = {
 }
 
 # The rows that ingest labelled records read a column list instead of a single
-# stream, so they need a spec file. `--input` and the inline flags cannot
-# describe one.
+# stream, so they need a spec file. The inline flags cannot describe one.
+# `hydra-kll` takes an f64 value column, so it reads the f64 spec.
 HYDRA_SPEC = REPO / "configs" / "datagen" / "hydra_columns.yaml"
+HYDRA_SPEC_F64 = REPO / "configs" / "datagen" / "hydra_columns_f64.yaml"
 
 
 class Result:
@@ -88,23 +89,27 @@ def run(variant: str, impl: str, config: str, args) -> Result:
         "--config", config,
         "--runs", "1",
         "--warmup-runs", "0",
-        "--accuracy",
+        "--operations", "query",
         "--metrics", "accuracy",
     ]
-    if variant.startswith("hydra"):
-        cmd += ["--spec", str(HYDRA_SPEC)]
+    if variant == "hydra-kll":
+        cmd += ["--spec", str(HYDRA_SPEC_F64), "--dtype", "f64"]
+    elif variant.startswith("hydra"):
+        cmd += ["--spec", str(HYDRA_SPEC), "--dtype", "i64"]
     else:
         cmd += [
+            "--dataset", "uniform",
             "--size", str(args.size),
             "--cardinality", str(args.cardinality),
+            "--dtype", "i64",
         ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     for line in proc.stdout.splitlines():
         if line.startswith("{"):
             record = json.loads(line)
-            # The accuracy pass is the one carrying both the footprint and the
-            # comparator's verdict; the timed passes carry neither.
-            if (record.get("bench") or {}).get("pass") == "accuracy":
+            # The accuracy record carries both the footprint and the
+            # comparator's verdict.
+            if (record.get("bench") or {}).get("metric") == "accuracy":
                 return Result(record=record)
     # A refusal is the point of half this script, so it is a result and not a
     # crash. The wrapper's own message is the last line of stderr.
@@ -167,8 +172,9 @@ guess what a number was measured at.
     print("    omitting it is refused, naming the field the row needs:")
     proc = subprocess.run(
         [str(BIN), "sketchbench", "--variant", "hll", "--library", "oxide",
-         "--size", "1000", "--runs", "1", "--warmup-runs", "0",
-         "--metrics", "throughput"],
+         "--dataset", "uniform", "--size", "1000", "--cardinality", "100",
+         "--dtype", "i64", "--runs", "1", "--warmup-runs", "0",
+         "--operations", "insert", "--metrics", "throughput"],
         capture_output=True, text=True,
     )
     print(f"      {proc.stderr.strip().splitlines()[-1]}")

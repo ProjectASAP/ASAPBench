@@ -1,5 +1,7 @@
 # VLDB/PVLDB Benchmark-Related Papers, 2021-2025
 
+This page is a literature survey of published benchmark papers; it does not document this repository's code.
+
 Scope: VLDB conference years 2021-2025, mapped to PVLDB Vol.14-18. The list uses a conservative inclusion rule: the paper title contains Bench/Benchmark/TPC/EAB, or the PVLDB abstract explicitly introduces a benchmark, benchmarking framework, benchmark suite, or evaluation suite. General system papers that merely run experiments on standard benchmarks are excluded.
 
 Sources used: PVLDB official volume pages for Vol.14, Vol.15, Vol.16, Vol.17, and Vol.18; DBLP PVLDB search metadata; official PVLDB PDF URLs. All 58 PDF URLs below returned HTTP 200 during local verification.

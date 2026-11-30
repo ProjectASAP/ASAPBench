@@ -4,9 +4,9 @@ use aqpbm_core::accuracy::declared_truth::{Statistic, Truth};
 use aqpbm_core::harness::data::metric_series as generate;
 use aqpbm_core::harness::engine::WorkloadSpec;
 use aqpbm_core::harness::machine::MachineDescription;
-use aqpbm_usecase::accuracy::Labels;
-use aqpbm_usecase::data::{read_workload, Series};
-use aqpbm_usecase::output::PlanevalOutput;
+use usecase_study::accuracy::Labels;
+use usecase_study::data::{read_workload, Series};
+use usecase_study::output::PlanevalOutput;
 
 fn small_spec() -> WorkloadSpec {
     let spec: WorkloadSpec = serde_json::from_value(serde_json::json!({
