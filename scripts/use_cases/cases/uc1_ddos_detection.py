@@ -101,6 +101,7 @@ DASHBOARD = {"uid": "ddos-detection", "title": "1 · DDoS detection", "figure": 
 
 CASE = {
     "spec": "uc1_syn_flood.json",
+    "use_case": "ddos_syn_flood",
     "arms": ["raw-eps0.05", "noraw-eps0.1", "noraw-eps0.05", "noraw-eps0.01",
              "noraw-ignore-eps0.1", "noraw-ignore-eps0.05", "noraw-ignore-eps0.01"],
     "planeval_flags": ["--executor-max-bytes", str(2 << 30)],

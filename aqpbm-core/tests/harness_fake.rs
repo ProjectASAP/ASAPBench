@@ -1,13 +1,16 @@
 //! The fake engine: step costs from the harness clock, a whole harness run,
 //! node profiles from the operator timing hook, and engine-reported CPU.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use aqpbm_core::harness::arm_run::ArmRunError;
 use aqpbm_core::harness::arm_run::{run_arm, ArmSchedule};
 use aqpbm_core::harness::conformance::probe_workloads;
 use aqpbm_core::harness::data::{DataRecord, Sample, SampleChunk, SeriesLabels};
 use aqpbm_core::harness::engine::{
-    ArmSpec, CpuAccounting, EngineUnderTest, QueryLanguage, QueryText, StepReport, WorkloadQuery,
-    WorkloadSpec,
+    Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
+    InstalledArm, PlanSummary, QueryLanguage, QueryText, StepReport, WorkloadQuery, WorkloadSpec,
 };
 use aqpbm_core::harness::fake::{FakeEngine, FakeServer};
 use aqpbm_core::harness::protocol::{
@@ -74,6 +77,9 @@ fn sum_query(id: &str, metric: &str, window_s: u64) -> WorkloadQuery {
         window_ms: window_s * 1_000,
         evaluation_interval_ms: 10_000,
         truth: None,
+        threshold: None,
+        unit: None,
+        accuracy_metric: None,
     }
 }
 
@@ -142,6 +148,7 @@ fn run_probe_on(
     run_arm(
         engine,
         &workload,
+        std::path::Path::new("."),
         &arm(),
         &probe_schedule(&workload),
         &Protocol::default(),
@@ -172,8 +179,9 @@ fn median_of_three(values: &[u64]) -> u64 {
 /// Through the protocol on the fake clock (50 ns per sample, 150 ns per
 /// series, 10 µs per call): ingesting 1,000 samples (4 series × 250 s) costs
 /// 60,000 ns and evaluating 4 series 10,600 ns, on the thread, process and
-/// wall clocks alike. The engine's `StepReport` holds only scanned bytes and
-/// its own CPU counter (none here): no time.
+/// wall clocks alike. The engine's `StepReport` holds only scanned bytes, its
+/// own CPU counter (none here) and each query's own time (the 600 ns of its
+/// 4 series): never the step's time.
 #[test]
 fn step_costs_come_from_the_harness_clock() {
     let engine = FakeEngine::default();
@@ -226,8 +234,31 @@ fn step_costs_come_from_the_harness_clock() {
     let StepReport {
         scanned_bytes: _,
         engine_reported_cpu_ns,
+        query_wall_ns,
     } = &evaluate.median.report;
     assert_eq!(*engine_reported_cpu_ns, None);
+    assert_eq!(
+        query_wall_ns.iter().collect::<Vec<_>>(),
+        [(&"q".to_string(), &600)]
+    );
+}
+
+#[test]
+fn a_step_report_without_query_times_reads_and_writes_as_before() {
+    let before: StepReport =
+        serde_json::from_str(r#"{"scanned_bytes":7,"engine_reported_cpu_ns":null}"#).unwrap();
+    assert!(before.query_wall_ns.is_empty());
+    assert_eq!(
+        serde_json::to_string(&before).unwrap(),
+        r#"{"scanned_bytes":7,"engine_reported_cpu_ns":null}"#
+    );
+    let timed = StepReport {
+        query_wall_ns: [("q".to_string(), 600)].into_iter().collect(),
+        ..before
+    };
+    let text = serde_json::to_string(&timed).unwrap();
+    assert!(text.contains(r#""query_wall_ns":{"q":600}"#), "{text}");
+    assert_eq!(serde_json::from_str::<StepReport>(&text).unwrap(), timed);
 }
 
 /// Two harness runs of the probe workload with seed 7 serialize to the same
@@ -373,6 +404,7 @@ fn consecutive_jobs_share_one_idle_sample() {
     let result = run_arm(
         &engine,
         &workload,
+        std::path::Path::new("."),
         &arm(),
         &probe_schedule(&workload),
         &Protocol::default(),
@@ -433,6 +465,7 @@ fn a_workload_without_data_is_refused() {
     let error = run_arm(
         &engine,
         &workload,
+        std::path::Path::new("."),
         &arm(),
         &ArmSchedule {
             refresh_ms: 10_000,
@@ -492,4 +525,106 @@ fn a_calling_thread_engine_records_no_server_memory() {
     let result = run_probe(&FakeEngine::default(), 7);
     assert_eq!(result.server_process_memory_before, None);
     assert_eq!(result.server_process_memory_after, None);
+}
+
+struct OneInstallAtATime {
+    fake: FakeEngine,
+    held: Rc<Cell<u32>>,
+}
+
+struct HeldInstall {
+    arm: Box<dyn InstalledArm>,
+    held: Rc<Cell<u32>>,
+}
+
+impl Drop for HeldInstall {
+    fn drop(&mut self) {
+        self.held.set(self.held.get() - 1);
+    }
+}
+
+impl InstalledArm for HeldInstall {
+    fn plan_summary(&self) -> PlanSummary {
+        self.arm.plan_summary()
+    }
+    fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
+        self.arm.ingest(chunk)
+    }
+    fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
+        self.arm.evaluate(at_ms)
+    }
+    fn footprint(&self) -> Result<Footprint, EngineError> {
+        self.arm.footprint()
+    }
+}
+
+impl EngineUnderTest for OneInstallAtATime {
+    fn description(&self) -> EngineDescription {
+        self.fake.description()
+    }
+    fn cpu_accounting(&self) -> CpuAccounting {
+        self.fake.cpu_accounting()
+    }
+    fn install(
+        &self,
+        workload: &WorkloadSpec,
+        arm: &ArmSpec,
+    ) -> Result<Box<dyn InstalledArm>, EngineError> {
+        if self.held.get() > 0 {
+            return Err(EngineError("an install is still held".into()));
+        }
+        let arm = self.fake.install(workload, arm)?;
+        self.held.set(self.held.get() + 1);
+        Ok(Box::new(HeldInstall {
+            arm,
+            held: Rc::clone(&self.held),
+        }))
+    }
+    fn holds_one_install_at_a_time(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_engine_that_holds_one_install_at_a_time_runs_the_arm_once_per_run() {
+    let at_once = run_probe(&FakeEngine::default(), 7);
+    let engine = OneInstallAtATime {
+        fake: FakeEngine::default(),
+        held: Rc::default(),
+    };
+    let clock = engine.fake.clock.clone();
+    let mut probe = CountingProbe(0);
+    let workload = probe_workload(7);
+    let protocol = Protocol::default();
+    let result = run_arm(
+        &engine,
+        &workload,
+        std::path::Path::new("."),
+        &arm(),
+        &probe_schedule(&workload),
+        &protocol,
+        0,
+        &mut probe,
+        &MeasurementClocks::with_calling_thread(&clock),
+    )
+    .unwrap();
+    let runs = protocol.warmup_runs + protocol.measured_runs;
+    assert_eq!(engine.fake.installs.get(), runs);
+    assert_eq!(engine.held.get(), 0);
+    assert_eq!(result.installs_held, 1);
+    assert_eq!(at_once.installs_held, runs);
+    let jobs = result.ingest.len() + result.evaluate.len();
+    assert_eq!(probe.0, (jobs + 1) * runs as usize);
+    for (one, all) in result
+        .ingest
+        .iter()
+        .chain(&result.evaluate)
+        .zip(at_once.ingest.iter().chain(&at_once.evaluate))
+    {
+        assert_eq!(one.samples.len(), protocol.measured_runs as usize);
+        assert_eq!(one.samples, all.samples);
+        assert_eq!(one.median, all.median);
+    }
+    assert_eq!(result.answers, at_once.answers);
+    assert_eq!(result.ingested_samples, at_once.ingested_samples);
 }

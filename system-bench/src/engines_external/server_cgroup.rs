@@ -4,9 +4,12 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServerCgroupOptions {
-    /// The server's cgroup v2 directory, e.g.
-    /// `/sys/fs/cgroup/system.slice/docker-<id>.scope` (engines `clickhouse`
-    /// and `victoriametrics`).
+    /// The server's control group (cgroup v2) directory, for example
+    /// `/sys/fs/cgroup/system.slice/docker-<id>.scope`, from which the harness
+    /// reads the server's CPU and memory (server engines: `clickhouse`,
+    /// `victoriametrics`, `asapquery-backend`, `postgresql` and `druid`).
+    /// Omitted: the server's CPU and memory are not measured; engine
+    /// `clickhouse` of `run` needs it.
     #[arg(long)]
     pub server_cgroup_directory: Option<PathBuf>,
     /// The SSH destination of the server host, e.g. `bench@10.0.0.2`; the

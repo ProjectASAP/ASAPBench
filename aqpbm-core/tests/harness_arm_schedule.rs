@@ -16,6 +16,9 @@ fn query(id: &str, window_ms: u64, evaluation_interval_ms: u64) -> WorkloadQuery
         window_ms,
         evaluation_interval_ms,
         truth: None,
+        threshold: None,
+        unit: None,
+        accuracy_metric: None,
     }
 }
 
@@ -108,5 +111,51 @@ fn workloads_no_schedule_fits_are_refused() {
     assert!(matches!(
         ArmSchedule::for_workload(&too_long),
         Err(ScheduleError::NoEvaluationTime { .. })
+    ));
+}
+
+#[test]
+fn each_query_from_own_window_starts_at_the_shortest_window_and_asks_each_query_from_its_own() {
+    let mut spec = workload(
+        vec![query("a", 30_000, 10_000), query("b", 20_000, 10_000)],
+        0,
+        120_000,
+    );
+    let unchanged = serde_json::to_value(&spec).unwrap();
+    assert!(unchanged.get("each_query_from_own_window").is_none());
+    assert_eq!(
+        spec.queries_due_at(10_000)
+            .map(|q| q.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    spec.each_query_from_own_window = true;
+    let schedule = ArmSchedule::for_workload(&spec).unwrap();
+    assert_eq!(
+        schedule.evaluate_at_ms,
+        (2..=12).map(|k| k * 10_000).collect::<Vec<i64>>()
+    );
+    let due = |at_ms: i64| {
+        spec.queries_due_at(at_ms)
+            .map(|q| q.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(due(20_000), ["b"]);
+    assert_eq!(due(30_000), ["a", "b"]);
+    assert_eq!(spec.asked_from_ms(&spec.queries[0]), Some(30_000));
+    let read: WorkloadSpec = serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
+    assert!(read.each_query_from_own_window);
+    let mut too_long = workload(
+        vec![query("a", 200_000, 10_000), query("b", 20_000, 10_000)],
+        0,
+        120_000,
+    );
+    too_long.each_query_from_own_window = true;
+    assert!(matches!(
+        ArmSchedule::for_workload(&too_long),
+        Err(ScheduleError::NoEvaluationTime {
+            longest_window_ms: 200_000,
+            ..
+        })
     ));
 }

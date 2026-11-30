@@ -1,17 +1,19 @@
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 
+use aqpbm_core::harness::data::workload_series;
+use aqpbm_core::harness::engine::QueryLanguage;
 use aqpbm_usecase::accuracy::AnswerAt;
-use aqpbm_usecase::data::generate;
+use aqpbm_usecase::data::{read_workload, Series};
 use aqpbm_usecase::output::{
     PlanevalCost, PlanevalOutput, PlanevalQuery, PlannedQuery, UnsupportedQuery,
     OUTPUT_SCHEMA_VERSION,
 };
 use aqpbm_usecase::score::{read_answers, score};
-use aqpbm_usecase::spec::Spec;
 use system_bench::planeval::plan::{plan, summary, Arm};
 use system_bench::planeval::run::Driver;
 
@@ -65,20 +67,48 @@ struct Args {
 
     #[arg(
         long,
+        help = "Plan and run nothing: score the answers in this file (planeval's output layout, such as another system's answers) against --exact and the queries' declared truth, and write the file back with the scores"
+    )]
+    score_answers: Option<PathBuf>,
+
+    #[arg(
+        long,
         env = "ASAP_DATASETS",
         default_value = "datasets",
         help = "Directory that imported tables' dataset paths are relative to"
     )]
     data_root: PathBuf,
 
+    #[arg(
+        long,
+        help = "Also write every generated series to this file: one JSON line per series with its labels, sample times (ms) and values"
+    )]
+    samples_out: Option<PathBuf>,
+
     #[arg(long)]
     out: PathBuf,
+}
+
+fn write_samples(path: &Path, series: &[Series]) -> Result<()> {
+    let file =
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut out = std::io::BufWriter::new(file);
+    for s in series {
+        let (times, values): (Vec<i64>, Vec<f64>) = s.points.iter().copied().unzip();
+        serde_json::to_writer(
+            &mut out,
+            &serde_json::json!({"labels": s.labels, "times": times, "values": values}),
+        )?;
+        out.write_all(b"\n")?;
+    }
+    out.flush()
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let spec = Spec::read(&args.spec)?;
+    let spec = read_workload(&args.spec)?;
     let arm = Arm {
         max_error: args.max_error,
         failure_probability: args.failure_probability,
@@ -87,7 +117,7 @@ async fn main() -> Result<()> {
     };
     let exact = args.exact.as_deref().map(read_answers).transpose()?;
     let generated = Instant::now();
-    let series = generate(&spec, &args.data_root)?;
+    let series = workload_series(&spec, &args.data_root)?;
     let samples: usize = series.iter().map(|s| s.points.len()).sum();
     eprintln!(
         "generated {} samples in {} series in {:.1} s",
@@ -95,18 +125,60 @@ async fn main() -> Result<()> {
         series.len(),
         generated.elapsed().as_secs_f64()
     );
+    if let Some(path) = &args.samples_out {
+        write_samples(path, &series)?;
+    }
+    if let Some(path) = &args.score_answers {
+        let Some(exact) = exact.as_ref() else {
+            bail!("--score-answers needs --exact");
+        };
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut document: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let answered = read_answers(path)?;
+        for entry in document["queries"].as_array_mut().into_iter().flatten() {
+            if entry.get("unsupported").is_some() {
+                continue;
+            }
+            let Some(id) = entry["id"].as_str().map(str::to_string) else {
+                continue;
+            };
+            let query = spec.query(&id).with_context(|| {
+                format!(
+                    "{} answers query {id}, which the spec has not",
+                    path.display()
+                )
+            })?;
+            let times = spec.evaluation_times(query);
+            let given = answered.get(&id).map_or(&[][..], Vec::as_slice);
+            let scored = score(query, &series, &times, given, Some(exact))?;
+            entry["answers"] = serde_json::to_value(scored.answers)?;
+            entry["computed_truth"] = serde_json::to_value(scored.computed_truth)?;
+        }
+        std::fs::write(&args.out, serde_json::to_string(&document)?)
+            .with_context(|| format!("writing {}", args.out.display()))?;
+        return Ok(());
+    }
+    let machine = system_bench::this_machine()
+        .inspect_err(|error| eprintln!("the output records no machine description: {error}"))
+        .ok();
     let mut queries = Vec::new();
     for query in &spec.queries {
         if !args.queries.is_empty() && !args.queries.contains(&query.id) {
             continue;
         }
+        let promql = query
+            .text_in(QueryLanguage::PromQl)
+            .unwrap_or_default()
+            .to_string();
         let planned = match plan(&spec, query, &arm).await {
             Ok(planned) => planned,
             Err(reason) => {
                 eprintln!("{}: unsupported: {reason}", query.id);
                 queries.push(PlanevalQuery::Unsupported(UnsupportedQuery {
                     id: query.id.clone(),
-                    promql: query.promql.clone(),
+                    promql,
                     unsupported: reason,
                 }));
                 continue;
@@ -168,8 +240,8 @@ async fn main() -> Result<()> {
         );
         queries.push(PlanevalQuery::Ran(PlannedQuery {
             id: query.id.clone(),
-            promql: query.promql.clone(),
-            unit: query.unit.clone(),
+            promql,
+            unit: query.unit.clone().unwrap_or_default(),
             threshold: query.threshold,
             plan: plan_summary,
             evaluations: times.len(),
@@ -183,9 +255,11 @@ async fn main() -> Result<()> {
     }
     let document = PlanevalOutput {
         schema_version: OUTPUT_SCHEMA_VERSION,
-        use_case: spec.use_case.clone(),
+        use_case: spec.name.clone(),
         arm: arm.describe(),
         planner_rev: env!("ASAP_PLANNER_REV").to_string(),
+        harness_version: Some(system_bench::HARNESS_VERSION.to_string()),
+        machine,
         samples,
         queries,
     };

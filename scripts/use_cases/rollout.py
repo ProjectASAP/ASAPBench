@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 
+import math
+from functools import partial
+
 from approx_rows import row
 from bounds import PLAIN, any_of, ge, gt, judge, lt, point, ratio, widen_values
 from threshold_alert import EVENT_LABELS, NOTHING, annotations, cells_of, delay_summary, episodes_of, series
@@ -13,26 +16,38 @@ FLAGGER_MIN_SUCCESS_RATE, FAILURE_THRESHOLD, PASSES_TO_PROMOTE = 0.99, 10, 25
 ARGO_ROLLOUTS_MIN_SUCCESS_RATE, ARGO_ROLLOUTS_INTERVAL, ARGO_ROLLOUTS_COUNT, FAILURE_LIMIT = 0.95, 5, 10, 3
 CLOUDWATCH_CHECKS, BREACHING_POINTS, EVALUATED_POINTS = 10, 4, 5
 KEPTN_INTERVAL, KEPTN_RELATIVE, KEPTN_MAX_P95, KEPTN_PASSING = 10, 1.1, 0.6, 3
+PARAMETERS = {"checks": CHECKS, "streak": STREAK, "tolerance": TOLERANCE, "max_p99": MAX_P99,
+              "flagger_min_success_rate": FLAGGER_MIN_SUCCESS_RATE, "failure_threshold": FAILURE_THRESHOLD,
+              "passes_to_promote": PASSES_TO_PROMOTE,
+              "argo_rollouts_min_success_rate": ARGO_ROLLOUTS_MIN_SUCCESS_RATE,
+              "argo_rollouts_interval": ARGO_ROLLOUTS_INTERVAL, "argo_rollouts_count": ARGO_ROLLOUTS_COUNT,
+              "failure_limit": FAILURE_LIMIT, "cloudwatch_checks": CLOUDWATCH_CHECKS,
+              "breaching_points": BREACHING_POINTS, "evaluated_points": EVALUATED_POINTS,
+              "keptn_interval": KEPTN_INTERVAL, "keptn_relative": KEPTN_RELATIVE, "keptn_max_p95": KEPTN_MAX_P95,
+              "keptn_passing": KEPTN_PASSING}
+NOT_FAILING = {"tolerance": 1.0, "max_p99": 0.0, "flagger_min_success_rate": 1.0,
+               "argo_rollouts_min_success_rate": 1.0, "keptn_relative": 1.0, "keptn_max_p95": 0.0}
+FAILURE_COUNTS = ("streak", "failure_threshold", "failure_limit", "breaching_points", "evaluated_points")
 
 
-def slower(p99_canary, p99_stable):
-    return [gt(ratio(c, s), TOLERANCE) for c, s in zip(p99_canary, p99_stable)]
+def slower(p99_canary, p99_stable, tolerance=TOLERANCE):
+    return [gt(ratio(c, s), tolerance) for c, s in zip(p99_canary, p99_stable)]
 
 
-def flagger_failed(p99_canary, success_rate_canary):
-    return [any_of(gt(p, MAX_P99), lt(s, FLAGGER_MIN_SUCCESS_RATE))
+def flagger_failed(p99_canary, success_rate_canary, max_p99=MAX_P99, min_success_rate=FLAGGER_MIN_SUCCESS_RATE):
+    return [any_of(gt(p, max_p99), lt(s, min_success_rate))
             for p, s in zip(p99_canary, success_rate_canary)]
 
 
-def argo_rollouts_failed(success_rate_canary):
-    return [lt(s, ARGO_ROLLOUTS_MIN_SUCCESS_RATE) for s in success_rate_canary]
+def argo_rollouts_failed(success_rate_canary, min_success_rate=ARGO_ROLLOUTS_MIN_SUCCESS_RATE):
+    return [lt(s, min_success_rate) for s in success_rate_canary]
 
 
-def cloudwatch_breaching(p99_canary):
-    return [gt(p, MAX_P99) for p in p99_canary]
+def cloudwatch_breaching(p99_canary, max_p99=MAX_P99):
+    return [gt(p, max_p99) for p in p99_canary]
 
 
-def keptn_failed(p95_canary):
+def keptn_failed(p95_canary, factor=KEPTN_RELATIVE, max_p95=KEPTN_MAX_P95, baseline_size=KEPTN_PASSING):
     """Keptn's objective: p95 at most 10% above the average of the last 3 passing evaluations, and below 600 ms.
 
     Only a passing evaluation joins the baseline; an unsure one does not. The first evaluation has no baseline
@@ -40,9 +55,9 @@ def keptn_failed(p95_canary):
     """
     out, passing = [], []
     for p in p95_canary:
-        baseline = sum(passing[-KEPTN_PASSING:]) / len(passing[-KEPTN_PASSING:]) if passing else None
-        relative = gt(p, KEPTN_RELATIVE * baseline) if baseline is not None else False
-        failed = any_of(relative, ge(p, KEPTN_MAX_P95))
+        baseline = sum(passing[-baseline_size:]) / len(passing[-baseline_size:]) if passing else None
+        relative = gt(p, factor * baseline) if baseline is not None else False
+        failed = any_of(relative, ge(p, max_p95))
         if failed is False:
             passing.append(point(p))
         out.append(failed)
@@ -53,55 +68,83 @@ def each_check(failed):
     return 0, ROLLBACK if failed[0] else PROMOTE
 
 
-def in_a_row(failed):
+def in_a_row(failed, streak=STREAK):
     run = 0
     for i, f in enumerate(failed):
         run = run + 1 if f else 0
-        if run == STREAK:
+        if run == streak:
             return i, ROLLBACK
     return len(failed) - 1, PROMOTE
 
 
-def failures_or_passes(failed):
+def failures_or_passes(failed, failure_threshold=FAILURE_THRESHOLD, passes_to_promote=PASSES_TO_PROMOTE):
     failures = passes = 0
     for i, f in enumerate(failed):
         failures += f
         passes += not f
-        if failures == FAILURE_THRESHOLD:
+        if failures == failure_threshold:
             return i, ROLLBACK
-        if passes == PASSES_TO_PROMOTE:
+        if passes == passes_to_promote:
             return i, PROMOTE
     return len(failed) - 1, PROMOTE
 
 
-def failures_over_limit(failed):
+def failures_over_limit(failed, failure_limit=FAILURE_LIMIT):
     failures = 0
     for i, f in enumerate(failed):
         failures += f
-        if failures > FAILURE_LIMIT:
+        if failures > failure_limit:
             return i, ROLLBACK
     return len(failed) - 1, PROMOTE
 
 
-def m_of_last_n(failed):
+def m_of_last_n(failed, breaching_points=BREACHING_POINTS, evaluated_points=EVALUATED_POINTS):
     for i in range(len(failed)):
-        if sum(failed[max(0, i - EVALUATED_POINTS + 1):i + 1]) >= BREACHING_POINTS:
+        if sum(failed[max(0, i - evaluated_points + 1):i + 1]) >= breaching_points:
             return i, ROLLBACK
     return len(failed) - 1, PROMOTE
 
 
-RULES = {
-    "ours": {"queries": ("p99_canary", "p99_stable"), "check": slower, "every": 1, "checks": CHECKS,
-             "decide": in_a_row},
-    "flagger": {"queries": ("p99_canary", "success_rate_canary"), "check": flagger_failed, "every": 1,
-                "checks": FAILURE_THRESHOLD - 1 + PASSES_TO_PROMOTE, "decide": failures_or_passes},
-    "argo_rollouts": {"queries": ("success_rate_canary",), "check": argo_rollouts_failed,
-                      "every": ARGO_ROLLOUTS_INTERVAL, "checks": ARGO_ROLLOUTS_COUNT, "decide": failures_over_limit},
-    "cloudwatch": {"queries": ("p99_canary",), "check": cloudwatch_breaching, "every": 1,
-                   "checks": CLOUDWATCH_CHECKS, "decide": m_of_last_n},
-    "keptn": {"queries": ("p95_canary",), "check": keptn_failed, "every": KEPTN_INTERVAL, "checks": 1,
-              "decide": each_check},
-}
+def rule_set(changed=None):
+    unknown = set(changed or {}) - set(PARAMETERS)
+    if unknown:
+        raise ValueError(f"no rule parameters {sorted(unknown)}; they are {sorted(PARAMETERS)}")
+    p = {**PARAMETERS, **(changed or {})}
+    return {
+        "ours": {"queries": ("p99_canary", "p99_stable"), "check": partial(slower, tolerance=p["tolerance"]),
+                 "every": 1, "checks": p["checks"], "decide": partial(in_a_row, streak=p["streak"])},
+        "flagger": {"queries": ("p99_canary", "success_rate_canary"),
+                    "check": partial(flagger_failed, max_p99=p["max_p99"],
+                                     min_success_rate=p["flagger_min_success_rate"]),
+                    "every": 1, "checks": p["failure_threshold"] - 1 + p["passes_to_promote"],
+                    "decide": partial(failures_or_passes, failure_threshold=p["failure_threshold"],
+                                      passes_to_promote=p["passes_to_promote"])},
+        "argo_rollouts": {"queries": ("success_rate_canary",),
+                          "check": partial(argo_rollouts_failed, min_success_rate=p["argo_rollouts_min_success_rate"]),
+                          "every": p["argo_rollouts_interval"], "checks": p["argo_rollouts_count"],
+                          "decide": partial(failures_over_limit, failure_limit=p["failure_limit"])},
+        "cloudwatch": {"queries": ("p99_canary",), "check": partial(cloudwatch_breaching, max_p99=p["max_p99"]),
+                       "every": 1, "checks": p["cloudwatch_checks"],
+                       "decide": partial(m_of_last_n, breaching_points=p["breaching_points"],
+                                         evaluated_points=p["evaluated_points"])},
+        "keptn": {"queries": ("p95_canary",),
+                  "check": partial(keptn_failed, factor=p["keptn_relative"], max_p95=p["keptn_max_p95"],
+                                   baseline_size=p["keptn_passing"]),
+                  "every": p["keptn_interval"], "checks": 1, "decide": each_check},
+    }
+
+
+RULES = rule_set()
+
+
+def scaled(threshold=1.0, count=1.0):
+    out = {}
+    for name, passing in NOT_FAILING.items():
+        out[name] = PARAMETERS[name] if threshold == 1 else round(
+            passing + (PARAMETERS[name] - passing) * threshold, 12)
+    for name in FAILURE_COUNTS:
+        out[name] = PARAMETERS[name] if count == 1 else max(1, math.floor(PARAMETERS[name] * count + 0.5))
+    return out
 
 
 def decisions_of(failed, checks=CHECKS, decide=in_a_row):
@@ -146,7 +189,7 @@ def actions(length, decided, arm):
     return out
 
 
-def derive(query_rows, rules=RULES, policy=PLAIN, widen=None):
+def derive(query_rows, rules=RULES, policy=PLAIN, widen=None, tolerance=TOLERANCE):
     if any(r["kind"] != "query_result" for r in query_rows):
         raise ValueError("derive reads query_result rows only")
     run_ids = {r["run_id"] for r in query_rows}
@@ -168,7 +211,7 @@ def derive(query_rows, rules=RULES, policy=PLAIN, widen=None):
         for arm, by_query in values.items():
             out.append(row(t, "app_state", run_id, {**app, "arm": arm}, "ratio",
                            point(by_query["p99_canary"][n]) / point(by_query["p99_stable"][n]), "ratio"))
-        out.append(row(t, "app_state", run_id, app, "tolerance", TOLERANCE, "ratio"))
+        out.append(row(t, "app_state", run_id, app, "tolerance", tolerance, "ratio"))
     for name, rule in rules.items():
         out += rule_rows(run_id, {**app, "signal": name}, rule, times, values, policy)
     return out

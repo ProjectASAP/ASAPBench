@@ -486,7 +486,7 @@
             "method": "GET",
             "data": ""
           },
-          "root_selector": "( $r := ( $runs := $[use_case=\"k8s_autoscaling\" and $not($contains(run_id, \"-real\")) and $exists(details.systems)]; $reduce($runs, function($acc, $e) { $append($acc, $each($e.details.systems, function($v, $k) { $merge([$v, {\"run_id\": $e.run_id, \"system\": $k, \"write mode\": $lookup($e.details, \"write mode\"), \"unsupported\": ( $u := $keys($v.unsupported); $exists($u) ? $join($u, \", \") : \"\" ), \"failed evaluations\": ( $f := $lookup($v, \"failed evaluations\"); $count($keys($f)) > 0 ? $string($f) : \"\" ), \"samples dropped\": ( $d := $lookup($v, \"samples dropped\"); $count($keys($d)) > 0 ? $string($d) : \"\" )}]) })) }, []) ); $exists($r) ? $r : [] )",
+          "root_selector": "( $r := ( $runs := $[use_case=\"k8s_autoscaling\" and $not($contains(run_id, \"-real\")) and $exists(details.systems)]; $reduce($runs, function($acc, $e) { $append($acc, $each($e.details.systems, function($v, $k) { $merge([$v, {\"run_id\": $e.run_id, \"system\": $k, \"write mode\": $lookup($e.details, \"write mode\"), \"unsupported\": ( $u := $keys($v.unsupported); $exists($u) ? $join($u, \", \") : \"\" ), \"failed evaluations\": ( $f := $lookup($v, \"failed evaluations\"); $t := $count($keys($f)) > 0 ? $string($f) : \"\"; $x := $lookup($v, \"failed\"); $count($keys($x)) = 0 ? $t : ($t = \"\" ? \"\" : $t & \"; \") & \"failed: \" & $string($x) ), \"samples dropped\": ( $d := $lookup($v, \"samples dropped\"); $count($keys($d)) > 0 ? $string($d) : \"\" )}]) })) }, []) ); $exists($r) ? $r : [] )",
           "columns": [
             {
               "selector": "run_id",

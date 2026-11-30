@@ -1,16 +1,20 @@
 //! The engine under test: the traits every engine implements, and the
 //! records it exchanges with the harness.
 //!
-//! An engine never times itself. [`InstalledArm::ingest`] and
+//! An engine never times its steps. [`InstalledArm::ingest`] and
 //! [`InstalledArm::evaluate`] return a [`StepReport`] with the counters the
-//! engine keeps (scanned bytes, a per-query CPU counter of its own), and the
-//! harness builds the [`StepCost`] of the step from its own clock.
+//! engine keeps (scanned bytes, a per-query CPU counter of its own) and, from
+//! an adapter that asks each query by its own request, each request's wall
+//! time as the client saw it; the harness builds the [`StepCost`] of the step
+//! from its own clock.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::harness::data::{DataRecord, Sample, SampleChunk, SeriesLabels};
+pub use crate::harness::data::{
+    Change, DataRecord, Import, MetricSpec, Phase, Sample, SampleChunk, SeriesGroup, SeriesLabels,
+};
 
 /// An engine the harness can measure: the Planner's executor, a fake, or an
 /// external server such as ClickHouse.
@@ -28,6 +32,9 @@ pub trait EngineUnderTest {
     /// The engine's cost calibration, when it has a cost model to calibrate.
     fn calibration(&mut self) -> Option<&mut dyn Calibratable> {
         None
+    }
+    fn holds_one_install_at_a_time(&self) -> bool {
+        false
     }
 }
 
@@ -59,6 +66,7 @@ pub enum CpuAccounting {
     /// `cpu.stat` and memory files the harness reads, on this host or over
     /// SSH on the server host ([`crate::harness::cgroup::CgroupSource`]).
     Cgroup(crate::harness::cgroup::CgroupSource),
+    NotMeasured,
 }
 
 /// One arm of a workload: how the engine is asked to run it.
@@ -80,11 +88,22 @@ pub struct ArmSpec {
 pub struct WorkloadSpec {
     pub name: String,
     pub queries: Vec<WorkloadQuery>,
+    #[serde(default)]
     pub data: Vec<DataRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tables: Vec<TableSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub one_shot_queries: Vec<OneShotQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<MetricSpec>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub each_query_from_own_window: bool,
 }
 
 impl WorkloadSpec {
@@ -99,6 +118,11 @@ impl WorkloadSpec {
             data,
             tables: Vec::new(),
             one_shot_queries: Vec::new(),
+            start_ms: None,
+            duration_ms: None,
+            seed: None,
+            metrics: Vec::new(),
+            each_query_from_own_window: false,
         }
     }
 
@@ -113,7 +137,145 @@ impl WorkloadSpec {
             data: Vec::new(),
             tables,
             one_shot_queries,
+            start_ms: None,
+            duration_ms: None,
+            seed: None,
+            metrics: Vec::new(),
+            each_query_from_own_window: false,
         }
+    }
+
+    pub fn data_start_ms(&self) -> Option<i64> {
+        self.data
+            .iter()
+            .map(|record| record.description.start_ms)
+            .chain(self.metrics_span().map(|(start_ms, _)| start_ms))
+            .min()
+    }
+
+    pub fn data_end_ms(&self) -> Option<i64> {
+        self.data
+            .iter()
+            .map(|record| record.description.start_ms + record.description.duration_ms as i64)
+            .chain(self.metrics_span().map(|(_, end_ms)| end_ms))
+            .max()
+    }
+
+    pub fn data_duration_ms(&self) -> u64 {
+        self.data
+            .iter()
+            .map(|record| record.description.duration_ms)
+            .chain(
+                self.metrics_span()
+                    .map(|(start_ms, end_ms)| (end_ms - start_ms).max(0) as u64),
+            )
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn metrics_span(&self) -> Option<(i64, i64)> {
+        if self.metrics.is_empty() {
+            return None;
+        }
+        let start_ms = self.start_ms.unwrap_or(0);
+        Some((start_ms, start_ms + self.duration_ms.unwrap_or(0)))
+    }
+
+    pub fn metric_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for name in self
+            .data
+            .iter()
+            .map(|record| &record.metric)
+            .chain(self.metrics.iter().map(|metric| &metric.name))
+        {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    pub fn query(&self, id: &str) -> Option<&WorkloadQuery> {
+        self.queries.iter().find(|query| query.id == id)
+    }
+
+    pub fn evaluation_times(&self, query: &WorkloadQuery) -> Vec<i64> {
+        let (Some(first), Some(end_ms)) = (self.first_evaluation_ms(query), self.data_end_ms())
+        else {
+            return Vec::new();
+        };
+        let interval_ms = query.evaluation_interval_ms as i64;
+        (0..)
+            .map(|i| first + i * interval_ms)
+            .take_while(|&t| t <= end_ms)
+            .collect()
+    }
+
+    pub fn first_evaluation_ms(&self, query: &WorkloadQuery) -> Option<i64> {
+        let start_ms = self.data_start_ms()?;
+        let interval_ms = query.evaluation_interval_ms as i64;
+        if interval_ms <= 0 {
+            return None;
+        }
+        let first = start_ms + query.window_ms as i64;
+        Some(first + (interval_ms - first.rem_euclid(interval_ms)) % interval_ms)
+    }
+
+    pub fn asked_from_ms(&self, query: &WorkloadQuery) -> Option<i64> {
+        if self.each_query_from_own_window {
+            self.first_evaluation_ms(query)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_due(&self, query: &WorkloadQuery, at_ms: i64) -> bool {
+        self.asked_from_ms(query)
+            .is_none_or(|from_ms| at_ms >= from_ms)
+    }
+
+    pub fn queries_due_at(&self, at_ms: i64) -> impl Iterator<Item = &WorkloadQuery> {
+        self.queries
+            .iter()
+            .filter(move |query| self.is_due(query, at_ms))
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        for query in &self.queries {
+            if query.window_ms == 0 || query.evaluation_interval_ms == 0 {
+                return Err(format!(
+                    "query {} needs a positive window and interval",
+                    query.id
+                ));
+            }
+        }
+        if self.metrics.is_empty() {
+            return Ok(());
+        }
+        let (Some(start_ms), Some(duration_ms), Some(_)) =
+            (self.start_ms, self.duration_ms, self.seed)
+        else {
+            return Err(format!(
+                "workload {} has metrics, so it needs start_ms, duration_ms and seed",
+                self.name
+            ));
+        };
+        if duration_ms <= 0 {
+            return Err("duration_ms must be positive".into());
+        }
+        for metric in &self.metrics {
+            metric.check()?;
+        }
+        for query in &self.queries {
+            if start_ms.rem_euclid(query.evaluation_interval_ms as i64) != 0 {
+                return Err(format!(
+                    "start_ms is not on query {}'s interval grid",
+                    query.id
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn dialects(&self) -> impl Iterator<Item = &SqlDialect> {
@@ -210,6 +372,28 @@ pub struct WorkloadQuery {
     pub evaluation_interval_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truth: Option<crate::accuracy::declared_truth::Truth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_metric: Option<String>,
+}
+
+impl WorkloadQuery {
+    pub fn text_in(&self, language: QueryLanguage) -> Option<&str> {
+        self.texts
+            .iter()
+            .find(|text| text.language == language)
+            .map(|text| text.text.as_str())
+    }
+
+    pub fn declared_truth(&self) -> Option<crate::accuracy::declared_truth::QueryTruth> {
+        Some(crate::accuracy::declared_truth::QueryTruth::new(
+            self.truth.as_ref()?,
+            self.window_ms as i64,
+        ))
+    }
 }
 
 /// A query text in one language.
@@ -287,9 +471,11 @@ pub trait SampleWriter: Send {
     fn write(&mut self, samples: &[Sample]) -> Result<(), EngineError>;
 }
 
-/// What an engine reports about one step besides time. It never reports its
-/// own CPU time, only counters it keeps itself, such as ClickHouse's
-/// per-query CPU counter.
+/// What an engine reports about one step besides the step's time. It never
+/// reports its own CPU time, only counters it keeps itself, such as
+/// ClickHouse's per-query CPU counter, and, from an adapter that asks each
+/// query by its own request, the wall time of each request in ns by query
+/// id, timed by the client; empty when the adapter does not time them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepReport {
@@ -297,6 +483,8 @@ pub struct StepReport {
     pub scanned_bytes: Option<u64>,
     /// The engine's own CPU counter for the step, in ns, when it keeps one.
     pub engine_reported_cpu_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query_wall_ns: BTreeMap<String, u64>,
 }
 
 /// What the harness measured for one step.

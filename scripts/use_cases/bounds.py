@@ -3,6 +3,8 @@
 import math
 import re
 
+import cases
+
 PLAIN, BOUND, RERUN = "plain", "bound", "rerun"
 POLICIES = (PLAIN, BOUND, RERUN)
 LOWER, UPPER = "_lower_bound", "_upper_bound"
@@ -133,13 +135,14 @@ def with_bound_queries(spec, max_error):
     """The spec plus, for each quantile query, the same query at phi - max_error and phi + max_error."""
     extra = []
     for q in spec["queries"]:
-        found = QUANTILE.search(q["promql"])
+        text = cases.promql(q)
+        found = QUANTILE.search(text)
         if not found:
             continue
         phi = float(found.group(1))
         for suffix, shifted in ((LOWER, max(0.0, phi - max_error)), (UPPER, min(1.0, phi + max_error))):
-            promql = q["promql"][:found.start(1)] + f"{shifted:g}" + q["promql"][found.end(1):]
-            shifted_query = {**q, "id": q["id"] + suffix, "promql": promql}
+            promql = text[:found.start(1)] + f"{shifted:g}" + text[found.end(1):]
+            shifted_query = {**q, "id": q["id"] + suffix, "texts": [{"language": "PromQl", "text": promql}]}
             if "truth" in q:
                 shifted_query["truth"] = {**q["truth"], "statistic": {"quantile": float(f"{shifted:g}")}}
             extra.append(shifted_query)

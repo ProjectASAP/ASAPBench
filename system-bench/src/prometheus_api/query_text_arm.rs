@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
-    Answers, EngineError, QueryLanguage, SeriesLabels, WorkloadSpec,
+    Answers, EngineError, QueryLanguage, SeriesLabels, StepReport, WorkloadSpec,
 };
 
 use super::query::ask_with_parameters;
@@ -10,11 +11,58 @@ use super::remote_write::{encode, request_of, send_until_accepted};
 
 pub const BATCH_SAMPLES: usize = 10_000;
 
+pub const REPLAY_REQUEST_SPAN_MS: i64 = 1000;
+
+#[derive(Debug, Clone)]
+pub struct Replay {
+    speed: f64,
+    data_start_ms: i64,
+    started: Option<Instant>,
+}
+
+impl Replay {
+    pub fn new(speed: f64, data_start_ms: i64) -> Replay {
+        Replay {
+            speed,
+            data_start_ms,
+            started: None,
+        }
+    }
+
+    pub fn wait_until(&mut self, data_ms: i64) {
+        let started = *self.started.get_or_insert_with(Instant::now);
+        let due = Duration::from_secs_f64(
+            (data_ms - self.data_start_ms).max(0) as f64 / 1e3 / self.speed,
+        );
+        let elapsed = started.elapsed();
+        if due > elapsed {
+            std::thread::sleep(due - elapsed);
+        }
+    }
+}
+
+pub const SLOWEST_SPEED: f64 = 0.001;
+
+pub fn check_speed(speed: Option<f64>) -> anyhow::Result<()> {
+    match speed {
+        Some(speed) if !(speed.is_finite() && speed > 0.0) => {
+            anyhow::bail!("--speed must be a positive number, not {speed}")
+        }
+        Some(speed) if speed < SLOWEST_SPEED => {
+            anyhow::bail!(
+                "--speed must be at least {SLOWEST_SPEED} (a thousandth of the data's own rate), not {speed}"
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryToAsk {
     pub id: String,
     pub text: String,
     pub keeps_metric_name: bool,
+    pub asked_from_ms: Option<i64>,
 }
 
 pub fn queries_to_ask(
@@ -32,6 +80,7 @@ pub fn queries_to_ask(
                     id: query.id.clone(),
                     text: text.text.clone(),
                     keeps_metric_name: is_bare_selector(&text.text),
+                    asked_from_ms: workload.asked_from_ms(query),
                 })
                 .ok_or_else(|| {
                     EngineError(format!("query {} has no text in {:?}", query.id, languages))
@@ -59,12 +108,32 @@ pub fn write_chunk(
     agent: &ureq::Agent,
     base: &str,
     chunk: &SampleChunk,
+    replay: Option<&mut Replay>,
 ) -> Result<(), EngineError> {
     let mut samples = chunk.samples.clone();
     samples.sort_by_key(|sample| sample.ts_ms);
-    for batch in samples.chunks(BATCH_SAMPLES) {
+    let send = |batch: &[aqpbm_core::harness::data::Sample]| {
         send_until_accepted(agent, base, &encode(&request_of(batch)))
-            .map_err(|error| EngineError(format!("{error:#}")))?;
+            .map(|_| ())
+            .map_err(|error| EngineError(format!("{error:#}")))
+    };
+    let Some(replay) = replay else {
+        for batch in samples.chunks(BATCH_SAMPLES) {
+            send(batch)?;
+        }
+        return Ok(());
+    };
+    let mut rest = &samples[..];
+    while let Some(first) = rest.first() {
+        let count = rest
+            .iter()
+            .take(BATCH_SAMPLES)
+            .take_while(|sample| sample.ts_ms - first.ts_ms < REPLAY_REQUEST_SPAN_MS)
+            .count();
+        let (batch, after) = rest.split_at(count);
+        replay.wait_until(batch[count - 1].ts_ms);
+        send(batch)?;
+        rest = after;
     }
     Ok(())
 }
@@ -75,10 +144,15 @@ pub fn ask_every_query(
     queries: &[QueryToAsk],
     at_ms: i64,
     parameters: &[(&str, &str)],
-) -> Result<Answers, EngineError> {
+) -> Result<(Answers, StepReport), EngineError> {
     let mut answers = BTreeMap::new();
+    let mut query_wall_ns = BTreeMap::new();
     for query in queries {
+        if query.asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
+            continue;
+        }
         let asked = ask_with_parameters(agent, base, &query.text, at_ms, parameters);
+        query_wall_ns.insert(query.id.clone(), (asked.seconds * 1e9).round() as u64);
         let samples = asked
             .outcome
             .map_err(|error| EngineError(format!("query {}: {error}", query.id)))?;
@@ -96,5 +170,11 @@ pub fn ask_every_query(
         }
         answers.insert(query.id.clone(), series);
     }
-    Ok(Answers(answers))
+    Ok((
+        Answers(answers),
+        StepReport {
+            query_wall_ns,
+            ..StepReport::default()
+        },
+    ))
 }

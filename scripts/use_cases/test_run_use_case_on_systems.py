@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
 
+import argparse
+import hashlib
+import io
+import json
+import os
+import tempfile
 import unittest
+import urllib.error
+import urllib.parse
 from unittest import mock
 
 import run_use_case
 import run_use_case_on_systems
-from run_use_case_on_systems import (backend_arms, cpu_seconds, describe_backend_plan, evaluation_counts, latency,
-                                     merged_exact, merged_groups, plan_groups, truth_errors, workload)
+from run_use_case_on_systems import (answered_query, backend_arms, backend_commit, backend_rev, cell_of,
+                                     describe_backend_plan, evaluation_counts, evaluation_steps,
+                                     harness_measurements, latency, merged_exact, merged_groups,
+                                     pinned_backend_commit, plan_groups, run_directory, trial_name, truth_errors,
+                                     workload, workload_name)
 
 SPEC = {
     "metrics": [
@@ -16,21 +27,21 @@ SPEC = {
          "series": [{"labels": {}, "baseline": {}}]},
     ],
 }
-QUERY = {"id": "p95", "promql": "quantile_over_time(0.95, cpu[5m])", "interval_ms": 60000,
-         "accuracy_metric": "rank"}
+QUERY = {"id": "p95", "texts": [{"language": "PromQl", "text": "quantile_over_time(0.95, cpu[5m])"}],
+         "evaluation_interval_ms": 60000, "accuracy_metric": "rank"}
 
 
 class WorkloadTest(unittest.TestCase):
     def test_sources_and_rate_follow_the_in_process_planner_workload(self):
         w = workload(SPEC, [QUERY], 0.05, 0.01)
         self.assertEqual(w["data_workload"]["sources"]["cpu"],
-                         {"series_count": 3, "sample_interval": 500, "values_non_negative": True})
+                         {"series_count": 3, "sample_interval": 500, "column_signs": {"value": "non_negative"}})
         self.assertEqual(w["data_workload"]["sources"]["requests"], {"series_count": 100, "sample_interval": 200})
         self.assertAlmostEqual(w["data_workload"]["arrival"]["ingesting"]["rows_per_second"], 6.0 + 500.0)
         query = w["query_workload"]["repeating_queries"][0]
         self.assertEqual(query["requirements"],
                          {"accuracy": {"max_error": 0.05, "failure_probability": 0.01, "accuracy_metric": "rank"}})
-        self.assertEqual(query["demand"], {"fixed_interval": 60000})
+        self.assertEqual(query["demand"], {"fixed_interval_at": {"interval": 60000, "evaluation_phase": 0}})
 
     def test_no_target_is_the_exact_requirement(self):
         self.assertEqual(workload(SPEC, [QUERY], None, 0.01)["query_workload"]["repeating_queries"][0]
@@ -43,11 +54,34 @@ class ArmsTest(unittest.TestCase):
                          ["noraw-eps0.1", "noraw-eps0.05", "noraw-eps0.01", "noraw-eps0.005"])
 
 
-class CpuSecondsTest(unittest.TestCase):
-    def test_ps_time_formats(self):
-        self.assertAlmostEqual(cpu_seconds("0:01.25"), 1.25)
-        self.assertAlmostEqual(cpu_seconds("2:03.00"), 123.0)
-        self.assertAlmostEqual(cpu_seconds("1:00:00"), 3600.0)
+def arm_result(cpu_source, cpu_ns, memory, marks=()):
+    job = {"marks": list(marks)}
+    return {"cpu_source": cpu_source, "server_cpu_ns_whole_arm": cpu_ns, "server_memory_after": memory,
+            "ingest": [job], "evaluate": [job]}
+
+
+class HarnessMeasurementsTest(unittest.TestCase):
+    def test_a_cgroup_server_adds_up_its_cells(self):
+        memory = {"current_bytes": 100, "anon_bytes": 0, "file_bytes": 0, "lifetime_peak_bytes": 300}
+        out = harness_measurements([arm_result("cgroup /g/cpu.stat", 2_000_000_000, memory),
+                                    None,
+                                    arm_result("cgroup /g/cpu.stat", 500_000_000,
+                                               {**memory, "current_bytes": 150, "lifetime_peak_bytes": 400})])
+        self.assertEqual(out, {"cpu and memory": "cgroup /g/cpu.stat", "cpu seconds": 2.5,
+                               "peak resident bytes": 400, "resident bytes at end": 150,
+                               "harness thread pinned": True})
+
+    def test_a_server_without_a_group_is_not_measured(self):
+        out = harness_measurements([arm_result("not measured", None, None, ["NotPinned", "IdleNotChecked"])])
+        self.assertEqual(out, {"cpu and memory": "not measured", "cpu seconds": None, "peak resident bytes": None,
+                               "resident bytes at end": None, "harness thread pinned": False})
+
+    def test_a_kernel_without_memory_peak_has_no_peak(self):
+        memory = {"current_bytes": 100, "anon_bytes": 0, "file_bytes": 0, "lifetime_peak_bytes": None}
+        out = harness_measurements([arm_result("cgroup /g/cpu.stat", 1_000_000_000, memory),
+                                    arm_result("cgroup /g/cpu.stat", 1_000_000_000, memory)])
+        self.assertEqual((out["cpu seconds"], out["peak resident bytes"], out["resident bytes at end"]),
+                         (2.0, None, 100))
 
 
 def answers(*values):
@@ -74,34 +108,61 @@ class ExactTest(unittest.TestCase):
                                         {"id": "b", "unsupported": "x"}]})
         self.assertEqual(out, {"a": {"max relative error": 0.1, "answers differing": 1, "answers": 2}})
 
+    def test_the_reference_check_against_truth_is_named_after_the_role(self):
+        reference = {"queries": [{"id": "a", "answers": answers((1.1, 0.1))}]}
+        checked = {"a": {"max relative error": 0.1, "answers differing": 1, "answers": 1}}
+        self.assertEqual(run_use_case_on_systems.truth_check_fields(reference, "VictoriaMetrics"),
+                         {"reference_vs_truth": checked, "victoriametrics_vs_truth": checked})
+        self.assertEqual(run_use_case_on_systems.truth_check_fields(reference, "ASAPQuery-backend"),
+                         {"reference_vs_truth": checked})
+
 
 class LatencyTest(unittest.TestCase):
-    def test_unsupported_queries_are_left_out(self):
-        document = {"queries": [{"id": "a", "costs": [{"query_seconds": s} for s in (0.001, 0.002, 0.003)]},
-                                {"id": "b", "unsupported": "x", "costs": [{"query_seconds": 9.0}]}]}
+    def test_query_latency_is_per_query_evaluation_and_the_step_has_its_own_keys(self):
+        document = {"queries": [{"id": "a", "costs": [{"time": 1, "query_seconds": 0.001},
+                                                      {"time": 2, "query_seconds": 0.001},
+                                                      {"time": 3, "query_seconds": 0.001}]},
+                                {"id": "b", "costs": [{"time": 2, "query_seconds": 0.002},
+                                                      {"time": 3, "query_seconds": 0.005}]},
+                                {"id": "c", "unsupported": "x", "costs": [{"time": 1, "query_seconds": 9.0}]}],
+                    "evaluation steps": [{"time": 1, "step seconds": 0.001, "queries": ["a"]},
+                                         {"time": 2, "step seconds": 0.003, "queries": ["a", "b"]},
+                                         {"time": 3, "step seconds": 0.006, "queries": ["a", "b"]}]}
         out = latency(document)
         self.assertAlmostEqual(out["mean query ms"], 2.0)
-        self.assertAlmostEqual(out["median query ms"], 2.0)
-        self.assertEqual(out["evaluations"], 3)
+        self.assertAlmostEqual(out["median query ms"], 1.0)
+        self.assertAlmostEqual(out["p99 query ms"], 5.0)
+        self.assertEqual(out["evaluations"], 5)
+        self.assertAlmostEqual(out["mean evaluation step ms"], 10 / 3)
+        self.assertAlmostEqual(out["median evaluation step ms"], 3.0)
+        self.assertEqual(out["evaluation steps"], 3)
+        self.assertAlmostEqual(out["queries per evaluation step"], 5 / 3)
 
-    def test_failed_evaluations_are_left_out(self):
-        document = {"queries": [{"id": "a", "costs": [{"query_seconds": 0.001, "series_returned": 2},
-                                                      {"query_seconds": 5.0, "series_returned": None}]}]}
-        self.assertEqual(latency(document)["evaluations"], 1)
+    def test_no_evaluation_no_latency(self):
+        self.assertEqual(latency({"queries": [{"id": "a", "unsupported": "x"}], "evaluation steps": []}), {})
+
+
+def plan_node(node, payload, parameters=None, lifetime="None"):
+    return {"id": node, "payload": payload, "parameters": parameters, "lifetime": lifetime}
 
 
 class PlanTest(unittest.TestCase):
-    def test_sketches_and_stored_outputs_below_the_query_root(self):
-        kll = {"algorithm": "Kll", "params": {"k": 200}}
-        plan = {"dag": {"dag": {
-            "nodes": [{"id": 0, "payload": {}}, {"id": 1, "payload": {"Sketch": [kll, "x"]}},
-                      {"id": 2, "payload": {"Sketch": [{"algorithm": "Hll", "params": {"p": 12}}, "y"]}},
-                      {"id": 3, "payload": {}}],
-            "edges": [{"producer": 0, "consumer": 1}, {"producer": 1, "consumer": 3}, {"producer": 0, "consumer": 2}]}},
-            "queries": [{"query": "a", "root_node_id": 3}, {"query": "b", "root_node_id": 2}],
-            "stored_outputs": [{"node_id": 1}, {"node_id": 2}]}
-        self.assertEqual(describe_backend_plan(plan, "a"), 'Kll {"k":200} (1 stored outputs)')
-        self.assertEqual(describe_backend_plan(plan, "b"), 'Hll {"p":12} (1 stored outputs)')
+    def test_sketches_and_materialized_views_below_the_query_root(self):
+        kept = {"AcrossEvaluations": "Memory"}
+        plan = {"wire_version": 15, "query_texts": ["a", "b"], "dag": {
+            "nodes": [plan_node(0, {"NonASAP": {"Scan": {}}}, lifetime=kept),
+                      plan_node(1, {"ASAP": {"SummaryTumblingWindowChain": {}}}, {"Kll": {"k": 200}}, kept),
+                      plan_node(2, {"ASAP": {"SummaryMerge": {}}}, {"Kll": {"k": 200}}, {"OneEvaluation": "Memory"}),
+                      plan_node(3, {"ASAP": {"SummaryTumblingWindowChain": {}}}, {"Kmv": {"k": 4323}}, kept),
+                      plan_node(4, {"ASAP": {"FinalizeExactAccumulator": {}}})],
+            "edges": [{"producer": 0, "consumer": 1}, {"producer": 1, "consumer": 2}, {"producer": 0, "consumer": 3},
+                      {"producer": 0, "consumer": 4}],
+            "roots": [2, 3], "scalar_roots": []}}
+        self.assertEqual(describe_backend_plan(plan, "a"), 'Kll {"k":200} (1 materialized views)')
+        self.assertEqual(describe_backend_plan(plan, "b"), 'Kmv {"k":4323} (1 materialized views)')
+        plan["query_texts"].append("c")
+        plan["dag"]["roots"].append(4)
+        self.assertEqual(describe_backend_plan(plan, "c"), "exact (0 materialized views)")
 
 
 def planner(unplannable, conflicts):
@@ -148,15 +209,19 @@ class MergedGroupsTest(unittest.TestCase):
         def ran(ids, cpu, peak):
             asked = {"use_case": "u", "run_seconds": 1.0, "write": {"samples": 1},
                      "queries": [{"id": i, "costs": [{"query_seconds": 0.002}], "failed_evaluations": 0}
-                                 for i in ids]}
-            return asked, {"cpu seconds": cpu, "peak resident bytes": peak, "failed evaluations": {}}
+                                 for i in ids],
+                     "evaluation steps": [{"time": 60000, "step seconds": 0.002, "queries": ids}]}
+            return asked, {"cpu seconds": cpu, "peak resident bytes": peak, "failed evaluations": {},
+                           "data writes": 1}
         asked, summary = merged_groups(spec_of("a", "b", "c"), [ran(["c"], 1.0, 10), ran(["a", "b"], 2.0, 30)])
         self.assertEqual([q["id"] for q in asked["queries"]], ["a", "b", "c"])
         self.assertEqual([g["queries"] for g in asked["groups"]], [["c"], ["a", "b"]])
         self.assertEqual(summary["instances"], 2)
+        self.assertEqual(summary["data writes"], 2)
         self.assertEqual(summary["cpu seconds"], 3.0)
         self.assertEqual(summary["peak resident bytes"], 30)
         self.assertEqual(summary["evaluations"], 3)
+        self.assertEqual(summary["evaluation steps"], 2)
 
     def test_one_group_is_returned_unchanged(self):
         only = ({"queries": []}, {"cpu seconds": 1.0})
@@ -169,6 +234,551 @@ class EvaluationCountsTest(unittest.TestCase):
                  "costs": [{"series_returned": 0}, {"series_returned": 2}, {"series_returned": None}]}
         self.assertEqual(evaluation_counts(query),
                          {"evaluations": 3, "failed evaluations": 1, "empty evaluations": 1})
+
+
+class BenchmarkExternalTest(unittest.TestCase):
+    def test_one_workload_holds_every_query_of_the_server_each_asked_from_its_own_window(self):
+        spec = {"name": "uc", "start_ms": 0, "duration_ms": 60000, "seed": 1, "metrics": [],
+                "queries": [QUERY, {**QUERY, "id": "p99 canary"}]}
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "run")
+            name = run_directory(path, spec, spec["queries"], "noraw-eps0.05", "noraw-eps0.05 group")
+            self.assertEqual(name, "noraw-eps0.05-group")
+            self.assertEqual(os.listdir(os.path.join(path, "workloads")), ["noraw-eps0.05-group.json"])
+            with open(os.path.join(path, "workloads", "noraw-eps0.05-group.json")) as f:
+                written = json.load(f)
+            self.assertEqual((written["name"], [q["id"] for q in written["queries"]]),
+                             ("noraw-eps0.05-group", ["p95", "p99 canary"]))
+            self.assertIs(written["each_query_from_own_window"], True)
+            self.assertEqual(written["seed"], 1)
+            with open(os.path.join(path, "plans", "noraw-eps0.05", "variant.json")) as f:
+                self.assertEqual(json.load(f), {"substitutions_allowed": True, "plans": False})
+            self.assertEqual(sorted(os.listdir(path)), ["data", "plans", "results", "workloads"])
+
+    def test_a_cell_gives_its_result_or_why_it_did_not_run(self):
+        with tempfile.TemporaryDirectory() as path:
+            results = os.path.join(path, "results", "victoriametrics")
+            os.makedirs(results)
+            for name, outcome in (("a", "Ran"), ("b", {"NotRun": {"error": "the job failed: query b: 422"}}),
+                                  ("c", {"NoPlan": {"reason": "ExcludedByDeployment"}})):
+                with open(os.path.join(results, f"{name}__v.cell.json"), "w") as f:
+                    json.dump({"engine": "victoriametrics", "workload": name, "variant": "v", "outcome": outcome}, f)
+            with open(os.path.join(results, "a__v.json"), "w") as f:
+                json.dump({"answers": []}, f)
+            self.assertEqual(cell_of(path, "victoriametrics", "a", "v"), ({"answers": []}, None))
+            self.assertEqual(cell_of(path, "victoriametrics", "b", "v"),
+                             (None, {"failed": "the job failed: query b: 422"}))
+            self.assertEqual(cell_of(path, "victoriametrics", "c", "v"), (None, {"unsupported": "ExcludedByDeployment"}))
+
+    def test_a_query_that_failed_at_run_time_is_a_failure_of_that_query_and_the_other_keeps_its_answers(self):
+        spec = {"name": "uc", "start_ms": 0, "duration_ms": 120000, "metrics": [],
+                "queries": [QUERY, {**QUERY, "id": "p99"}]}
+        reason = "the job failed: query p99: 422 Unprocessable Entity: the query matches more than 300000 series"
+        started = []
+
+        def start(args, workdir, name):
+            started.append(name)
+            return FakeServer(), ["--victoriametrics-url", "http://vm"], os.path.join(workdir, "d")
+
+        def cell_of_(path, engine, workload_, variant):
+            with open(os.path.join(path, "workloads", f"{workload_}.json")) as f:
+                ids = [q["id"] for q in json.load(f)["queries"]]
+            return (None, {"failed": reason}) if "p99" in ids else (ran_result(ids), None)
+
+        with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
+                mock.patch.object(run_use_case_on_systems, "start_victoriametrics", start), \
+                mock.patch.object(run_use_case_on_systems, "refused_queries", lambda url, queries, at_ms: {}), \
+                mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
+                mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
+            document, summary = run_use_case_on_systems.run_unplanned(
+                argparse.Namespace(speed=None, keep_data=True), "victoriametrics", "spec.json", spec, root, None)
+            self.assertEqual(sorted(os.listdir(os.path.join(root, "victoriametrics-each-query-run", "workloads"))),
+                             ["p95.json", "p99.json"])
+        self.assertEqual(started, ["victoriametrics", "victoriametrics-each-query"])
+        p95, p99 = document["queries"]
+        self.assertEqual((p95["evaluations"], "failed" in p95, p95["failed_evaluations"]), (1, False, 0))
+        self.assertEqual((p99["failed"], p99["failures"], p99["failed_evaluations"], "unsupported" in p99),
+                         (reason, [reason], 1, False))
+        self.assertEqual(run_use_case_on_systems.failed_queries(document), {"p99": reason})
+        self.assertEqual((summary["failed"], summary["failed evaluations"], summary["data writes"]),
+                         ({"p99": reason}, {"p99": 1}, 1))
+        self.assertEqual(summary["ran again one query per workload"], [{"queries": ["p95", "p99"], "failed": reason}])
+        truth = {"queries": [{"id": "p95", "answers": answers((1.0, 0.0))}, {"id": "p99", "answers": []}]}
+        exact, sources = merged_exact(document, truth)
+        self.assertEqual(exact["queries"], document["queries"])
+        self.assertEqual(sources["p95"], "VictoriaMetrics")
+        self.assertIn("failed while running", sources["p99"])
+        report = run_use_case_on_systems.query_report(
+            spec, document, {"queries": [{"id": "p95", "costs": []}, dict(p99)]}, {}, {},
+            ("VictoriaMetrics", "ASAPQuery-backend"))
+        self.assertNotIn("failed", report["p95"]["VictoriaMetrics"])
+        self.assertEqual(report["p99"]["VictoriaMetrics"]["failed"], reason)
+        self.assertEqual(report["p99"]["ASAPQuery-backend"]["failed"], reason)
+
+    def test_a_query_of_a_data_plane_that_failed_is_run_alone_and_the_others_keep_their_answers(self):
+        spec = {"name": "uc", "start_ms": 0, "duration_ms": 120000, "metrics": [],
+                "queries": [text_query("q1"), text_query("q2"), text_query("q3")]}
+        reason = "the job failed: query q2: request timed out"
+        started = []
+
+        def start(args, workdir, name, spec_, plan):
+            started.append(name)
+            return FakeServer(), [], os.path.join(workdir, "v")
+
+        def cell_of_(path, engine, workload_, variant):
+            with open(os.path.join(path, "workloads", f"{workload_}.json")) as f:
+                ids = [q["id"] for q in json.load(f)["queries"]]
+            return (None, {"failed": reason}) if "q2" in ids else (ran_result(ids), None)
+
+        with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
+                mock.patch.object(run_use_case_on_systems, "plan_groups",
+                                  lambda binary, spec_, arm, workdir, calls=None: (
+                                      [("plan.json", {}, list(spec_["queries"]))], {})), \
+                mock.patch.object(run_use_case_on_systems, "start_backend", start), \
+                mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
+                mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
+            asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
+                argparse.Namespace(backend_dir=root, speed=None, keep_data=True), "asapquery-backend", "spec.json",
+                spec, "noraw", root, None)
+        self.assertEqual(started, ["noraw", "noraw-query-q1", "noraw-query-q2", "noraw-query-q3"])
+        self.assertEqual([(q["id"], q["evaluations"], q.get("failed"), q["failed_evaluations"])
+                          for q in asked["queries"]],
+                         [("q1", 1, None, 0), ("q2", 0, reason, 1), ("q3", 1, None, 0)])
+        self.assertEqual((unsupported, summary["failed"], summary["failed evaluations"], summary["data writes"]),
+                         ({}, {"q2": reason}, {"q2": 1}, 2))
+        self.assertEqual(summary["ran again one query per workload"],
+                         [{"queries": ["q1", "q2", "q3"], "failed": reason}])
+
+    def test_a_query_alone_that_failed_before_it_was_asked_has_no_failed_evaluation(self):
+        busy = "the job failed: core 3 is 40% busy (load average 1.2), above the 10% limit"
+        document = run_use_case_on_systems.asked_cells({"name": "uc", "queries": [QUERY]}, "VictoriaMetrics",
+                                                       [([QUERY], (None, {"failed": busy}))], None)
+        self.assertEqual((document["queries"][0]["failed"], document["queries"][0]["failed_evaluations"]), (busy, 0))
+
+    def test_a_run_where_every_query_failed_writes_its_failures(self):
+        answer = {"time": 60000, "series": {}, "value": 1.0}
+        exact = {"use_case": "uc", "queries": [{"id": "a", "unit": "s", "failed": "the job failed: query a: 422",
+                                                "failed_evaluations": 1, "costs": []},
+                                               {"id": "b", "unit": "s", "failed": "the job failed: query b: 422",
+                                                "failed_evaluations": 1, "costs": []}]}
+        approx = {"queries": [{"id": "a", "answers": [answer], "costs": [{"time": 60000, "series_returned": 1}]},
+                              {"id": "b", "answers": [answer], "costs": [{"time": 60000, "series_returned": 1}]}]}
+        case = {"signal": lambda query: "s", "split": {}}
+        details = {"failed": {"a": "VictoriaMetrics failed while running: the job failed: query a: 422",
+                              "b": "VictoriaMetrics failed while running: the job failed: query b: 422"}}
+        with tempfile.TemporaryDirectory() as data, mock.patch("sys.stderr"):
+            run_use_case_on_systems.write_arm(data, case, "r", exact, approx, {}, details, {"start_ms": 0})
+            with open(os.path.join(data, "runs", "index.json")) as f:
+                self.assertEqual(json.load(f)[0]["details"]["failed"], details["failed"])
+            with open(os.path.join(data, "runs", "r", "low_level.json")) as f:
+                self.assertEqual([(r["labels"]["query"], r["labels"]["arm"], r["metric"], r["value"])
+                                  for r in json.load(f)],
+                                 [("a", "exact", "failed_evaluations", 1), ("b", "exact", "failed_evaluations", 1)])
+
+    def test_a_failed_query_is_neither_scored_nor_dropped_from_the_run(self):
+        answer = {"time": 60000, "series": {}, "value": 1.0}
+        exact = {"use_case": "uc", "queries": [{"id": "a", "unit": "s", "answers": [answer], "costs": []},
+                                               {"id": "b", "unit": "s", "answers": [answer], "costs": []}]}
+        approx = {"queries": [{"id": "a", "answers": [answer], "costs": []},
+                              {"id": "b", "failed": "the job failed: query b: 422", "costs": []}]}
+        case = {"signal": lambda query: "s", "split": {},
+                "derive": lambda *a: self.fail("decisions derived without query b")}
+        with tempfile.TemporaryDirectory() as data, mock.patch("sys.stderr"):
+            run_use_case_on_systems.write_arm(data, case, "r", exact, approx, {}, {"failed": {"b": "x"}}, {})
+            with open(os.path.join(data, "runs", "index.json")) as f:
+                self.assertEqual(json.load(f)[0]["details"], {"failed": {"b": "x"}})
+            with open(os.path.join(data, "runs", "r", "query_result.json")) as f:
+                self.assertEqual({r["labels"]["query"] for r in json.load(f)}, {"a"})
+
+    def test_an_arm_result_becomes_answers_and_per_evaluation_costs(self):
+        result = {"answers": [[60000, {"p95": [[{"host": "a"}, 2.0], [{"host": "b"}, None]]}],
+                              [120000, {"p95": []}]],
+                  "evaluate": [{"median": {"wall_ns": 2_500_000, "report": {"query_wall_ns": {"p95": 2_000_000}}}},
+                               {"median": {"wall_ns": 1_500_000, "report": {"query_wall_ns": {"p95": 1_000_000}}}}]}
+        self.assertEqual(answered_query({**QUERY, "threshold": 3000}, result)["threshold"], 3000.0)
+        self.assertIsInstance(answered_query({**QUERY, "threshold": 3000}, result)["threshold"], float)
+        query = answered_query({**QUERY, "unit": "s", "threshold": 1.5}, result)
+        self.assertEqual(query["answers"], [{"time": 60000, "series": {"host": "a"}, "value": 2.0}])
+        self.assertEqual(query["not_finite_answers"], 1)
+        self.assertEqual(query["costs"], [{"time": 60000, "query_seconds": 0.002, "series_returned": 2},
+                                          {"time": 120000, "query_seconds": 0.001, "series_returned": 0}])
+        self.assertEqual((query["promql"], query["unit"], query["threshold"], query["evaluations"]),
+                         ("quantile_over_time(0.95, cpu[5m])", "s", 1.5, 2))
+
+    def test_a_query_is_answered_and_timed_only_where_it_was_asked_each_by_its_own_request(self):
+        result = {"answers": [[60000, {"short": [[{}, 1.0]]}],
+                              [120000, {"short": [[{}, 2.0]], "p95": [[{}, 3.0]]}]],
+                  "evaluate": [{"median": {"wall_ns": 1_000_000, "report": {"query_wall_ns": {"short": 900_000}}}},
+                               {"median": {"wall_ns": 3_000_000,
+                                           "report": {"query_wall_ns": {"short": 1_000_000, "p95": 1_800_000}}}}]}
+        query = answered_query(QUERY, result)
+        self.assertEqual(query["answers"], [{"time": 120000, "series": {}, "value": 3.0}])
+        self.assertEqual(query["costs"], [{"time": 120000, "series_returned": 1, "query_seconds": 0.0018}])
+        self.assertEqual(query["evaluations"], 1)
+        short = answered_query({**QUERY, "id": "short"}, result)
+        self.assertEqual(short["costs"], [{"time": 60000, "series_returned": 1, "query_seconds": 0.0009},
+                                          {"time": 120000, "series_returned": 1, "query_seconds": 0.001}])
+        self.assertEqual(evaluation_steps(result),
+                         [{"time": 60000, "step seconds": 0.001, "queries": ["short"]},
+                          {"time": 120000, "step seconds": 0.003, "queries": ["p95", "short"]}])
+        untimed = {**result, "evaluate": [{"median": {"wall_ns": 1_000_000}}, {"median": {"wall_ns": 3_000_000}}]}
+        self.assertEqual(answered_query({**QUERY, "id": "short"}, untimed)["costs"],
+                         [{"time": 60000, "series_returned": 1}, {"time": 120000, "series_returned": 1}])
+        self.assertEqual(workload_name("a/b__c"), "a-b_c")
+        self.assertEqual(workload_name("top10_clients"), "top10_clients")
+
+
+class BackendPinTest(unittest.TestCase):
+    def build(self, root, commit):
+        binaries = os.path.join(root, "target", "release")
+        os.makedirs(binaries)
+        record = f"commit {commit}\nrustc rustc 1.100.0\n"
+        for binary in ("control_plane", "data_plane"):
+            with open(os.path.join(binaries, binary), "wb") as f:
+                f.write(f"{binary} of {commit}".encode())
+            record += f"{binary}_sha256 {hashlib.sha256(f'{binary} of {commit}'.encode()).hexdigest()}\n"
+        with open(os.path.join(root, "build.txt"), "w") as f:
+            f.write(record)
+        return binaries
+
+    def test_the_pin_is_the_commit_the_backend_script_builds(self):
+        with open(run_use_case_on_systems.BACKEND_PIN_SCRIPT) as f:
+            self.assertIn(f"commit={pinned_backend_commit()}\n", f.read())
+
+    def test_a_build_of_the_pinned_commit_runs_and_another_is_refused(self):
+        pinned = pinned_backend_commit()
+        with tempfile.TemporaryDirectory() as root:
+            binaries = self.build(os.path.join(root, "pinned"), pinned)
+            self.assertEqual(backend_commit(binaries), pinned)
+            self.assertEqual(backend_rev(binaries), (pinned[:8], None))
+            other = self.build(os.path.join(root, "other"), "0" * 40)
+            args = run_use_case_on_systems.argparse.Namespace(reference="victoriametrics",
+                                                              candidate="asapquery-backend", backend_dir=other)
+            parser = run_use_case_on_systems.argparse.ArgumentParser()
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                run_use_case_on_systems.check_backend_pin(parser, args)
+            run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
+                reference="victoriametrics", candidate="asapquery-backend", backend_dir=binaries))
+
+    def test_binaries_other_than_the_ones_build_txt_records_are_refused(self):
+        pinned = pinned_backend_commit()
+        with tempfile.TemporaryDirectory() as root:
+            binaries = self.build(os.path.join(root, "pinned"), pinned)
+            with open(os.path.join(binaries, "data_plane"), "ab") as f:
+                f.write(b" rebuilt from changed sources")
+            self.assertIsNone(backend_commit(binaries))
+            parser = run_use_case_on_systems.argparse.ArgumentParser()
+            for accepted in (None, pinned[:8]):
+                with self.assertRaises(SystemExit), mock.patch("sys.stderr") as stderr:
+                    run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
+                        reference="victoriametrics", candidate="asapquery-backend", backend_dir=binaries,
+                        accept_backend_commit=accepted))
+                self.assertIn("is not the data_plane", "".join(c.args[0] for c in stderr.write.call_args_list))
+            os.remove(os.path.join(binaries, "control_plane"))
+            self.assertEqual(run_use_case_on_systems.recorded_build(binaries), (pinned, ["control_plane",
+                                                                                         "data_plane"]))
+
+    def test_another_commit_runs_when_accepted_and_the_output_records_it(self):
+        pinned = pinned_backend_commit()
+        with tempfile.TemporaryDirectory() as root:
+            other = self.build(os.path.join(root, "other"), "0" * 40)
+            parser = run_use_case_on_systems.argparse.ArgumentParser()
+            accepted = run_use_case_on_systems.argparse.Namespace(
+                reference="victoriametrics", candidate="asapquery-backend", backend_dir=other,
+                accept_backend_commit="00000000")
+            with mock.patch("sys.stderr"):
+                run_use_case_on_systems.check_backend_pin(parser, accepted)
+            self.assertEqual(run_use_case_on_systems.backend_pin_fields(accepted),
+                             {"backend_rev_accepted": "00000000", "backend_pinned_rev": pinned[:8]})
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
+                    reference="victoriametrics", candidate="asapquery-backend", backend_dir=other,
+                    accept_backend_commit="11111111"))
+            self.assertEqual(run_use_case_on_systems.backend_pin_fields(run_use_case_on_systems.argparse.Namespace(
+                accept_backend_commit=None)), {})
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            run_use_case_on_systems.main(["5", "--accept-backend-commit", "abc"])
+
+
+class FakeServer:
+    cgroup_directory = None
+
+    def stop(self):
+        pass
+
+
+def ran_result(ids):
+    job = {"median": {"wall_ns": 1_000_000, "report": {"query_wall_ns": {i: 1_000_000 for i in ids}}}, "marks": []}
+    return {"answers": [[1000, {i: [[{}, 1.0]] for i in ids}]], "evaluate": [job], "ingest": [job],
+            "ingested_samples": 10, "cpu_source": "not measured"}
+
+
+def text_query(i):
+    return {"id": i, "texts": [{"language": "PromQl", "text": f"sum({i})"}], "window_ms": 1000,
+            "evaluation_interval_ms": 1000}
+
+
+class VictoriaMetricsRefusalTest(unittest.TestCase):
+    def test_a_query_victoriametrics_refuses_before_the_data_is_unsupported(self):
+        def get_(url, timeout=5):
+            if "entropy_over_time" in urllib.parse.unquote_plus(url):
+                raise urllib.error.HTTPError(url, 422, "Unprocessable Entity", {}, io.BytesIO(
+                    b'{"status":"error","errorType":"422","error":"unsupported function \\"entropy_over_time\\""}'))
+            if "broken" in url:
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+            return 200, '{"status":"success","data":{"resultType":"vector","result":[]}}'
+
+        entropy = {"id": "entropy", "texts": [{"language": "PromQl", "text": "entropy_over_time(b[1m])"}]}
+        with mock.patch.object(run_use_case_on_systems, "get", get_):
+            self.assertEqual(run_use_case_on_systems.refused_queries("http://vm", [text_query("q1"), entropy], 0),
+                             {"entropy": 'unsupported function "entropy_over_time"'})
+            with self.assertRaises(urllib.error.HTTPError):
+                run_use_case_on_systems.refused_queries("http://vm", [text_query("broken")], 0)
+
+    def test_the_server_runs_only_the_queries_it_accepts_and_lists_the_others_as_unsupported(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [],
+                "queries": [text_query("q1"), text_query("q2"), text_query("q3")]}
+        asked = []
+
+        def cell_of_(path, engine, workload_, variant):
+            with open(os.path.join(path, "workloads", f"{workload_}.json")) as f:
+                asked.extend(q["id"] for q in json.load(f)["queries"])
+            return ran_result(asked), None
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(run_use_case_on_systems, "start_victoriametrics", lambda args, workdir, name: (
+                    FakeServer(), ["--victoriametrics-url", "http://vm"], os.path.join(root, "d"))), \
+                mock.patch.object(run_use_case_on_systems, "refused_queries",
+                                  lambda url, queries, at_ms: {"q2": "unsupported function"}), \
+                mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
+                mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
+            args = argparse.Namespace(speed=None, keep_data=True)
+            document, summary = run_use_case_on_systems.run_unplanned(args, "victoriametrics", "spec.json", spec,
+                                                                      root, None)
+        self.assertEqual(asked, ["q1", "q3"])
+        self.assertEqual([(q["id"], q.get("unsupported"), q["evaluations"]) for q in document["queries"]],
+                         [("q1", None, 1), ("q2", "unsupported function", 0), ("q3", None, 1)])
+        self.assertEqual((summary["unsupported"], summary["failed"], summary["data writes"]),
+                         ({"q2": "unsupported function"}, {}, 1))
+
+    def test_a_server_that_refuses_every_query_records_no_earlier_engine_run(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
+        with tempfile.TemporaryDirectory() as root:
+            earlier = os.path.join(root, "victoriametrics-run", "results", "victoriametrics")
+            os.makedirs(earlier)
+            with open(os.path.join(earlier, "engine-run-20261129T000000.000Z.json"), "w") as f:
+                json.dump({"harness_version": "earlier", "machine": {"cpu_model": "earlier"}}, f)
+            with mock.patch.object(run_use_case_on_systems, "start_victoriametrics", lambda args, workdir, name: (
+                        FakeServer(), ["--victoriametrics-url", "http://vm"], os.path.join(root, "d"))), \
+                    mock.patch.object(run_use_case_on_systems, "refused_queries",
+                                      lambda url, queries, at_ms: {"q1": "unsupported function"}):
+                document, _ = run_use_case_on_systems.run_unplanned(argparse.Namespace(speed=None, keep_data=True),
+                                                                    "victoriametrics", "spec.json", spec, root, None)
+        self.assertEqual((document["harness_version"], document["machine"]), (None, None))
+        self.assertEqual(document["queries"][0]["unsupported"], "unsupported function")
+
+
+def every(i, interval_ms):
+    return {**text_query(i), "evaluation_interval_ms": interval_ms}
+
+
+def harness_cell(path, engine, workload_, variant):
+    with open(os.path.join(path, "workloads", f"{workload_}.json")) as f:
+        queries = json.load(f)["queries"]
+    intervals = sorted({q["evaluation_interval_ms"] for q in queries})
+    if len(intervals) > 1:
+        return None, {"failed": f"workload {workload_}: query runs every {intervals[1]} ms but the first query "
+                                f"every {intervals[0]} ms; one interval per workload"}
+    return ran_result([q["id"] for q in queries]), None
+
+
+class EvaluationIntervalsTest(unittest.TestCase):
+    def spec(self):
+        return {"name": "x", "start_ms": 0, "duration_ms": 120000, "metrics": [],
+                "queries": [every("q10", 10000), every("q60", 60000), every("r10", 10000)]}
+
+    def test_one_interval_is_one_workload_and_two_are_one_workload_each(self):
+        self.assertEqual(run_use_case_on_systems.interval_groups("vm", [every("a", 10000), every("b", 10000)]),
+                         [("vm", [every("a", 10000), every("b", 10000)])])
+        self.assertEqual([(name, [q["id"] for q in members])
+                          for name, members in run_use_case_on_systems.interval_groups("vm", self.spec()["queries"])],
+                         [("vm-every-10000ms", ["q10", "r10"]), ("vm-every-60000ms", ["q60"])])
+
+    def test_victoriametrics_answers_queries_of_two_intervals_from_one_server(self):
+        spec, started = self.spec(), []
+
+        def start(args, workdir, name):
+            started.append(name)
+            return FakeServer(), ["--victoriametrics-url", "http://vm"], os.path.join(workdir, "d")
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(run_use_case_on_systems, "start_victoriametrics", start), \
+                mock.patch.object(run_use_case_on_systems, "refused_queries", lambda url, queries, at_ms: {}), \
+                mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
+                mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
+            document, summary = run_use_case_on_systems.run_unplanned(
+                argparse.Namespace(speed=None, keep_data=True), "victoriametrics", "spec.json", spec, root, None)
+            self.assertEqual(sorted(os.listdir(os.path.join(root, "victoriametrics-run", "workloads"))),
+                             ["victoriametrics-every-10000ms.json", "victoriametrics-every-60000ms.json"])
+        self.assertEqual(started, ["victoriametrics"])
+        self.assertEqual([(q["id"], q["evaluations"], "failed" in q) for q in document["queries"]],
+                         [("q10", 1, False), ("q60", 1, False), ("r10", 1, False)])
+        self.assertEqual((summary["failed"], summary["data writes"]), ({}, 2))
+
+    def test_the_backend_runs_one_data_plane_per_interval_of_a_planning_group(self):
+        spec, started = self.spec(), []
+
+        def start(args, workdir, name, spec_, plan):
+            started.append(name)
+            return FakeServer(), [], os.path.join(workdir, "v")
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(run_use_case_on_systems, "plan_groups",
+                                  lambda binary, spec_, arm, workdir, calls=None: (
+                                      [("plan.json", {}, list(spec_["queries"]))], {})), \
+                mock.patch.object(run_use_case_on_systems, "start_backend", start), \
+                mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
+                mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
+            args = argparse.Namespace(backend_dir=root, speed=None, keep_data=True)
+            asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
+                args, "asapquery-backend", "spec.json", spec, "noraw", root, None)
+        self.assertEqual(started, ["noraw-every-10000ms", "noraw-every-60000ms"])
+        self.assertEqual([(q["id"], q["evaluations"], "failed" in q) for q in asked["queries"]],
+                         [("q10", 1, False), ("q60", 1, False), ("r10", 1, False)])
+        self.assertEqual((unsupported, summary["failed"], summary["data writes"]), ({}, {}, 2))
+
+
+class ReferenceBackendTest(unittest.TestCase):
+    def systems(self, root, planned, unplannable):
+        def plan_groups_(binary, spec, arm, workdir, calls=None):
+            members = [q for q in spec["queries"] if q["id"] in planned]
+            return ([("plan.json", {}, members)] if members else []), {i: "refused" for i in unplannable}
+
+        def cell_of_(path, engine, workload_, variant):
+            with open(os.path.join(path, "workloads", f"{workload_}.json")) as f:
+                return ran_result([q["id"] for q in json.load(f)["queries"]]), None
+
+        scored_with = []
+
+        def scored_(args, spec_path, document, exact_path, out):
+            scored_with.append(exact_path)
+            return document
+
+        patches = [mock.patch.object(run_use_case_on_systems, name, value) for name, value in (
+            ("plan_groups", plan_groups_), ("cell_of", cell_of_), ("scored", scored_),
+            ("benchmark_external", lambda *a, **k: None),
+            ("start_backend", lambda args, workdir, name, spec, plan: (FakeServer(), [], os.path.join(root, "v"))),
+            ("start_victoriametrics", lambda args, workdir, name: (
+                FakeServer(), ["--victoriametrics-url", "http://127.0.0.1:1"], os.path.join(root, "d"))),
+            ("refused_queries", lambda url, queries, at_ms: {}),
+            ("backend_rev", lambda backend_dir: ("8263b22b", None)),
+            ("engine_run_record", lambda path, engine: {"harness_version": "0.1.0+fb194821",
+                                                        "machine": {"cpu_model": "Test CPU"}}))]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return scored_with
+
+    def args(self, root):
+        return argparse.Namespace(reference="asapquery-backend", candidate="victoriametrics", backend_dir=root,
+                                  planeval="planeval", data_root="d", speed=None, keep_data=True, arm=None,
+                                  trials=1, approxbench="approxbench", max_core_busy=0.1, own_cgroup=False)
+
+    def test_a_spec_runs_with_the_backend_as_reference_and_is_scored_against_its_answers(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
+        with tempfile.TemporaryDirectory() as root:
+            scored_with = self.systems(root, {"q1"}, set())
+            with mock.patch("sys.stderr"):
+                run_use_case_on_systems.run_spec_trial(self.args(root), os.path.join(root, "spec.json"), spec, "x",
+                                                       root)
+            self.assertEqual(scored_with, [os.path.join(root, "asapquery-backend.json")])
+            with open(os.path.join(root, "victoriametrics-summary.json")) as f:
+                report = json.load(f)
+            self.assertEqual(report["per query"]["q1"]["ASAPQuery-backend"]["evaluations"], 1)
+            self.assertTrue(report["per query"]["q1"]["VictoriaMetrics"]["supported"])
+            self.assertEqual((report["harness_version"], report["machine"]),
+                             ("0.1.0+fb194821", {"cpu_model": "Test CPU"}))
+
+    def test_the_harness_version_and_machine_come_from_the_newest_engine_run_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(run_use_case_on_systems.engine_run_record(root, "victoriametrics"), {})
+            results = os.path.join(root, "results", "victoriametrics")
+            os.makedirs(results)
+            for stamp, version in (("20261130T010000.000Z", "old"), ("20261130T020000.000Z", "new")):
+                with open(os.path.join(results, f"engine-run-{stamp}.json"), "w") as f:
+                    json.dump({"harness_version": version, "machine": {"cpu_model": version}}, f)
+            record = run_use_case_on_systems.engine_run_record(root, "victoriametrics")
+            self.assertEqual(run_use_case_on_systems.harness_fields(None, record, {"harness_version": "other"}),
+                             {"harness_version": "new", "machine": {"cpu_model": "new"}})
+
+    def test_a_query_the_backend_cannot_plan_is_in_its_answers_as_unsupported(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [],
+                "queries": [text_query("q1"), text_query("q2")]}
+        with tempfile.TemporaryDirectory() as root:
+            self.systems(root, {"q1"}, {"q2"})
+            with mock.patch("sys.stderr"):
+                reference, _, _, unsupported = run_use_case_on_systems.run_reference(
+                    self.args(root), "spec.json", spec, root, "truth.json")
+            self.assertEqual([q["id"] for q in reference["queries"]], ["q1", "q2"])
+            self.assertEqual((reference["queries"][1]["unsupported"], unsupported), ("refused", {"q2": "refused"}))
+            truth = {"queries": [{"id": "q1", "answers": []}, {"id": "q2", "answers": answers((2.0, 0.0))}]}
+            exact, sources = merged_exact(reference, truth, "ASAPQuery-backend")
+            self.assertEqual(exact["queries"][1]["answers"][0]["value"], 2.0)
+            self.assertIn("does not support", sources["q2"])
+            report = run_use_case_on_systems.query_report(
+                spec, reference, {"queries": [{"id": "q1", "costs": []}, {"id": "q2", "costs": []}]}, {}, {},
+                ("ASAPQuery-backend", "VictoriaMetrics"))
+            self.assertEqual(report["q2"]["ASAPQuery-backend"]["unsupported"], "refused")
+
+    def test_a_backend_that_plans_nothing_is_a_reference_of_unsupported_queries(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
+        with tempfile.TemporaryDirectory() as root:
+            self.systems(root, set(), {"q1"})
+            reference, _, _, _ = run_use_case_on_systems.run_reference(self.args(root), "spec.json", spec, root,
+                                                                       None)
+            self.assertEqual(reference["queries"], [run_use_case_on_systems.unsupported_query(spec["queries"][0],
+                                                                                              "refused")])
+
+    def test_a_query_the_candidate_backend_cannot_plan_is_in_no_instance_and_has_no_cost_rows(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [],
+                "queries": [text_query("q1"), text_query("q2")]}
+        args = argparse.Namespace(**{**vars(self.args("")), "reference": "victoriametrics",
+                                     "candidate": "asapquery-backend"})
+        with tempfile.TemporaryDirectory() as root:
+            self.systems(root, {"q1"}, {"q2"})
+            args.backend_dir = root
+            with mock.patch("sys.stderr"), mock.patch.object(run_use_case_on_systems, "describe_backend_plan",
+                                                             lambda plan, promql: "exact (0 materialized views)"):
+                run_use_case_on_systems.run_spec_trial(args, os.path.join(root, "spec.json"), spec, "x", root)
+                approx, _, _, unsupported = run_use_case_on_systems.run_system(
+                    args, "asapquery-backend", "spec.json", spec, "noraw", root, "exact.json")
+            with open(os.path.join(root, "noraw-summary.json")) as f:
+                report = json.load(f)
+            self.assertEqual(report["ASAPQuery-backend instances"], [["q1"]])
+            self.assertEqual(report["supported by ASAPQuery-backend"], 1)
+            self.assertEqual(report["per query"]["q2"]["ASAPQuery-backend"], {"supported": False, "reason": "refused"})
+            self.assertEqual(([q["id"] for q in approx["queries"]], unsupported), (["q1"], {"q2": "refused"}))
+            timed = [{"time": 1000, "series_returned": 1, "query_seconds": 0.001}]
+            exact = {"use_case": "x", "queries": [{"id": i, "unit": "s", "answers": [], "costs": timed}
+                                                  for i in ("q1", "q2")]}
+            case = {"signal": lambda query: "s", "split": {}, "supported_rules": lambda rows, planned: []}
+            run_use_case_on_systems.write_arm(os.path.join(root, "data"), case, "r", exact, approx, unsupported,
+                                              {}, spec)
+            with open(os.path.join(root, "data", "runs", "r", "low_level.json")) as f:
+                self.assertEqual({(r["labels"]["query"], r["labels"]["arm"]) for r in json.load(f)},
+                                 {("q1", "approx"), ("q1", "exact")})
+
+
+class TrialsTest(unittest.TestCase):
+    def test_runs_after_the_first_are_named_as_run_use_case_names_them(self):
+        self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 1), "uc1-systems-bulk-noraw-eps0.05")
+        self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 3), "uc1-systems-bulk-noraw-eps0.05-trial3")
+        self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 3),
+                         run_use_case.run_name("uc1-systems-bulk", "noraw-eps0.05", 3, "plain"))
+
+    def test_at_least_one_trial(self):
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            run_use_case_on_systems.main(["5", "--trials", "0"])
 
 
 if __name__ == "__main__":

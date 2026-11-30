@@ -28,7 +28,7 @@ planeval = ["system-bench/planeval"]
 
 [dependencies]
 aqpbm-datagen = { workspace = true, features = ["import"] }
-aqpbm-core.workspace = true
+aqpbm-core = { workspace = true, features = ["import"] }
 sketch-bench.workspace = true
 system-bench.workspace = true
 clap.workspace = true

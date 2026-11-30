@@ -166,6 +166,9 @@ impl EngineUnderTest for ClickHouseEngine {
                 .zip(&deployment.queries)
                 .zip(&plan.roots)
                 .map(|((id, sql), &root)| RootQuery {
+                    asked_from_ms: workload
+                        .query(&id)
+                        .and_then(|query| workload.asked_from_ms(query)),
                     id,
                     sql: sql.clone(),
                     keeps_metric_name: matches!(
@@ -199,12 +202,7 @@ impl EngineUnderTest for ClickHouseEngine {
 /// interval and the data start. Refused at install, not at the first
 /// evaluation.
 fn check_evaluation_times(workload: &WorkloadSpec, steps_ms: &[u64]) -> Result<(), EngineError> {
-    let data_start_ms = workload
-        .data
-        .iter()
-        .map(|record| record.description.start_ms)
-        .min()
-        .unwrap_or(0);
+    let data_start_ms = workload.data_start_ms().unwrap_or(0);
     for (query, &step_ms) in workload.queries.iter().zip(steps_ms) {
         let step = step_ms as i64;
         if (query.evaluation_interval_ms as i64) % step != 0 || data_start_ms % step != 0 {
@@ -314,6 +312,7 @@ struct RootQuery {
     /// function or aggregation drops it, e.g. `quantile_over_time(0.99,
     /// latency[1m])` answers `{instance="i1", job="a"}`.
     keeps_metric_name: bool,
+    asked_from_ms: Option<i64>,
 }
 
 /// A source table and its `INSERT … FORMAT TabSeparated` statement.
@@ -402,7 +401,7 @@ impl InstalledArm for ClickHouseArm {
         }
         Ok(StepReport {
             scanned_bytes: Some(scanned_bytes),
-            engine_reported_cpu_ns: None,
+            ..StepReport::default()
         })
     }
 
@@ -414,8 +413,12 @@ impl InstalledArm for ClickHouseArm {
             id,
             sql,
             keeps_metric_name,
+            asked_from_ms,
         } in &self.queries
         {
+            if asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
+                continue;
+            }
             let (text, read_bytes) = self.run(
                 &format!("{sql} FORMAT TabSeparatedWithNames"),
                 &[("param_t", &t)],
@@ -432,7 +435,7 @@ impl InstalledArm for ClickHouseArm {
             Answers(answers),
             StepReport {
                 scanned_bytes: Some(scanned_bytes),
-                engine_reported_cpu_ns: None,
+                ..StepReport::default()
             },
         ))
     }
@@ -603,6 +606,27 @@ pub fn periodic_queries(
     matches: &clap::ArgMatches,
     _: &Protocol,
 ) -> anyhow::Result<Box<dyn EngineUnderTest>> {
+    for (id, flag, engines) in [
+        (
+            "speed",
+            "--speed",
+            "the victoriametrics and asapquery-backend engines",
+        ),
+        (
+            "victoriametrics_restart_command",
+            "--victoriametrics-restart-command",
+            "engine victoriametrics",
+        ),
+        (
+            "asapquery_backend_restart_command",
+            "--asapquery-backend-restart-command",
+            "engine asapquery-backend",
+        ),
+    ] {
+        if matches!(matches.try_get_raw(id), Ok(Some(_))) {
+            anyhow::bail!("{flag} is for {engines} only; engine clickhouse does not take it");
+        }
+    }
     let options = <ClickHouseServerOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
     let (Some(connection), Some(cgroup)) =
         (options.connection.connection(), options.cgroup.source())

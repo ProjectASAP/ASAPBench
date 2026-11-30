@@ -14,6 +14,7 @@ use aqpbm_core::harness::benchmark_external::{
 use aqpbm_core::harness::cpu_frequency::{governors, HeldGovernor, LINUX_CPU_ROOT};
 use aqpbm_core::harness::engine::ArmSpec;
 use aqpbm_core::harness::engine::WorkloadSpec;
+use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_core::harness::one_shot::{
     run_one_shot_queries, OneShotSchedule, OneShotSetup, LINUX_DROP_CACHES,
 };
@@ -80,35 +81,81 @@ pub struct RunArgs {
     /// A core busier than this fraction before a step refuses it.
     #[arg(long, default_value_t = Protocol::default().max_core_busy_fraction)]
     pub max_core_busy: f64,
+    #[arg(
+        long,
+        env = "ASAP_DATASETS",
+        default_value = "datasets",
+        help = "Directory that imported tables' dataset paths are relative to"
+    )]
+    pub data_root: PathBuf,
     #[command(flatten)]
     pub systems: SystemOptions<PeriodicQueries>,
 }
 
 #[derive(Parser, Debug)]
+#[command(next_line_help = true)]
 pub struct WriteThroughputArgs {
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The run directory: the workload is read from its workloads/, and the result is appended to results/<engine>/write-throughput.jsonl"
+    )]
     pub run_directory: PathBuf,
-    #[arg(long)]
+    #[arg(long, help = "The engine to load: asapquery-precompute-engine")]
     pub engine: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The workload whose series are written, by name: the run directory holds it as workloads/<name>.json"
+    )]
     pub workload: String,
-    #[arg(long, default_value = "write-only")]
+    #[arg(
+        long,
+        default_value = "write-only",
+        help = "The arm name the result is recorded under"
+    )]
     pub arm: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "How many writers write at the same time, each with one request in flight, for example 16"
+    )]
     pub writers: usize,
-    #[arg(long, default_value_t = 2000)]
+    #[arg(
+        long,
+        default_value_t = 2000,
+        help = "At most this many samples in one Remote Write request"
+    )]
     pub samples_per_request: usize,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The rate all writers together aim for, in samples per second, for example 500000; omitted: write as fast as the engine acknowledges"
+    )]
     pub target_samples_per_second: Option<f64>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "How far a writer may run ahead of the slowest writer, in milliseconds of event time, for example 2000; keep it below the engine's allowed lateness, or the engine drops the slowest writer's samples while acknowledging them"
+    )]
     pub max_event_time_lead_ms: u64,
-    #[arg(long, default_value_t = 15)]
+    #[arg(
+        long,
+        default_value_t = 15,
+        help = "How long the writers write before the measurement starts, in seconds"
+    )]
     pub warmup_seconds: u64,
-    #[arg(long, default_value_t = 30)]
+    #[arg(
+        long,
+        default_value_t = 30,
+        help = "How long the measurement lasts, in seconds"
+    )]
     pub measure_seconds: u64,
-    #[arg(long, default_value_t = 10)]
+    #[arg(
+        long,
+        default_value_t = 10,
+        help = "How long the writers have after the measurement to finish their requests in flight, in seconds; a writer still running then fails the measurement"
+    )]
     pub stop_grace_seconds: u64,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A CPU frequency governor held on every CPU during the measurement and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
+    )]
     pub cpu_frequency_governor: Option<String>,
     #[command(flatten)]
     pub systems: SystemOptions<WriteThroughput>,
@@ -116,27 +163,62 @@ pub struct WriteThroughputArgs {
 
 #[derive(Parser, Debug)]
 pub struct OneShotQueriesArgs {
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The run directory: the workload is read from its workloads/, and the result is written under results/<engine>/"
+    )]
     pub run_directory: PathBuf,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The engine to run the queries on: duckdb, clickhouse, pilotdb, postgresql or druid"
+    )]
     pub engine: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The workload whose one-shot queries run, by name: the run directory holds it as workloads/<name>.json"
+    )]
     pub workload: String,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The name the result is written under, as results/<engine>/<workload>__<configuration>.one-shot.json, for example exact; letters, digits, '.', '-' and '_'"
+    )]
     pub configuration: String,
-    #[arg(long = "query")]
+    #[arg(
+        long = "query",
+        help = "Run only the query with this id in the workload, for example q1 (repeatable); every query by default"
+    )]
     pub queries: Vec<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Run only the queries that have a text in this variant of the workload, with that text, for example approximate; every query with its plain text by default"
+    )]
     pub query_variant: Option<String>,
-    #[arg(long, default_value_t = 3)]
+    #[arg(
+        long,
+        default_value_t = 3,
+        help = "How many times each query runs, for example 6 for one first run and 5 warm runs"
+    )]
     pub runs: u32,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Before each query's first run, restart a server engine with its restart command and drop the page cache, as ClickBench's cold runs; needs root"
+    )]
     pub cold_first_run: bool,
-    #[arg(long, default_value = LINUX_DROP_CACHES)]
+    #[arg(
+        long,
+        default_value = LINUX_DROP_CACHES,
+        help = "The file that 3 is written to, to drop the page cache before a cold first run"
+    )]
     pub drop_caches_file: PathBuf,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "The directory that holds each table's source file, named by the workload's file_name, for loading a table the engine does not hold yet, for example /data/clickbench"
+    )]
     pub data_directory: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "A CPU frequency governor held on every CPU during the run and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
+    )]
     pub cpu_frequency_governor: Option<String>,
     #[command(flatten)]
     pub systems: SystemOptions<OneShotQueries>,
@@ -161,6 +243,13 @@ pub struct ReportArgs {
     /// `<engine>/<variant>`.
     #[arg(long)]
     pub truth: String,
+    #[arg(
+        long,
+        env = "ASAP_DATASETS",
+        default_value = "datasets",
+        help = "Directory that imported tables' dataset paths are relative to"
+    )]
+    pub data_root: PathBuf,
 }
 
 pub fn run(args: BenchmarkExternalArgs) -> Result<()> {
@@ -213,6 +302,7 @@ fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
         held.restore_on_interrupt_or_panic();
     }
     let in_effect = governors(cpu_root).unwrap_or_default();
+    let machine = this_machine();
     let measured = run_one_shot_queries(engine.as_mut(), &workload, &setup, &mut |line| {
         eprintln!("{line}")
     });
@@ -222,6 +312,8 @@ fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
     }
     let mut result = measured?;
     result.cpu_frequency_governors = in_effect;
+    result.harness_version = Some(system_bench::HARNESS_VERSION.to_string());
+    result.machine = machine;
     let path = run_directory.write_one_shot(&result)?;
     println!("{}", path.display());
     restored?;
@@ -292,6 +384,7 @@ fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
         held.restore_on_interrupt_or_panic();
     }
     let in_effect = governors(cpu_root).unwrap_or_default();
+    let machine = this_machine();
     let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
     let measured = run_write_throughput(engine.as_ref(), &workload, &arm, &load, &clocks);
     let restored = held.map_or(Ok(()), HeldGovernor::restore);
@@ -300,6 +393,8 @@ fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
     }
     let mut result = measured?;
     result.cpu_frequency_governors = in_effect;
+    result.harness_version = Some(system_bench::HARNESS_VERSION.to_string());
+    result.machine = machine;
     run_directory.append_write_throughput(&result)?;
     println!("{}", serde_json::to_string(&result)?);
     restored?;
@@ -332,11 +427,14 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
         engine.as_ref(),
         only,
         EngineRunSetup {
+            data_root: &args.data_root,
             protocol: &protocol,
             core: args.core,
             probe: probe.as_mut(),
             clocks: &clocks,
             args: std::env::args().collect(),
+            harness_version: system_bench::HARNESS_VERSION.to_string(),
+            machine: this_machine(),
         },
     )?;
     for cell in cells {
@@ -351,10 +449,16 @@ fn report_cmd(args: ReportArgs) -> Result<()> {
     if truth == ReportTruth::Declared {
         workloads(&run_directory)?;
     }
-    let report = report(&run_directory, &truth)?;
+    let report = report(&run_directory, &truth, &args.data_root)?;
     write_report(&run_directory, &report)?;
     print!("{}", report.summary_markdown());
     Ok(())
+}
+
+fn this_machine() -> Option<MachineDescription> {
+    system_bench::this_machine()
+        .inspect_err(|error| eprintln!("the result records no machine description: {error}"))
+        .ok()
 }
 
 fn workloads(run_directory: &RunDirectory) -> Result<BTreeMap<String, WorkloadSpec>> {

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use aqpbm_usecase::spec::{Spec, Statistic, Truth};
+use aqpbm_core::accuracy::declared_truth::{Statistic, Truth};
+use aqpbm_usecase::data::read_workload;
 use asap_types::ir::operator::{AggIntent, Reduction, Source};
 use asap_types::ir::scalar::{CompareOpKind, ScalarValue};
 use asap_types::ir::{NonASAPOp, Operator, OperatorNode, QueryRoot, ScalarExpr, TimeRangeKind};
@@ -142,9 +143,12 @@ fn every_workload_declares_the_truth_its_lowered_query_has() {
     let mut checked = 0;
     for entry in std::fs::read_dir(Path::new("../aqpbm-usecase/workloads")).unwrap() {
         let path = entry.unwrap().path();
-        let spec = Spec::read(&path).unwrap();
+        let spec = read_workload(&path).unwrap();
         for query in &spec.queries {
-            let declared = query.truth.clone().map(|truth| (truth, query.window_ms));
+            let declared = query
+                .truth
+                .clone()
+                .map(|truth| (truth, query.window_ms as i64));
             assert_eq!(
                 declared,
                 lowered(&workload(&spec, query, &exact).unwrap()),

@@ -1,5 +1,5 @@
 {
- "use_case": "video_experience",
+ "name": "uc3_video_real",
  "start_ms": 1704132000000,
  "duration_ms": 7200000,
  "seed": 31,
@@ -127,48 +127,48 @@
  "queries": [
   {
    "id": "entropy_bitrate",
-   "promql": "entropy_over_time(bitrate[1m])",
+   "texts": [{"language": "PromQl", "text": "entropy_over_time(bitrate[1m])"}],
    "window_ms": 60000,
-   "interval_ms": 60000,
+   "evaluation_interval_ms": 60000,
    "unit": "bits",
    "truth": {"statistic": "entropy", "metric": "bitrate"}
   },
   {
    "id": "buffering_l1",
-   "promql": "sum_over_time(buffering[1m])",
+   "texts": [{"language": "PromQl", "text": "sum_over_time(buffering[1m])"}],
    "window_ms": 60000,
-   "interval_ms": 60000,
+   "evaluation_interval_ms": 60000,
    "unit": "s"
   },
   {
    "id": "sessions",
-   "promql": "count_over_time(bitrate[1m])",
+   "texts": [{"language": "PromQl", "text": "count_over_time(bitrate[1m])"}],
    "window_ms": 60000,
-   "interval_ms": 60000,
+   "evaluation_interval_ms": 60000,
    "unit": "sessions"
   },
   {
    "id": "distinct_devices",
-   "promql": "distinct_over_time(device_id[1m])",
+   "texts": [{"language": "PromQl", "text": "distinct_over_time(device_id[1m])"}],
    "window_ms": 60000,
-   "interval_ms": 60000,
+   "evaluation_interval_ms": 60000,
    "unit": "devices",
    "truth": {"statistic": "distinct", "metric": "device_id"}
   },
   {
    "id": "startup_p95",
-   "promql": "quantile_over_time(0.95, startup_time[5m])",
+   "texts": [{"language": "PromQl", "text": "quantile_over_time(0.95, startup_time[5m])"}],
    "window_ms": 300000,
-   "interval_ms": 60000,
+   "evaluation_interval_ms": 60000,
    "unit": "s",
    "accuracy_metric": "rank",
    "truth": {"statistic": {"quantile": 0.95}, "metric": "startup_time"}
   },
   {
    "id": "rebuffer_ratio",
-   "promql": "sum_over_time(buffering[5m]) / (sum_over_time(play_time[5m]) + sum_over_time(buffering[5m]))",
+   "texts": [{"language": "PromQl", "text": "sum_over_time(buffering[5m]) / (sum_over_time(play_time[5m]) + sum_over_time(buffering[5m]))"}],
    "window_ms": 300000,
-   "interval_ms": 60000,
+   "evaluation_interval_ms": 60000,
    "unit": "ratio"
   }
  ]

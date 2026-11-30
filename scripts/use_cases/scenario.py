@@ -2,6 +2,7 @@
 
 import re
 
+import cases
 import decision
 import rollout
 import rules
@@ -116,7 +117,8 @@ def reads(spec, signals_of):
     """signal -> (metrics its queries read, its longest query window)."""
     out = {}
     for q in spec["queries"]:
-        metrics = {m["name"] for m in spec["metrics"] if re.search(rf"\b{re.escape(m['name'])}\b", q["promql"])}
+        metrics = {m["name"] for m in spec["metrics"]
+                   if re.search(rf"\b{re.escape(m['name'])}\b", cases.promql(q))}
         signals = signals_of(q["id"])
         for signal in [signals] if isinstance(signals, str) else signals:
             read, window = out.get(signal, (set(), 0))
@@ -140,7 +142,7 @@ def derive(run_id, spec, entity_of, derived, signals_of):
         for arm, acted in by_arm.items():
             scored = score(relevant, grace, acted)
             summary.setdefault(signal, {})[arm] = scored
-            labels = {"use_case": spec["use_case"], "app": app, "signal": signal, "arm": arm}
+            labels = {"use_case": cases.use_case_of(spec), "app": app, "signal": signal, "arm": arm}
             rows += [row(end, "fidelity_summary", run_id, labels, f"scenario_{metric}", value,
                          "seconds" if metric.endswith("seconds") else "count")
                      for metric, value in scored.items()]

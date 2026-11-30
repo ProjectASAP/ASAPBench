@@ -4,8 +4,9 @@ import unittest
 
 from approx_rows import row
 from bounds import Bounded
-from rollout import (PROMOTE, ROLLBACK, RULES, argo_rollouts_failed, cloudwatch_breaching, decisions_of, derive,
-                     failures_or_passes, failures_over_limit, flagger_failed, keptn_failed, m_of_last_n, rollouts)
+from rollout import (PARAMETERS, PROMOTE, ROLLBACK, RULES, argo_rollouts_failed, cloudwatch_breaching, decisions_of,
+                     derive, failures_or_passes, failures_over_limit, flagger_failed, keptn_failed, m_of_last_n,
+                     rollouts, rule_set, scaled)
 
 
 def flags(bits):
@@ -136,6 +137,37 @@ class KeptnTest(unittest.TestCase):
     def test_an_unsure_evaluation_stays_out_of_the_baseline(self):
         out = keptn_failed([0.10, Bounded(0.105, 0.10, 0.12), 0.113])
         self.assertEqual(out, [False, None, True])
+
+
+class ParametersTest(unittest.TestCase):
+    def test_multipliers_of_one_keep_every_constant(self):
+        self.assertEqual(scaled(1, 1), {name: PARAMETERS[name] for name in scaled(1, 1)})
+        self.assertEqual(rule_set(scaled(1, 1))["flagger"]["checks"], RULES["flagger"]["checks"])
+
+    def test_thresholds_scale_their_distance_from_passing_and_counts_round_half_up(self):
+        self.assertEqual(scaled(0.8, 2), {
+            "tolerance": 1.08, "max_p99": 0.4, "flagger_min_success_rate": 0.992,
+            "argo_rollouts_min_success_rate": 0.96, "keptn_relative": 1.08, "keptn_max_p95": 0.48,
+            "streak": 6, "failure_threshold": 20, "failure_limit": 6, "breaching_points": 8, "evaluated_points": 10})
+        half = scaled(1.25, 0.5)
+        self.assertEqual((half["tolerance"], half["flagger_min_success_rate"], half["max_p99"]), (1.125, 0.9875, 0.625))
+        self.assertEqual([half[n] for n in ("streak", "failure_threshold", "failure_limit", "breaching_points",
+                                            "evaluated_points")], [2, 5, 2, 2, 3])
+        self.assertEqual(scaled(1, 0.1)["streak"], 1)
+
+    def test_rules_follow_their_parameters(self):
+        self.assertEqual(RULES["ours"]["check"]([1.2], [1.0]), [True])
+        self.assertEqual(rule_set({"tolerance": 1.3})["ours"]["check"]([1.2], [1.0]), [False])
+        rules = rule_set(scaled(1, 2))
+        self.assertEqual(rules["flagger"]["checks"], 20 - 1 + 25)
+        self.assertEqual(rules["cloudwatch"]["decide"](flags("1101100000")), (9, PROMOTE))
+        self.assertEqual(rules["argo_rollouts"]["decide"](flags("1010101000")), (9, PROMOTE))
+        self.assertEqual(rules["keptn"]["check"]([0.65]), [True])
+        self.assertEqual(rule_set(scaled(1.25, 1))["keptn"]["check"]([0.7]), [False])
+
+    def test_unknown_parameter(self):
+        with self.assertRaises(ValueError):
+            rule_set({"tolerence": 1.2})
 
 
 if __name__ == "__main__":

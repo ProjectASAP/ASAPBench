@@ -7,6 +7,7 @@
 # and reloads the config for each arm.
 #
 #   scripts/extbench-up-victoriametrics.sh up   <data-dir> <cores> <numa-node> <http-port> [<name>]
+#   scripts/extbench-up-victoriametrics.sh restart <data-dir> [<name>]
 #   scripts/extbench-up-victoriametrics.sh down <data-dir> [<name>]
 #
 # Example: LISTEN_HOST=10.0.0.2 \
@@ -40,11 +41,40 @@ private_address() {
   return 1
 }
 
-action=${1:?up|down}; data_dir=${2:?data dir}
+wait_healthy() {
+  for _ in $(seq 1 60); do
+    curl -sf "http://$1/health" >/dev/null && return 0; sleep 1
+  done
+  curl -sf "http://$1/health" >/dev/null || { echo "the server did not start" >&2; docker logs "$2" >&2; exit 1; }
+}
+
+cgroup_of() {
+  echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$1").scope"
+}
+
+action=${1:?up|restart|down}; data_dir=${2:?data dir}
 
 if [ "$action" = down ]; then
   name=${3:-extbench-victoriametrics}
   docker rm -f "$name" >/dev/null 2>&1 || true
+  exit 0
+fi
+if [ "$action" = restart ]; then
+  name=${3:-extbench-victoriametrics}
+  [ -f "$data_dir/$marker" ] || { echo "refused: $data_dir was not made by this script" >&2; exit 1; }
+  storage=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/storage"}}{{.Source}}{{end}}{{end}}' "$name") \
+    || { echo "no container $name; start it with: $0 up" >&2; exit 1; }
+  [ -n "$storage" ] && [ "$(realpath "$storage")" = "$(realpath "$data_dir/storage")" ] \
+    || { echo "refused: container $name keeps its data in ${storage:-no directory}, not $data_dir/storage" >&2; exit 1; }
+  docker stop "$name" >/dev/null
+  find "$data_dir/storage" -mindepth 1 -delete
+  echo "[]" > "$data_dir/config/stream-aggregation.yaml"
+  docker start "$name" >/dev/null
+  wait_healthy "$(docker inspect -f '{{range .Args}}{{println .}}{{end}}' "$name" | sed -n 's/^-httpListenAddr=//p')" "$name"
+  group=$(cgroup_of "$name")
+  [ "$group" = "$(sed -n 's/^cgroup //p' "$data_dir/versions.txt")" ] && [ -d "$group" ] \
+    || { echo "the server's cgroup is now $group, not the one in $data_dir/versions.txt" >&2; exit 1; }
+  echo "cgroup $group"
   exit 0
 fi
 [ "$action" = up ] || { echo "unknown action $action" >&2; exit 2; }
@@ -75,13 +105,9 @@ docker run -d --name "$name" --network host \
   -streamAggr.config=/config/stream-aggregation.yaml -streamAggr.keepInput=true \
   -search.latencyOffset=0 -search.disableCache=true -retentionPeriod=100y \
   -loggerLevel=WARN >/dev/null
-for _ in $(seq 1 60); do
-  curl -sf "http://$LISTEN_HOST:$http_port/health" >/dev/null && break; sleep 1
-done
-curl -sf "http://$LISTEN_HOST:$http_port/health" >/dev/null || { echo "the server did not start" >&2; docker logs "$name" >&2; exit 1; }
+wait_healthy "$LISTEN_HOST:$http_port" "$name"
 
-id=$(docker inspect -f '{{.Id}}' "$name")
-group="/sys/fs/cgroup/system.slice/docker-$id.scope"
+group=$(cgroup_of "$name")
 [ -d "$group" ] || { echo "no cgroup at $group (is docker on the systemd cgroup driver?)" >&2; exit 1; }
 
 siblings() {

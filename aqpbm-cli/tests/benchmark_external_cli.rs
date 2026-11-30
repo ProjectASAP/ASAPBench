@@ -21,6 +21,9 @@ fn workload(name: &str) -> WorkloadSpec {
             window_ms: 10_000,
             evaluation_interval_ms: 10_000,
             truth: None,
+            threshold: None,
+            unit: None,
+            accuracy_metric: None,
         }],
         vec![DataRecord {
             metric: "m".into(),
@@ -114,6 +117,24 @@ fn a_fake_engine_runs_and_reports() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let engine_run = std::fs::read_dir(run.join("results/fake"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("engine-run-")
+        })
+        .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(engine_run).unwrap()).unwrap();
+    assert_eq!(record["harness_version"], system_bench::HARNESS_VERSION);
+    assert!(system_bench::HARNESS_VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+    assert!(
+        record["machine"]["logical_cores"].as_u64().unwrap() > 0,
+        "{record}"
+    );
     let out = approxbench(&[
         "benchmark-external",
         "report",
@@ -189,10 +210,11 @@ fn the_clickhouse_engine_needs_its_server() {
 }
 
 /// X4: engine `victoriametrics` needs its server, cgroup directory and
-/// config file, and runs one arm at a time (wall-clock data): only with
-/// `--warmup 0 --runs 1`.
+/// config file; it takes any warm-up and run count with a restart command,
+/// since it runs one install at a time and an arm with a plan file is
+/// refused more than one run when it installs.
 #[test]
-fn the_victoriametrics_engine_needs_its_server_and_one_run() {
+fn the_victoriametrics_engine_needs_its_server() {
     let run = fixture("x4");
     let base = [
         "benchmark-external",
@@ -218,7 +240,17 @@ fn the_victoriametrics_engine_needs_its_server_and_one_run() {
     let out = approxbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(
+        stderr.contains("--warmup 0 --runs 1")
+            && stderr.contains("--victoriametrics-restart-command"),
+        "{stderr}"
+    );
+    with_server.extend(["--victoriametrics-restart-command", "true"]);
+    let out = approxbench(&with_server);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(stderr.contains("127.0.0.1:1"), "{stderr}");
     let _ = std::fs::remove_dir_all(run.parent().unwrap());
 }
 
@@ -248,6 +280,12 @@ fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    with_server.extend(["--asapquery-backend-restart-command", "true"]);
+    let out = approxbench(&with_server);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(stderr.contains("127.0.0.1:1"), "{stderr}");
     let _ = std::fs::remove_dir_all(run.parent().unwrap());
 }
 
@@ -268,6 +306,68 @@ fn the_fake_engine_refuses_server_flags() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--asapquery-backend-url"), "{stderr}");
     let _ = std::fs::remove_dir_all(run.parent().unwrap());
+}
+
+#[test]
+fn the_clickhouse_engine_refuses_speed() {
+    let run = fixture("clickhouse-speed");
+    let out = approxbench(&[
+        "benchmark-external",
+        "run",
+        "--run-directory",
+        run.to_str().unwrap(),
+        "--engine",
+        "clickhouse",
+        "--clickhouse-url",
+        "http://127.0.0.1:1",
+        "--server-cgroup-directory",
+        "/sys/fs/cgroup/system.slice/docker-1.scope",
+        "--speed",
+        "2",
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--speed") && !stderr.contains("127.0.0.1:1"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(run.parent().unwrap());
+}
+
+#[test]
+fn the_fake_and_clickhouse_engines_refuse_the_restart_commands() {
+    let clickhouse = [
+        "clickhouse",
+        "--clickhouse-url",
+        "http://127.0.0.1:1",
+        "--server-cgroup-directory",
+        "/sys/fs/cgroup/system.slice/docker-1.scope",
+    ];
+    for flag in [
+        "--victoriametrics-restart-command",
+        "--asapquery-backend-restart-command",
+    ] {
+        for engine in [&["fake"][..], &clickhouse[..]] {
+            let run = fixture(&format!("refuses-{}{flag}", engine[0]));
+            let mut args = vec![
+                "benchmark-external",
+                "run",
+                "--run-directory",
+                run.to_str().unwrap(),
+                "--engine",
+            ];
+            args.extend_from_slice(engine);
+            args.extend([flag, "true"]);
+            let out = approxbench(&args);
+            assert!(!out.status.success(), "{engine:?} {flag}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(flag) && !stderr.contains("127.0.0.1:1"),
+                "{engine:?} {flag}: {stderr}"
+            );
+            let _ = std::fs::remove_dir_all(run.parent().unwrap());
+        }
+    }
 }
 
 #[test]

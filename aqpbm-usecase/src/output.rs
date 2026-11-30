@@ -1,3 +1,4 @@
+use aqpbm_core::harness::machine::MachineDescription;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,6 +28,10 @@ pub struct PlanevalOutput {
     pub use_case: String,
     pub arm: Value,
     pub planner_rev: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineDescription>,
     pub samples: usize,
     pub queries: Vec<PlanevalQuery>,
 }
@@ -70,71 +75,4 @@ pub struct PlanevalCost {
     pub compile_seconds: f64,
     pub samples_read_at_query: usize,
     pub state_bytes: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemevalOutput {
-    pub schema_version: u32,
-    pub use_case: String,
-    pub system: String,
-    pub samples: usize,
-    pub run_seconds: f64,
-    pub write: WriteSummary,
-    pub queries: Vec<SystemevalQuery>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WriteSummary {
-    pub samples: usize,
-    pub requests: usize,
-    pub compressed_bytes: usize,
-    pub retries: u64,
-    pub speed: Option<f64>,
-    pub batch_samples: usize,
-    pub send_seconds: f64,
-    pub barrier_seconds: f64,
-    pub barriers: usize,
-    pub samples_per_second: f64,
-    pub max_lag_seconds: Option<f64>,
-    pub status: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemevalQuery {
-    pub id: String,
-    pub promql: String,
-    pub unit: String,
-    pub threshold: Option<f64>,
-    pub evaluations: usize,
-    pub failed_evaluations: usize,
-    pub failures: Vec<Failure>,
-    pub not_finite_answers: usize,
-    pub costs: Vec<SystemevalCost>,
-    #[serde(flatten)]
-    pub outcome: SystemevalOutcome,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SystemevalOutcome {
-    Scored {
-        answers: Vec<Answer>,
-        computed_truth: Option<Vec<TruthCell>>,
-    },
-    Unsupported {
-        unsupported: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Failure {
-    pub time: i64,
-    pub error: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemevalCost {
-    pub time: i64,
-    pub query_seconds: f64,
-    pub series_returned: Option<usize>,
 }

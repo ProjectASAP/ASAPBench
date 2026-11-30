@@ -43,10 +43,11 @@ pub struct ArmResult {
     /// Samples ingested by one install: the sum over refresh chunks.
     pub ingested_samples: u64,
     /// For a [`crate::harness::engine::CpuAccounting::Cgroup`] engine, the server's
-    /// memory before the installs.
+    /// memory before the installs; when an install recreated the group (a
+    /// restarted container), the new group's memory right after that install.
     pub server_memory_before: Option<CgroupMemory>,
-    /// The same after the last step. The server then holds every install of
-    /// the arm at once (`installs_held` of them), so this is not one
+    /// The same after the last step. The server then holds `installs_held`
+    /// installs of the arm at once, so with more than one this is not one
     /// install's memory.
     pub server_memory_after: Option<CgroupMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,13 +56,18 @@ pub struct ArmResult {
     pub server_process_memory_after: Option<ProcessesMemory>,
     /// For a `Cgroup` engine, the server's CPU from before the installs to
     /// after the footprint, in ns: the steps plus work between them, such
-    /// as background merges, over every install.
+    /// as background merges, over every install. For an engine that holds
+    /// one install at a time, the sum over its installs, each from right
+    /// after its install (the first from before it, unless it recreated the
+    /// group) to its last step (the last to after the footprint), so a
+    /// server restarted at an install counts from its new group.
     pub server_cpu_ns_whole_arm: Option<u64>,
     /// Where the engine's CPU was read ([`crate::harness::protocol::EngineClock::cpu_source`]),
     /// such as `cgroup /sys/fs/cgroup/system.slice/docker-1a2b.scope/cpu.stat`
     /// or `schedstat`.
     pub cpu_source: String,
-    /// Installs held at once while the arm ran: warm-up plus measured runs.
+    /// Installs held at once while the arm ran: warm-up plus measured runs,
+    /// or 1 for an engine that holds one install at a time.
     pub installs_held: u32,
     /// The usage the harness measured, priced at the engine's own prices
     /// ([`crate::harness::engine::InstalledArm::price`]); `None` for an engine without

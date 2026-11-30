@@ -7,6 +7,7 @@ use aqpbm_core::harness::engine::{
     InstalledArm, PlanSummary, SampleChunk, SampleWriter, StepReport, WorkloadSpec,
 };
 use aqpbm_core::harness::fake::{FakeEngine, FakeServer};
+use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_core::harness::protocol::{MeasurementClocks, OsCpuClock, ProcessesMemory};
 use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::write_throughput::{
@@ -133,6 +134,18 @@ fn an_open_loop_run_reports_the_acknowledged_rate_cpu_and_process_memory() {
 
     let run_root = proc_root("open-loop-run");
     let run = RunDirectory::create_at(&run_root.0.join("run")).unwrap();
+    let old_line = serde_json::to_string(&result).unwrap();
+    assert!(!old_line.contains("harness_version") && !old_line.contains("machine"));
+    let mut result = result;
+    result.harness_version = Some("0.1.0+test".into());
+    result.machine = Some(MachineDescription {
+        cpu_architecture: "x86_64".into(),
+        cpu_model: "Test CPU".into(),
+        logical_cores: 4,
+        memory_type: "unknown-memory".into(),
+        memory_kib: 1024,
+        os: "Linux 6.8.0".into(),
+    });
     let path = run.append_write_throughput(&result).unwrap();
     run.append_write_throughput(&result).unwrap();
     assert_eq!(path, run.path().join("results/fake/write-throughput.jsonl"));
@@ -142,8 +155,13 @@ fn an_open_loop_run_reports_the_acknowledged_rate_cpu_and_process_memory() {
         format!("{line}\n{line}\n")
     );
     let read: WriteThroughputResult = serde_json::from_str(&line).unwrap();
-    assert_eq!(read.engine, result.engine);
-    assert_eq!(read.load, result.load);
+    assert_eq!(
+        (&read.engine, &read.harness_version, &read.machine),
+        (&result.engine, &result.harness_version, &result.machine)
+    );
+    let old: WriteThroughputResult = serde_json::from_str(&old_line).unwrap();
+    assert_eq!((&old.harness_version, &old.machine), (&None, &None));
+    assert_eq!(old.engine, result.engine);
 }
 
 #[test]

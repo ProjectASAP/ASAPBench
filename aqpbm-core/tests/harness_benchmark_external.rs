@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use aqpbm_core::accuracy::declared_truth::{Statistic, Truth};
 use aqpbm_core::harness::benchmark_external::{
     read_variants, read_workloads, report, run_engine, write_report, CellOutcome, EngineRunCell,
-    EngineRunSetup, PlanEntry, ReportTruth, SUMMARY_CSV_HEADER,
+    EngineRunRecord, EngineRunSetup, PlanEntry, ReportTruth, SUMMARY_CSV_HEADER,
 };
 use aqpbm_core::harness::cgroup::CgroupMemory;
 use aqpbm_core::harness::data::{DataRecord, SeriesLabels};
@@ -15,6 +15,7 @@ use aqpbm_core::harness::engine::{
     WorkloadSpec,
 };
 use aqpbm_core::harness::fake::FakeEngine;
+use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_core::harness::protocol::{
     JobRecord, LoadProbe, MeasurementClocks, ProcessesMemory, Protocol, ProtocolError,
 };
@@ -68,6 +69,9 @@ fn workload(name: &str) -> WorkloadSpec {
             window_ms: 10_000,
             evaluation_interval_ms: 10_000,
             truth: None,
+            threshold: None,
+            unit: None,
+            accuracy_metric: None,
         }],
         vec![DataRecord {
             metric: "m".into(),
@@ -145,14 +149,28 @@ fn run_fake(run: &RunDirectory, only: Option<&[String]>) -> Result<Vec<EngineRun
         &engine,
         only,
         EngineRunSetup {
+            data_root: std::path::Path::new("."),
             protocol: &protocol,
             core: 0,
             probe: &mut IdleProbe,
             clocks: &clocks,
             args: vec!["test".into()],
+            harness_version: "0.1.0+test".into(),
+            machine: Some(test_machine()),
         },
     )
     .map_err(|error| error.to_string())
+}
+
+fn test_machine() -> MachineDescription {
+    MachineDescription {
+        cpu_architecture: "x86_64".into(),
+        cpu_model: "Test CPU".into(),
+        logical_cores: 4,
+        memory_type: "unknown-memory".into(),
+        memory_kib: 1024,
+        os: "Linux 6.8.0".into(),
+    }
 }
 
 fn outcomes(cells: &[EngineRunCell]) -> Vec<(String, String, CellOutcome)> {
@@ -218,17 +236,38 @@ fn an_engine_run_runs_every_cell_and_passes_the_plan_file() {
             .is_file());
     }
     assert!(!run.path().join("results/fake/w2__v1.json").exists());
-    let engine_run_records = std::fs::read_dir(run.path().join("results/fake"))
+    let engine_run_records: Vec<PathBuf> = std::fs::read_dir(run.path().join("results/fake"))
         .unwrap()
-        .filter(|e| {
-            e.as_ref()
+        .map(|e| e.unwrap().path())
+        .filter(|path| {
+            path.file_name()
                 .unwrap()
-                .file_name()
                 .to_string_lossy()
                 .starts_with("engine-run-")
         })
-        .count();
-    assert_eq!(engine_run_records, 1);
+        .collect();
+    assert_eq!(engine_run_records.len(), 1);
+    let record: EngineRunRecord =
+        serde_json::from_str(&std::fs::read_to_string(&engine_run_records[0]).unwrap()).unwrap();
+    assert_eq!(record.harness_version.as_deref(), Some("0.1.0+test"));
+    assert_eq!(record.machine, Some(test_machine()));
+}
+
+#[test]
+fn an_engine_run_record_without_harness_version_and_machine_reads() {
+    let record: EngineRunRecord = serde_json::from_str(
+        r#"{
+  "engine": {"id": "fake", "version": "0.1.0", "version_dirty": false, "build_profile": "release"},
+  "cpu_accounting": "CallingThread",
+  "protocol": {"warmup_runs": 1, "measured_runs": 3, "max_core_busy_fraction": 1.0},
+  "core": 0,
+  "args": ["approxbench", "benchmark-external", "run"]
+}"#,
+    )
+    .unwrap();
+    assert_eq!(record.harness_version, None);
+    assert_eq!(record.machine, None);
+    assert_eq!(record.args.len(), 3);
 }
 
 /// L2 + L5: an engine run can go variant by variant; a cell is never rerun.
@@ -355,8 +394,8 @@ fn server_job(ns: u64, counter_ns: Option<u64>) -> JobRecord {
         process_cpu_ns: ns,
         wall_ns: ns,
         report: StepReport {
-            scanned_bytes: None,
             engine_reported_cpu_ns: counter_ns,
+            ..StepReport::default()
         },
     })
 }
@@ -443,6 +482,27 @@ fn report_fixture(temp: &TempDir) -> RunDirectory {
         server_job(1_500_000, Some(1_000_000)),
         server_job(2_500_000, Some(3_000_000)),
     ];
+    let spread = |job: &mut JobRecord, [low, high]: [u64; 2]| {
+        let median = job.median.clone();
+        job.samples = vec![
+            StepCost {
+                process_cpu_ns: low,
+                wall_ns: low,
+                ..median.clone()
+            },
+            median.clone(),
+            StepCost {
+                process_cpu_ns: high,
+                wall_ns: high,
+                ..median
+            },
+        ];
+        job.median_run = 1;
+    };
+    spread(&mut b.ingest[0], [1_000, 7_000]);
+    spread(&mut b.ingest[1], [4_000, 6_000]);
+    spread(&mut b.evaluate[0], [1_000_000, 2_000_000]);
+    spread(&mut b.evaluate[1], [2_000_000, 4_500_000]);
     b.server_cpu_ns_whole_arm = Some(9_000_000);
     b.cpu_source =
         "cgroup bench@192.0.2.1:/sys/fs/cgroup/system.slice/docker-1a2b.scope/cpu.stat over SSH"
@@ -516,19 +576,23 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
             engine: "a".into(),
             variant: "v1".into(),
         },
+        std::path::Path::new("."),
     )
     .unwrap();
     let csv = report.summary_csv();
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines[0], SUMMARY_CSV_HEADER);
-    assert_eq!(SUMMARY_CSV_HEADER.split(',').count(), 24);
-    let empty_after_status = ",".repeat(20);
+    assert_eq!(SUMMARY_CSV_HEADER.split(',').count(), 32);
+    assert!(SUMMARY_CSV_HEADER.ends_with(
+        ",sharing_lost,ingest_cpu_ns_per_sample_measured_runs,ingest_cpu_ns_per_sample_min,ingest_cpu_ns_per_sample_max,query_cpu_ms_per_evaluation_measured_runs,query_cpu_ms_per_evaluation_min,query_cpu_ms_per_evaluation_max,ingest_cpu_ns_per_sample_median_run,query_cpu_ms_per_evaluation_median_run"
+    ));
+    let empty_after_status = ",".repeat(28);
     let expected = [
-        "w1,a,v1,ok,thread,250,0.001,,,,,,,,,1,0,0,0,2,0,0,,".to_string(),
+        "w1,a,v1,ok,thread,250,0.001,,,,,,,,,1,0,0,0,2,0,0,,,1,250,250,1,0.001,0.001,250,0.001".to_string(),
         "w2,a,v1,no plan: ExcludedByDeployment".to_string() + &empty_after_status,
-        "w1,b,v1,ok,cgroup,2000,2,2,9,3145728,3145728,5242880,,,,6,120,0.1,0.05,2,0,1,quantileDD for Kll at node 3;x,\"node 4 for nodes 6, 7\"".to_string(),
+        "w1,b,v1,ok,cgroup,2000,2,2,9,3145728,3145728,5242880,,,,6,120,0.1,0.05,2,0,1,quantileDD for Kll at node 3;x,\"node 4 for nodes 6, 7\",3,1250,3250,3,1.5,3.25,2000,2".to_string(),
         "w1,b,v2,no plan: ExcludedByDeployment".to_string() + &empty_after_status,
-        "w2,b,v1,ok,thread,250,0.001,,,,,,,,,1,0,,,,,,,".to_string(),
+        "w2,b,v1,ok,thread,250,0.001,,,,,,,,,1,0,,,,,,,,1,250,250,1,0.001,0.001,250,0.001".to_string(),
         "w1,c,v1,not run: refused: filter@node 3".to_string() + &empty_after_status,
     ];
     assert_eq!(
@@ -565,6 +629,170 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
     assert!(report_error(&run, "a", "v9").contains("a/v9"));
 }
 
+#[test]
+fn cpu_min_and_max_are_the_cheapest_and_dearest_whole_run() {
+    let temp = TempDir::new("run-totals");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let steps = |per_step: [[u64; 3]; 2]| -> Vec<JobRecord> {
+        per_step
+            .iter()
+            .map(|samples| {
+                let mut job = thread_job(samples[1]);
+                job.samples = samples
+                    .iter()
+                    .map(|&ns| StepCost {
+                        thread_cpu_ns: Some(ns),
+                        process_cpu_ns: ns,
+                        wall_ns: ns,
+                        report: StepReport::default(),
+                    })
+                    .collect();
+                job.median_run = 1;
+                job
+            })
+            .collect()
+    };
+    let mut arm = result("a", "w1", "v1", truth_answers());
+    arm.ingest = steps([[1, 5, 10], [10, 6, 1]]);
+    arm.ingested_samples = 1;
+    arm.evaluate = steps([
+        [1_000_000, 5_000_000, 10_000_000],
+        [10_000_000, 6_000_000, 1_000_000],
+    ]);
+    put(&run, "a", "w1", "v1", CellOutcome::Ran, Some(arm));
+    let report = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "a".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap();
+    let row = &report.rows[0];
+    assert_eq!(
+        (
+            row.ingest_cpu_ns_per_sample_measured_runs,
+            row.ingest_cpu_ns_per_sample_min,
+            row.ingest_cpu_ns_per_sample_max
+        ),
+        (Some(3), Some(11.0), Some(11.0))
+    );
+    assert_eq!(
+        (
+            row.query_cpu_ms_per_evaluation_measured_runs,
+            row.query_cpu_ms_per_evaluation_min,
+            row.query_cpu_ms_per_evaluation_max
+        ),
+        (Some(3), Some(5.5), Some(5.5))
+    );
+    assert_eq!(
+        (
+            row.ingest_cpu_ns_per_sample_median_run,
+            row.query_cpu_ms_per_evaluation_median_run
+        ),
+        (Some(11.0), Some(5.5))
+    );
+}
+
+#[test]
+fn the_median_whole_run_lies_between_the_cheapest_and_dearest_run() {
+    let temp = TempDir::new("median-run");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let steps = |unit: u64| -> Vec<JobRecord> {
+        [[1, 1, 10], [1, 10, 1], [10, 1, 1]]
+            .iter()
+            .map(|per_run: &[u64; 3]| {
+                let mut job = thread_job(unit);
+                job.samples = per_run
+                    .iter()
+                    .map(|&units| StepCost {
+                        thread_cpu_ns: Some(units * unit),
+                        process_cpu_ns: units * unit,
+                        wall_ns: units * unit,
+                        report: StepReport::default(),
+                    })
+                    .collect();
+                job.median_run = per_run.iter().position(|&units| units == 1).unwrap();
+                job
+            })
+            .collect()
+    };
+    let mut arm = result("a", "w1", "v1", truth_answers());
+    arm.ingest = steps(1);
+    arm.ingested_samples = 1;
+    arm.evaluate = steps(1_000_000);
+    put(&run, "a", "w1", "v1", CellOutcome::Ran, Some(arm));
+    let report = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "a".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap();
+    let row = &report.rows[0];
+    assert_eq!(
+        (
+            row.ingest_cpu_ns_per_sample,
+            row.ingest_cpu_ns_per_sample_min,
+            row.ingest_cpu_ns_per_sample_median_run,
+            row.ingest_cpu_ns_per_sample_max
+        ),
+        (Some(3.0), Some(12.0), Some(12.0), Some(12.0))
+    );
+    assert_eq!(
+        (
+            row.query_cpu_ms_per_evaluation,
+            row.query_cpu_ms_per_evaluation_min,
+            row.query_cpu_ms_per_evaluation_median_run,
+            row.query_cpu_ms_per_evaluation_max
+        ),
+        (Some(1.0), Some(4.0), Some(4.0), Some(4.0))
+    );
+    let csv = report.summary_csv();
+    let line = csv.lines().nth(1).unwrap();
+    assert!(line.ends_with(",3,12,12,3,4,4,12,4"), "{line}");
+}
+
+#[test]
+fn without_harness_cpu_the_engine_counter_is_the_median_of_its_own_values() {
+    let temp = TempDir::new("counter-median");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let mut job = server_job(0, Some(1_000_000));
+    job.samples = [5_000_000, 1_000_000, 3_000_000]
+        .map(|counter_ns| {
+            let mut cost = job.median.clone();
+            cost.report.engine_reported_cpu_ns = Some(counter_ns);
+            cost
+        })
+        .to_vec();
+    job.median_run = 1;
+    let mut arm = result("a", "w1", "v1", truth_answers());
+    arm.cpu_source = "not measured".into();
+    arm.evaluate = vec![job];
+    put(&run, "a", "w1", "v1", CellOutcome::Ran, Some(arm));
+    let report = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "a".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap();
+    let row = &report.rows[0];
+    assert_eq!(
+        (
+            row.cpu_accounting,
+            row.query_cpu_ms_per_evaluation,
+            row.engine_counter_cpu_ms_per_evaluation
+        ),
+        (Some("not measured"), None, Some(3.0))
+    );
+}
+
 fn report_error(run: &RunDirectory, engine: &str, variant: &str) -> String {
     report(
         run,
@@ -572,6 +800,7 @@ fn report_error(run: &RunDirectory, engine: &str, variant: &str) -> String {
             engine: engine.into(),
             variant: variant.into(),
         },
+        std::path::Path::new("."),
     )
     .unwrap_err()
     .to_string()
@@ -798,7 +1027,7 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
     let mut w2 = result("e", "w2", "v", vec![(10_000, answers_of_sum())]);
     w2.ingested_samples = generated;
     put(&run, "e", "w2", "v", CellOutcome::Ran, Some(w2));
-    let report = report(&run, &ReportTruth::Declared).unwrap();
+    let report = report(&run, &ReportTruth::Declared, std::path::Path::new(".")).unwrap();
     assert_eq!(report.truth, "declared");
     let distinct: Vec<_> = report
         .accuracy
@@ -839,9 +1068,13 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
         &run.path().join("workloads/w1.json"),
         &serde_json::to_string(&edited).unwrap(),
     );
-    let error = aqpbm_core::harness::benchmark_external::report(&run, &ReportTruth::Declared)
-        .unwrap_err()
-        .to_string();
+    let error = aqpbm_core::harness::benchmark_external::report(
+        &run,
+        &ReportTruth::Declared,
+        std::path::Path::new("."),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("generates"), "{error}");
     assert!(scores.starts_with("workload,engine,variant,query,score,max,median,points\n"));
     assert!(
@@ -899,6 +1132,7 @@ fn the_summary_has_a_processes_engine_memory_in_its_own_columns() {
             engine: "a".into(),
             variant: "v1".into(),
         },
+        std::path::Path::new("."),
     )
     .unwrap()
     .summary_csv();
@@ -910,4 +1144,210 @@ fn the_summary_has_a_processes_engine_memory_in_its_own_columns() {
         .collect();
     assert_eq!(row[4], "processes");
     assert_eq!(&row[9..15], ["", "", "", "1048576", "3145728", "5242880"]);
+}
+
+#[test]
+fn a_workload_of_series_groups_runs_and_answers_over_its_generated_samples() {
+    let temp = TempDir::new("series-groups");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let workload: WorkloadSpec = serde_json::from_value(serde_json::json!({
+        "name": "groups",
+        "start_ms": 0,
+        "duration_ms": 60000,
+        "seed": 7,
+        "metrics": [{"name": "m", "sample_interval_ms": 1000, "series": [
+            {"count": 2, "labels": {"s": "s{i}"},
+             "baseline": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 10.0, "seed": 1},
+             "phases": [{"start_offset_ms": 20000, "end_offset_ms": 40000, "ramp_ms": 0,
+                 "change": {"scale": {"factor": 3.0}}}]}]}],
+        "queries": [{"id": "sum", "texts": [{"language": "PromQl", "text": "sum_over_time(m[10s])"}],
+            "window_ms": 10000, "evaluation_interval_ms": 10000}]
+    }))
+    .unwrap();
+    write(
+        &run.path().join("workloads/groups.json"),
+        &serde_json::to_string(&workload).unwrap(),
+    );
+    write(
+        &run.path().join("plans/text/variant.json"),
+        r#"{"substitutions_allowed": false, "plans": false}"#,
+    );
+    let cells = run_fake(&run, None).unwrap();
+    assert_eq!(
+        outcomes(&cells),
+        vec![("groups".into(), "text".into(), CellOutcome::Ran)]
+    );
+    let result = read_result(&run, "groups", "text");
+    let series = aqpbm_core::harness::data::metric_series(&workload, Path::new(".")).unwrap();
+    assert_eq!(result.ingested_samples, 120);
+    let times: Vec<i64> = result.answers.iter().map(|(t, _)| *t).collect();
+    assert_eq!(times, workload.evaluation_times(&workload.queries[0]));
+    for (t, answers) in &result.answers {
+        for generated in &series {
+            let mut labels = generated.labels.clone();
+            labels.remove("__name__");
+            let sum: f64 = generated.between(t - 10_000, *t).iter().map(|p| p.1).sum();
+            let answer = answers.get("sum", &labels).unwrap();
+            assert!((answer - sum).abs() < 1e-9, "{t} {labels:?}");
+        }
+    }
+}
+
+#[test]
+fn a_workload_asking_each_query_from_its_own_window_answers_as_its_one_query_workloads_do() {
+    let temp = TempDir::new("own-window");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let query = |id: &str, window_s: u64| {
+        serde_json::json!({"id": id, "texts": [{"language": "PromQl",
+            "text": format!("sum_over_time(m[{window_s}s])")}],
+            "window_ms": window_s * 1000, "evaluation_interval_ms": 10000,
+            "truth": {"statistic": "distinct", "metric": "m"}})
+    };
+    let spec = |name: &str, queries: Vec<serde_json::Value>, own_window: bool| -> WorkloadSpec {
+        let mut spec = serde_json::json!({
+            "name": name, "start_ms": 0, "duration_ms": 60000, "seed": 7,
+            "metrics": [{"name": "m", "sample_interval_ms": 1000, "series": [
+                {"count": 2, "labels": {"s": "s{i}"},
+                 "baseline": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 10.0, "seed": 1}}]}],
+            "queries": queries
+        });
+        if own_window {
+            spec["each_query_from_own_window"] = serde_json::Value::Bool(true);
+        }
+        serde_json::from_value(spec).unwrap()
+    };
+    let both = spec("both", vec![query("short", 10), query("long", 30)], true);
+    for workload in [
+        &both,
+        &spec("short", vec![query("short", 10)], false),
+        &spec("long", vec![query("long", 30)], false),
+    ] {
+        write(
+            &run.path().join(format!("workloads/{}.json", workload.name)),
+            &serde_json::to_string(workload).unwrap(),
+        );
+    }
+    write(
+        &run.path().join("plans/text/variant.json"),
+        r#"{"substitutions_allowed": false, "plans": false}"#,
+    );
+    let cells = run_fake(&run, None).unwrap();
+    assert!(cells.iter().all(|cell| cell.outcome == CellOutcome::Ran));
+    let combined = read_result(&run, "both", "text");
+    let asked = |result: &ArmResult, query: &str| -> Vec<(i64, Vec<(SeriesLabels, f64)>)> {
+        result
+            .answers
+            .iter()
+            .filter_map(|(t, answers)| {
+                answers
+                    .0
+                    .get(query)
+                    .map(|series| (*t, series.clone().into_iter().collect()))
+            })
+            .collect()
+    };
+    let times = |answers: &[(i64, Vec<(SeriesLabels, f64)>)]| -> Vec<i64> {
+        answers.iter().map(|(t, _)| *t).collect()
+    };
+    assert_eq!(
+        combined.answers.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        (1..=6).map(|k| k * 10_000).collect::<Vec<i64>>()
+    );
+    assert_eq!(
+        times(&asked(&combined, "long")),
+        both.evaluation_times(&both.queries[1])
+    );
+    for ((t, answers), job) in combined.answers.iter().zip(&combined.evaluate) {
+        for cost in job.samples.iter().chain([&job.median]) {
+            assert_eq!(
+                cost.report.query_wall_ns.keys().collect::<Vec<_>>(),
+                answers.0.keys().collect::<Vec<_>>(),
+                "{t}"
+            );
+        }
+    }
+    for query in ["short", "long"] {
+        assert_eq!(
+            asked(&combined, query),
+            asked(&read_result(&run, query, "text"), query),
+            "{query}"
+        );
+    }
+    let report = report(&run, &ReportTruth::Declared, Path::new(".")).unwrap();
+    let scored = |workload: &str, query: &str| {
+        report
+            .accuracy
+            .iter()
+            .find(|a| a.workload == workload && a.query == query)
+            .unwrap()
+            .errors
+            .clone()
+    };
+    for query in ["short", "long"] {
+        assert_eq!(scored("both", query), scored(query, query), "{query}");
+    }
+    assert_eq!(scored("both", "long").missing_points, 0);
+    assert_eq!(scored("both", "long").points, 8);
+}
+
+#[test]
+fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
+    use aqpbm_core::harness::engine::CpuAccounting;
+    use aqpbm_core::harness::protocol::{load_probe_for, JobMark, ProcessCpuFiles, PINS_THREADS};
+    let temp = TempDir::new("not-measured");
+    let run = fixture(&temp, "{}", "{}");
+    let engine = FakeEngine {
+        cpu_accounting: CpuAccounting::NotMeasured,
+        engine_reported_cpu_ns: Some(2_000_000),
+        ..FakeEngine::default()
+    };
+    let clocks = MeasurementClocks::with_calling_thread(&engine.clock);
+    let mut probe = load_probe_for(&CpuAccounting::NotMeasured, &ProcessCpuFiles::os()).unwrap();
+    let protocol = Protocol {
+        max_core_busy_fraction: 0.1,
+        ..protocol()
+    };
+    let cells = run_engine(
+        &run,
+        &engine,
+        Some(&["v1".to_string()]),
+        EngineRunSetup {
+            data_root: Path::new("."),
+            protocol: &protocol,
+            core: 0,
+            probe: probe.as_mut(),
+            clocks: &clocks,
+            args: vec!["test".into()],
+            harness_version: "0.1.0+test".into(),
+            machine: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(cells[0].outcome, CellOutcome::Ran);
+    let result = read_result(&run, "w1", "v1");
+    assert_eq!(result.cpu_source, "not measured");
+    assert!(result.server_memory_after.is_none() && result.server_cpu_ns_whole_arm.is_none());
+    assert!(result
+        .ingest
+        .iter()
+        .chain(&result.evaluate)
+        .all(|job| job.marks.contains(&JobMark::IdleNotChecked)
+            && job.marks.contains(&JobMark::NotPinned) != PINS_THREADS));
+    let csv = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "fake".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap()
+    .summary_csv();
+    let row: Vec<&str> = csv
+        .lines()
+        .find(|line| line.starts_with("w1,fake,v1,"))
+        .unwrap()
+        .split(',')
+        .collect();
+    assert_eq!(&row[4..9], ["not measured", "", "", "2", ""]);
 }

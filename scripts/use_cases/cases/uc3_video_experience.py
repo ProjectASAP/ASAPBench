@@ -89,6 +89,7 @@ DASHBOARD = {"uid": "video-experience", "title": "3 · Video experience", "figur
 
 CASE = {
     "spec": "uc3_video.json",
+    "use_case": "video_experience",
     "arms": ["noraw-ignore-eps0.1", "noraw-ignore-eps0.05", "noraw-ignore-eps0.01"],
     "planeval_flags": ["--executor-max-bytes", str(1 << 30)],
     "signal": lambda query: "video",

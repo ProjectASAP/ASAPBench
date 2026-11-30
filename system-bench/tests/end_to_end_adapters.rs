@@ -8,17 +8,19 @@ use aqpbm_core::harness::engine::{
     ArmSpec, EngineUnderTest, QueryLanguage, QueryText, SampleChunk, SeriesLabels, WorkloadQuery,
     WorkloadSpec,
 };
+use aqpbm_core::harness::protocol::Protocol;
 use aqpbm_datagen::{DataDistribution, SeriesLabelSpec, TimeSeriesDescription, UniformParameter};
+use clap::Args;
 use prost::Message;
 use serde_json::json;
 use system_bench::engines_external::asapquery_backend_server::{
-    AsapqueryBackendEngine, AsapqueryBackendServer,
+    self, AsapqueryBackendEngine, AsapqueryBackendOptions, AsapqueryBackendServer,
 };
 use system_bench::engines_external::asapquery_precompute_engine_server::{
     AsapqueryPrecomputeEngine, AsapqueryPrecomputeEngineServer,
 };
 use system_bench::engines_external::victoriametrics_server::{
-    VictoriaMetricsEngine, VictoriaMetricsServer,
+    self, VictoriaMetricsEngine, VictoriaMetricsOptions, VictoriaMetricsServer,
 };
 use system_bench::prometheus_api::remote_write::WriteRequest;
 
@@ -121,6 +123,9 @@ fn workload() -> WorkloadSpec {
                 window_ms: 60_000,
                 evaluation_interval_ms: 60_000,
                 truth: None,
+                threshold: None,
+                unit: None,
+                accuracy_metric: None,
             })
             .collect(),
         vec![aqpbm_core::harness::data::DataRecord {
@@ -257,8 +262,9 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     let (url, seen) = recording_server();
     let engine = AsapqueryBackendEngine::new(AsapqueryBackendServer {
         url,
-        cgroup: cgroup(),
+        cgroup: Some(cgroup()),
         request_timeout: Duration::from_secs(5),
+        speed: None,
     })
     .unwrap();
     let with_plan = ArmSpec {
@@ -268,8 +274,12 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     assert!(engine.install(&workload(), &with_plan).is_err());
     let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
     arm.ingest(&chunk()).unwrap();
-    let (answers, _) = arm.evaluate(60_000).unwrap();
+    let (answers, report) = arm.evaluate(60_000).unwrap();
     check_answers(&answers);
+    assert_eq!(
+        report.query_wall_ns.keys().collect::<Vec<_>>(),
+        answers.0.keys().collect::<Vec<_>>()
+    );
     let footprint = arm.footprint().unwrap();
     assert_eq!(
         (footprint.view_bytes, footprint.raw_retained_bytes),
@@ -294,14 +304,119 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     assert!(engine.install(&workload(), &query_text_arm()).is_err());
 }
 
+fn periodic_options<O: Args>(arguments: &[&str]) -> clap::ArgMatches {
+    O::augment_args(clap::Command::new("run"))
+        .try_get_matches_from(std::iter::once("run").chain(arguments.iter().copied()))
+        .unwrap()
+}
+
+#[test]
+fn repeated_runs_install_one_after_another_and_a_plan_file_runs_once() {
+    let (url, _) = recording_server();
+    let group = std::env::temp_dir();
+    let group = group.to_str().unwrap();
+    let with_plan = ArmSpec {
+        engine_options: json!({ "plan_file": "p.plan.json" }),
+        ..query_text_arm()
+    };
+
+    let without_restart = periodic_options::<VictoriaMetricsOptions>(&[
+        "--victoriametrics-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+    ]);
+    let refused = victoriametrics_server::periodic_queries(&without_restart, &Protocol::default())
+        .err()
+        .unwrap();
+    assert!(
+        refused
+            .to_string()
+            .contains("--victoriametrics-restart-command"),
+        "{refused}"
+    );
+    let one_run = Protocol {
+        warmup_runs: 0,
+        measured_runs: 1,
+        ..Protocol::default()
+    };
+    let engine = victoriametrics_server::periodic_queries(&without_restart, &one_run).unwrap();
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    let restarted = std::env::temp_dir().join(format!(
+        "system-bench-victoriametrics-restarted-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&restarted);
+    let restart_command = format!("touch '{}'", restarted.display());
+    let with_restart = periodic_options::<VictoriaMetricsOptions>(&[
+        "--victoriametrics-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+        "--victoriametrics-restart-command",
+        &restart_command,
+    ]);
+    let engine =
+        victoriametrics_server::periodic_queries(&with_restart, &Protocol::default()).unwrap();
+    assert!(engine.holds_one_install_at_a_time());
+    let refused = engine.install(&workload(), &with_plan).err().unwrap();
+    assert!(refused.0.contains("--warmup 0 --runs 1"), "{}", refused.0);
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(!restarted.exists());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(restarted.exists());
+    let _ = std::fs::remove_file(&restarted);
+
+    let without_restart = periodic_options::<AsapqueryBackendOptions>(&[
+        "--asapquery-backend-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+    ]);
+    let refused =
+        asapquery_backend_server::periodic_queries(&without_restart, &Protocol::default())
+            .err()
+            .unwrap();
+    assert!(
+        refused
+            .to_string()
+            .contains("--asapquery-backend-restart-command"),
+        "{refused}"
+    );
+    let restarted = std::env::temp_dir().join(format!(
+        "system-bench-asapquery-backend-restarted-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&restarted);
+    let restart_command = format!("touch '{}'", restarted.display());
+    let with_restart = periodic_options::<AsapqueryBackendOptions>(&[
+        "--asapquery-backend-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+        "--asapquery-backend-restart-command",
+        &restart_command,
+    ]);
+    let engine =
+        asapquery_backend_server::periodic_queries(&with_restart, &Protocol::default()).unwrap();
+    assert!(engine.holds_one_install_at_a_time());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(!restarted.exists());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(restarted.exists());
+    let _ = std::fs::remove_file(&restarted);
+}
+
 #[test]
 fn two_answers_for_one_series_are_refused() {
     let (url, _) = recording_server();
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url,
-        cgroup: cgroup(),
+        cgroup: Some(cgroup()),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
+        speed: None,
     })
     .unwrap();
     let mut arm = engine
@@ -312,13 +427,53 @@ fn two_answers_for_one_series_are_refused() {
 }
 
 #[test]
+fn a_query_is_asked_only_from_its_own_window_when_the_workload_says_so() {
+    let (url, seen) = recording_server();
+    let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        url,
+        cgroup: Some(cgroup()),
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+    })
+    .unwrap();
+    let mut spec = workload();
+    spec.queries[0].window_ms = 120_000;
+    spec.each_query_from_own_window = true;
+    let mut arm = engine.install(&spec, &query_text_arm()).unwrap();
+    let asked = |seen: &Arc<Mutex<Vec<Request>>>| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.target.starts_with("/api/v1/query?"))
+            .count()
+    };
+    let (answers, report) = arm.evaluate(60_000).unwrap();
+    assert_eq!(answers.0.keys().collect::<Vec<_>>(), ["selector"]);
+    assert_eq!(
+        report.query_wall_ns.keys().collect::<Vec<_>>(),
+        ["selector"]
+    );
+    assert_eq!(asked(&seen), 1);
+    let (answers, report) = arm.evaluate(120_000).unwrap();
+    assert_eq!(answers.0.keys().collect::<Vec<_>>(), ["q", "selector"]);
+    assert_eq!(
+        report.query_wall_ns.keys().collect::<Vec<_>>(),
+        ["q", "selector"]
+    );
+    assert!(report.query_wall_ns.values().all(|&ns| ns > 0));
+    assert_eq!(asked(&seen), 3);
+}
+
+#[test]
 fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
     let (url, seen) = recording_server();
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url,
-        cgroup: cgroup(),
+        cgroup: Some(cgroup()),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
+        speed: None,
     })
     .unwrap();
     let with_plan = ArmSpec {
@@ -478,4 +633,41 @@ fn asapquery_precompute_engine_refuses_a_metric_its_streaming_config_does_not_ag
         .err()
         .unwrap();
     assert!(error.0.contains("no aggregation"), "{error}");
+}
+
+#[test]
+fn a_server_without_a_cgroup_is_run_with_cpu_and_memory_not_measured() {
+    use aqpbm_core::harness::engine::CpuAccounting;
+    let (url, _) = recording_server();
+    let victoriametrics = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        url: url.clone(),
+        cgroup: None,
+        stream_aggregation_config: Some(std::env::temp_dir().join("stream-aggregation.yaml")),
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+    })
+    .unwrap();
+    assert_eq!(victoriametrics.cpu_accounting(), CpuAccounting::NotMeasured);
+    let with_plan = ArmSpec {
+        engine_options: json!({ "plan_file": "p.plan.json" }),
+        ..query_text_arm()
+    };
+    let error = victoriametrics
+        .install(&workload(), &with_plan)
+        .err()
+        .unwrap();
+    assert!(error.0.contains("--server-cgroup-directory"), "{error}");
+    let mut arm = victoriametrics
+        .install(&workload(), &query_text_arm())
+        .unwrap();
+    arm.ingest(&chunk()).unwrap();
+    drop(arm);
+    let backend = AsapqueryBackendEngine::new(AsapqueryBackendServer {
+        url,
+        cgroup: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+    })
+    .unwrap();
+    assert_eq!(backend.cpu_accounting(), CpuAccounting::NotMeasured);
 }

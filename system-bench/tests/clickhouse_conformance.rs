@@ -103,6 +103,9 @@ fn workload(plan: &Value, interval_ms: Option<u64>) -> WorkloadSpec {
                 window_ms: 60_000,
                 evaluation_interval_ms: interval_ms,
                 truth: None,
+                threshold: None,
+                unit: None,
+                accuracy_metric: None,
             })
             .collect(),
         vec![],
@@ -795,11 +798,14 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
             engine,
             None,
             EngineRunSetup {
+                data_root: std::path::Path::new("."),
                 protocol: &protocol,
                 core: 0,
                 probe: probe.as_mut(),
                 clocks: &clocks,
                 args: vec![],
+                harness_version: system_bench::HARNESS_VERSION.into(),
+                machine: None,
             },
         )
         .unwrap();
@@ -811,6 +817,7 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
             engine: "fake".into(),
             variant: "equivalent-only".into(),
         },
+        std::path::Path::new("."),
     )
     .unwrap();
     println!("{}", report.summary_markdown());

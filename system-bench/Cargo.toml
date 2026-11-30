@@ -4,13 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "System level: runs ASAPPlanner's plans on its executor (feature planeval), translates ASAPPlanner plan files for external engines, and writes a spec's samples to time series systems and asks them its queries."
+description = "System level: runs ASAPPlanner's plans on its executor (feature planeval), translates ASAPPlanner plan files for external engines, and adapts external systems (time series servers, one-shot SQL engines, write-only engines) as engines under test for approxbench benchmark-external."
 
 [features]
-default = ["systemeval"]
-systemeval = ["dep:aqpbm-usecase"]
+default = []
 planeval = [
     "dep:aqpbm-usecase",
+    "aqpbm-core/import",
     "dep:asap-planner",
     "dep:asap-executor",
     "dep:asap-types",
@@ -24,11 +24,6 @@ planeval = [
 name = "planeval"
 path = "src/bin/planeval.rs"
 required-features = ["planeval"]
-
-[[bin]]
-name = "systemeval"
-path = "src/bin/systemeval.rs"
-required-features = ["systemeval"]
 
 [[test]]
 name = "uc1"

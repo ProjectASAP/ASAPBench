@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dataset_tools"))
@@ -26,10 +28,14 @@ from approx_rows import row, write_run
 REPO = in_process.REPO
 VICTORIAMETRICS = "VictoriaMetrics"
 BACKEND = "ASAPQuery-backend"
-SYSTEM_FLAG = {VICTORIAMETRICS: "victoriametrics", BACKEND: "asapquery-backend"}
-ARM_OF = {VICTORIAMETRICS: "exact", BACKEND: "approx"}
+NAMES = {"victoriametrics": VICTORIAMETRICS, "asapquery-backend": BACKEND}
+PLANNED = {"asapquery-backend"}
+NOT_MEASURED = "not measured"
 SPEC_ARM = "noraw"
+REFERENCE_ARM = "noraw"
 BACKEND_ENV = "ASAPQUERY_BACKEND_DIR"
+BACKEND_PIN_SCRIPT = os.path.join(REPO, "scripts", "extbench-up-asapquery-backend.sh")
+BACKEND_BINARIES = ("control_plane", "data_plane")
 READY_SECONDS = 60
 
 
@@ -78,14 +84,14 @@ def workload(spec, queries, max_error, failure_probability):
         if "max_distinct_per_evaluation" in metric:
             source["max_distinct_per_evaluation"] = metric["max_distinct_per_evaluation"]
         if metric.get("non_negative"):
-            source["values_non_negative"] = True
+            source["column_signs"] = {"value": "non_negative"}
         sources[metric["name"]] = source
     return {
         "query_workload": {
             "language": "promql",
             "repeating_queries": [{
-                "query": q["promql"],
-                "demand": {"fixed_interval": q["interval_ms"]},
+                "query": cases.promql(q),
+                "demand": {"fixed_interval_at": {"interval": q["evaluation_interval_ms"], "evaluation_phase": 0}},
                 "requirements": requirements(q, max_error, failure_probability),
                 "predictability": {"predictable": {"known_at": None}},
             } for q in queries],
@@ -101,19 +107,6 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
-
-def cpu_seconds(text):
-    parts = [float(p) for p in re.split("[:-]", text.strip())]
-    seconds = 0.0
-    for p in parts:
-        seconds = seconds * 60 + p
-    return seconds
-
-
-def snapshot(pid):
-    out = subprocess.run(["ps", "-o", "rss=,time=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
-    return {"resident_bytes": int(out[0]) * 1024, "cpu_seconds": cpu_seconds(out[1])}
 
 
 def directory_bytes(path):
@@ -132,9 +125,18 @@ def get(url, timeout=5):
         return response.status, response.read().decode()
 
 
+def own_cgroup_available():
+    if sys.platform != "linux" or not shutil.which("systemd-run"):
+        return False
+    probe = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "true"], capture_output=True)
+    return probe.returncode == 0
+
+
 class Server:
-    def __init__(self, name, cmd, ready_url, log):
+    def __init__(self, name, cmd, ready_url, log, own_cgroup):
         self.name, self.ready_url = name, ready_url
+        if own_cgroup:
+            cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect"] + cmd
         print("$ " + " ".join(cmd), file=sys.stderr)
         self.log = open(log, "w")
         self.started = time.monotonic()
@@ -155,69 +157,293 @@ class Server:
                 self.proc.kill()
                 raise RuntimeError(f"{name} was not ready within {READY_SECONDS} s")
             time.sleep(0.1)
+        self.cgroup_directory = self.cgroup_of(self.proc.pid) if own_cgroup else None
+
+    @staticmethod
+    def cgroup_of(pid):
+        with open(f"/proc/{pid}/cgroup") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return "/sys/fs/cgroup" + line[3:].strip()
+        raise RuntimeError(f"process {pid} is in no cgroup v2 group")
 
     def stop(self):
         self.proc.send_signal(signal.SIGTERM)
-        _, status, usage = os.wait4(self.proc.pid, 0)
+        self.proc.wait()
         self.log.close()
-        return {"peak_resident_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
-                "cpu_seconds": usage.ru_utime + usage.ru_stime,
-                "wall_seconds": time.monotonic() - self.started}
 
 
-def systemeval(binary, spec, system, url, out, extra):
-    cmd = [binary, "--spec", spec, "--system", SYSTEM_FLAG[system], "--url", url, "--out", out] + extra
+def use_case_label(spec):
+    return cases.use_case_of(spec)
+
+
+def workload_name(query_id):
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", query_id)
+    return re.sub(r"_{2,}", "_", name).strip("-.") or "query"
+
+
+def run_directory(path, spec, queries, variant, name):
+    shutil.rmtree(path, ignore_errors=True)
+    for sub in ("workloads", "data", "plans", "results"):
+        os.makedirs(os.path.join(path, sub))
+    os.makedirs(os.path.join(path, "plans", variant))
+    with open(os.path.join(path, "plans", variant, "variant.json"), "w") as f:
+        json.dump({"substitutions_allowed": True, "plans": False}, f)
+    return added_workload(path, spec, queries, name)
+
+
+def added_workload(path, spec, queries, name):
+    name = workload_name(name)
+    with open(os.path.join(path, "workloads", f"{name}.json"), "w") as f:
+        json.dump({**spec, "name": name, "queries": list(queries), "each_query_from_own_window": True}, f)
+    return name
+
+
+def workloads_directory(path, spec, groups, variant):
+    (first, queries), rest = groups[0], groups[1:]
+    names = [run_directory(path, spec, queries, variant, first)]
+    names += [added_workload(path, spec, members, name) for name, members in rest]
+    return [(name, members) for name, (_, members) in zip(names, groups)]
+
+
+def interval_groups(name, queries):
+    by_interval = {}
+    for q in queries:
+        by_interval.setdefault(q["evaluation_interval_ms"], []).append(q)
+    if len(by_interval) == 1:
+        return [(name, list(queries))]
+    return [(f"{name}-every-{interval}ms", members) for interval, members in by_interval.items()]
+
+
+def benchmark_external(args, engine, path, flags, server):
+    cmd = [args.approxbench, "benchmark-external", "run", "--run-directory", path, "--engine", engine,
+           "--warmup", "0", "--runs", "1", "--max-core-busy", str(args.max_core_busy),
+           "--data-root", args.data_root] + flags
+    if server.cgroup_directory:
+        cmd += ["--server-cgroup-directory", server.cgroup_directory]
+    if args.speed is not None:
+        cmd += ["--speed", str(args.speed)]
+    print("$ " + " ".join(cmd), file=sys.stderr)
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+
+
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def cell_of(path, engine, workload_name_, variant):
+    results = os.path.join(path, "results", engine)
+    cell = read_json(os.path.join(results, f"{workload_name_}__{variant}.cell.json"))
+    outcome = cell["outcome"]
+    if outcome == "Ran":
+        return read_json(os.path.join(results, f"{workload_name_}__{variant}.json")), None
+    if "NoPlan" in outcome:
+        return None, {"unsupported": outcome["NoPlan"]["reason"]}
+    return None, {"failed": outcome["NotRun"]["error"]}
+
+
+def engine_run_record(path, engine):
+    results = os.path.join(path, "results", engine)
+    records = sorted(f for f in os.listdir(results) if f.startswith("engine-run-") and f.endswith(".json")) \
+        if os.path.isdir(results) else []
+    return read_json(os.path.join(results, records[-1])) if records else {}
+
+
+def harness_fields(*documents):
+    return {key: next((d[key] for d in documents if d and d.get(key) is not None), None)
+            for key in ("harness_version", "machine")}
+
+
+def threshold_of(query):
+    return None if query.get("threshold") is None else float(query["threshold"])
+
+
+def answered_query(query, result):
+    answers, costs, not_finite = [], [], 0
+    for (time_ms, by_query), job in zip(result["answers"], result["evaluate"]):
+        if query["id"] not in by_query:
+            continue
+        pairs = by_query[query["id"]]
+        for labels, value in pairs:
+            if value is None:
+                not_finite += 1
+            else:
+                answers.append({"time": time_ms, "series": labels, "value": value})
+        cost = {"time": time_ms, "series_returned": len(pairs)}
+        query_wall_ns = job["median"].get("report", {}).get("query_wall_ns", {})
+        if query["id"] in query_wall_ns:
+            cost["query_seconds"] = query_wall_ns[query["id"]] / 1e9
+        costs.append(cost)
+    return {"id": query["id"], "promql": cases.promql(query), "unit": query.get("unit", ""),
+            "threshold": threshold_of(query), "evaluations": len(costs), "failed_evaluations": 0,
+            "failures": [], "not_finite_answers": not_finite, "costs": costs, "answers": answers}
+
+
+def unanswered_query(query, why):
+    return {"id": query["id"], "promql": cases.promql(query), "unit": query.get("unit", ""),
+            "threshold": threshold_of(query), "evaluations": 0, "failed_evaluations": 0,
+            "failures": [why["failed"]] if "failed" in why else [], "not_finite_answers": 0, "costs": [], **why}
+
+
+def unsupported_query(query, reason):
+    return unanswered_query(query, {"unsupported": reason})
+
+
+def failed_queries(document):
+    return {q["id"]: q["failed"] for q in document["queries"] if "failed" in q}
+
+
+def write_stats(results):
+    ran = [r for r in results if r]
+    samples = ran[0]["ingested_samples"] if ran else 0
+    ingested = sum(r["ingested_samples"] for r in ran)
+    seconds = sum(job["median"]["wall_ns"] for r in ran for job in r["ingest"]) / 1e9
+    return {"samples": samples, "requests": None, "compressed_bytes": None, "retries": None,
+            "speed": None, "batch_samples": None, "send_seconds": seconds, "barrier_seconds": None,
+            "barriers": None, "samples_per_second": ingested / seconds if seconds else None,
+            "max_lag_seconds": None, "status": None, "cells": len(ran)}
+
+
+def evaluation_steps(result):
+    if not result:
+        return []
+    return [{"time": time_ms, "step seconds": job["median"]["wall_ns"] / 1e9, "queries": sorted(by_query)}
+            for (time_ms, by_query), job in zip(result["answers"], result["evaluate"])]
+
+
+def asked_document(spec, system, queries, outcome, speed, record=None):
+    result, why = outcome
+    out = [answered_query(q, result) if result else unanswered_query(q, why) for q in queries]
+    stats = write_stats([result])
+    stats["speed"] = speed
+    return {"schema_version": 1, "use_case": use_case_label(spec), "system": system, "samples": stats["samples"],
+            "run_seconds": None, "write": stats, "queries": out, "evaluation steps": evaluation_steps(result),
+            **harness_fields(record)}
+
+
+def failed_together(members, outcome):
+    return len(members) > 1 and outcome[1] is not None and "failed" in outcome[1]
+
+
+def failed_alone(document, members, outcome):
+    why = outcome[1] or {}
+    if len(members) == 1 and f"query {members[0]['id']}: " in why.get("failed", ""):
+        document["queries"][0]["failed_evaluations"] = 1
+    return document
+
+
+def asked_cells(spec, system, cells, speed, record=None):
+    if not cells:
+        return asked_document(spec, system, [], (None, None), speed, record)
+    documents = [failed_alone(asked_document(spec, system, members, outcome, speed, record), members, outcome)
+                 for members, outcome in cells]
+    if len(documents) == 1:
+        return documents[0]
+    stats = write_stats([outcome[0] for _, outcome in cells])
+    stats["speed"] = speed
+    by_id = {q["id"]: q for document in documents for q in document["queries"]}
+    return {**documents[0], "samples": stats["samples"], "write": stats,
+            "queries": [by_id[q["id"]] for q in spec["queries"] if q["id"] in by_id],
+            "evaluation steps": [step for document in documents for step in document["evaluation steps"]]}
+
+
+def scored(args, spec_path, document, exact_path, out):
+    answers = out.replace(".json", "-answers.json")
+    with open(answers, "w") as f:
+        json.dump(document, f)
+    cmd = [args.planeval, "--spec", spec_path, "--score-answers", answers, "--exact", exact_path, "--out", out,
+           "--data-root", args.data_root]
     print("$ " + " ".join(cmd), file=sys.stderr)
     subprocess.run(cmd, check=True)
-    with open(out) as f:
-        return json.load(f)
+    return read_json(out)
+
+
+def scored_if_exact(args, spec_path, document, exact_path, out):
+    if exact_path:
+        return scored(args, spec_path, document, exact_path, out)
+    with open(out, "w") as f:
+        json.dump(document, f)
+    return document
+
+
+def unanswered_document(spec, system, unsupported):
+    return {"schema_version": 1, "use_case": use_case_label(spec), "system": NAMES[system], "samples": 0,
+            "run_seconds": None, "write": None, "evaluation steps": [],
+            "queries": [unsupported_query(q, unsupported[q["id"]]) for q in spec["queries"]]}
+
+
+def milliseconds(what, seconds):
+    ordered = sorted(seconds)
+    return {f"mean {what} ms": statistics.fmean(seconds) * 1e3, f"median {what} ms": ordered[len(ordered) // 2] * 1e3,
+            f"p99 {what} ms": ordered[min(len(ordered) - 1, int(0.99 * len(ordered)))] * 1e3}
 
 
 def latency(document):
     seconds = [c["query_seconds"] for q in document["queries"] if "unsupported" not in q for c in q["costs"]
-               if c.get("series_returned", 0) is not None]
-    if not seconds:
-        return {}
-    ordered = sorted(seconds)
-    return {"mean query ms": statistics.fmean(seconds) * 1e3, "median query ms": ordered[len(ordered) // 2] * 1e3,
-            "p99 query ms": ordered[min(len(ordered) - 1, int(0.99 * len(ordered)))] * 1e3,
-            "evaluations": len(seconds)}
-
-
-def system_summary(asked, at_end, process, disk_bytes=None):
-    stats = asked["write"]
-    out = {"insert samples per second": stats["samples_per_second"], "samples": stats["samples"],
-           "write seconds": stats["send_seconds"] + stats["barrier_seconds"],
-           "visibility seconds": stats["barrier_seconds"], "write retries": stats["retries"],
-           "resident bytes at end": at_end["resident_bytes"],
-           "peak resident bytes": process["peak_resident_bytes"], "cpu seconds": process["cpu_seconds"],
-           "disk bytes": disk_bytes, "max replay lag seconds": stats.get("max_lag_seconds")}
-    out.update(latency(asked))
-    out["unsupported"] = {q["id"]: q["unsupported"] for q in asked["queries"] if "unsupported" in q}
-    out["failed evaluations"] = {q["id"]: q["failed_evaluations"] for q in asked["queries"]
-                                 if q["failed_evaluations"] and "unsupported" not in q}
-    finish = (stats.get("status") or {}).get("precompute")
-    if finish:
-        out["samples dropped"] = {k: v for k, v in finish.items() if k.startswith("samples_dropped") and v}
+               if "query_seconds" in c]
+    steps = document.get("evaluation steps", [])
+    out = {}
+    if seconds:
+        out.update(milliseconds("query", seconds))
+        out["evaluations"] = len(seconds)
+    if steps:
+        out.update(milliseconds("evaluation step", [step["step seconds"] for step in steps]))
+        out["evaluation steps"] = len(steps)
+        out["queries per evaluation step"] = statistics.fmean(len(s["queries"]) for s in steps)
+        out["an evaluation step asks"] = "every query due at that time, one after another"
     return out
 
 
-def merged_exact(victoriametrics, truth):
+def harness_measurements(results):
+    ran = [r for r in results if r]
+    sources = sorted({r["cpu_source"] for r in ran})
+    measured = bool(ran) and NOT_MEASURED not in sources
+    cpu = [r.get("server_cpu_ns_whole_arm") for r in ran]
+    after = [r.get("server_memory_after") for r in ran]
+    peaks = [m["lifetime_peak_bytes"] for m in after if m and m.get("lifetime_peak_bytes") is not None]
+    return {"cpu and memory": ", ".join(sources) if ran else None,
+            "cpu seconds": sum(cpu) / 1e9 if measured and None not in cpu else None,
+            "peak resident bytes": max(peaks) if measured and peaks else None,
+            "resident bytes at end": after[-1]["current_bytes"] if measured and after and after[-1] else None,
+            "harness thread pinned": not any("NotPinned" in job["marks"] for r in ran
+                                             for job in r["ingest"] + r["evaluate"])}
+
+
+def system_summary(asked, results, disk_bytes=None):
+    stats = asked["write"]
+    out = {"insert samples per second": stats["samples_per_second"], "samples": stats["samples"],
+           "write seconds": stats["send_seconds"], "visibility seconds": stats["barrier_seconds"],
+           "write retries": stats["retries"], "disk bytes": disk_bytes,
+           "max replay lag seconds": stats.get("max_lag_seconds"), "data writes": stats.get("cells")}
+    out.update(harness_measurements(results))
+    out.update(latency(asked))
+    out["unsupported"] = {q["id"]: q["unsupported"] for q in asked["queries"] if "unsupported" in q}
+    out["failed"] = failed_queries(asked)
+    out["failed evaluations"] = {q["id"]: q["failed_evaluations"] for q in asked["queries"]
+                                 if q["failed_evaluations"] and "unsupported" not in q}
+    return out
+
+
+def merged_exact(reference, truth, name=VICTORIAMETRICS):
     truth_by_id = {q["id"]: q for q in truth["queries"]}
     queries, sources = [], {}
-    for q in victoriametrics["queries"]:
+    for q in reference["queries"]:
         if "unsupported" in q:
             queries.append({**truth_by_id[q["id"]], "costs": []})
-            sources[q["id"]] = "the in-process exact plan: VictoriaMetrics does not support the query"
+            sources[q["id"]] = f"the in-process exact plan: {name} does not support the query"
+        elif "failed" in q:
+            queries.append(q)
+            sources[q["id"]] = f"none: {name} failed while running: {q['failed']}"
         else:
             queries.append(q)
-            sources[q["id"]] = VICTORIAMETRICS
-    return {**victoriametrics, "queries": queries}, sources
+            sources[q["id"]] = name
+    return {**reference, "queries": queries}, sources
 
 
-def truth_errors(victoriametrics):
+def truth_errors(reference):
     out = {}
-    for q in victoriametrics["queries"]:
+    for q in reference["queries"]:
         errors = [a["exact_plan"]["relative_error"] for a in q.get("answers", []) if "exact_plan" in a]
         if errors:
             out[q["id"]] = {"max relative error": max(errors),
@@ -225,18 +451,11 @@ def truth_errors(victoriametrics):
     return out
 
 
-def sketches(node, out):
-    if isinstance(node, dict):
-        if "Sketch" in node:
-            sketch = node["Sketch"]
-            sketch = sketch[0] if isinstance(sketch, list) and sketch else sketch
-            if sketch not in out:
-                out.append(sketch)
-        for value in node.values():
-            sketches(value, out)
-    elif isinstance(node, list):
-        for item in node:
-            sketches(item, out)
+def truth_check_fields(reference, name):
+    out = {"reference_vs_truth": truth_errors(reference)}
+    if name == VICTORIAMETRICS:
+        out["victoriametrics_vs_truth"] = out["reference_vs_truth"]
+    return out
 
 
 def reachable(dag, root):
@@ -252,16 +471,23 @@ def reachable(dag, root):
     return seen
 
 
+def is_materialized_view(node):
+    scan = "Scan" in node["payload"].get("NonASAP", {})
+    return isinstance(node.get("lifetime"), dict) and "AcrossEvaluations" in node["lifetime"] and not scan
+
+
 def describe_backend_plan(plan, promql):
-    dag = plan["dag"]["dag"]
-    root = next(q["root_node_id"] for q in plan["queries"] if q["query"] == promql)
-    nodes = reachable(dag, root)
+    dag = plan["dag"]
+    root = dag["roots"][plan["query_texts"].index(promql)]
+    nodes = [n for n in dag["nodes"] if n["id"] in reachable(dag, root)]
     found = []
-    sketches([n["payload"] for n in dag["nodes"] if n["id"] in nodes], found)
-    names = [f"{s.get('algorithm', '?')} {json.dumps(s.get('params'), separators=(',', ':'))}"
-             for s in found if isinstance(s, dict)]
-    stored = sum(o["node_id"] in nodes for o in plan.get("stored_outputs", []))
-    return f"{'; '.join(names) or 'exact'} ({stored} stored outputs)"
+    for node in nodes:
+        if isinstance(node.get("parameters"), dict) and node["parameters"] not in found:
+            found.append(node["parameters"])
+    names = [f"{sketch} {json.dumps(parameters, separators=(',', ':'))}"
+             for given in found for sketch, parameters in given.items()]
+    views = sum(map(is_materialized_view, nodes))
+    return f"{'; '.join(names) or 'exact'} ({views} materialized views)"
 
 
 def control_plane(binary, spec, queries, arm, workdir, name, calls=None):
@@ -313,67 +539,177 @@ def plan_groups(binary, spec, arm, workdir, calls=None):
     return groups, unsupported
 
 
-def query_costs(run_id, use_case, signal, query, system):
-    labels = {"use_case": use_case, "signal": signal, "query": query["id"], "arm": ARM_OF[system]}
+def query_costs(run_id, use_case, signal, query, arm):
+    labels = {"use_case": use_case, "signal": signal, "query": query["id"], "arm": arm}
     return [row(c["time"], "low_level", run_id, labels, "query_latency", c["query_seconds"], "s")
-            for c in query["costs"] if c.get("series_returned", 0) is not None]
+            for c in query["costs"] if c.get("series_returned", 0) is not None and "query_seconds" in c]
 
 
-def write_arm(data, case, run_id, exact, approx, unsupported, details, spec):
+def failure_rows(run_id, use_case, case, spec, exact_by_id, approx, failed):
+    rows = []
+    for q in approx["queries"]:
+        if q["id"] not in failed:
+            continue
+        for arm, query in (("approx", q), ("exact", exact_by_id[q["id"]])):
+            if "failed" in query:
+                labels = {"use_case": use_case, "signal": case["signal"](q["id"]), "query": q["id"], "arm": arm}
+                rows.append(row(spec["start_ms"], "low_level", run_id, labels, "failed_evaluations",
+                                query.get("failed_evaluations", 0), "count"))
+    return rows
+
+
+def write_arm(data, case, run_id, exact, approx, unsupported, details, spec, candidate=BACKEND):
     use_case = exact["use_case"]
     exact_by_id = {q["id"]: q for q in exact["queries"]}
-    rows, errors, relative, costs, planned = [], [], [], [], []
+    rows, errors, relative, costs, planned, failed = [], [], [], [], [], {}
     for q in approx["queries"]:
         signal = case["signal"](q["id"])
         if q["id"] in unsupported:
-            costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], VICTORIAMETRICS)
+            costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], "exact")
+            continue
+        if "failed" in q or "failed" in exact_by_id[q["id"]]:
+            failed[q["id"]] = q.get("failed") or exact_by_id[q["id"]]["failed"]
+            costs += query_costs(run_id, use_case, signal, q, "approx")
+            costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], "exact")
             continue
         rows += in_process.query_rows(run_id, use_case, signal, exact_by_id[q["id"]], q)
         errors += in_process.rank_errors(run_id, use_case, signal, q)
         relative += in_process.relative_errors(run_id, use_case, signal, q)
-        costs += query_costs(run_id, use_case, signal, q, BACKEND)
-        costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], VICTORIAMETRICS)
+        costs += query_costs(run_id, use_case, signal, q, "approx")
+        costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], "exact")
         planned.append(q)
     if not rows:
+        if not costs and failed:
+            write_run(data, run_id, use_case, failure_rows(run_id, use_case, case, spec, exact_by_id, approx, failed),
+                      details, case["split"])
+            print(f"{run_id}: every query that ran failed; only the failures written", file=sys.stderr)
+            return
         if not costs:
             print(f"{run_id}: no query was asked; nothing written", file=sys.stderr)
             return
         write_run(data, run_id, use_case, costs, details, case["split"])
-        print(f"{run_id}: no query answered by {BACKEND}; only costs written", file=sys.stderr)
+        print(f"{run_id}: no query answered by {candidate}; only costs written", file=sys.stderr)
         return
-    if unsupported:
+    if unsupported or failed:
         partial = case.get("supported_rules")
-        if partial is None:
+        if partial is None and unsupported:
             raise RuntimeError(f"{run_id}: {use_case} has no rules without {sorted(unsupported)}")
+        if partial is None:
+            write_run(data, run_id, use_case, rows + costs, details, case["split"])
+            print(f"{run_id}: no decisions: {use_case} has no rules without the failed queries {failed}",
+                  file=sys.stderr)
+            return
         derived = partial(rows, planned)
     else:
         derived = case["derive"](rows, planned, bounds.PLAIN, None)
     derived += relative + errors
-    scored_rows, scored = scenario.derive(run_id, spec, case.get("scenario_entity"), derived,
-                                          case.get("signals", case["signal"]))
+    scored_rows, scored_scenario = scenario.derive(run_id, spec, case.get("scenario_entity"), derived,
+                                                   case.get("signals", case["signal"]))
     derived += scored_rows
-    details["scenario"] = scored
+    details["scenario"] = scored_scenario
     details["max_relative_error"] = in_process.max_relative_errors(derived)
     details["fidelity"] = in_process.headlines(derived)
     for signal, by_arm in details.get("scenario", {}).items():
         if signal in details["fidelity"]:
             details["fidelity"][signal]["fidelity"] += in_process.caught_text(by_arm)
-    if "stage2" in case and not unsupported:
+    if "stage2" in case and not unsupported and not failed:
         details["stage2"] = case["stage2"](derived, errors)
     write_run(data, run_id, use_case, rows + derived + costs, details, case["split"])
-    print(f"{run_id}: {len(planned)} queries, {len(unsupported)} not supported by {BACKEND}", file=sys.stderr)
+    print(f"{run_id}: {len(planned)} queries, {len(unsupported)} not supported by {candidate}, {len(failed)} failed",
+          file=sys.stderr)
+
+
+def backend_source(backend_dir):
+    build = os.path.dirname(os.path.dirname(os.path.abspath(backend_dir)))
+    built_from = os.path.join(build, "source")
+    return built_from if os.path.isdir(os.path.join(built_from, ".git")) else build
+
+
+def backend_build_record(backend_dir):
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(backend_dir))), "build.txt")
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def recorded_build(backend_dir):
+    record = backend_build_record(backend_dir)
+    if not os.path.exists(record):
+        return None, []
+    with open(record) as f:
+        text = f.read()
+    found = re.search(r"^commit ([0-9a-f]{40})$", text, re.M)
+    if not found:
+        return None, []
+    unrecorded = []
+    for binary in BACKEND_BINARIES:
+        recorded = re.search(rf"^{binary}_sha256 ([0-9a-f]{{64}})$", text, re.M)
+        path = os.path.join(backend_dir, binary)
+        if not recorded or not os.path.isfile(path) or file_sha256(path) != recorded.group(1):
+            unrecorded.append(binary)
+    return found.group(1), unrecorded
+
+
+def backend_commit(backend_dir):
+    recorded, unrecorded = recorded_build(backend_dir)
+    if recorded:
+        return None if unrecorded else recorded
+    repo = backend_source(backend_dir)
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        return None
+    proc = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True)
+    return proc.stdout.strip() or None
+
+
+def pinned_backend_commit():
+    with open(BACKEND_PIN_SCRIPT) as f:
+        found = re.search(r"^commit=([0-9a-f]{40})$", f.read(), re.M)
+    return found.group(1) if found else None
 
 
 def backend_rev(backend_dir):
-    repo = os.path.dirname(os.path.dirname(os.path.abspath(backend_dir)))
-    proc = subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    repo = backend_source(backend_dir)
+    commit = backend_commit(backend_dir)
     pin = None
     manifest = os.path.join(repo, "Cargo.toml")
     if os.path.exists(manifest):
         with open(manifest) as f:
             found = re.search(r'asap-planner = \{[^}]*rev = "([0-9a-f]+)"', f.read())
             pin = found.group(1) if found else None
-    return (proc.stdout.strip() or None), pin
+    return (commit[:8] if commit else None), pin
+
+
+def check_backend_pin(parser, args):
+    if BACKEND not in (NAMES[args.reference], NAMES[args.candidate]):
+        return
+    unrecorded = recorded_build(args.backend_dir)[1]
+    if unrecorded:
+        parser.error(f"{os.path.join(args.backend_dir, unrecorded[0])} is not the {unrecorded[0]} "
+                     f"{backend_build_record(args.backend_dir)} records: build it again with "
+                     "scripts/extbench-up-asapquery-backend.sh build <dir> and pass --backend-dir <dir>/target/release")
+    pinned, commit = pinned_backend_commit(), backend_commit(args.backend_dir)
+    accepted = getattr(args, "accept_backend_commit", None)
+    if commit is None:
+        print(f"cannot tell which commit the {BACKEND} in {args.backend_dir} is; this script writes the planner "
+              f"input of {pinned[:8]}, the commit scripts/extbench-up-asapquery-backend.sh builds", file=sys.stderr)
+    elif commit != pinned and accepted and commit.startswith(accepted.lower()):
+        print(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, accepted by --accept-backend-commit; this script "
+              f"writes the planner input of {pinned[:8]}", file=sys.stderr)
+    elif commit != pinned:
+        parser.error(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, but this script writes the planner input "
+                     f"of {pinned[:8]}: build it with scripts/extbench-up-asapquery-backend.sh build <dir> and pass "
+                     f"--backend-dir <dir>/target/release, or accept {commit[:8]} with --accept-backend-commit")
+
+
+def backend_pin_fields(args):
+    if not getattr(args, "accept_backend_commit", None):
+        return {}
+    return {"backend_rev_accepted": args.accept_backend_commit, "backend_pinned_rev": pinned_backend_commit()[:8]}
 
 
 def default_backend_dir():
@@ -381,66 +717,148 @@ def default_backend_dir():
                                                        "release")
 
 
-def run_victoriametrics(args, spec_path, workdir, write_flags, truth_path):
-    data = os.path.join(workdir, "victoriametrics-data")
+def start_victoriametrics(args, workdir, name):
+    data = os.path.join(workdir, f"{name}-data")
     shutil.rmtree(data, ignore_errors=True)
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     server = Server(VICTORIAMETRICS, [args.victoriametrics, f"-storageDataPath={data}", "-retentionPeriod=100y",
                                       f"-httpListenAddr=127.0.0.1:{port}", "-loggerLevel=ERROR"],
-                    url + "/health", os.path.join(workdir, "victoriametrics.log"))
-    flags = write_flags + (["--exact", truth_path] if truth_path else [])
+                    url + "/health", os.path.join(workdir, f"{name}.log"), args.own_cgroup)
+    return server, ["--victoriametrics-url", url], data
+
+
+def start_backend(args, workdir, name, spec, plan):
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    views = os.path.join(workdir, f"{name}-views")
+    shutil.rmtree(views, ignore_errors=True)
+    server = Server(BACKEND, [os.path.join(args.backend_dir, "data_plane"), "--plan", plan, "--no-forward",
+                              "--stream-start-ms", str(spec["start_ms"]), "--listen", f"127.0.0.1:{port}",
+                              "--view-dir", views],
+                    url + "/-/ready", os.path.join(workdir, f"{name}-data-plane.log"), args.own_cgroup)
+    return server, ["--asapquery-backend-url", url], views
+
+
+def victoriametrics_text(query):
+    return next((t["text"] for t in query["texts"] if t["language"] == "MetricsQl"), cases.promql(query))
+
+
+def refused_queries(url, queries, at_ms):
+    refused = {}
+    for q in queries:
+        target = f"{url}/api/v1/query?" + urllib.parse.urlencode(
+            {"query": victoriametrics_text(q), "time": f"{at_ms / 1000:.3f}", "nocache": "1"})
+        try:
+            get(target, timeout=60)
+        except urllib.error.HTTPError as error:
+            if not 400 <= error.code < 500:
+                raise
+            body = error.read().decode(errors="replace")
+            try:
+                refused[q["id"]] = json.loads(body).get("error") or body
+            except ValueError:
+                refused[q["id"]] = body
+    return refused
+
+
+def victoriametrics_cells(args, engine, workdir, name, spec, queries, alone=False):
+    path = os.path.join(workdir, f"{name}-run")
+    shutil.rmtree(path, ignore_errors=True)
+    server, flags, data = start_victoriametrics(args, workdir, name)
     try:
-        asked = systemeval(args.systemeval, spec_path, VICTORIAMETRICS, url,
-                           os.path.join(workdir, "victoriametrics.json"), flags)
-        at_end = snapshot(server.proc.pid)
+        refused = {} if alone else refused_queries(flags[1], queries, spec.get("start_ms", 0))
+        asked = [q for q in queries if q["id"] not in refused]
+        groups = [(q["id"], [q]) for q in asked] if alone else interval_groups(name, asked)
+        workloads = workloads_directory(path, spec, groups, "query-text") if asked else []
+        if asked:
+            benchmark_external(args, engine, path, flags, server)
         disk = directory_bytes(data)
     finally:
-        process = server.stop()
-    summary = system_summary(asked, at_end, process, max(disk, directory_bytes(data)))
+        server.stop()
+    disk = max(disk, directory_bytes(data))
     if not args.keep_data:
         shutil.rmtree(data, ignore_errors=True)
-    return asked, summary
+    cells = [(members, cell_of(path, engine, workload_, "query-text")) for workload_, members in workloads]
+    return refused, cells, disk, engine_run_record(path, engine)
 
 
-def start_raw_store(args, spec_path, workdir, write_flags):
-    data = os.path.join(workdir, "raw-store-data")
-    shutil.rmtree(data, ignore_errors=True)
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
-    server = Server("raw store", [args.victoriametrics, f"-storageDataPath={data}", "-retentionPeriod=100y",
-                                  f"-httpListenAddr=127.0.0.1:{port}", "-loggerLevel=ERROR",
-                                  "-search.disableCache"],
-                    url + "/health", os.path.join(workdir, "raw-store.log"))
+def ran_again(failed, where):
+    out = [{"queries": [q["id"] for q in members], "failed": outcome[1]["failed"]} for members, outcome in failed]
+    for together in out:
+        print(f"{where}: queries {', '.join(together['queries'])} failed in one workload ({together['failed']}); "
+              "running each of them alone", file=sys.stderr)
+    return out
+
+
+def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
+    engine = system
+    name = engine
+    refused, cells, disk, record = victoriametrics_cells(args, engine, workdir, name, spec, spec["queries"])
+    together = [(members, outcome) for members, outcome in cells if failed_together(members, outcome)]
+    rerun = ran_again(together, NAMES[system])
+    if together:
+        _, alone, alone_disk, record = victoriametrics_cells(args, engine, workdir, f"{name}-each-query", spec,
+                                                             [q for members, _ in together for q in members],
+                                                             alone=True)
+        cells = [(members, outcome) for members, outcome in cells if not failed_together(members, outcome)] + alone
+        disk = max(disk, alone_disk)
+    document = asked_cells(spec, NAMES[system], cells, args.speed, record)
+    by_id = {q["id"]: q for q in document["queries"]}
+    document["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, refused[q["id"]])
+                           for q in spec["queries"]]
+    document = scored_if_exact(args, spec_path, document, truth_path, os.path.join(workdir, f"{name}.json"))
+    summary = system_summary(document, [outcome[0] for _, outcome in cells], disk)
+    if rerun:
+        summary["ran again one query per workload"] = rerun
+    return document, summary
+
+
+def backend_cell(args, system, spec, planned, queries, name, workdir):
+    path = os.path.join(workdir, f"{name}-run")
+    workload_ = run_directory(path, spec, queries, name, name)
+    server, flags, views = start_backend(args, workdir, name, spec, planned)
     try:
-        systemeval(args.systemeval, spec_path, VICTORIAMETRICS, url, os.path.join(workdir, "raw-store.json"),
-                   write_flags + ["--query", "none"])
-    except BaseException:
-        server.stop()
-        raise
-    return server, url, data
-
-
-def run_group(args, spec_path, spec, planned, members, name, workdir, flags, raw_store=None):
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
-    try:
-        server = Server(BACKEND, [os.path.join(args.backend_dir, "data_plane"), "--plan", planned,
-                                  "--no-forward", "--stream-start-ms", str(spec["start_ms"]),
-                                  "--listen", f"127.0.0.1:{port}"]
-                        + (["--prometheus-url", raw_store] if raw_store else []),
-                        url + "/-/ready", os.path.join(workdir, f"{name}-data-plane.log"))
-    except RuntimeError as refused:
-        lines = str(refused).strip().splitlines()
-        return None, f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
-    for q in members:
-        flags = flags + ["--query", q["id"]]
-    try:
-        asked = systemeval(args.systemeval, spec_path, BACKEND, url, os.path.join(workdir, f"{name}.json"), flags)
-        at_end = snapshot(server.proc.pid)
+        benchmark_external(args, system, path, flags, server)
+        disk = directory_bytes(views)
     finally:
-        process = server.stop()
-    return asked, system_summary(asked, at_end, process, 0)
+        server.stop()
+    if not args.keep_data:
+        shutil.rmtree(views, ignore_errors=True)
+    return cell_of(path, system, workload_, name), disk, engine_run_record(path, system)
+
+
+def data_plane_refusal(refused):
+    lines = str(refused).strip().splitlines()
+    return f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
+
+
+def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path):
+    cells, together, disk, record = [], [], 0, None
+    for part, queries in interval_groups(name, members):
+        try:
+            outcome, used, record = backend_cell(args, system, spec, planned, queries, part, workdir)
+        except RuntimeError as refused:
+            return None, data_plane_refusal(refused)
+        disk = max(disk, used)
+        if not failed_together(queries, outcome):
+            cells.append((queries, outcome))
+            continue
+        together += ran_again([(queries, outcome)], part)
+        for q in queries:
+            try:
+                outcome, used, record = backend_cell(args, system, spec, planned, [q],
+                                                     f"{part}-query-{workload_name(q['id'])}", workdir)
+            except RuntimeError as refused:
+                outcome, used = (None, {"failed": data_plane_refusal(refused)}), 0
+            disk = max(disk, used)
+            cells.append(([q], outcome))
+    document = asked_cells(spec, NAMES[system], cells, args.speed, record)
+    document = scored_if_exact(args, spec_path, document, exact_path, os.path.join(workdir, f"{name}.json"))
+    summary = system_summary(document, [outcome[0] for _, outcome in cells], disk)
+    if together:
+        summary["ran again one query per workload"] = together
+    return document, summary
 
 
 def merged_groups(spec, ran):
@@ -448,15 +866,20 @@ def merged_groups(spec, ran):
         return ran[0]
     by_id = {q["id"]: q for asked, _ in ran for q in asked["queries"]}
     asked = {**ran[0][0], "queries": [by_id[q["id"]] for q in spec["queries"] if q["id"] in by_id],
-             "run_seconds": sum(a["run_seconds"] for a, _ in ran), "write": None,
+             "run_seconds": None, "write": None,
+             "evaluation steps": [step for a, _ in ran for step in a.get("evaluation steps", [])],
              "groups": [{"queries": [q["id"] for q in a["queries"]], "write": a["write"],
                          "run_seconds": a["run_seconds"]} for a, _ in ran]}
     summaries = [s for _, s in ran]
+    cpu = [s["cpu seconds"] for s in summaries]
+    peaks = [s["peak resident bytes"] for s in summaries if s["peak resident bytes"] is not None]
     summary = {"instances": len(ran), "per instance": summaries,
-               "cpu seconds": sum(s["cpu seconds"] for s in summaries),
-               "peak resident bytes": max(s["peak resident bytes"] for s in summaries)}
+               "data writes": sum(s.get("data writes") or 0 for s in summaries),
+               "cpu seconds": None if None in cpu else sum(cpu),
+               "peak resident bytes": max(peaks) if peaks else None}
     summary.update(latency(asked))
     summary["failed evaluations"] = {k: v for s in summaries for k, v in s["failed evaluations"].items()}
+    summary["failed"] = failed_queries(asked)
     return asked, summary
 
 
@@ -468,16 +891,15 @@ def planner_summary(calls):
             "largest plan bytes": max((c["plan bytes"] or 0) for c in calls)}
 
 
-def run_backend(args, spec_path, spec, arm, workdir, write_flags, exact_path, raw_store=None):
+def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     calls = []
     groups, unsupported = plan_groups(os.path.join(args.backend_dir, "control_plane"), spec, arm, workdir,
                                       calls=calls)
     planner = planner_summary(calls)
-    flags = write_flags + ["--exact", exact_path]
     ran, installed = [], []
     for planned, plan, members in groups:
-        name = arm if len(groups) == 1 else f"{arm}-{members[0]['id']}"
-        asked, summary = run_group(args, spec_path, spec, planned, members, name, workdir, flags, raw_store)
+        name = arm if len(groups) == 1 else f"{arm}-{workload_name(members[0]['id'])}"
+        asked, summary = run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path)
         if asked is None:
             for q in members:
                 unsupported[q["id"]] = summary
@@ -498,6 +920,14 @@ def run_backend(args, spec_path, spec, arm, workdir, write_flags, exact_path, ra
     return asked, summary, plans, unsupported
 
 
+def run_system(args, system, spec_path, spec, arm, workdir, exact_path):
+    if system in PLANNED:
+        return run_planned(args, system, spec_path, spec, arm, workdir, exact_path)
+    asked, summary = run_unplanned(args, system, spec_path, spec, workdir, exact_path)
+    unsupported = {q["id"]: q["unsupported"] for q in asked["queries"] if "unsupported" in q}
+    return asked, summary, {}, unsupported
+
+
 def returned_by_time(query):
     return {c["time"]: c.get("series_returned") for c in query.get("costs", [])}
 
@@ -509,29 +939,70 @@ def evaluation_counts(query):
             "empty evaluations": sum(r == 0 for r in returned)}
 
 
-def query_report(spec, victoriametrics, approx, unsupported, plans):
-    exact_by_id = {q["id"]: q for q in victoriametrics["queries"]}
+def plan_text(plans, query):
+    return describe_backend_plan(plans[query["id"]], cases.promql(query)) if query["id"] in plans else "query text"
+
+
+def query_report(spec, reference, approx, unsupported, plans, names):
+    reference_name, candidate_name = names
+    exact_by_id = {q["id"]: q for q in reference["queries"]}
     approx_by_id = {q["id"]: q for q in approx["queries"]} if approx else {}
     agreement = truth_errors(approx) if approx else {}
     out = {}
     for q in spec["queries"]:
         exact = exact_by_id[q["id"]]
-        row = {"promql": q["promql"], VICTORIAMETRICS: evaluation_counts(exact)}
-        if "unsupported" in exact:
-            row[VICTORIAMETRICS]["unsupported"] = exact["unsupported"]
+        report_row = {"promql": cases.promql(q), reference_name: evaluation_counts(exact)}
+        for why in ("unsupported", "failed"):
+            if why in exact:
+                report_row[reference_name][why] = exact[why]
         if q["id"] in unsupported or q["id"] not in approx_by_id:
-            row[BACKEND] = {"supported": False,
-                            "reason": unsupported.get(q["id"], "not asked")}
+            report_row[candidate_name] = {"supported": False, "reason": unsupported.get(q["id"], "not asked")}
         else:
             answered = approx_by_id[q["id"]]
             expected = returned_by_time(exact)
-            row[BACKEND] = {"supported": True, **evaluation_counts(answered),
-                            "plan": describe_backend_plan(plans[q["id"]], q["promql"]),
-                            "evaluations returning a different series count":
-                                sum(expected.get(t) != n for t, n in returned_by_time(answered).items()),
-                            "answers against VictoriaMetrics": agreement.get(q["id"])}
-        out[q["id"]] = row
+            report_row[candidate_name] = {
+                "supported": True, **({"failed": answered["failed"]} if "failed" in answered else {}),
+                **evaluation_counts(answered), "plan": plan_text(plans, q),
+                "evaluations returning a different series count":
+                    sum(expected.get(t) != n for t, n in returned_by_time(answered).items()),
+                f"answers against {reference_name}": agreement.get(q["id"])}
+        out[q["id"]] = report_row
     return out
+
+
+def candidate_arms(args, case=None):
+    if args.candidate not in PLANNED:
+        return [args.candidate]
+    if case is None:
+        return args.arm or [SPEC_ARM]
+    return args.arm or backend_arms(case)
+
+
+def arm_details(args, arm):
+    if args.candidate not in PLANNED:
+        return {"max_error": None, "failure_probability": None, "raw_data_retained": True,
+                "ignore_guarantees": False}
+    return {"max_error": in_process.max_error_of(arm), "failure_probability": 0.01,
+            "raw_data_retained": raw_retained(arm), "ignore_guarantees": "ignore" in arm.split("-")}
+
+
+def write_mode(args):
+    return "as fast as each system accepts" if args.speed is None else f"replay at {args.speed:g}x the data rate"
+
+
+def run_reference(args, spec_path, spec, workdir, truth_path):
+    asked, summary, plans, unsupported = run_system(args, args.reference, spec_path, spec, REFERENCE_ARM, workdir,
+                                                    truth_path)
+    if asked is None:
+        return unanswered_document(spec, args.reference, unsupported), summary, plans, unsupported
+    by_id = {q["id"]: q for q in asked["queries"]}
+    asked["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, unsupported[q["id"]])
+                        for q in spec["queries"] if q["id"] in by_id or q["id"] in unsupported]
+    return asked, summary, plans, unsupported
+
+
+def trial_name(name, trial):
+    return name if trial == 1 else f"{name}-trial{trial}"
 
 
 def run_spec(args):
@@ -540,76 +1011,79 @@ def run_spec(args):
         spec = json.load(f)
     mode = "bulk" if args.speed is None else f"speed{args.speed:g}"
     name = os.path.splitext(os.path.basename(spec_path))[0]
-    workdir = os.path.join(args.raw_out, f"{name}-systems-{mode}")
-    os.makedirs(workdir, exist_ok=True)
-    write_flags = ["--data-root", args.data_root, "--batch-samples", str(args.batch_samples)]
-    if args.speed is not None:
-        write_flags += ["--speed", str(args.speed)]
-    victoriametrics, victoriametrics_summary = run_victoriametrics(args, spec_path, workdir, write_flags, None)
-    exact_path = os.path.join(workdir, "victoriametrics.json")
+    for trial in range(1, args.trials + 1):
+        workdir = os.path.join(args.raw_out, trial_name(f"{name}-systems-{mode}", trial))
+        os.makedirs(workdir, exist_ok=True)
+        run_spec_trial(args, spec_path, spec, name, workdir)
+
+
+def run_spec_trial(args, spec_path, spec, name, workdir):
+    reference, reference_summary, _, _ = run_reference(args, spec_path, spec, workdir, None)
+    exact_path = os.path.join(workdir, f"{args.reference}.json")
+    with open(exact_path, "w") as f:
+        json.dump(reference, f)
     rev, planner_pin = backend_rev(args.backend_dir)
-    arms = args.arm or [SPEC_ARM]
-    raw_store = start_raw_store(args, spec_path, workdir, write_flags) if any(map(raw_retained, arms)) else None
-    try:
-        for arm in arms:
-            run_spec_arm(args, spec_path, spec, name, workdir, write_flags, exact_path, victoriametrics,
-                         victoriametrics_summary, rev, planner_pin, arm,
-                         raw_store if raw_retained(arm) else None)
-    finally:
-        if raw_store:
-            raw_store[0].stop()
-            if not args.keep_data:
-                shutil.rmtree(raw_store[2], ignore_errors=True)
-
-
-def run_spec_arm(args, spec_path, spec, name, workdir, write_flags, exact_path, victoriametrics,
-                 victoriametrics_summary, rev, planner_pin, arm, raw_store):
-    approx, backend_summary, plans, unsupported = run_backend(args, spec_path, spec, arm, workdir,
-                                                              write_flags, exact_path,
-                                                              raw_store[1] if raw_store else None)
-    queries = query_report(spec, victoriametrics, approx, unsupported, plans)
-    groups = (approx.get("groups") or [{"queries": [q["id"] for q in approx["queries"]]}]) if approx else []
-    report = {
-        "spec": spec_path,
-        "use_case": spec["use_case"],
-        "start_ms": spec["start_ms"],
-        "duration_ms": spec["duration_ms"],
-        "queries": len(spec["queries"]),
-        f"supported by {BACKEND}": sum(r[BACKEND]["supported"] for r in queries.values()),
-        f"{BACKEND} deployment": {"raw_data_retained": raw_retained(arm), "forwards queries": False,
-                                  "raw store": f"{VICTORIAMETRICS}, filled with every sample before "
-                                               f"{BACKEND} starts" if raw_store else None,
-                                  "accuracy requirement": None if in_process.max_error_of(arm) is None
-                                  else {"max_error": in_process.max_error_of(arm),
-                                        "failure_probability": 0.01}},
-        f"{BACKEND} instances": [g["queries"] for g in groups],
-        "write mode": "as fast as each system accepts" if args.speed is None
-        else f"replay at {args.speed:g}x the data rate",
-        "planner_rev": planner_pin,
-        "backend_rev": rev,
-        "systems": {VICTORIAMETRICS: victoriametrics_summary, BACKEND: backend_summary},
-        "per query": queries,
-    }
-    out = os.path.join(workdir, f"{arm}-summary.json")
-    with open(out, "w") as f:
-        json.dump(report, f, indent=1)
-    print(f"{name} {arm}: {report[f'supported by {BACKEND}']} of {len(spec['queries'])} queries supported by "
-          f"{BACKEND} in {len(groups)} instances; {out}", file=sys.stderr)
+    names = (NAMES[args.reference], NAMES[args.candidate])
+    for arm in candidate_arms(args):
+        if args.candidate in PLANNED and raw_retained(arm):
+            sys.exit(f"arm {arm} keeps raw samples, which needs a raw store this script does not fill")
+        approx, candidate_summary, plans, unsupported = run_system(args, args.candidate, spec_path, spec, arm,
+                                                                   workdir, exact_path)
+        queries = query_report(spec, reference, approx, unsupported, plans, names)
+        groups = (approx.get("groups") or [{"queries": [q["id"] for q in approx["queries"]
+                                                        if q["id"] not in unsupported]}]) if approx else []
+        report = {
+            "spec": spec_path,
+            "use_case": use_case_label(spec),
+            "start_ms": spec["start_ms"],
+            "duration_ms": spec["duration_ms"],
+            "queries": len(spec["queries"]),
+            f"supported by {names[1]}": sum(r[names[1]]["supported"] for r in queries.values()),
+            f"{names[1]} deployment": {"raw_data_retained": arm_details(args, arm)["raw_data_retained"],
+                                       "forwards queries": False, "raw store": None,
+                                       "accuracy requirement": None if arm_details(args, arm)["max_error"] is None
+                                       else {"max_error": in_process.max_error_of(arm),
+                                             "failure_probability": 0.01}},
+            f"{names[1]} instances": [g["queries"] for g in groups],
+            "write mode": write_mode(args),
+            "planner_rev": planner_pin,
+            **harness_fields(approx, reference),
+            "backend_rev": rev,
+            **backend_pin_fields(args),
+            "systems": {names[0]: reference_summary, names[1]: candidate_summary},
+            "per query": queries,
+        }
+        out = os.path.join(workdir, f"{arm}-summary.json")
+        with open(out, "w") as f:
+            json.dump(report, f, indent=1)
+        print(f"{name} {arm}: {report[f'supported by {names[1]}']} of {len(spec['queries'])} queries supported by "
+              f"{names[1]} in {len(groups)} instances; {out}", file=sys.stderr)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description=f"Run a use case on {VICTORIAMETRICS}, which keeps every raw sample, and on {BACKEND} "
-                    "planned to keep none, then score both"
+        description="Run a use case on a reference system, by default VictoriaMetrics, which keeps every raw "
+                    "sample, and on a candidate system, by default ASAPQuery-backend planned to keep none, through "
+                    "approxbench benchmark-external run, then score both"
     )
     parser.add_argument("use_case", nargs="?", choices=sorted(in_process.USE_CASES))
-    parser.add_argument("--spec", help="run this spec file instead of a use case; VictoriaMetrics answers are the "
-                                       f"reference and {BACKEND} is planned to keep no raw samples")
+    parser.add_argument("--spec", help="run this spec file instead of a use case; the reference system's answers "
+                                       "are the reference")
+    parser.add_argument("--reference", choices=sorted(NAMES), default="victoriametrics",
+                        help="the system whose answers are the exact arm")
+    parser.add_argument("--candidate", choices=sorted(NAMES), default="asapquery-backend",
+                        help="the system whose answers are the approx arm; asapquery-backend is planned per arm")
     parser.add_argument("--planeval", default=os.path.join(REPO, "target", "release", "planeval"))
-    parser.add_argument("--systemeval", default=os.path.join(REPO, "target", "release", "systemeval"))
+    parser.add_argument("--approxbench", default=os.path.join(REPO, "target", "release", "approxbench"))
     parser.add_argument("--backend-dir", default=default_backend_dir(),
-                        help=f"directory with {BACKEND}'s control_plane and data_plane binaries; default "
+                        help=f"directory with {BACKEND}'s control_plane and data_plane binaries, built from the "
+                             "commit scripts/extbench-up-asapquery-backend.sh pins (its build action writes them to "
+                             "<build-dir>/target/release); default "
                              f"${BACKEND_ENV}, else ../ASAPQuery-backend/target/release beside this repository")
+    parser.add_argument("--accept-backend-commit", metavar="COMMIT",
+                        help=f"run a {BACKEND} built from this commit (a prefix of its hash, at least 8 characters) "
+                             "although scripts/extbench-up-asapquery-backend.sh pins another; the output records "
+                             "both; default refuses any commit but the pinned one")
     parser.add_argument("--victoriametrics", default=shutil.which("victoria-metrics") or "victoria-metrics")
     parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data", "phase3"))
     parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "systems"))
@@ -618,23 +1092,42 @@ def main(argv=None):
     parser.add_argument("--speed", type=float,
                         help="replay the data at this many times its own rate; default writes as fast as each "
                              "system accepts")
-    parser.add_argument("--batch-samples", type=int, default=10_000)
+    parser.add_argument("--max-core-busy", type=float, default=0.1,
+                        help="passed to approxbench benchmark-external run: a server core busier than this "
+                             "fraction before a step refuses the step")
     parser.add_argument("--real", nargs="?", const="", metavar="DATASET",
                         help="read the use case's recorded data from --data-root, as run_use_case.py does")
     parser.add_argument("--data-root", default=data_root.default(),
                         help=f"default ${data_root.ENV}, else datasets/ in the repository")
-    parser.add_argument("--keep-data", action="store_true", help=f"keep {VICTORIAMETRICS}'s data directory")
+    parser.add_argument("--keep-data", action="store_true",
+                        help=f"keep {VICTORIAMETRICS}'s data directory and {BACKEND}'s view directories")
+    parser.add_argument("--trials", type=int, default=1,
+                        help="runs of both systems; each starts both systems afresh and writes the data again, "
+                             "and runs after the first are named -trialN, as run_use_case.py names them")
     args = parser.parse_args(argv)
+    if args.trials < 1:
+        parser.error("--trials must be at least 1")
     if (args.use_case is None) == (args.spec is None):
         parser.error("give either a use case or --spec")
+    if args.reference == args.candidate:
+        parser.error("--reference and --candidate name the same system")
+    if args.accept_backend_commit is not None and not re.fullmatch(r"[0-9a-fA-F]{8,40}",
+                                                                  args.accept_backend_commit):
+        parser.error("--accept-backend-commit needs 8 to 40 hexadecimal characters of a commit hash")
+    check_backend_pin(parser, args)
+    args.own_cgroup = own_cgroup_available()
+    if not args.own_cgroup:
+        print("the servers run without a cgroup v2 group of their own (systemd-run --user is not available "
+              "here), so their CPU and memory are not measured", file=sys.stderr)
     if args.spec:
         run_spec(args)
         return
     case = in_process.USE_CASES[args.use_case]
-    arms = args.arm or backend_arms(case)
-    for arm in arms:
-        if arm not in backend_arms(case):
-            parser.error(f"arm {arm} is not one of {backend_arms(case)}")
+    arms = candidate_arms(args, case)
+    if args.candidate in PLANNED:
+        for arm in arms:
+            if arm not in backend_arms(case):
+                parser.error(f"arm {arm} is not one of {backend_arms(case)}")
     real = args.real is not None
     suffix = f"real-{args.real}" if args.real else "real"
     prefix = f"uc{args.use_case}-{suffix}" if real else f"uc{args.use_case}"
@@ -644,7 +1137,6 @@ def main(argv=None):
         parser.error(f"use case {args.use_case} has no {spec_name}")
     with open(spec_path) as f:
         spec = json.load(f)
-    args.data_flags = ["--data-root", args.data_root]
     if real:
         for metric in spec["metrics"]:
             table = metric.get("import", {}).get("table")
@@ -654,48 +1146,56 @@ def main(argv=None):
     run_prefix = f"{prefix}-systems-{mode}"
     workdir = os.path.join(args.raw_out, run_prefix)
     os.makedirs(workdir, exist_ok=True)
-    write_flags = args.data_flags + ["--batch-samples", str(args.batch_samples)]
-    if args.speed is not None:
-        write_flags += ["--speed", str(args.speed)]
 
     truth_path = os.path.join(workdir, "truth.json")
     truth = in_process.run_binary(args.planeval, spec_path, truth_path,
-                                  case.get("planeval_flags", []) + args.data_flags)
-    victoriametrics, victoriametrics_summary = run_victoriametrics(args, spec_path, workdir, write_flags, truth_path)
-    exact, sources = merged_exact(victoriametrics, truth)
+                                  case.get("planeval_flags", []) + ["--data-root", args.data_root])
+    for trial in range(1, args.trials + 1):
+        trial_workdir = workdir if trial == 1 else os.path.join(args.raw_out, trial_name(run_prefix, trial))
+        os.makedirs(trial_workdir, exist_ok=True)
+        run_case_trial(args, case, arms, spec_path, spec, run_prefix, trial_workdir, truth, truth_path, trial)
+
+
+def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth, truth_path, trial):
+    reference, reference_summary, _, _ = run_reference(args, spec_path, spec, workdir, truth_path)
+    names = (NAMES[args.reference], NAMES[args.candidate])
+    exact, sources = merged_exact(reference, truth, names[0])
     exact_path = os.path.join(workdir, "exact.json")
     with open(exact_path, "w") as f:
         json.dump(exact, f)
     rev, planner_pin = backend_rev(args.backend_dir)
     for arm in arms:
-        approx, backend_summary, plans, unsupported = run_backend(args, spec_path, spec, arm, workdir, write_flags,
-                                                                  exact_path)
-        run_id = f"{run_prefix}-{arm}"
+        approx, candidate_summary, plans, unsupported = run_system(args, args.candidate, spec_path, spec, arm,
+                                                                   workdir, exact_path)
+        run_id = trial_name(f"{run_prefix}-{arm}", trial)
         if approx is None:
-            print(f"{run_id}: no query is supported by {BACKEND}: {unsupported}", file=sys.stderr)
+            print(f"{run_id}: no query is supported by {names[1]}: {unsupported}", file=sys.stderr)
             continue
         details = {
-            "arm": {"max_error": in_process.max_error_of(arm), "failure_probability": 0.01,
-                    "raw_data_retained": False, "ignore_guarantees": "ignore" in arm.split("-")},
-            "trial": 1,
-            "plans": {q["id"]: describe_backend_plan(plans[q["id"]], q["promql"]) for q in approx["queries"]
-                      if q["id"] not in unsupported},
-            "unsupported": {q: f"not supported by {BACKEND}: {reason}" for q, reason in unsupported.items()},
+            "arm": arm_details(args, arm),
+            "trial": trial,
+            "plans": {q["id"]: plan_text(plans, q) for q in spec["queries"] if q["id"] not in unsupported},
+            "unsupported": {q: f"not supported by {names[1]}: {reason}" for q, reason in unsupported.items()},
+            "failed": {**{q: f"{names[0]} failed while running: {reason}"
+                          for q, reason in failed_queries(reference).items()},
+                       **{q: f"{names[1]} failed while running: {reason}"
+                          for q, reason in failed_queries(approx).items()}},
             "exact_plans": {q: source for q, source in sources.items()},
-            "promql": {q["id"]: q["promql"] for q in spec["queries"]},
+            "promql": {q["id"]: cases.promql(q) for q in spec["queries"]},
             "planner_rev": planner_pin,
+            **harness_fields(approx, reference),
             "backend_rev": rev,
+            **backend_pin_fields(args),
             "dashboard": case["dashboard"],
             "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in spec["queries"]},
-            "write mode": "as fast as each system accepts" if args.speed is None
-            else f"replay at {args.speed:g}x the data rate",
-            "systems": {VICTORIAMETRICS: victoriametrics_summary, BACKEND: backend_summary},
-            "victoriametrics_vs_truth": truth_errors(victoriametrics),
+            "write mode": write_mode(args),
+            "systems": {names[0]: reference_summary, names[1]: candidate_summary},
+            **truth_check_fields(reference, names[0]),
         }
         if "rules" in case:
             details["rules"] = {name: rule["description"] for name, rule in case["rules"].items()}
             details["signal_dashboards"] = {name: "rules" for name in case["rules"]}
-        write_arm(args.data, case, run_id, exact, approx, unsupported, details, spec)
+        write_arm(args.data, case, run_id, exact, approx, unsupported, details, spec, names[1])
 
 
 if __name__ == "__main__":

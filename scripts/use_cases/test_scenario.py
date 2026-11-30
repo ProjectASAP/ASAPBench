@@ -7,7 +7,7 @@ import scenario
 from approx_rows import row
 
 SPEC = {
-    "use_case": "uc", "start_ms": 0, "duration_ms": 600000,
+    "name": "uc", "start_ms": 0, "duration_ms": 600000,
     "metrics": [
         {"name": "cpu", "series": [
             {"count": 2, "labels": {"container": "c-{i}"},
@@ -21,7 +21,8 @@ SPEC = {
                                        "change": {"mix": {"share": 0.1, "distribution": {
                                            "kind": "uniform", "lower_bound": 7, "upper_bound": 9}}}}]}]},
     ],
-    "queries": [{"id": "q", "promql": "max_over_time(cpu[1m])", "window_ms": 60000}],
+    "queries": [{"id": "q", "texts": [{"language": "PromQl", "text": "max_over_time(cpu[1m])"}],
+                 "window_ms": 60000}],
 }
 
 

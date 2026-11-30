@@ -558,7 +558,7 @@ def data_markdown(module):
 def query_lines(spec):
     lines = ["| query | PromQL | computed |", "|---|---|---|"]
     for q in spec["queries"]:
-        lines.append(f"| {q['id']} | `{cell(q['promql'])}` | every {number(q['interval_ms'] / 1000)} s over "
+        lines.append(f"| {q['id']} | `{cell(cases.promql(q))}` | every {number(q['evaluation_interval_ms'] / 1000)} s over "
                      f"the last {number(q['window_ms'] / 1000)} s |")
     return lines
 
@@ -1313,7 +1313,9 @@ def systems_dashboard(uid, use_case):
             '$merge([$v, {"run_id": $e.run_id, "system": $k, '
             '"write mode": $lookup($e.details, "write mode"), '
             '"unsupported": ( $u := $keys($v.unsupported); $exists($u) ? $join($u, ", ") : "" ), '
-            '"failed evaluations": ( $f := $lookup($v, "failed evaluations"); $count($keys($f)) > 0 ? $string($f) : "" ), '
+            '"failed evaluations": ( $f := $lookup($v, "failed evaluations"); '
+            '$t := $count($keys($f)) > 0 ? $string($f) : ""; $x := $lookup($v, "failed"); '
+            '$count($keys($x)) = 0 ? $t : ($t = "" ? "" : $t & "; ") & "failed: " & $string($x) ), '
             '"samples dropped": ( $d := $lookup($v, "samples dropped"); $count($keys($d)) > 0 ? $string($d) : "" )'
             '}]) })) }, []) )')
     b = Board()
@@ -1364,7 +1366,7 @@ def systems_dashboard(uid, use_case):
 
 
 def parts_of(module, phase3=False, figure=True):
-    use_case = cases.spec_of(module)["use_case"]
+    use_case = module.CASE["use_case"]
     board = module.DASHBOARD
     rule_error = board.get("rule_error", {})
     builders = {

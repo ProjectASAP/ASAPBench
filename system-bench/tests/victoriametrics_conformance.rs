@@ -37,7 +37,7 @@ const WITH_SUBSTITUTES: &str = "victoriametrics.with-substitutes";
 fn engine() -> VictoriaMetricsEngine {
     VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url: std::env::var("AQPBM_VICTORIAMETRICS_URL").expect("AQPBM_VICTORIAMETRICS_URL"),
-        cgroup: {
+        cgroup: Some({
             let cgroup_directory = std::env::var("AQPBM_SERVER_CGROUP_DIRECTORY")
                 .expect("AQPBM_SERVER_CGROUP_DIRECTORY")
                 .into();
@@ -49,13 +49,14 @@ fn engine() -> VictoriaMetricsEngine {
                 },
                 Err(_) => CgroupSource::Local(cgroup_directory),
             }
-        },
+        }),
         stream_aggregation_config: Some(
             std::env::var("AQPBM_VICTORIAMETRICS_STREAM_AGGREGATION_CONFIG")
                 .expect("AQPBM_VICTORIAMETRICS_STREAM_AGGREGATION_CONFIG")
                 .into(),
         ),
         request_timeout: Duration::from_secs(60),
+        speed: None,
     })
     .expect("the server answers")
 }
@@ -95,6 +96,9 @@ fn workload(plan: &Value, interval_ms: u64) -> WorkloadSpec {
                 window_ms: 60_000,
                 evaluation_interval_ms: interval_ms,
                 truth: None,
+                threshold: None,
+                unit: None,
+                accuracy_metric: None,
             })
             .collect(),
         vec![],

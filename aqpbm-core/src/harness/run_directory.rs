@@ -206,6 +206,8 @@ impl RunDirectory {
                 JobMark::BusyAfter { busy_fraction } => {
                     line.push_str(&format!(" marked busy-after {busy_fraction:.2}"))
                 }
+                JobMark::NotPinned => line.push_str(" marked not-pinned"),
+                JobMark::IdleNotChecked => line.push_str(" marked idle-not-checked"),
             }
         }
         line.push('\n');

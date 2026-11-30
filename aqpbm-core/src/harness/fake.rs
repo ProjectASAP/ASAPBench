@@ -15,7 +15,9 @@
 //! Its plan has one `scan` node, shared by every query and charged
 //! `ns_per_call`, and one node per query, named after the query id and
 //! charged per answered series; the operator timing hook times each node
-//! once per evaluation.
+//! once per evaluation, and each evaluation reports the charge of each query
+//! it asked as that query's wall time, as an adapter that asks each query by
+//! its own request does.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -341,6 +343,7 @@ impl EngineUnderTest for FakeEngine {
                 function,
                 metric,
                 window_ms: query.window_ms as i64,
+                asked_from_ms: workload.asked_from_ms(query),
             });
         }
         Ok(Box::new(FakeArm {
@@ -483,6 +486,7 @@ struct FakeQuery {
     function: OverTime,
     metric: String,
     window_ms: i64,
+    asked_from_ms: Option<i64>,
 }
 
 /// Per series of one metric, its `(ts_ms, value)` samples in time order.
@@ -540,8 +544,8 @@ impl FakeArm {
 
     fn report(&self) -> StepReport {
         StepReport {
-            scanned_bytes: None,
             engine_reported_cpu_ns: self.engine_reported_cpu_ns,
+            ..StepReport::default()
         }
     }
 }
@@ -595,7 +599,11 @@ impl InstalledArm for FakeArm {
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
         self.charge_node("scan", self.ns_per_call);
         let mut answers: BTreeMap<String, BTreeMap<SeriesLabels, f64>> = BTreeMap::new();
+        let mut query_wall_ns = BTreeMap::new();
         for query in self.queries.clone() {
+            if query.asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
+                continue;
+            }
             let start_ms = at_ms - query.window_ms;
             // The first sample in the window: after its start, or on it
             // under `CountsWindowStart`.
@@ -626,9 +634,17 @@ impl InstalledArm for FakeArm {
                     .or_default()
                     .insert(output_labels, value + self.answer_offset);
             }
-            self.charge_node(&query.id, self.ns_per_series * answered_series);
+            let query_ns = self.ns_per_series * answered_series;
+            self.charge_node(&query.id, query_ns);
+            query_wall_ns.insert(query.id, query_ns);
         }
-        Ok((Answers(answers), self.report()))
+        Ok((
+            Answers(answers),
+            StepReport {
+                query_wall_ns,
+                ..self.report()
+            },
+        ))
     }
 
     fn sample_writers(&mut self, count: usize) -> Option<Vec<Box<dyn SampleWriter>>> {

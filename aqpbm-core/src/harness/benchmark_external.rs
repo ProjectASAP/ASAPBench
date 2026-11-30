@@ -31,11 +31,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::accuracy::declared_truth::{without_name, AnswerAt, QueryTruth, Series, Statistic};
 use crate::harness::arm_run::{run_arm, ArmSchedule};
-use crate::harness::data::{workload_chunks, SeriesLabels};
+use crate::harness::data::{workload_sample_chunks, SeriesLabels};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineUnderTest, WorkloadSpec,
 };
-use crate::harness::protocol::{LoadProbe, MeasurementClocks, Protocol};
+use crate::harness::machine::MachineDescription;
+use crate::harness::protocol::{JobRecord, LoadProbe, MeasurementClocks, Protocol};
 use crate::harness::records::ArmResult;
 use crate::harness::run_directory::{
     check_result_name, write_json, RunDirectory, RunDirectoryError,
@@ -112,6 +113,10 @@ pub enum CellOutcome {
 #[serde(deny_unknown_fields)]
 pub struct EngineRunRecord {
     pub engine: EngineDescription,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineDescription>,
     pub cpu_accounting: CpuAccounting,
     pub protocol: Protocol,
     pub core: usize,
@@ -244,11 +249,14 @@ pub fn read_variants(
 
 /// How one engine run measures.
 pub struct EngineRunSetup<'a> {
+    pub data_root: &'a Path,
     pub protocol: &'a Protocol,
     pub core: usize,
     pub probe: &'a mut dyn LoadProbe,
     pub clocks: &'a MeasurementClocks<'a>,
     pub args: Vec<String>,
+    pub harness_version: String,
+    pub machine: Option<MachineDescription>,
 }
 
 /// Runs every (workload, variant) cell of `run_directory` on `engine`, the
@@ -301,6 +309,8 @@ pub fn run_engine(
         )),
         &EngineRunRecord {
             engine: engine.description(),
+            harness_version: Some(setup.harness_version.clone()),
+            machine: setup.machine.clone(),
             cpu_accounting: engine.cpu_accounting(),
             protocol: setup.protocol.clone(),
             core: setup.core,
@@ -372,6 +382,7 @@ fn run_cell(
     let result = run_arm(
         engine,
         workload,
+        setup.data_root,
         &arm,
         &schedule,
         setup.protocol,
@@ -405,14 +416,15 @@ pub struct ReportRow {
     /// `ok`, `no plan: <reason>` or `not run: <error>`.
     pub status: String,
     /// `thread` (in-process, the calling thread's CPU), `processes` or
-    /// `cgroup` (a server's whole process or group, background threads included).
+    /// `cgroup` (a server's whole process or group, background threads
+    /// included), or `not measured` (no CPU or memory read).
     pub cpu_accounting: Option<&'static str>,
     /// Sum over refresh chunks of the median ingest CPU, per ingested sample.
     pub ingest_cpu_ns_per_sample: Option<f64>,
     /// Mean over evaluation times of the median evaluation CPU, in ms.
     pub query_cpu_ms_per_evaluation: Option<f64>,
-    /// The same for the engine's own per-query CPU counter; `None` when any
-    /// step lacks it.
+    /// The same for the engine's own per-query CPU counter (when the harness
+    /// measures no CPU, the counters' own median); `None` when any step lacks it.
     pub engine_counter_cpu_ms_per_evaluation: Option<f64>,
     /// A `cgroup` server's CPU over the whole arm, steps and the work between
     /// them, over every install, in ms.
@@ -434,6 +446,14 @@ pub struct ReportRow {
     pub accuracy: Option<PointErrors>,
     pub substitutions: Vec<String>,
     pub sharing_lost: Vec<String>,
+    pub ingest_cpu_ns_per_sample_measured_runs: Option<usize>,
+    pub ingest_cpu_ns_per_sample_min: Option<f64>,
+    pub ingest_cpu_ns_per_sample_max: Option<f64>,
+    pub query_cpu_ms_per_evaluation_measured_runs: Option<usize>,
+    pub query_cpu_ms_per_evaluation_min: Option<f64>,
+    pub query_cpu_ms_per_evaluation_max: Option<f64>,
+    pub ingest_cpu_ns_per_sample_median_run: Option<f64>,
+    pub query_cpu_ms_per_evaluation_median_run: Option<f64>,
 }
 
 /// Relative errors of answers against the truth over a set of points.
@@ -605,6 +625,7 @@ fn errors_against(
 pub fn report(
     run_directory: &RunDirectory,
     truth: &ReportTruth,
+    data_root: &Path,
 ) -> Result<Report, BenchmarkExternalError> {
     let results = run_directory.path().join("results");
     let mut cells: Vec<(EngineRunCell, Option<ArmResult>)> = Vec::new();
@@ -694,6 +715,14 @@ pub fn report(
             accuracy: None,
             substitutions: Vec::new(),
             sharing_lost: Vec::new(),
+            ingest_cpu_ns_per_sample_measured_runs: None,
+            ingest_cpu_ns_per_sample_min: None,
+            ingest_cpu_ns_per_sample_max: None,
+            query_cpu_ms_per_evaluation_measured_runs: None,
+            query_cpu_ms_per_evaluation_min: None,
+            query_cpu_ms_per_evaluation_max: None,
+            ingest_cpu_ns_per_sample_median_run: None,
+            query_cpu_ms_per_evaluation_median_run: None,
         };
         if let Some(result) = result {
             fill_measurements(&mut row, result);
@@ -705,7 +734,10 @@ pub fn report(
                     ))
                 })?;
                 if !series_of.contains_key(&cell.workload) {
-                    series_of.insert(cell.workload.clone(), series_of_workload(workload)?);
+                    series_of.insert(
+                        cell.workload.clone(),
+                        series_of_workload(workload, data_root)?,
+                    );
                 }
                 let (series, generated) = &series_of[&cell.workload];
                 if *generated != result.ingested_samples {
@@ -774,13 +806,14 @@ pub fn report(
 
 fn series_of_workload(
     workload: &WorkloadSpec,
+    data_root: &Path,
 ) -> Result<(Vec<Series>, u64), BenchmarkExternalError> {
     let refresh_ms = ArmSchedule::for_workload(workload)
         .map_err(|e| BenchmarkExternalError::Report(format!("workload {}: {e}", workload.name)))?
         .refresh_ms;
     let mut points: BTreeMap<SeriesLabels, Vec<(i64, f64)>> = BTreeMap::new();
     let mut generated = 0u64;
-    let chunks = workload_chunks(&workload.data, refresh_ms)
+    let chunks = workload_sample_chunks(workload, data_root, refresh_ms)
         .map_err(|e| BenchmarkExternalError::Report(format!("workload {}: {e}", workload.name)))?;
     for chunk in chunks {
         let chunk = chunk.map_err(|e| {
@@ -840,12 +873,17 @@ fn declared_scores(
     series: &[Series],
     result: &ArmResult,
 ) -> Result<BTreeMap<String, DeclaredQuery>, String> {
-    let ends: Vec<i64> = result.answers.iter().map(|(t, _)| *t).collect();
     let mut per_query = BTreeMap::new();
     for query in &workload.queries {
         let Some(declared) = &query.truth else {
             continue;
         };
+        let ends: Vec<i64> = result
+            .answers
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|t| workload.is_due(query, *t))
+            .collect();
         let answered: Vec<AnswerAt> = result
             .answers
             .iter()
@@ -919,29 +957,74 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
     row.cpu_accounting = Some(match result.cpu_source.as_str() {
         "calling-thread" => "thread",
         "schedstat" => "processes",
+        crate::harness::protocol::NOT_MEASURED => crate::harness::protocol::NOT_MEASURED,
         _ => "cgroup",
     });
+    let measured = result.cpu_source != crate::harness::protocol::NOT_MEASURED;
     let ingest_ns: u64 = result
         .ingest
         .iter()
         .map(|job| step_cpu_ns(&job.median))
         .sum();
-    row.ingest_cpu_ns_per_sample =
-        (result.ingested_samples > 0).then(|| ingest_ns as f64 / result.ingested_samples as f64);
+    let measured_runs = |jobs: &[JobRecord]| jobs.iter().map(|job| job.samples.len()).min();
+    let median_run =
+        |totals: &[u64]| median_of(&totals.iter().map(|&ns| ns as f64).collect::<Vec<_>>());
+    let run_totals = |jobs: &[JobRecord]| -> Vec<u64> {
+        (0..measured_runs(jobs).unwrap_or(0))
+            .map(|run| jobs.iter().map(|job| step_cpu_ns(&job.samples[run])).sum())
+            .collect()
+    };
+    row.ingest_cpu_ns_per_sample = (measured && result.ingested_samples > 0)
+        .then(|| ingest_ns as f64 / result.ingested_samples as f64);
+    if measured && result.ingested_samples > 0 {
+        let per_sample = |ns: u64| ns as f64 / result.ingested_samples as f64;
+        let totals = run_totals(&result.ingest);
+        row.ingest_cpu_ns_per_sample_measured_runs = measured_runs(&result.ingest);
+        row.ingest_cpu_ns_per_sample_min = totals.iter().copied().min().map(per_sample);
+        row.ingest_cpu_ns_per_sample_max = totals.iter().copied().max().map(per_sample);
+        row.ingest_cpu_ns_per_sample_median_run =
+            median_run(&totals).map(|ns| ns / result.ingested_samples as f64);
+    }
     let evaluations = result.evaluate.len();
-    if evaluations > 0 {
+    if measured && evaluations > 0 {
         let query_ns: u64 = result
             .evaluate
             .iter()
             .map(|job| step_cpu_ns(&job.median))
             .sum();
         row.query_cpu_ms_per_evaluation = Some(query_ns as f64 / 1e6 / evaluations as f64);
-        row.engine_counter_cpu_ms_per_evaluation = result
-            .evaluate
-            .iter()
-            .map(|job| job.median.report.engine_reported_cpu_ns)
-            .sum::<Option<u64>>()
-            .map(|ns| ns as f64 / 1e6 / evaluations as f64);
+        let per_evaluation = |ns: u64| ns as f64 / 1e6 / evaluations as f64;
+        let totals = run_totals(&result.evaluate);
+        row.query_cpu_ms_per_evaluation_measured_runs = measured_runs(&result.evaluate);
+        row.query_cpu_ms_per_evaluation_min = totals.iter().copied().min().map(per_evaluation);
+        row.query_cpu_ms_per_evaluation_max = totals.iter().copied().max().map(per_evaluation);
+        row.query_cpu_ms_per_evaluation_median_run =
+            median_run(&totals).map(|ns| ns / 1e6 / evaluations as f64);
+    }
+    if evaluations > 0 {
+        let counter_ns = if measured {
+            result
+                .evaluate
+                .iter()
+                .map(|job| job.median.report.engine_reported_cpu_ns)
+                .sum::<Option<u64>>()
+                .map(|ns| ns as f64)
+        } else {
+            result
+                .evaluate
+                .iter()
+                .map(|job| {
+                    let counters = job
+                        .samples
+                        .iter()
+                        .map(|cost| cost.report.engine_reported_cpu_ns.map(|ns| ns as f64))
+                        .collect::<Option<Vec<f64>>>()?;
+                    median_of(&counters)
+                })
+                .sum::<Option<f64>>()
+        };
+        row.engine_counter_cpu_ms_per_evaluation =
+            counter_ns.map(|ns| ns / 1e6 / evaluations as f64);
     }
     row.server_cpu_ms_whole_arm = result.server_cpu_ns_whole_arm.map(|ns| ns as f64 / 1e6);
     row.server_memory_before_bytes = result
@@ -970,7 +1053,7 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
 }
 
 /// The `summary.csv` header.
-pub const SUMMARY_CSV_HEADER: &str = "workload,engine,variant,status,cpu_accounting,ingest_cpu_ns_per_sample,query_cpu_ms_per_evaluation,engine_counter_cpu_ms_per_evaluation,server_cpu_ms_whole_arm,server_memory_before_bytes,server_memory_after_bytes,server_lifetime_peak_bytes,server_process_proportional_set_size_before_bytes,server_process_proportional_set_size_after_bytes,server_process_peak_resident_set_size_bytes,installs_held,stored_bytes_last_install,max_relative_error,median_relative_error,points,missing_points,extra_points,substitutions,sharing_lost";
+pub const SUMMARY_CSV_HEADER: &str = "workload,engine,variant,status,cpu_accounting,ingest_cpu_ns_per_sample,query_cpu_ms_per_evaluation,engine_counter_cpu_ms_per_evaluation,server_cpu_ms_whole_arm,server_memory_before_bytes,server_memory_after_bytes,server_lifetime_peak_bytes,server_process_proportional_set_size_before_bytes,server_process_proportional_set_size_after_bytes,server_process_peak_resident_set_size_bytes,installs_held,stored_bytes_last_install,max_relative_error,median_relative_error,points,missing_points,extra_points,substitutions,sharing_lost,ingest_cpu_ns_per_sample_measured_runs,ingest_cpu_ns_per_sample_min,ingest_cpu_ns_per_sample_max,query_cpu_ms_per_evaluation_measured_runs,query_cpu_ms_per_evaluation_min,query_cpu_ms_per_evaluation_max,ingest_cpu_ns_per_sample_median_run,query_cpu_ms_per_evaluation_median_run";
 
 pub const SCORES_CSV_HEADER: &str = "workload,engine,variant,query,score,max,median,points";
 
@@ -1011,7 +1094,7 @@ impl Report {
         let mut text = format!("{SUMMARY_CSV_HEADER}\n");
         for row in &self.rows {
             text.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 csv_text(&row.workload),
                 csv_text(&row.engine),
                 csv_text(&row.variant),
@@ -1032,6 +1115,14 @@ impl Report {
                 error_fields(row.accuracy.as_ref()),
                 csv_text(&row.substitutions.join(";")),
                 csv_text(&row.sharing_lost.join(";")),
+                field(row.ingest_cpu_ns_per_sample_measured_runs),
+                field(row.ingest_cpu_ns_per_sample_min),
+                field(row.ingest_cpu_ns_per_sample_max),
+                field(row.query_cpu_ms_per_evaluation_measured_runs),
+                field(row.query_cpu_ms_per_evaluation_min),
+                field(row.query_cpu_ms_per_evaluation_max),
+                field(row.ingest_cpu_ns_per_sample_median_run),
+                field(row.query_cpu_ms_per_evaluation_median_run),
             ));
         }
         text

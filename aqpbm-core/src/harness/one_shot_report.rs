@@ -148,6 +148,20 @@ pub struct OneShotReportRow {
     pub hot_min_engine_seconds: Option<f64>,
     pub hot_median_engine_seconds: Option<f64>,
     pub hot_median_engine_cpu_seconds: Option<f64>,
+    pub cpu_and_memory_source: Option<String>,
+    pub first_run_harness_cpu_seconds: Option<f64>,
+    pub hot_min_harness_cpu_seconds: Option<f64>,
+    pub hot_median_harness_cpu_seconds: Option<f64>,
+    pub hot_max_harness_cpu_seconds: Option<f64>,
+    pub first_run_peak_memory_bytes: Option<f64>,
+    pub hot_min_peak_memory_bytes: Option<f64>,
+    pub hot_median_peak_memory_bytes: Option<f64>,
+    pub hot_max_peak_memory_bytes: Option<f64>,
+    pub memory_peak_since_group_started_bytes: Option<f64>,
+    pub hot_max_wall_seconds: Option<f64>,
+    pub hot_max_engine_seconds: Option<f64>,
+    pub hot_min_engine_cpu_seconds: Option<f64>,
+    pub hot_max_engine_cpu_seconds: Option<f64>,
     pub speedups: Vec<(ConfigurationName, Option<f64>)>,
     pub target_relative_error: Option<f64>,
     pub max_relative_error: Option<f64>,
@@ -177,16 +191,19 @@ pub struct TableRow {
     pub data_size_bytes: Option<u64>,
 }
 
-struct Seconds {
+struct FirstAndHot {
     first: Option<f64>,
     hot_min: Option<f64>,
     hot_median: Option<f64>,
+    hot_max: Option<f64>,
 }
 
 struct Timing {
-    wall: Seconds,
-    engine: Seconds,
-    hot_cpu_median: Option<f64>,
+    wall: FirstAndHot,
+    engine: FirstAndHot,
+    engine_cpu: FirstAndHot,
+    harness_cpu: FirstAndHot,
+    peak_memory: FirstAndHot,
 }
 
 fn every<'a>(
@@ -200,27 +217,41 @@ fn hot_runs(query: &QueryRecord) -> impl Iterator<Item = &RunRecord> {
     query.runs.iter().skip(1).filter(|run| run.error.is_none())
 }
 
-fn seconds_of(query: &QueryRecord, seconds: impl Fn(&RunRecord) -> Option<f64>) -> Seconds {
+fn first_and_hot(query: &QueryRecord, value: impl Fn(&RunRecord) -> Option<f64>) -> FirstAndHot {
     let first = query
         .runs
         .first()
         .filter(|run| run.error.is_none())
-        .and_then(&seconds);
-    let hot = every(hot_runs(query), &seconds).unwrap_or_default();
-    Seconds {
+        .and_then(&value);
+    let hot = every(hot_runs(query), &value).unwrap_or_default();
+    FirstAndHot {
         first,
         hot_min: hot.iter().copied().min_by(f64::total_cmp),
         hot_median: median_of(&hot),
+        hot_max: hot.iter().copied().max_by(f64::total_cmp),
     }
 }
 
 fn timing_of(query: &QueryRecord) -> Timing {
     Timing {
-        wall: seconds_of(query, |run| Some(run.wall_seconds)),
-        engine: seconds_of(query, |run| run.engine_reported_seconds),
-        hot_cpu_median: every(hot_runs(query), |run| run.engine_reported_cpu_seconds)
-            .and_then(|hot_cpu| median_of(&hot_cpu)),
+        wall: first_and_hot(query, |run| Some(run.wall_seconds)),
+        engine: first_and_hot(query, |run| run.engine_reported_seconds),
+        engine_cpu: first_and_hot(query, |run| run.engine_reported_cpu_seconds),
+        harness_cpu: first_and_hot(query, |run| run.harness_cpu_seconds),
+        peak_memory: first_and_hot(query, |run| {
+            run.run_peak_memory_bytes.map(|bytes| bytes as f64)
+        }),
     }
+}
+
+fn memory_peak_since_group_started(query: &QueryRecord) -> Option<f64> {
+    query
+        .runs
+        .iter()
+        .filter(|run| run.error.is_none())
+        .filter_map(|run| run.memory_peak_since_group_started_bytes)
+        .max()
+        .map(|bytes| bytes as f64)
 }
 
 pub fn one_shot_report(
@@ -287,7 +318,21 @@ pub fn one_shot_report(
                 first_run_engine_seconds: timing.engine.first,
                 hot_min_engine_seconds: timing.engine.hot_min,
                 hot_median_engine_seconds: timing.engine.hot_median,
-                hot_median_engine_cpu_seconds: timing.hot_cpu_median,
+                hot_median_engine_cpu_seconds: timing.engine_cpu.hot_median,
+                cpu_and_memory_source: result.cpu_and_memory_source.clone(),
+                first_run_harness_cpu_seconds: timing.harness_cpu.first,
+                hot_min_harness_cpu_seconds: timing.harness_cpu.hot_min,
+                hot_median_harness_cpu_seconds: timing.harness_cpu.hot_median,
+                hot_max_harness_cpu_seconds: timing.harness_cpu.hot_max,
+                first_run_peak_memory_bytes: timing.peak_memory.first,
+                hot_min_peak_memory_bytes: timing.peak_memory.hot_min,
+                hot_median_peak_memory_bytes: timing.peak_memory.hot_median,
+                hot_max_peak_memory_bytes: timing.peak_memory.hot_max,
+                memory_peak_since_group_started_bytes: memory_peak_since_group_started(query),
+                hot_max_wall_seconds: timing.wall.hot_max,
+                hot_max_engine_seconds: timing.engine.hot_max,
+                hot_min_engine_cpu_seconds: timing.engine_cpu.hot_min,
+                hot_max_engine_cpu_seconds: timing.engine_cpu.hot_max,
                 speedups,
                 target_relative_error: result.error_target.map(|target| target.relative_error),
                 max_relative_error: None,
@@ -457,6 +502,20 @@ impl OneShotReport {
                 "differing_text_cells",
                 "truth_runs_agree",
                 "runs_answered_exactly",
+                "cpu_and_memory_source",
+                "first_run_harness_cpu_seconds",
+                "hot_min_harness_cpu_seconds",
+                "hot_median_harness_cpu_seconds",
+                "hot_max_harness_cpu_seconds",
+                "first_run_peak_memory_bytes",
+                "hot_min_peak_memory_bytes",
+                "hot_median_peak_memory_bytes",
+                "hot_max_peak_memory_bytes",
+                "memory_peak_since_group_started_bytes",
+                "hot_max_wall_seconds",
+                "hot_max_engine_seconds",
+                "hot_min_engine_cpu_seconds",
+                "hot_max_engine_cpu_seconds",
             ]
             .map(str::to_string),
         );
@@ -496,6 +555,20 @@ impl OneShotReport {
                     format_count(row.differing_text_cells),
                     format_flag(row.truth_runs_agree),
                     format_count(row.runs_answered_exactly),
+                    row.cpu_and_memory_source.clone().unwrap_or_default(),
+                    format_number(row.first_run_harness_cpu_seconds),
+                    format_number(row.hot_min_harness_cpu_seconds),
+                    format_number(row.hot_median_harness_cpu_seconds),
+                    format_number(row.hot_max_harness_cpu_seconds),
+                    format_number(row.first_run_peak_memory_bytes),
+                    format_number(row.hot_min_peak_memory_bytes),
+                    format_number(row.hot_median_peak_memory_bytes),
+                    format_number(row.hot_max_peak_memory_bytes),
+                    format_number(row.memory_peak_since_group_started_bytes),
+                    format_number(row.hot_max_wall_seconds),
+                    format_number(row.hot_max_engine_seconds),
+                    format_number(row.hot_min_engine_cpu_seconds),
+                    format_number(row.hot_max_engine_cpu_seconds),
                 ]);
                 fields
             })
@@ -557,6 +630,23 @@ impl OneShotReport {
             }
             text.push('\n');
         }
+        let sources: BTreeMap<String, &str> = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.configuration.to_string(),
+                    row.cpu_and_memory_source.as_deref()?,
+                ))
+            })
+            .collect();
+        if !sources.is_empty() {
+            text.push_str("Harness CPU and peak memory:\n\n");
+            for (configuration, source) in sources {
+                text.push_str(&format!("- {configuration}: {source}\n"));
+            }
+            text.push('\n');
+        }
         let mut header = vec![
             "workload".to_string(),
             "engine/configuration".into(),
@@ -576,6 +666,8 @@ impl OneShotReport {
             "runs over target".into(),
             "truth runs agree".into(),
             "answered exactly".into(),
+            "hot median harness CPU s".into(),
+            "hot median peak memory MiB".into(),
         ]);
         text.push_str(&format!("| {} |\n", header.join(" | ")));
         text.push_str(&format!("|{}\n", " --- |".repeat(header.len())));
@@ -603,6 +695,11 @@ impl OneShotReport {
                 format_flag(row.truth_runs_agree),
                 row.runs_answered_exactly
                     .map_or_else(String::new, |exact| format!("{exact}/{}", row.runs)),
+                format_for_reading(row.hot_median_harness_cpu_seconds),
+                format_for_reading(
+                    row.hot_median_peak_memory_bytes
+                        .map(|bytes| bytes / (1024.0 * 1024.0)),
+                ),
             ]);
             text.push_str(&format!("| {} |\n", cells.join(" | ")));
         }

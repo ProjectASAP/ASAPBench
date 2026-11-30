@@ -280,9 +280,10 @@ def caught_text(by_arm):
         f"{arm} {by_arm[arm]['caught']} of {by_arm[arm]['incidents']}" for arm in ("exact", "approx") if arm in by_arm)
 
 
-def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLAIN, widen=None, spec=None):
+def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLAIN, widen=None, spec=None,
+              extra_details=None):
     run_id = run_name(prefix, arm, trial, policy)
-    use_case = exact["use_case"]
+    use_case = case["use_case"]
     exact_by_id = {q["id"]: q for q in exact["queries"]}
     rows, errors, relative, costs, planned, plans, unsupported = [], [], [], [], [], {}, {}
     for q in approx["queries"]:
@@ -308,6 +309,8 @@ def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLA
         "exact_plans": {q["id"]: describe_plan(q["plan"]) for q in exact["queries"] if "plan" in q},
         "promql": {q["id"]: q["promql"] for q in exact["queries"]},
         "planner_rev": approx["planner_rev"],
+        "harness_version": approx.get("harness_version"),
+        "machine": approx.get("machine"),
         "process": {"exact": exact.get("process"), "approx": approx.get("process")},
         "dashboard": case["dashboard"],
         "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in exact["queries"]},
@@ -333,6 +336,7 @@ def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLA
     details["stage1"] = [stage1(approx["arm"], exact_by_id[q["id"]], q, derived) for q in planned]
     if "stage2" in case:
         details["stage2"] = case["stage2"](derived, errors)
+    details.update(extra_details or {})
     write_run(data, run_id, use_case, rows + derived + costs, details, case["split"])
     print(f"{run_id}: {len(plans)} queries, {len(unsupported)} unsupported", file=sys.stderr)
 

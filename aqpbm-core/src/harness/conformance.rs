@@ -457,6 +457,9 @@ pub fn probe_workloads() -> Vec<WorkloadSpec> {
                 window_ms: PROBE_STEP_MS,
                 evaluation_interval_ms: PROBE_STEP_MS,
                 truth: None,
+                threshold: None,
+                unit: None,
+                accuracy_metric: None,
             }],
             vec![data.clone()],
         )

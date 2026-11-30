@@ -8,24 +8,29 @@ use aqpbm_core::harness::engine::{
     InstalledArm, PlanSummary, QueryLanguage, StepReport, WorkloadSpec,
 };
 
+use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, queries_to_ask, write_chunk, QueryToAsk,
+    ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
 };
 use aqpbm_core::harness::protocol::Protocol;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AsapqueryBackendServer {
     pub url: String,
-    pub cgroup: CgroupSource,
+    pub cgroup: Option<CgroupSource>,
     pub request_timeout: Duration,
+    pub speed: Option<f64>,
 }
 
 pub struct AsapqueryBackendEngine {
     server: AsapqueryBackendServer,
     connection: AsapqueryBackendConnection,
     installed_once: AtomicBool,
+    restart_command: Option<String>,
 }
+
+const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub struct AsapqueryBackendConnection {
@@ -99,6 +104,7 @@ impl AsapqueryBackendEngine {
             server,
             connection,
             installed_once: AtomicBool::new(false),
+            restart_command: None,
         })
     }
 }
@@ -114,7 +120,14 @@ impl EngineUnderTest for AsapqueryBackendEngine {
     }
 
     fn cpu_accounting(&self) -> CpuAccounting {
-        CpuAccounting::Cgroup(self.server.cgroup.clone())
+        match &self.server.cgroup {
+            Some(source) => CpuAccounting::Cgroup(source.clone()),
+            None => CpuAccounting::NotMeasured,
+        }
+    }
+
+    fn holds_one_install_at_a_time(&self) -> bool {
+        true
     }
 
     fn install(
@@ -131,15 +144,28 @@ impl EngineUnderTest for AsapqueryBackendEngine {
         }
         let queries = queries_to_ask(workload, &[QueryLanguage::PromQl])?;
         if self.installed_once.swap(true, Ordering::SeqCst) {
-            return Err(EngineError(
-                "ASAPQuery-backend keeps every sample written to it: restart the server before \
-                 the next arm, and run this engine with --warmup 0 --runs 1"
-                    .into(),
-            ));
+            let Some(command) = self.restart_command.as_deref() else {
+                return Err(EngineError(
+                    "ASAPQuery-backend keeps every sample written to it: restart the server before \
+                     the next arm, and run this engine with --warmup 0 --runs 1, or give \
+                     --asapquery-backend-restart-command"
+                        .into(),
+                ));
+            };
+            restart_and_wait(
+                "ASAPQuery-backend",
+                Some(command),
+                RESTART_READY_TIMEOUT,
+                || self.connection.status().is_ok(),
+            )?;
         }
         Ok(Box::new(AsapqueryBackendArm {
             connection: self.connection.clone(),
             queries,
+            replay: self
+                .server
+                .speed
+                .map(|speed| Replay::new(speed, workload.data_start_ms().unwrap_or(0))),
         }))
     }
 }
@@ -147,6 +173,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
 struct AsapqueryBackendArm {
     connection: AsapqueryBackendConnection,
     queries: Vec<QueryToAsk>,
+    replay: Option<Replay>,
 }
 
 impl InstalledArm for AsapqueryBackendArm {
@@ -155,7 +182,15 @@ impl InstalledArm for AsapqueryBackendArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(&self.connection.agent, &self.connection.base, chunk)?;
+        write_chunk(
+            &self.connection.agent,
+            &self.connection.base,
+            chunk,
+            self.replay.as_mut(),
+        )?;
+        if let Some(replay) = &mut self.replay {
+            replay.wait_until(chunk.end_ms);
+        }
         self.connection
             .make_visible(chunk.end_ms)
             .map_err(|error| EngineError(format!("{error:#}")))?;
@@ -163,14 +198,13 @@ impl InstalledArm for AsapqueryBackendArm {
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
-        let answers = ask_every_query(
+        ask_every_query(
             &self.connection.agent,
             &self.connection.base,
             &self.queries,
             at_ms,
             &[],
-        )?;
-        Ok((answers, StepReport::default()))
+        )
     }
 
     fn footprint(&self) -> Result<Footprint, EngineError> {
@@ -186,8 +220,18 @@ pub struct AsapqueryBackendOptions {
     /// `http://10.0.0.1:8080` (engine `asapquery-backend`).
     #[arg(long)]
     pub asapquery_backend_url: Option<String>,
+    #[arg(
+        long,
+        help = "Replay the data at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); omitted writes as fast as the server accepts"
+    )]
+    pub speed: Option<f64>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,
+    #[arg(
+        long,
+        help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `scripts/extbench-up-asapquery-backend.sh restart /data/run-1/asapquery-backend` (a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
+    )]
+    pub asapquery_backend_restart_command: Option<String>,
 }
 
 pub fn periodic_queries(
@@ -195,21 +239,24 @@ pub fn periodic_queries(
     protocol: &Protocol,
 ) -> anyhow::Result<Box<dyn EngineUnderTest>> {
     let options = <AsapqueryBackendOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
-    let (Some(url), Some(cgroup)) = (options.asapquery_backend_url, options.cgroup.source()) else {
-        anyhow::bail!(
-            "engine asapquery-backend needs --asapquery-backend-url and --server-cgroup-directory"
-        );
+    let Some(url) = options.asapquery_backend_url else {
+        anyhow::bail!("engine asapquery-backend needs --asapquery-backend-url");
     };
-    if protocol.warmup_runs != 0 || protocol.measured_runs != 1 {
+    let cgroup = options.cgroup.source();
+    if protocol.warmup_runs + protocol.measured_runs != 1
+        && options.asapquery_backend_restart_command.is_none()
+    {
         anyhow::bail!(
-            "engine asapquery-backend runs one arm per server start: pass --warmup 0 --runs 1"
+            "engine asapquery-backend runs one arm per server start: pass --warmup 0 --runs 1, or give --asapquery-backend-restart-command"
         );
     }
-    Ok(Box::new(AsapqueryBackendEngine::new(
-        AsapqueryBackendServer {
-            url,
-            cgroup,
-            request_timeout: Duration::from_secs(600),
-        },
-    )?))
+    check_speed(options.speed)?;
+    let mut engine = AsapqueryBackendEngine::new(AsapqueryBackendServer {
+        url,
+        cgroup,
+        request_timeout: Duration::from_secs(600),
+        speed: options.speed,
+    })?;
+    engine.restart_command = options.asapquery_backend_restart_command;
+    Ok(Box::new(engine))
 }

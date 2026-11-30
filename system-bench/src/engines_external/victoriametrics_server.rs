@@ -45,8 +45,10 @@
 //! keeps it (as the other engines key their answers).
 //!
 //! CPU: the server runs in its own cgroup, read over SSH or on this host, the
-//! same way the server's `-streamAggr.config` file is replaced. VictoriaMetrics
-//! keeps no per-query CPU counter, so [`StepReport`] carries none.
+//! same way the server's `-streamAggr.config` file is replaced; without a
+//! cgroup the harness reads no CPU or memory, and an arm with a plan file is
+//! refused. VictoriaMetrics keeps no per-query CPU counter, so [`StepReport`]
+//! carries none, only each query request's wall time as the client saw it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -63,29 +65,32 @@ use aqpbm_core::harness::engine::{
 use serde_json::Value;
 
 use super::plan_file::{PlanFile, PlanOperator, RangeKind, SummaryFamily};
+use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use super::victoriametrics::{
     translate, MetricsQlQuery, StreamAggregation, VictoriaMetricsDeployment,
 };
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, queries_to_ask, write_chunk, QueryToAsk,
+    ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
 };
 use aqpbm_core::harness::protocol::Protocol;
 
 /// How to reach the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VictoriaMetricsServer {
     /// The HTTP interface, e.g. `http://10.0.0.1:8428`.
     pub url: String,
-    /// Where the server's cgroup is read, e.g. over SSH from `bench@10.0.0.1`.
-    pub cgroup: CgroupSource,
+    /// Where the server's cgroup is read, e.g. over SSH from `bench@10.0.0.1`;
+    /// `None` when the harness reads no CPU or memory.
+    pub cgroup: Option<CgroupSource>,
     /// The server's `-streamAggr.config` file on the server host, replaced
     /// for each arm with a plan file through `cgroup`'s host access; such an
     /// arm is refused without it.
     pub stream_aggregation_config: Option<PathBuf>,
     /// How long one request may take, e.g. 600 s.
     pub request_timeout: Duration,
+    pub speed: Option<f64>,
 }
 
 /// A VictoriaMetrics server; see the module docs.
@@ -98,6 +103,9 @@ pub struct VictoriaMetricsEngine {
     /// The wall time of the newest sample any arm of this engine sent, in
     /// ms (0 before any).
     newest_sample_wall_ms: Arc<AtomicI64>,
+    runs_per_arm: u32,
+    installed_once: AtomicBool,
+    restart_command: Option<String>,
 }
 
 /// Installs so far in this process, for each install's config nonce.
@@ -119,6 +127,7 @@ const PREVIOUS_SAMPLE_LOOKBACK_MS: i64 = 600_000;
 /// The least time between installing an arm and its first data, so the
 /// data starts after the reloaded config's first tick.
 const START_MARGIN_MS: i64 = 2_000;
+const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl VictoriaMetricsEngine {
     /// Connects to the server and reads its version.
@@ -139,7 +148,26 @@ impl VictoriaMetricsEngine {
             http,
             arm_installed: Arc::new(AtomicBool::new(false)),
             newest_sample_wall_ms: Arc::new(AtomicI64::new(0)),
+            runs_per_arm: 1,
+            installed_once: AtomicBool::new(false),
+            restart_command: None,
         })
+    }
+
+    fn restart_after_the_first_install(&self) -> Result<(), EngineError> {
+        if !self.installed_once.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(command) = self.restart_command.as_deref() else {
+            return Ok(());
+        };
+        restart_and_wait(
+            "VictoriaMetrics",
+            Some(command),
+            RESTART_READY_TIMEOUT,
+            || self.http.get("/metrics", &[]).is_ok(),
+        )
+        .inspect_err(|_| self.arm_installed.store(false, Ordering::SeqCst))
     }
 
     fn install_query_text(
@@ -158,16 +186,17 @@ impl VictoriaMetricsEngine {
                     .into(),
             ));
         }
+        self.restart_after_the_first_install()?;
         let mut installed = VictoriaMetricsQueryTextArm {
             http: self.http.clone(),
             arm_installed: Arc::clone(&self.arm_installed),
             queries,
-            metrics: workload
-                .data
-                .iter()
-                .map(|record| record.metric.clone())
-                .collect(),
+            metrics: workload.metric_names(),
             data_bytes_at_install: 0,
+            replay: self
+                .server
+                .speed
+                .map(|speed| Replay::new(speed, data_start_ms(workload))),
         };
         installed.delete_series()?;
         installed.http.force_flush()?;
@@ -183,7 +212,14 @@ impl EngineUnderTest for VictoriaMetricsEngine {
     }
 
     fn cpu_accounting(&self) -> CpuAccounting {
-        CpuAccounting::Cgroup(self.server.cgroup.clone())
+        match &self.server.cgroup {
+            Some(source) => CpuAccounting::Cgroup(source.clone()),
+            None => CpuAccounting::NotMeasured,
+        }
+    }
+
+    fn holds_one_install_at_a_time(&self) -> bool {
+        true
     }
 
     fn install(
@@ -194,7 +230,27 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         let Some(path) = arm.engine_options.get("plan_file").and_then(|p| p.as_str()) else {
             return self.install_query_text(workload);
         };
-        let cgroup = self.server.cgroup.clone();
+        if self.runs_per_arm != 1 {
+            return Err(EngineError(
+                "an arm with a plan file feeds its data on the wall clock, so it runs once: run \
+                 it with --warmup 0 --runs 1"
+                    .into(),
+            ));
+        }
+        if self.server.speed.is_some() {
+            return Err(EngineError(
+                "--speed replays an arm without a plan file; an arm with a plan file is fed in \
+                 real time"
+                    .into(),
+            ));
+        }
+        let Some(cgroup) = self.server.cgroup.clone() else {
+            return Err(EngineError(
+                "an arm with a plan file replaces the server's stream-aggregation config through \
+                 its cgroup source: it needs --server-cgroup-directory"
+                    .into(),
+            ));
+        };
         let Some(stream_aggregation_config) = self.server.stream_aggregation_config.clone() else {
             return Err(EngineError(
                 "an arm with a plan file replaces the server's stream-aggregation config: it \
@@ -222,6 +278,7 @@ impl EngineUnderTest for VictoriaMetricsEngine {
                     .into(),
             ));
         }
+        self.restart_after_the_first_install()?;
         // From here on, dropping the arm unloads its config and frees the engine.
         let mut installed = VictoriaMetricsArm {
             http: self.http.clone(),
@@ -236,6 +293,9 @@ impl EngineUnderTest for VictoriaMetricsEngine {
                 .zip(&deployment.queries)
                 .zip(&plan.roots)
                 .map(|((id, query), &root)| RootQuery {
+                    asked_from_ms: workload
+                        .query(&id)
+                        .and_then(|query| workload.asked_from_ms(query)),
                     id,
                     expr: query.expr.clone(),
                     metric_name: answer_metric_name(&plan, root, query),
@@ -351,12 +411,7 @@ fn check_time_steps(
 /// The workload's data start, or 0 when the spec carries no data (the
 /// samples then come from the caller).
 fn data_start_ms(workload: &WorkloadSpec) -> i64 {
-    workload
-        .data
-        .iter()
-        .map(|record| record.description.start_ms)
-        .min()
-        .unwrap_or(0)
+    workload.data_start_ms().unwrap_or(0)
 }
 
 /// The offset from data time to wall time: the smallest multiple of
@@ -671,6 +726,7 @@ struct RootQuery {
     id: String,
     expr: String,
     metric_name: Option<String>,
+    asked_from_ms: Option<i64>,
 }
 
 /// The `__name__` the answers of `query` (the translation of `root`) keep:
@@ -889,16 +945,28 @@ impl InstalledArm for VictoriaMetricsArm {
             wall_ms.rem_euclid(1000)
         );
         let mut answers = BTreeMap::new();
+        let mut query_wall_ns = BTreeMap::new();
         for query in &self.queries {
+            if query.asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
+                continue;
+            }
+            let asked = Instant::now();
             let body = self.http.get(
                 "/api/v1/query",
                 &[("query", &query.expr), ("time", &time), ("nocache", "1")],
             )?;
+            query_wall_ns.insert(query.id.clone(), asked.elapsed().as_nanos() as u64);
             let series = parse_answer(&body, query.metric_name.as_deref())
                 .map_err(|e| EngineError(format!("query {}: {e}", query.id)))?;
             answers.insert(query.id.clone(), series);
         }
-        Ok((Answers(answers), StepReport::default()))
+        Ok((
+            Answers(answers),
+            StepReport {
+                query_wall_ns,
+                ..StepReport::default()
+            },
+        ))
     }
 
     fn footprint(&self) -> Result<Footprint, EngineError> {
@@ -922,6 +990,7 @@ struct VictoriaMetricsQueryTextArm {
     queries: Vec<QueryToAsk>,
     metrics: Vec<String>,
     data_bytes_at_install: u64,
+    replay: Option<Replay>,
 }
 
 impl VictoriaMetricsQueryTextArm {
@@ -956,20 +1025,27 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(&self.http.agent, &self.http.url, chunk)?;
+        write_chunk(
+            &self.http.agent,
+            &self.http.url,
+            chunk,
+            self.replay.as_mut(),
+        )?;
+        if let Some(replay) = &mut self.replay {
+            replay.wait_until(chunk.end_ms);
+        }
         self.http.force_flush()?;
         Ok(StepReport::default())
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
-        let answers = ask_every_query(
+        ask_every_query(
             &self.http.agent,
             &self.http.url,
             &self.queries,
             at_ms,
             &[("nocache", "1")],
-        )?;
-        Ok((answers, StepReport::default()))
+        )
     }
 
     fn footprint(&self) -> Result<Footprint, EngineError> {
@@ -1079,8 +1155,18 @@ pub struct VictoriaMetricsOptions {
     /// for each arm with a plan file (engine `victoriametrics`).
     #[arg(long)]
     pub victoriametrics_stream_aggregation_config: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Replay the data at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); omitted writes as fast as the server accepts"
+    )]
+    pub speed: Option<f64>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,
+    #[arg(
+        long,
+        help = "A shell command that restarts the VictoriaMetrics server with its data deleted, e.g. `scripts/extbench-up-victoriametrics.sh restart /data/run-1/victoriametrics`, run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm without a plan file can run with warm-up and more than one measured run (engine `victoriametrics`)"
+    )]
+    pub victoriametrics_restart_command: Option<String>,
 }
 
 pub fn periodic_queries(
@@ -1088,21 +1174,26 @@ pub fn periodic_queries(
     protocol: &Protocol,
 ) -> anyhow::Result<Box<dyn EngineUnderTest>> {
     let options = <VictoriaMetricsOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
-    let (Some(url), Some(cgroup)) = (options.victoriametrics_url, options.cgroup.source()) else {
-        anyhow::bail!(
-            "engine victoriametrics needs --victoriametrics-url and --server-cgroup-directory"
-        );
+    let Some(url) = options.victoriametrics_url else {
+        anyhow::bail!("engine victoriametrics needs --victoriametrics-url");
     };
-    // Wall-clock data runs one arm at a time.
-    if protocol.warmup_runs != 0 || protocol.measured_runs != 1 {
-        anyhow::bail!("engine victoriametrics runs one arm at a time: pass --warmup 0 --runs 1");
+    let cgroup = options.cgroup.source();
+    if protocol.warmup_runs + protocol.measured_runs != 1
+        && options.victoriametrics_restart_command.is_none()
+    {
+        anyhow::bail!(
+            "engine victoriametrics deletes an earlier run's series but the server keeps their data until a background merge drops it: pass --warmup 0 --runs 1, or give --victoriametrics-restart-command"
+        );
     }
-    Ok(Box::new(VictoriaMetricsEngine::new(
-        VictoriaMetricsServer {
-            url,
-            cgroup,
-            stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
-            request_timeout: Duration::from_secs(600),
-        },
-    )?))
+    check_speed(options.speed)?;
+    let mut engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        url,
+        cgroup,
+        stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
+        request_timeout: Duration::from_secs(600),
+        speed: options.speed,
+    })?;
+    engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
+    engine.restart_command = options.victoriametrics_restart_command;
+    Ok(Box::new(engine))
 }

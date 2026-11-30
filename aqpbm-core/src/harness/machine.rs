@@ -23,16 +23,17 @@ pub const MEMORY_TYPE_ENV: &str = "AQPBM_MEMORY_TYPE";
 pub struct MachineDescription {
     /// `std::env::consts::ARCH`, for example `x86_64`.
     pub cpu_architecture: String,
-    /// The `model name` of `/proc/cpuinfo`.
+    /// The `model name` of `/proc/cpuinfo`; off Linux, `sysctl machdep.cpu.brand_string`.
     pub cpu_model: String,
-    /// `processor` lines of `/proc/cpuinfo`: the machine's cores, not this
-    /// process's affinity mask.
+    /// `processor` lines of `/proc/cpuinfo` (off Linux, `sysctl hw.logicalcpu`):
+    /// the machine's cores, not this process's affinity mask.
     pub logical_cores: u32,
     /// The DIMM type, for example `Registered-DDR4`; differing DIMM types are
     /// the sorted unique values joined by `-`; [`UNKNOWN_MEMORY_TYPE`] when
     /// unreadable and not overridden.
     pub memory_type: String,
-    /// `MemTotal`, in KiB. Recorded for information; not part of the key.
+    /// `MemTotal` (off Linux, `sysctl hw.memsize`), in KiB. Recorded for
+    /// information; not part of the key.
     pub memory_kib: u64,
     pub os: String,
 }
@@ -101,6 +102,7 @@ impl MachineDescription {
     }
 
     /// This machine, read from `/proc` and `/sys`.
+    #[cfg(target_os = "linux")]
     pub fn detect(memory_type_override: Option<&str>) -> Result<Self, MachineError> {
         let read = |path: &str| {
             std::fs::read_to_string(path).map_err(|error| MachineError::Read {
@@ -128,6 +130,43 @@ impl MachineDescription {
                 &os
             },
         )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn detect(memory_type_override: Option<&str>) -> Result<Self, MachineError> {
+        let sysctl = |name: &str| -> Result<String, MachineError> {
+            let unreadable = |message: String| MachineError::Read {
+                path: format!("sysctl {name}"),
+                message,
+            };
+            let output = std::process::Command::new("sysctl")
+                .args(["-n", name])
+                .output()
+                .map_err(|error| unreadable(error.to_string()))?;
+            if !output.status.success() {
+                return Err(unreadable(
+                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        };
+        let number = |name: &str| -> Result<u64, MachineError> {
+            let text = sysctl(name)?;
+            text.parse().map_err(|_| MachineError::MissingField {
+                file: "sysctl".into(),
+                field: format!("{name} (a number, got {text:?})"),
+            })
+        };
+        Ok(MachineDescription {
+            cpu_architecture: std::env::consts::ARCH.to_string(),
+            cpu_model: sysctl("machdep.cpu.brand_string")?,
+            logical_cores: number("hw.logicalcpu")? as u32,
+            memory_type: memory_type_override
+                .unwrap_or(UNKNOWN_MEMORY_TYPE)
+                .to_string(),
+            memory_kib: number("hw.memsize")? / 1024,
+            os: format!("{} {}", sysctl("kern.ostype")?, sysctl("kern.osrelease")?),
+        })
     }
 
     /// The directory name calibrations and runs are stored under: `[a-z0-9_-]+`
@@ -186,6 +225,7 @@ fn slug(text: &str) -> String {
 
 /// `/sys/devices/system/edac/mc/mc*/dimm*/dimm_mem_type`, one per DIMM; empty
 /// without EDAC.
+#[cfg(target_os = "linux")]
 fn edac_dimm_memory_types() -> Vec<String> {
     let entries = |path: &std::path::Path, prefix: &str| -> Vec<std::path::PathBuf> {
         let mut paths: Vec<_> = std::fs::read_dir(path)

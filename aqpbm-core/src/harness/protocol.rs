@@ -7,8 +7,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::metrics::{CpuTimeSampler, ThreadCpuTime};
 
@@ -174,12 +175,13 @@ impl CpuClock for ProcessesCpuClock {
 /// its own cgroup v2 group, read locally or over SSH on the server host. Process CPU is the group's `cpu.stat` `usage_usec` (µs resolution,
 /// every thread and child of the group); thread CPU is 0; wall time is the
 /// OS monotonic clock. A reading whose `nr_throttled` is above the one at
-/// creation is [`ProtocolError::CgroupThrottled`]: a CPU quota stopped the
-/// server, so the step's CPU is not the work's.
+/// creation, or at the last [`CgroupCpuClock::take_baseline_again`], is
+/// [`ProtocolError::CgroupThrottled`]: a CPU quota stopped the server, so
+/// the step's CPU is not the work's.
 #[derive(Debug)]
 pub struct CgroupCpuClock {
     source: CgroupSource,
-    nr_throttled_at_start: u64,
+    nr_throttled_at_start: Cell<u64>,
     last_process_cpu_ns: Cell<u64>,
     read_error: RefCell<Option<ProtocolError>>,
 }
@@ -190,17 +192,25 @@ impl CgroupCpuClock {
         let cpu = source.cpu()?;
         Ok(CgroupCpuClock {
             source,
-            nr_throttled_at_start: cpu.nr_throttled,
+            nr_throttled_at_start: Cell::new(cpu.nr_throttled),
             last_process_cpu_ns: Cell::new(cpu.usage_ns),
             read_error: RefCell::new(None),
         })
     }
 
+    pub fn take_baseline_again(&self) -> Result<(), ProtocolError> {
+        let cpu = self.source.cpu()?;
+        self.nr_throttled_at_start.set(cpu.nr_throttled);
+        self.last_process_cpu_ns.set(cpu.usage_ns);
+        Ok(())
+    }
+
     fn read_cpu_ns(&self) -> Result<u64, ProtocolError> {
         let cpu = self.source.cpu()?;
-        if cpu.nr_throttled > self.nr_throttled_at_start {
+        let nr_throttled_at_start = self.nr_throttled_at_start.get();
+        if cpu.nr_throttled > nr_throttled_at_start {
             return Err(ProtocolError::CgroupThrottled {
-                nr_throttled: cpu.nr_throttled - self.nr_throttled_at_start,
+                nr_throttled: cpu.nr_throttled - nr_throttled_at_start,
             });
         }
         Ok(cpu.usage_ns)
@@ -401,6 +411,300 @@ pub fn processes_memory(proc_root: &Path, pids: &[u32]) -> Result<ProcessesMemor
     Ok(memory)
 }
 
+pub const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
+
+pub const SAMPLES_PROCESS_MEMORY: bool = cfg!(target_os = "linux");
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SampledPeak {
+    pub peak_bytes: Option<u64>,
+    pub samples: u32,
+}
+
+impl SampledPeak {
+    fn include(&mut self, bytes: Option<u64>) {
+        self.peak_bytes = self.peak_bytes.max(bytes);
+    }
+}
+
+type MemoryRead = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+type StopSignal = Arc<(Mutex<bool>, Condvar)>;
+
+pub struct PeakMemorySampler {
+    read: MemoryRead,
+    first_reading: Option<u64>,
+    stop: StopSignal,
+    thread: Option<std::thread::JoinHandle<SampledPeak>>,
+}
+
+impl PeakMemorySampler {
+    pub fn start(
+        interval: Duration,
+        read: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> PeakMemorySampler {
+        let read: MemoryRead = Arc::new(read);
+        let first_reading = read();
+        let stop: StopSignal = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread = {
+            let read = Arc::clone(&read);
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("memory-sampler".into())
+                .spawn(move || sample_until_stopped(interval, read.as_ref(), &stop))
+                .ok()
+        };
+        PeakMemorySampler {
+            read,
+            first_reading,
+            stop,
+            thread,
+        }
+    }
+
+    pub fn finish(mut self) -> SampledPeak {
+        self.signal_stop();
+        let mut peak = self
+            .thread
+            .take()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_default();
+        peak.include(self.first_reading);
+        peak.include((self.read)());
+        peak
+    }
+
+    fn signal_stop(&self) {
+        let (stopped, wake) = &*self.stop;
+        *stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_all();
+    }
+}
+
+impl Drop for PeakMemorySampler {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+fn sample_until_stopped(
+    interval: Duration,
+    read: &(dyn Fn() -> Option<u64> + Send + Sync),
+    stop: &(Mutex<bool>, Condvar),
+) -> SampledPeak {
+    let (stopped, wake) = stop;
+    let mut peak = SampledPeak::default();
+    let mut next = Instant::now() + interval;
+    loop {
+        let mut guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if *guard {
+                return peak;
+            }
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            guard = wake
+                .wait_timeout(guard, next - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(guard);
+        let bytes = read();
+        if bytes.is_some() {
+            peak.samples += 1;
+        }
+        peak.include(bytes);
+        next = (next + interval).max(Instant::now());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_tree_peak_resident_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
+    let mut pending = vec![pid];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = None;
+    while let Some(pid) = pending.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let process = proc_root.join(pid.to_string());
+        let Ok(bytes) = proc_file_bytes(pid, &process.join("status"), "VmHWM:") else {
+            continue;
+        };
+        total = Some(total.unwrap_or(0) + bytes);
+        let Ok(tasks) = std::fs::read_dir(process.join("task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            if let Ok(children) = std::fs::read_to_string(task.path().join("children")) {
+                pending.extend(
+                    children
+                        .split_whitespace()
+                        .filter_map(|child| child.parse::<u32>().ok()),
+                );
+            }
+        }
+    }
+    total
+}
+
+#[cfg(target_os = "linux")]
+fn process_memory_sampler(pid: u32) -> Option<PeakMemorySampler> {
+    Some(PeakMemorySampler::start(
+        MEMORY_SAMPLE_INTERVAL,
+        move || process_tree_peak_resident_bytes(Path::new("/proc"), pid),
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_memory_sampler(_pid: u32) -> Option<PeakMemorySampler> {
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeakMemorySource {
+    Wait4MaximumResidentSetSize,
+    LargestReading,
+    NoReadingDuringRun,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChildUsage {
+    pub processes: u32,
+    pub cpu_ns: u64,
+    pub sampled_peak_memory_bytes: Option<u64>,
+    pub memory_samples: u32,
+    pub peak_memory_bytes: Option<u64>,
+    pub peak_memory_source: Option<PeakMemorySource>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChildProcesses(Arc<Mutex<ChildUsage>>);
+
+impl ChildProcesses {
+    pub fn output(&self, command: &mut Command) -> std::io::Result<Output> {
+        let (output, usage) = output_with_usage(command)?;
+        let mut total = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(usage) = usage {
+            total.processes += 1;
+            total.cpu_ns += usage.cpu_ns;
+            total.sampled_peak_memory_bytes = total
+                .sampled_peak_memory_bytes
+                .max(usage.sampled_peak_memory_bytes);
+            total.memory_samples += usage.memory_samples;
+            if total.peak_memory_source.is_none()
+                || usage.peak_memory_bytes > total.peak_memory_bytes
+            {
+                total.peak_memory_bytes = usage.peak_memory_bytes;
+                total.peak_memory_source = usage.peak_memory_source;
+            }
+        }
+        Ok(output)
+    }
+
+    pub fn take(&self) -> ChildUsage {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+#[cfg(unix)]
+fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<ChildUsage>)> {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let memory = process_memory_sampler(child.id());
+    let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr_pipe.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let mut stdout = Vec::new();
+    let stdout_read = stdout_pipe.read_to_end(&mut stdout);
+    drop(stdout_pipe);
+    let stderr = stderr_reader
+        .join()
+        .unwrap_or_else(|_| Err(std::io::Error::other("reading stderr panicked")));
+    let memory = memory.map(PeakMemorySampler::finish).unwrap_or_default();
+    let pid = child.id() as libc::pid_t;
+    let mut status = 0;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    loop {
+        let reaped = unsafe { libc::wait4(pid, &mut status, 0, usage.as_mut_ptr()) };
+        if reaped == pid {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    let usage = unsafe { usage.assume_init() };
+    let sampled_peak_memory_bytes = memory.peak_bytes.filter(|_| memory.samples > 0);
+    let (peak_memory_bytes, peak_memory_source) =
+        child_peak_memory(usage.ru_maxrss, sampled_peak_memory_bytes);
+    stdout_read?;
+    let stderr = stderr?;
+    let microseconds = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
+    Ok((
+        Output {
+            status: std::process::ExitStatus::from_raw(status),
+            stdout,
+            stderr,
+        },
+        Some(ChildUsage {
+            processes: 1,
+            cpu_ns: (microseconds(usage.ru_utime) + microseconds(usage.ru_stime)) * 1_000,
+            sampled_peak_memory_bytes,
+            memory_samples: memory.samples,
+            peak_memory_bytes,
+            peak_memory_source,
+        }),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn child_peak_memory(
+    maximum_resident_set_size_kilobytes: libc::c_long,
+    sampled_peak_bytes: Option<u64>,
+) -> (Option<u64>, Option<PeakMemorySource>) {
+    let maximum_resident_set_size_bytes = maximum_resident_set_size_kilobytes.max(0) as u64 * 1024;
+    let harness_peak_bytes =
+        proc_file_bytes(std::process::id(), Path::new("/proc/self/status"), "VmHWM:").ok();
+    let childs_own_peak_bytes = harness_peak_bytes
+        .filter(|&harness| maximum_resident_set_size_bytes > harness)
+        .map(|_| maximum_resident_set_size_bytes);
+    let (bytes, source) = match (childs_own_peak_bytes, sampled_peak_bytes) {
+        (Some(own), Some(sampled)) if sampled > own => {
+            (Some(sampled), PeakMemorySource::LargestReading)
+        }
+        (Some(own), _) => (Some(own), PeakMemorySource::Wait4MaximumResidentSetSize),
+        (None, Some(sampled)) => (Some(sampled), PeakMemorySource::LargestReading),
+        (None, None) => (None, PeakMemorySource::NoReadingDuringRun),
+    };
+    (bytes, Some(source))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn child_peak_memory(
+    _maximum_resident_set_size: libc::c_long,
+    _sampled_peak_bytes: Option<u64>,
+) -> (Option<u64>, Option<PeakMemorySource>) {
+    (None, None)
+}
+
+#[cfg(not(unix))]
+fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<ChildUsage>)> {
+    Ok((command.output()?, None))
+}
+
 fn proc_file_bytes(pid: u32, path: &Path, field: &str) -> Result<u64, ProtocolError> {
     let text = std::fs::read_to_string(path).map_err(|_| ProtocolError::MissingProcess {
         pid,
@@ -449,7 +753,33 @@ impl<'a> MeasurementClocks<'a> {
             CpuAccounting::Cgroup(source) => {
                 EngineClock::Cgroup(CgroupCpuClock::new(source.clone())?)
             }
+            CpuAccounting::NotMeasured => EngineClock::NotMeasured(WallClockOnly::default()),
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WallClockOnly {
+    origin: Instant,
+}
+
+impl Default for WallClockOnly {
+    fn default() -> Self {
+        WallClockOnly {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl CpuClock for WallClockOnly {
+    fn thread_cpu_ns(&self) -> u64 {
+        0
+    }
+    fn process_cpu_ns(&self) -> u64 {
+        0
+    }
+    fn wall_ns(&self) -> u64 {
+        self.origin.elapsed().as_nanos() as u64
     }
 }
 
@@ -460,6 +790,7 @@ pub enum EngineClock<'a> {
     CallingThread(&'a dyn CpuClock),
     Processes(ProcessesCpuClock),
     Cgroup(CgroupCpuClock),
+    NotMeasured(WallClockOnly),
 }
 
 impl EngineClock<'_> {
@@ -468,6 +799,7 @@ impl EngineClock<'_> {
             EngineClock::CallingThread(clock) => *clock,
             EngineClock::Processes(clock) => clock,
             EngineClock::Cgroup(clock) => clock,
+            EngineClock::NotMeasured(clock) => clock,
         }
     }
 
@@ -489,6 +821,7 @@ impl EngineClock<'_> {
                     cgroup_directory.join("cpu.stat").display()
                 ),
             },
+            EngineClock::NotMeasured(_) => NOT_MEASURED.into(),
         }
     }
 
@@ -497,7 +830,9 @@ impl EngineClock<'_> {
     pub fn engine_cpu_ns(&self, cost: &StepCost) -> u64 {
         match self {
             EngineClock::CallingThread(_) => cost.thread_cpu_ns.unwrap_or(0),
-            EngineClock::Processes(_) | EngineClock::Cgroup(_) => cost.process_cpu_ns,
+            EngineClock::Processes(_) | EngineClock::Cgroup(_) | EngineClock::NotMeasured(_) => {
+                cost.process_cpu_ns
+            }
         }
     }
 }
@@ -544,13 +879,11 @@ fn check_core_allowed(core: usize) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Pinning needs Linux's `sched_setaffinity`; elsewhere it is refused.
+/// Pinning needs Linux's `sched_setaffinity`; elsewhere the thread runs
+/// unpinned, and each job is marked [`JobMark::NotPinned`].
 #[cfg(not(target_os = "linux"))]
-fn check_core_allowed(core: usize) -> Result<(), ProtocolError> {
-    Err(ProtocolError::Pin {
-        core,
-        message: "thread pinning is supported on Linux only".into(),
-    })
+fn check_core_allowed(_core: usize) -> Result<(), ProtocolError> {
+    Ok(())
 }
 
 /// Pins the calling thread to `core` with `sched_setaffinity`. A core outside
@@ -576,11 +909,16 @@ pub fn pin_current_thread(core: usize) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Pinning needs Linux's `sched_setaffinity`; elsewhere it is refused.
+/// Pinning needs Linux's `sched_setaffinity`; elsewhere the thread runs
+/// unpinned, and each job is marked [`JobMark::NotPinned`].
 #[cfg(not(target_os = "linux"))]
 pub fn pin_current_thread(core: usize) -> Result<(), ProtocolError> {
     check_core_allowed(core)
 }
+
+pub const PINS_THREADS: bool = cfg!(target_os = "linux");
+
+pub const NOT_MEASURED: &str = "not measured";
 
 /// Ascending cores as ranges, as `taskset` writes them: `[0, 1, 2, 5]` is `0-2,5`.
 #[cfg(target_os = "linux")]
@@ -650,6 +988,24 @@ pub trait LoadProbe {
     fn core_busy_fraction(&mut self, core: usize) -> Result<f64, ProtocolError>;
     /// The 1-minute load average.
     fn loadavg(&mut self) -> f64;
+    fn checks_idle(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoIdleCheck;
+
+impl LoadProbe for NoIdleCheck {
+    fn core_busy_fraction(&mut self, _core: usize) -> Result<f64, ProtocolError> {
+        Ok(0.0)
+    }
+    fn loadavg(&mut self) -> f64 {
+        f64::NAN
+    }
+    fn checks_idle(&self) -> bool {
+        false
+    }
 }
 
 /// The OS load probe: two `/proc/stat` reads `sample_interval` apart, and the
@@ -880,8 +1236,9 @@ pub fn load_probe_for(
                 },
             })
         }
+        CpuAccounting::NotMeasured => Box::new(NoIdleCheck),
         CpuAccounting::Cgroup(source) => Box::new(ServerCoresProbe {
-            cores: parse_cpu_list(&source.read("cpuset.cpus.effective")?)?,
+            cores: parse_cpu_list(&source.cpus_effective()?)?,
             sample_interval,
             host: ServerHost::Cgroup(source.clone()),
         }),
@@ -945,7 +1302,11 @@ impl JobRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JobMark {
     /// The core was busier than the limit after the job.
-    BusyAfter { busy_fraction: f64 },
+    BusyAfter {
+        busy_fraction: f64,
+    },
+    NotPinned,
+    IdleNotChecked,
 }
 
 /// One idle-check sample of a core: its busy fraction over the sampling
@@ -1043,6 +1404,12 @@ impl Protocol {
         }
         let after = CoreLoad::sample(probe, core)?;
         let mut marks = Vec::new();
+        if !PINS_THREADS {
+            marks.push(JobMark::NotPinned);
+        }
+        if !probe.checks_idle() {
+            marks.push(JobMark::IdleNotChecked);
+        }
         if after.busy_fraction > self.max_core_busy_fraction {
             marks.push(JobMark::BusyAfter {
                 busy_fraction: after.busy_fraction,
@@ -1068,6 +1435,31 @@ impl Protocol {
             return Err(ProtocolError::RunCountNotOdd(self.measured_runs));
         }
         Ok(())
+    }
+}
+
+pub(crate) fn job_over_runs(jobs: &[&JobRecord], clock: &EngineClock) -> JobRecord {
+    let samples: Vec<StepCost> = jobs
+        .iter()
+        .flat_map(|job| job.samples.iter().cloned())
+        .collect();
+    let median_run = median_run(&samples, clock);
+    let highest =
+        |value: fn(&JobRecord) -> f64| jobs.iter().map(|job| value(job)).fold(0.0, f64::max);
+    let highest_loadavg = |at: usize| {
+        jobs.iter()
+            .filter_map(|job| job.loadavg[at])
+            .reduce(f64::max)
+    };
+    JobRecord {
+        core: jobs.first().map_or(0, |job| job.core),
+        busy_before: highest(|job| job.busy_before),
+        busy_after: highest(|job| job.busy_after),
+        loadavg: [highest_loadavg(0), highest_loadavg(1)],
+        marks: jobs.iter().flat_map(|job| job.marks.clone()).collect(),
+        median: samples[median_run].clone(),
+        samples,
+        median_run,
     }
 }
 

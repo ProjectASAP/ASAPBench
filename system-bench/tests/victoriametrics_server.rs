@@ -290,6 +290,9 @@ fn workload(texts: &[&str], interval_ms: u64) -> WorkloadSpec {
                 window_ms: 60_000,
                 evaluation_interval_ms: interval_ms,
                 truth: None,
+                threshold: None,
+                unit: None,
+                accuracy_metric: None,
             })
             .collect(),
         vec![],
@@ -311,9 +314,10 @@ fn one_arm_at_a_time_and_its_config_reaches_the_server() {
     let dir = temp_dir("one-arm");
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url: fake_server(dir.join("stream-aggregation.yaml")),
-        cgroup: fake_cgroup(&dir),
+        cgroup: Some(fake_cgroup(&dir)),
         stream_aggregation_config: Some(dir.join("stream-aggregation.yaml")),
         request_timeout: Duration::from_secs(10),
+        speed: None,
     })
     .unwrap();
     assert_eq!(engine.description().id, "victoriametrics");
@@ -360,9 +364,10 @@ fn plans_are_checked_against_the_workload_before_anything_loads() {
     let dir = temp_dir("checks");
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url: fake_server(dir.join("stream-aggregation.yaml")),
-        cgroup: fake_cgroup(&dir),
+        cgroup: Some(fake_cgroup(&dir)),
         stream_aggregation_config: Some(dir.join("stream-aggregation.yaml")),
         request_timeout: Duration::from_secs(10),
+        speed: None,
     })
     .unwrap();
     let plan = fixture_value_public(
@@ -401,9 +406,10 @@ fn a_query_time_arm_ingests_then_evaluates() {
     let dir = temp_dir("query-time");
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url: fake_server(dir.join("stream-aggregation.yaml")),
-        cgroup: fake_cgroup(&dir),
+        cgroup: Some(fake_cgroup(&dir)),
         stream_aggregation_config: Some(dir.join("stream-aggregation.yaml")),
         request_timeout: Duration::from_secs(10),
+        speed: None,
     })
     .unwrap();
     let plan = fixture_value_public(
@@ -426,8 +432,9 @@ fn a_query_time_arm_ingests_then_evaluates() {
             .collect(),
     };
     installed.ingest(&chunk).unwrap();
-    let (answers, _) = installed.evaluate(10_000).unwrap();
+    let (answers, report) = installed.evaluate(10_000).unwrap();
     assert!(answers.0["q0"].is_empty());
+    assert_eq!(report.query_wall_ns.keys().collect::<Vec<_>>(), ["q0"]);
 }
 
 #[test]

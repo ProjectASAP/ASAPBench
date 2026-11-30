@@ -93,6 +93,7 @@ DASHBOARD = {"uid": "autoscaling", "title": "2 · Autoscaling", "figure": "uc2-r
 
 CASE = {
     "spec": "uc2_autoscaling.json",
+    "use_case": "k8s_autoscaling",
     "arms": ["raw-eps0.01", "noraw-eps0.1", "noraw-eps0.05", "noraw-eps0.01", "noraw-eps0.005"],
     "planeval_flags": ["--executor-max-bytes", str(2 << 30)],
     "signal": lambda query: "scale_decision",

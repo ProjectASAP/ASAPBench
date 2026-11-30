@@ -33,10 +33,6 @@ fn vector(body: &Value) -> Result<Vec<(Labels, f64)>> {
     Ok(out)
 }
 
-pub fn ask(agent: &ureq::Agent, base: &str, promql: &str, time_ms: i64) -> Asked {
-    ask_with_parameters(agent, base, promql, time_ms, &[])
-}
-
 pub fn ask_with_parameters(
     agent: &ureq::Agent,
     base: &str,
