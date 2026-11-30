@@ -223,6 +223,8 @@ def write_injected(data, case, prefix, exact, approx, spec):
         "exact_plans": {q["id"]: in_process.describe_plan(q["plan"]) for q in exact["queries"] if "plan" in q},
         "promql": {q["id"]: q["promql"] for q in exact["queries"]},
         "planner_rev": exact.get("planner_rev"),
+        "harness_version": exact.get("harness_version"),
+        "machine": exact.get("machine"),
         "process": {"exact": exact.get("process")},
         "dashboard": case["dashboard"],
         "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in exact["queries"]},

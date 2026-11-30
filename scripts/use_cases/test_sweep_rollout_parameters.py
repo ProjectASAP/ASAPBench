@@ -52,6 +52,7 @@ class SweepTest(unittest.TestCase):
         case = USE_CASES["4"]
         exact = document(EXACT)
         approx = document(APPROX, {"max_error": 0.01, "failure_probability": 0.01}, EXACT)
+        approx.update(harness_version="0.1.0+c", machine={"logical_cores": 4})
         with tempfile.TemporaryDirectory() as swept, tempfile.TemporaryDirectory() as plain:
             written = sweep(swept, case, exact, approx, ARM, 1, (bounds.PLAIN,), [(1.0, 1.0), (0.8, 2.0)], SPEC)
             write_arm(plain, case, "uc4", ARM, exact, approx, 1, bounds.PLAIN, None, SPEC)
@@ -63,6 +64,7 @@ class SweepTest(unittest.TestCase):
             changed = entries[f"{RUN}-threshold0.8x-count2x"]["details"]
             self.assertEqual(changed["rule_parameters"]["tolerance"], 1.08)
             self.assertEqual(changed["rule_multipliers"], {"threshold": 0.8, "count": 2.0})
+            self.assertEqual((changed["harness_version"], changed["machine"]), ("0.1.0+c", {"logical_cores": 4}))
             table = agreement_table(swept, written)
         self.assertEqual({r["rule"] for r in table}, set(case["signals"]("p99_canary")) | {"argo_rollouts", "keptn"})
         at = {(r["rule"], r["threshold"]): r["agreement"] for r in table}

@@ -49,7 +49,8 @@ def answers(values, start=60_000):
 def exact_document():
     queries = {"p99_canary": [0.3] * 70 + [0.45] * 30, "p95_canary": [0.2] * 100,
                "p99_stable": [0.29] * 100, "success_rate_canary": [0.999] * 80 + [0.98] * 20}
-    return {"use_case": "canary_release", "planner_rev": "r",
+    return {"use_case": "canary_release", "planner_rev": "r", "harness_version": "0.1.0+c",
+            "machine": {"logical_cores": 4},
             "queries": [{"id": q, "promql": q, "unit": "s", "threshold": None, "answers": answers(v)}
                         for q, v in queries.items()]}
 
@@ -162,6 +163,8 @@ class WriteTest(unittest.TestCase):
         self.assertEqual(entry["details"]["max_rank_error"], {"p99_canary": 0.0})
         self.assertEqual(entry["use_case"], "canary_release")
         self.assertNotIn("not_in_injection_table", entry["details"])
+        self.assertEqual((entry["details"]["harness_version"], entry["details"]["machine"]),
+                         ("0.1.0+c", {"logical_cores": 4}))
 
     def test_a_large_error_changes_a_decision(self):
         run_id, fidelity, entry = self.run_size(0.5, LOW)

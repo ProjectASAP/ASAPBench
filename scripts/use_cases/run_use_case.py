@@ -309,6 +309,8 @@ def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLA
         "exact_plans": {q["id"]: describe_plan(q["plan"]) for q in exact["queries"] if "plan" in q},
         "promql": {q["id"]: q["promql"] for q in exact["queries"]},
         "planner_rev": approx["planner_rev"],
+        "harness_version": approx.get("harness_version"),
+        "machine": approx.get("machine"),
         "process": {"exact": exact.get("process"), "approx": approx.get("process")},
         "dashboard": case["dashboard"],
         "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in exact["queries"]},
