@@ -155,7 +155,7 @@ def max_rank_errors(errors):
 def write_injected(data, case, prefix, exact, approx, spec):
     arm = approx["arm"]
     run_id = f"{prefix}-{arm_name(arm['injected_error'], arm['shape'], arm['seed'])}"
-    use_case = exact["use_case"]
+    use_case = case["use_case"]
     exact_by_id = {q["id"]: q for q in exact["queries"]}
     rows, errors, relative = [], [], []
     for q in approx["queries"]:

@@ -70,6 +70,7 @@ DASHBOARD = {"uid": "rate-limiting", "title": "5 · Top clients and rate limitin
 
 CASE = {
     "spec": "uc5_top_clients.json",
+    "use_case": "top_clients",
     "arms": ["noraw-ignore-eps0.05", "noraw-ignore-eps0.01", "noraw-ignore-eps0.005", "noraw-ignore-eps0.001"],
     "planeval_flags": ["--executor-max-bytes", str(4 << 30)],
     "signal": lambda query: "top_clients",

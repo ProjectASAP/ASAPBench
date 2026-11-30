@@ -283,7 +283,7 @@ def caught_text(by_arm):
 def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLAIN, widen=None, spec=None,
               extra_details=None):
     run_id = run_name(prefix, arm, trial, policy)
-    use_case = exact["use_case"]
+    use_case = case["use_case"]
     exact_by_id = {q["id"]: q for q in exact["queries"]}
     rows, errors, relative, costs, planned, plans, unsupported = [], [], [], [], [], {}, {}
     for q in approx["queries"]:

@@ -263,7 +263,7 @@ def asked_document(spec, system, queries, outcomes, speed):
         out.append(answered_query(q, result) if result else unsupported_query(q, reason))
     stats = write_stats([outcomes[q["id"]][0] for q in queries])
     stats["speed"] = speed
-    return {"schema_version": 1, "use_case": spec["name"], "system": system, "samples": stats["samples"],
+    return {"schema_version": 1, "use_case": cases.use_case_of(spec), "system": system, "samples": stats["samples"],
             "run_seconds": None, "write": stats, "queries": out}
 
 
@@ -761,7 +761,7 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
         groups = (approx.get("groups") or [{"queries": [q["id"] for q in approx["queries"]]}]) if approx else []
         report = {
             "spec": spec_path,
-            "use_case": spec["name"],
+            "use_case": cases.use_case_of(spec),
             "start_ms": spec["start_ms"],
             "duration_ms": spec["duration_ms"],
             "queries": len(spec["queries"]),

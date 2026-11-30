@@ -96,7 +96,7 @@ def write(name, rows, directory):
     return path
 
 
-def spec(converted, directory, minutes, out_root):
+def spec(converted, directory, minutes, out_root, workload):
     metrics = []
     for name, flags in METRICS.items():
         rows = converted[name]
@@ -108,7 +108,7 @@ def spec(converted, directory, minutes, out_root):
                 "source": "custom", "dataset": os.path.relpath(os.path.join(directory, f"{name}.csv.gz"), out_root),
                 "mode": "grouped", "group_columns": ["city", "isp", "cdn", "device"], "value_column": name,
                 "timestamp_column": "time", "timestamp_unit": "nanoseconds"}}})
-    return {"name": "video_experience", "start_ms": WINDOW_START_MS, "duration_ms": minutes * MINUTE,
+    return {"name": workload, "start_ms": WINDOW_START_MS, "duration_ms": minutes * MINUTE,
             "seed": 31, "metrics": metrics, "queries": video_spec.queries()}
 
 
@@ -133,7 +133,8 @@ def main(argv=None):
         print(f"{name}: {len(rows)} rows in {groups} subpopulations -> {path}")
     print(f"bitrate rungs: {rungs}; sessions: {devices}")
     with open(args.spec, "w") as f:
-        json.dump(spec(converted, out_dir, args.minutes, out_root), f, indent=1)
+        workload = video_spec.workload_name(args.spec)
+        json.dump(spec(converted, out_dir, args.minutes, out_root, workload), f, indent=1)
         f.write("\n")
 
 

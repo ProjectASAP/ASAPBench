@@ -96,7 +96,11 @@ def queries():
     ]
 
 
-def spec(duration_minutes):
+def workload_name(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def spec(duration_minutes, workload=workload_name(OUT)):
     groups = list(subpopulations())
     sessions = sum(MINUTE // max(1, MINUTE // n) for _, n in groups)
     mean_interval = round(len(groups) * MINUTE / sessions)
@@ -111,7 +115,7 @@ def spec(duration_minutes):
                 group["phases"] = phases
             series.append(group)
         metrics.append({"name": name, "sample_interval_ms": mean_interval, **flags, "series": series})
-    return {"name": "video_experience", "start_ms": START_MS, "duration_ms": duration_minutes * MINUTE,
+    return {"name": workload, "start_ms": START_MS, "duration_ms": duration_minutes * MINUTE,
             "seed": 31, "metrics": metrics, "queries": queries()}
 
 
@@ -122,7 +126,7 @@ def main(argv=None):
     parser.add_argument("--minutes", type=int, default=120)
     args = parser.parse_args(argv)
     with open(args.out, "w") as f:
-        json.dump(spec(args.minutes), f, indent=1)
+        json.dump(spec(args.minutes, workload_name(args.out)), f, indent=1)
         f.write("\n")
 
 

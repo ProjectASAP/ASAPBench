@@ -142,7 +142,7 @@ def derive(run_id, spec, entity_of, derived, signals_of):
         for arm, acted in by_arm.items():
             scored = score(relevant, grace, acted)
             summary.setdefault(signal, {})[arm] = scored
-            labels = {"use_case": spec["name"], "app": app, "signal": signal, "arm": arm}
+            labels = {"use_case": cases.use_case_of(spec), "app": app, "signal": signal, "arm": arm}
             rows += [row(end, "fidelity_summary", run_id, labels, f"scenario_{metric}", value,
                          "seconds" if metric.endswith("seconds") else "count")
                      for metric, value in scored.items()]

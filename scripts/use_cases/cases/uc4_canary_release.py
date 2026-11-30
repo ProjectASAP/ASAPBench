@@ -29,6 +29,7 @@ DASHBOARD = {"uid": "canary-release", "title": "4 · Canary release", "figure": 
 
 CASE = {
     "spec": "uc4_canary.json",
+    "use_case": "canary_release",
     "arms": ["raw-eps0.01", "noraw-eps0.05", "noraw-eps0.01", "noraw-eps0.005", "noraw-eps0.001"],
     "signal": lambda query: "rollout",
     "signals": lambda query: [name for name, rule in RULES.items() if query in rule["queries"]],
