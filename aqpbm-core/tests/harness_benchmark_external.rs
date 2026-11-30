@@ -394,8 +394,8 @@ fn server_job(ns: u64, counter_ns: Option<u64>) -> JobRecord {
         process_cpu_ns: ns,
         wall_ns: ns,
         report: StepReport {
-            scanned_bytes: None,
             engine_reported_cpu_ns: counter_ns,
+            ..StepReport::default()
         },
     })
 }
@@ -1152,6 +1152,15 @@ fn a_workload_asking_each_query_from_its_own_window_answers_as_its_one_query_wor
         times(&asked(&combined, "long")),
         both.evaluation_times(&both.queries[1])
     );
+    for ((t, answers), job) in combined.answers.iter().zip(&combined.evaluate) {
+        for cost in job.samples.iter().chain([&job.median]) {
+            assert_eq!(
+                cost.report.query_wall_ns.keys().collect::<Vec<_>>(),
+                answers.0.keys().collect::<Vec<_>>(),
+                "{t}"
+            );
+        }
+    }
     for query in ["short", "long"] {
         assert_eq!(
             asked(&combined, query),

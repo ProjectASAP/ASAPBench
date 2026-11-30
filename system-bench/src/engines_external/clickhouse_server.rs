@@ -401,7 +401,7 @@ impl InstalledArm for ClickHouseArm {
         }
         Ok(StepReport {
             scanned_bytes: Some(scanned_bytes),
-            engine_reported_cpu_ns: None,
+            ..StepReport::default()
         })
     }
 
@@ -435,7 +435,7 @@ impl InstalledArm for ClickHouseArm {
             Answers(answers),
             StepReport {
                 scanned_bytes: Some(scanned_bytes),
-                engine_reported_cpu_ns: None,
+                ..StepReport::default()
             },
         ))
     }

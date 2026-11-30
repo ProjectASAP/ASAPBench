@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
-    Answers, EngineError, QueryLanguage, SeriesLabels, WorkloadSpec,
+    Answers, EngineError, QueryLanguage, SeriesLabels, StepReport, WorkloadSpec,
 };
 
 use super::query::ask_with_parameters;
@@ -144,13 +144,15 @@ pub fn ask_every_query(
     queries: &[QueryToAsk],
     at_ms: i64,
     parameters: &[(&str, &str)],
-) -> Result<Answers, EngineError> {
+) -> Result<(Answers, StepReport), EngineError> {
     let mut answers = BTreeMap::new();
+    let mut query_wall_ns = BTreeMap::new();
     for query in queries {
         if query.asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
             continue;
         }
         let asked = ask_with_parameters(agent, base, &query.text, at_ms, parameters);
+        query_wall_ns.insert(query.id.clone(), (asked.seconds * 1e9).round() as u64);
         let samples = asked
             .outcome
             .map_err(|error| EngineError(format!("query {}: {error}", query.id)))?;
@@ -168,5 +170,11 @@ pub fn ask_every_query(
         }
         answers.insert(query.id.clone(), series);
     }
-    Ok(Answers(answers))
+    Ok((
+        Answers(answers),
+        StepReport {
+            query_wall_ns,
+            ..StepReport::default()
+        },
+    ))
 }
