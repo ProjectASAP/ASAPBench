@@ -4,7 +4,7 @@
 #
 # Environment:
 #   LISTEN_HOST     address the server listens on (required): a private (10/8, 172.16/12,
-#                   192.168/16) or loopback address
+#                   192.168/16) or loopback address; clients on its network connect without a password
 #   IMAGE           the image, pinned by digest (default: PostgreSQL 17.12, TimescaleDB 2.32.1
 #                   and timescaledb_toolkit 1.29.0 below)
 #   DATABASE        the database created with both extensions (default: bench)
@@ -49,8 +49,16 @@ private_address "$LISTEN_HOST" || { echo "refused: LISTEN_HOST $LISTEN_HOST is n
 mounts=()
 if [ -n "${DATA_DIRECTORY:-}" ]; then
   data_directory=$(realpath "$DATA_DIRECTORY")
+  case "$data_directory/" in
+    "$data_dir"/*) echo "refused: DATA_DIRECTORY $data_directory is in the data dir $data_dir, which up deletes" >&2; exit 1 ;;
+  esac
   mounts=(-v "$data_directory:$data_directory:ro")
 fi
+network=$(ip -o -4 addr show | awk -v host="$LISTEN_HOST" '{split($4, cidr, "/"); if (cidr[1] == host) {print cidr[2]; exit}}')
+[ -n "$network" ] || { echo "refused: LISTEN_HOST $LISTEN_HOST is not an address of this host" >&2; exit 1; }
+IFS=. read -r a b c d <<<"$LISTEN_HOST"
+address=$(( (a << 24 | b << 16 | c << 8 | d) & (0xFFFFFFFF << (32 - network)) ))
+network="$((address >> 24 & 255)).$((address >> 16 & 255)).$((address >> 8 & 255)).$((address & 255))/$network"
 
 if [ -e "$data_dir" ]; then
   [ -f "$data_dir/$marker" ] || { echo "refused: $data_dir exists and was not made by this script" >&2; exit 1; }
@@ -58,22 +66,23 @@ if [ -e "$data_dir" ]; then
   rm -rf "$data_dir"
 fi
 mkdir -p "$data_dir"; touch "$data_dir/$marker"
-printf '%s:x:%s:%s::/data:/bin/sh\n' "$user" "$(id -u)" "$(id -g)" > "$data_dir/passwd"
-nss=(-e LD_PRELOAD=libnss_wrapper.so -e NSS_WRAPPER_PASSWD=/data/passwd -e NSS_WRAPPER_GROUP=/etc/group)
+printf '%s:x:%s:%s::%s:/bin/sh\n' "$user" "$(id -u)" "$(id -g)" "$data_dir" > "$data_dir/passwd"
+nss=(-e LD_PRELOAD=libnss_wrapper.so -e "NSS_WRAPPER_PASSWD=$data_dir/passwd" -e NSS_WRAPPER_GROUP=/etc/group)
 as_user=(--user "$(id -u):$(id -g)" "${nss[@]}")
 
-docker run --rm --cpuset-cpus "$cores" --cpuset-mems "$numa" "${as_user[@]}" -v "$data_dir:/data" \
-  --entrypoint bash "$image" -c 'initdb -D /data/pgdata --auth=trust --encoding=UTF8 --locale=C.UTF-8 &&
-    timescaledb-tune --yes --quiet --color=false --conf-path=/data/pgdata/postgresql.conf ${1:+--memory="$1"}' \
-  bash "${TUNE_MEMORY:-}" > "$data_dir/initdb.log" 2>&1 \
+docker run --rm --cpuset-cpus "$cores" --cpuset-mems "$numa" "${as_user[@]}" -v "$data_dir:$data_dir" \
+  --entrypoint bash "$image" -c 'initdb -D "$1/pgdata" --auth=trust --encoding=UTF8 --locale=C.UTF-8 &&
+    echo "host all all $2 trust" >> "$1/pgdata/pg_hba.conf" &&
+    timescaledb-tune --yes --quiet --color=false --conf-path="$1/pgdata/postgresql.conf" ${3:+--memory="$3"}' \
+  bash "$data_dir" "$network" "${TUNE_MEMORY:-}" > "$data_dir/initdb.log" 2>&1 \
   || { echo "initdb or timescaledb-tune failed" >&2; cat "$data_dir/initdb.log" >&2; exit 1; }
 
 docker rm -f "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" --network host \
   --cpuset-cpus "$cores" --cpuset-mems "$numa" "${as_user[@]}" \
   --shm-size "$(($(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 2))k" \
-  -v "$data_dir:/data" ${mounts[@]+"${mounts[@]}"} \
-  --entrypoint postgres "$image" -D /data/pgdata -c listen_addresses="$LISTEN_HOST" -c port="$port" \
+  -v "$data_dir:$data_dir" ${mounts[@]+"${mounts[@]}"} \
+  --entrypoint postgres "$image" -D "$data_dir/pgdata" -c listen_addresses="$LISTEN_HOST" -c port="$port" \
   -c unix_socket_directories= -c shared_preload_libraries=timescaledb >/dev/null
 ready() { docker exec "$name" pg_isready -q -h "$LISTEN_HOST" -p "$port" -U "$user"; }
 for _ in $(seq 1 60); do
