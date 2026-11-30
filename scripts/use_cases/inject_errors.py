@@ -14,6 +14,7 @@ import bounds
 import cases
 import run_use_case as in_process
 import scenario
+import topk_set
 from approx_rows import write_run
 
 REPO = in_process.REPO
@@ -23,6 +24,15 @@ SHAPES = (HIGH, LOW, RANDOM)
 DIRECTION = {HIGH: 1.0, LOW: -1.0}
 SEEDS = 5
 KEPT = ("id", "promql", "unit", "threshold")
+NOT_IN_TABLE = {topk_set.APP: "a membership error would need counts beyond the top 10, which the exact answers "
+                              "do not hold"}
+TABLE_FIELDS = ("run_id", "signal", "application", "shape", "size", "seed", "agreement", "queries_not_expressed",
+                "queries_capped")
+MARKS = (("queries_not_expressed", "n"), ("queries_capped", "c"))
+LEGEND = ("n: at this size a query the rule reads took no error in some answers: a rank step of "
+          "floor(size x window samples) = 0, or a relative error on an answer of 0\n"
+          "c: at this size a query the rule reads stopped at its window's smallest or largest sample in some "
+          "answers, so its rank error there is less than the size (upward at most 1 - q for quantile q)")
 
 
 def quantile_queries(spec):
@@ -66,10 +76,12 @@ class Windows:
 def shifted_by_rank(window, exact, error):
     steps = math.floor(abs(error) * len(window))
     if steps == 0:
-        return exact
+        return exact, False
     if error > 0:
-        return window[min(len(window) - 1, bisect.bisect_right(window, exact) + steps)]
-    return window[max(0, bisect.bisect_left(window, exact) - 1 - steps)]
+        index = bisect.bisect_right(window, exact) + steps
+    else:
+        index = bisect.bisect_left(window, exact) - 1 - steps
+    return window[min(len(window) - 1, max(0, index))], not 0 <= index < len(window)
 
 
 def rank_distance(window, reference, estimate):
@@ -110,10 +122,12 @@ def inject(exact, windows, injections):
     streams = {seed: random.Random(seed) for _, shape, seed in injections if shape == RANDOM}
     values = [{} for _ in injections]
     ranks = [{} for _ in injections]
+    reached = [{} for _ in injections]
     for q in exact["queries"]:
         found = windows.get(q["id"])
         for k in range(len(injections)):
             values[k][q["id"]] = array("d")
+            reached[k][q["id"]] = {"answers": 0, "not_expressed": 0, "capped": 0, "total": 0.0, "max": 0.0}
             if found is not None:
                 ranks[k][q["id"]] = array("d")
         for a in q["answers"]:
@@ -121,13 +135,50 @@ def inject(exact, windows, injections):
             window = found.sorted_at(a["time"], a["series"]) if found is not None else None
             for k, (size, shape, seed) in enumerate(injections):
                 error = size * (draws[seed] if shape == RANDOM else DIRECTION[shape])
+                stats = reached[k][q["id"]]
+                stats["answers"] += 1
                 if window is None:
-                    values[k][q["id"]].append(shifted_by_ratio(a["value"], error))
-                    continue
-                value = shifted_by_rank(window, a["value"], error)
+                    value = shifted_by_ratio(a["value"], error)
+                    achieved = scalar_error(a["value"], value)["relative_error"]
+                    stats["not_expressed"] += size > 0 and a["value"] == 0
+                else:
+                    value, capped = shifted_by_rank(window, a["value"], error)
+                    achieved = rank_distance(window, a["value"], value)
+                    ranks[k][q["id"]].append(achieved)
+                    stats["not_expressed"] += size > 0 and math.floor(size * len(window)) == 0
+                    stats["capped"] += capped
                 values[k][q["id"]].append(value)
-                ranks[k][q["id"]].append(rank_distance(window, a["value"], value))
-    return values, ranks
+                stats["total"] += achieved
+                stats["max"] = max(stats["max"], achieved)
+    return values, ranks, reached
+
+
+def reached_rows(run_id, injection, reached, ranked):
+    size, shape, seed = injection
+    return [{"run_id": run_id, "query": query, "error_metric": "rank" if query in ranked else "relative",
+             "shape": shape, "size": size, "seed": "" if seed is None else seed, "answers": s["answers"],
+             "mean_achieved_error": s["total"] / s["answers"] if s["answers"] else "",
+             "max_achieved_error": s["max"], "answers_not_expressed": s["not_expressed"],
+             "answers_capped": s["capped"]}
+            for query, s in reached.items()]
+
+
+def queries_of_signals(case, queries):
+    out = {}
+    for q in queries:
+        signals = case.get("signals", case["signal"])(q["id"])
+        for signal in [signals] if isinstance(signals, str) else signals:
+            out.setdefault(signal, set()).add(q["id"])
+    return out
+
+
+def flagged_queries(reads, reached, column):
+    return ";".join(sorted(q for q in reads if reached[q][column]))
+
+
+def not_in_table(fidelity):
+    return {signal: NOT_IN_TABLE[found["application"]] for signal, found in sorted(fidelity.items())
+            if found["application"] in NOT_IN_TABLE}
 
 
 def approx_document(exact, values, ranks, arm):
@@ -188,22 +239,36 @@ def write_injected(data, case, prefix, exact, approx, spec):
             details["fidelity"][signal]["fidelity"] += in_process.caught_text(by_arm)
     if "stage2" in case:
         details["stage2"] = case["stage2"](derived, errors)
+    excluded = not_in_table(details["fidelity"])
+    if excluded:
+        details["not_in_injection_table"] = excluded
     write_run(data, run_id, use_case, rows + derived, details, case["split"])
     return run_id, details["fidelity"]
 
 
 def first_changes(table, sizes):
-    out = {}
+    out, flagged = {}, {}
     for r in table:
+        key = (r["signal"], r["shape"])
+        flagged.setdefault((*key, r["size"]), set()).update(mark for column, mark in MARKS if r.get(column))
         if r["agreement"] < 1:
-            key = (r["signal"], r["shape"])
             out[key] = min(out.get(key, math.inf), r["size"])
+
+    def marks(signal, shape):
+        return "".join(sorted(flagged.get((signal, shape, out.get((signal, shape), max(sizes))), ())))
+
+    def cell(signal, shape):
+        size = out.get((signal, shape), max(sizes))
+        text = f"{size:g}" if (signal, shape) in out else f"> {size:g}"
+        return f"{text} {marks(signal, shape)}".rstrip()
+
     signals = sorted({r["signal"] for r in table})
     shapes = [s for s in SHAPES if any(r["shape"] == s for r in table)]
     lines = ["signal".ljust(24) + "".join(s.ljust(12) for s in shapes)]
     for signal in signals:
-        lines.append(signal.ljust(24) + "".join(
-            (f"{out[(signal, s)]:g}" if (signal, s) in out else f"> {max(sizes):g}").ljust(12) for s in shapes))
+        lines.append(signal.ljust(24) + "".join(cell(signal, s).ljust(12) for s in shapes))
+    if any(marks(signal, s) for signal in signals for s in shapes):
+        lines.append(LEGEND)
     return out, "\n".join(lines)
 
 
@@ -258,27 +323,43 @@ def main(argv=None):
     samples = read_samples(samples_path, [q["truth"] for q in ranked.values()]) if ranked else []
     windows = {query: Windows(samples, q["truth"], q["window_ms"]) for query, q in ranked.items()}
     injections = injections_of(sizes, args.shape or SHAPES, args.seeds)
-    values, ranks = inject(exact, windows, injections)
+    values, ranks, reached = inject(exact, windows, injections)
     del samples, windows
-    table = []
+    reads = queries_of_signals(case, exact["queries"])
+    table, achieved, excluded = [], [], {}
     for k, (size, shape, seed) in enumerate(injections):
         arm = {"injected_error": size, "shape": shape, "seed": seed,
                "error_metric": {q["id"]: "rank" if q["id"] in ranked else "relative" for q in exact["queries"]}}
         run_id, fidelity = write_injected(args.data, case, prefix, exact,
                                           approx_document(exact, values[k], ranks[k], arm), spec)
         values[k] = ranks[k] = None
+        achieved += reached_rows(run_id, injections[k], reached[k], ranked)
+        excluded.update(not_in_table(fidelity))
         for signal, found in sorted(fidelity.items()):
+            if signal in excluded:
+                continue
+            read = reads.get(signal, ())
             table.append({"run_id": run_id, "signal": signal, "application": found["application"], "shape": shape,
-                          "size": size, "seed": "" if seed is None else seed, "agreement": found["agreement"]})
+                          "size": size, "seed": "" if seed is None else seed, "agreement": found["agreement"],
+                          "queries_not_expressed": flagged_queries(read, reached[k], "not_expressed"),
+                          "queries_capped": flagged_queries(read, reached[k], "capped")})
         print(f"{run_id}: written", file=sys.stderr)
     out = os.path.join(args.data, f"{prefix}-injected.csv")
     with open(out, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(table[0]))
+        writer = csv.DictWriter(f, fieldnames=TABLE_FIELDS)
         writer.writeheader()
         writer.writerows(table)
+    queries_out = os.path.join(args.data, f"{prefix}-injected-queries.csv")
+    with open(queries_out, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(achieved[0]))
+        writer.writeheader()
+        writer.writerows(achieved)
     _, text = first_changes(table, sizes)
     print(f"smallest injected error at which a decision differs from the exact one ({out}):")
     print(text)
+    print(f"error each query reached in each run: {queries_out}")
+    for signal, reason in sorted(excluded.items()):
+        print(f"{signal} is not in the table: {reason}")
 
 
 if __name__ == "__main__":
