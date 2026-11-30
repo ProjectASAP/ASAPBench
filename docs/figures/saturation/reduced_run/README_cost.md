@@ -22,7 +22,7 @@ x-axis is Zipf θ (one line per K) or Pareto α.
 
 ## Using it with the error figures
 
-- Per-item insert cost is N-independent for every sketch, so ingest CPU for a deployment is `arrival rate × (x / y) × insert ns`, as in PR #129's cost model.
+- Per-item insert cost is N-independent for every sketch, so ingest CPU for a deployment is `arrival rate × (x / y) × insert ns`: sketch instances each cover x of data and a new one starts every y, so each item is inserted into x / y instances.
 - Merge cost per fold is set by the instance size, not N; a query over lookback S merging m = S/x instances costs `(m − 1) × merge µs` plus one query.
 - The two distribution-sensitive costs to plan for are **top-k insert at high θ** (use the *upper* θ bound for CPU sizing — the opposite end from accuracy) and **DDSketch memory at heavy tails** (use the *lower* α bound).
 - Four top-k points (θ = 1.0 at all K, θ = 1.2 at K = 1K) were re-measured serially after an overlap with another job; KLL/DDSketch costs come from the 10-seed run.

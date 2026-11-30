@@ -1,8 +1,10 @@
-# Sketchlib-Rust Micro-benchmarks
+# asap_sketchlib Micro-benchmarks
 
 Criterion benchmarks for individual sketch operations (insert, estimate, hashing, etc.) from [asap_sketchlib](https://github.com/ProjectASAP/asap_sketchlib).
 
 ## Running
+
+`rust-microbench` is its own Cargo workspace, not a member of the root one, so run every command from this directory (`cd rust-microbench`).
 
 ```bash
 # all benchmarks
@@ -17,11 +19,14 @@ cargo run --bin generate_zipf_data --release
 # Polars vs sketch comparisons
 cargo bench --bench polars_compare
 
+# print the Polars query plans of the exact baselines, and time them
+cargo run --bin polars_plan_probe --release -- --workload cardinality   # or frequency, quantile
+
 # filter by function name
 cargo bench -- countmin_default/insert_only
 ```
 
-HTML reports are written to `target/criterion/`.
+HTML reports are written to `rust-microbench/target/criterion/`.
 
 ## Benchmarks
 

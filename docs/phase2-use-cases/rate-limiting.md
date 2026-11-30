@@ -24,14 +24,14 @@ Sources: Cloudflare, AWS WAF, Google Cloud Armor, Microsoft Azure Front Door, Fa
 
 | ID | Query | From | ASAPPlanner (b822553) |
 | --- | --- | --- | --- |
-| Q1 | Top clients: `topk(10, sum by (client_id) (count_over_time(requests[5m])))` | Current workload; Cloudflare threshold chart (top 50); AWS WAF (10,000 highest) | Runs; no sketch without raw data at error target 0.01; with `--ignore-guarantees` the plan uses Count-Min with a heap |
+| Q1 | Top clients: `topk(10, sum by (client_id) (count_over_time(requests[5m])))`, also over `[1m]` | Current workload; Cloudflare threshold chart (top 50); AWS WAF (10,000 highest) | Runs; no sketch without raw data at error target 0.01; with `--ignore-guarantees` the plan uses Count-Min with a heap |
 | Q2 | Clients over a limit: `sum by (client_id) (count_over_time(requests[5m])) > 2000` | AWS WAF, Cloudflare, Azure Front Door | Runs; no sketch in the plan, even without raw data |
 | Q3 | Count per client over 1 minute: `sum by (client_id) (count_over_time(requests[1m]))`; Fastly also uses `[10s]` and `[1s]` | Google Cloud Armor, AWS Security Automations, Azure Front Door, Fastly | Runs; no sketch in the plan, even without raw data |
 | Q4 | Largest per-minute count over the block period: `max_over_time((sum by (client_id) (count_over_time(requests[1m])))[240m:1m])` | AWS Security Automations | Does not run: the planner does not support a subquery above the range |
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data.
 
-The workload (`usecase-study/workloads/uc5_top_clients.json`) runs Q1 (`top10_clients`) every minute. Q2, Q3 and Q4 are not in the workload.
+The workload (`usecase-study/workloads/uc5_top_clients.json`) runs Q1 over 5 minutes (`top10_clients`) and over 1 minute (`top10_clients_1m`), every minute. Q2, Q3 and Q4 are not in the workload; the rules below apply their limits to the counts of the clients in Q1's top 10.
 
 ## 3. Data shape
 
@@ -40,7 +40,7 @@ One stream of requests, one row per request; the value is the client ID, which b
 | Column | Values | Distribution | Source |
 | --- | --- | --- | --- |
 | time | Timestamp | One request every 2 ms, so 500 per second | Current workload |
-| client_id | Integer ID | Normal traffic: Zipf, skew 1.0, over 100,000 clients. <br>Minutes 30 to 70: 3% of requests come from 3 heavy clients (IDs 200000 to 200002), ramping in and out over 20 minutes. <br>Minutes 80 to 110: 2% from 2 heavy clients (IDs 300000 and 300001), ramping over 5 minutes. | Current workload. Many clients: 400 million requests from 270,000 sources ([Cloudflare, 2017](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/)). Real data: [NASA-HTTP](https://ita.ee.lbl.gov/html/contrib/NASA-HTTP.html) logs, 3.46 million requests in July and August 1995, with the client host and a 1-second timestamp; [Online Shopping Store - Web Server Logs](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/3QBYB5) (Zaker, 2019), the Nginx access log of the e-commerce site zanbil.ir, CC0, access log restricted on request to the author, with a 3.3 GB [mirror on Kaggle](https://www.kaggle.com/datasets/eliasdabbas/web-server-access-logs). |
+| client_id | Integer ID | Normal traffic: Zipf, skew 1.0, over 100,000 clients. <br>Minutes 30 to 70: 3% of requests come from 3 heavy clients (IDs 200000 to 200002), ramping in and out over 20 minutes. <br>Minutes 80 to 110: 2% from 2 heavy clients (IDs 300000 and 300001), ramping over 5 minutes. | Current workload. Many clients: 400 million requests from 270,000 sources ([Cloudflare, 2017](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/)). Real data (`scripts/dataset_tools/real_data.py`): source IP addresses of packets from [CAIDA traces](https://www.caida.org/catalog/datasets/passive_dataset/) of the Equinix Chicago link, 2016-01-21 (`--real`, every 3rd packet, stretched in time to 120 minutes), and of the Equinix NYC link, 2019-01-17 (`--real caida-2019`), and from a [MAWI](https://mawi.wide.ad.jp/mawi/) trace, 2019-01-16 (`--real mawi-2019`); and the client hosts of the [NASA-HTTP](https://ita.ee.lbl.gov/html/contrib/NASA-HTTP.html) log of July 1995, with a 1-second timestamp (`--real nasa`). |
 
 At full share each heavy client sends 1% of requests, between the 8th and 9th largest Zipf clients.
 
@@ -74,39 +74,44 @@ Aggregation over multiple query results:
 - Cloudflare Pingora: reject with 503 while over the limit.
 - Ours (current): cap until the next evaluation, 1 minute later.
 
-Ours, not from a public source, to study how a rule can use the error bound:
-
-- Each approximate result carries an interval from its error bound. A client is over when the whole interval is above the limit, not over when it is wholly below, and unsure otherwise.
-- Same, but an unsure result reruns that one query with the exact plan.
+The error-bound rules of the other use cases (`--policy bound` and `--policy rerun`) do not apply here: the top-10 answer has no per-client interval to check against a limit, so `run_use_case.py` accepts only `--policy plain` for this use case.
 
 ## 5. End-to-end candidates
 
 | ID | Query | On each result | Aggregation | From | Rule in `scripts/use_cases/` |
 | --- | --- | --- | --- | --- | --- |
 | E1 | Q1, every minute | In the top 10 | Capped until the next evaluation | Current workload | `topk_set.py` |
-| E2 | Q2 | > 2,000 | Limited while over; released within about 30 s; at most 10,000 keys, the highest first | AWS WAF | Not implemented |
+| E2 | Q1 over 5 minutes, every minute | A client in the top 10 with > 2,000 requests | Limited while over. Applied to the top 10 only, so the 10,000-key cap does not arise | AWS WAF | `aws_waf` in `cases/uc5_rate_limiting.py` |
 | E3 | Q2 on login requests | > 5 | Blocked for 15 minutes | Cloudflare (preset) | Not implemented |
-| E4 | Q3 | > 500 | Banned for the rest of the interval plus `ban_duration_sec` | Google Cloud Armor | Not implemented |
+| E4 | Q1 over 1 minute (`top10_clients_1m`), every minute | A client in the top 10 with > 500 requests | Banned for 10 evaluations: the rest of the interval plus 600 s (`ban_duration_sec` ours) | Google Cloud Armor | `cloud_armor` |
 | E5 | Q2 on a fixed 5-minute window | > `rateLimitThreshold` | Limited for the rest of the window | Azure Front Door | Not implemented |
-| E6 | Q3 over 10 s | > the configured requests per second | Penalty box for at least 2 minutes | Fastly | Not implemented |
+| E6 | Q1 over 1 minute (`top10_clients_1m`), every minute; Fastly counts over 10 s | A client in the top 10 above 20 requests per second over the minute (rate ours) | Penalty box for 2 minutes | Fastly | `fastly` |
 | E7 | Q4, every 5 minutes | > the default 100 requests per 5 minutes | Blocked for 240 minutes | AWS Security Automations | Not implemented; Q4 does not run |
 
 ## 6. Benchmark metrics
 
 | Group | Measure | Status |
 | --- | --- | --- |
-| Query accuracy | Overlap with the exact top 10; relative error of each answer | Not yet |
-| Decision | For E1: TP / FP / FN / TN per client per evaluation; precision and recall; evaluations with identical sets; clients wrongly in the top 10 | Not yet |
-| Decision | The same for E2 to E7 | Not yet |
-| Decision | Agreement with the injected heavy clients | Not yet |
-| Cost | Query latency per evaluation, without plan compile time | Not yet |
-| Cost | View refresh time and insert throughput; the sketch insertion is replayed in one batch per window, not streamed | Not yet |
-| Cost | Bytes per evaluation: sketch state bytes plus raw sample bytes read at query (samples × 16 bytes) | Not yet |
-| Cost | Plan compile time; planning time | Not yet |
-| Cost | Process peak memory and CPU time | Not yet |
+| Query accuracy | Overlap with the exact top 10; relative error of each client's count | Measured |
+| Decision | For E1: true positives, false positives and false negatives per client per evaluation; precision and recall; evaluations with identical sets; clients wrongly in the top 10 | Measured |
+| Decision | The same for E2, E4 and E6 | Measured |
+| Decision | The same for E3, E5 and E7 | Not yet; not implemented |
+| Decision | Agreement with the injected heavy clients: heavy clients caught, per rule and arm | Measured |
+| Cost | Query latency per evaluation, without plan compile time | Measured |
+| Cost | View refresh time and insert throughput; the sketch insertion is replayed in one batch per window, not streamed | Measured |
+| Cost | Bytes per evaluation: sketch state bytes plus raw sample bytes read at query (samples × 16 bytes) | Measured |
+| Cost | Plan compile time; planning time | Measured |
+| Cost | Process peak memory, CPU time and wall time of each `planeval` run | Measured |
 
 Every exact and approximate plan comes from ASAPPlanner and runs in `planeval`.
 
 ## 7. Reproduce
 
-TODO
+```bash
+cargo build --release -p system-bench --features planeval
+python3 scripts/use_cases/run_use_case.py 5
+python3 tools/grafana/generate_dashboards.py
+tools/grafana/run.sh
+```
+
+`run_use_case.py` runs the exact plan once, then every arm once, and writes rows to `target/grafana-data`. Add `--real`, `--real caida-2019`, `--real mawi-2019` or `--real nasa` for the real data. Dashboard: `http://localhost:3000/d/rate-limiting`.

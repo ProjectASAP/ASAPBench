@@ -75,7 +75,7 @@ Compares: the 43 queries of [ClickBench](https://github.com/ClickHouse/ClickBenc
 
 ```sh
 APPROXBENCH=$PWD/target/release/approxbench \
-ENGINE_CPUS=0-15 THREADS=16 PILOTDB_PYTHON=~/pilotdb/.venv/bin/python \
+ENGINE_CPUS=0-15 THREADS=16 PILOTDB_PYTHON=~/pilotdb/venv/bin/python \
     scripts/one-shot-clickbench.sh ~/ClickBench /data/clickbench runs/clickbench
 ```
 
@@ -85,7 +85,8 @@ Before the run:
 
 - **Get the data**: clone [ClickBench](https://github.com/ClickHouse/ClickBench), and download [`hits.parquet`](https://datasets.clickhouse.com/hits_compatible/athena/hits.parquet) (about 14 GB) into the data directory.
 - **Install DuckDB and PilotDB**: `scripts/install-duckdb.sh <dir>` puts `duckdb` in `<dir>`; put it on `PATH` or set `DUCKDB` to it. `scripts/install-pilotdb.sh <dir>` prints the `PILOTDB_PYTHON` to use. PilotDB also needs `libodbc.so.2` (Ubuntu: `apt install libodbc2`).
-- **Start ClickHouse**: `scripts/extbench-up.sh clickhouse up ...`. To also measure Druid or TimescaleDB, start them with `scripts/extbench-up-druid.sh` or `scripts/extbench-up-timescaledb.sh`.
+- **Start ClickHouse**: a ClickHouse server whose `user_files_path` contains the data directory, since it loads `hits.parquet` with `file()`. Set `CLICKHOUSE_URL` if it does not listen on `http://127.0.0.1:8123`. (`scripts/extbench-up.sh clickhouse up` starts one in Docker, but does not mount the data directory, so it cannot read `hits.parquet`.)
+- **Druid and TimescaleDB, if measured**: `scripts/extbench-up-druid.sh up ...` or `scripts/extbench-up-timescaledb.sh up ...`, with `DATA_DIRECTORY` set to the data directory so the server can read `hits.parquet`.
 - **Point to `approxbench`**: put it on `PATH`, or set `APPROXBENCH` to it, as the command above does.
 - **Skip an engine**: set its variable empty, such as `CLICKHOUSE_URL=` or `PILOTDB_PYTHON=`. Druid and TimescaleDB run only when `DRUID_URL` or `POSTGRESQL_CONNECTION` is set.
 - **All options**: `scripts/one-shot-workload.sh --help`. That script also runs any other workload file the same way.
@@ -100,7 +101,7 @@ python3 scripts/use_cases/run_use_case_on_systems.py 5 \
     --backend-dir ~/asapquery-backend/target/release
 ```
 
-What to expect: one directory per arm under `target/grafana-data/phase3/runs/` (use case 5 has 4 arms, one per error target), which the phase 3 Grafana dashboards read. It also prints, per arm, how many queries the backend supports and how many failed. Use case 5 takes about 10 minutes.
+What to expect: one directory per arm under `target/grafana-data/phase3/runs/` (use case 5 has 4 arms, one per error target), which the phase 3 Grafana dashboards read (`tools/grafana/run.sh --phase 3`). It also prints, per arm, how many queries the backend supports and how many failed. Use case 5 takes about 10 minutes.
 
 Before the run:
 

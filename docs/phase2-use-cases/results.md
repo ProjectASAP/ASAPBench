@@ -13,25 +13,25 @@
   - **Decision agreement**: the share of decisions where approximate and exact agree. Threshold rules and per-entity rules count entity × evaluation; scaling counts actions, matched within 2 evaluations; canary counts the final decision of each rollout; the top-10 set counts the mean overlap.
   - **Query latency**: the sum over all queries of the mean latency per evaluation, without plan compile time, in ms.
   - **Memory**: the sum over all queries of the peak per evaluation, as sketch state bytes plus raw sample bytes read at query time (16 bytes per sample), in MB.
-- Each configuration runs once; rules read the approximate answers directly, without error intervals. Real data is replayed at its native speed.
+- Each configuration runs once; rules read the approximate answers directly, without error intervals. The real data used here is replayed at its native speed. The `--real` option of each row is in the Data column; the default `--real` data of DDoS detection (CAIDA 2016), canary release (Alibaba 2021 over 250 minutes) and rate limiting (CAIDA 2016) is stretched in time and is not in these results.
 
 ## Summary: approximate compared with exact
 
 | Use case | Data | Query latency | Memory |
 |---|---|---|---|
 | DDoS detection | Synthetic | 5 of 7 configurations 2.8–120× faster; the two eps0.01 configurations 6.6–12× slower | 7 of 7 save 56–99% |
-| DDoS detection | CAIDA 2019 | 5 of 7 1.9–343× faster; the two eps0.01 configurations 8.3–11× slower | 7 of 7 save 52–99% |
-| DDoS detection | MAWI 2019 | 5 of 7 2.1–231× faster; the two eps0.01 configurations 2.4–2.7× slower | 7 of 7 save 40–98% |
+| DDoS detection | CAIDA 2019 (`--real caida-2019`) | 5 of 7 1.9–343× faster; the two eps0.01 configurations 8.3–11× slower | 7 of 7 save 52–99% |
+| DDoS detection | MAWI 2019 (`--real mawi-2019`) | 5 of 7 2.1–231× faster; the two eps0.01 configurations 2.4–2.7× slower | 7 of 7 save 40–98% |
 | Resource scaling | Synthetic | noraw 4 of 4 5.9–24× faster; raw 1.1× slower | noraw saves 7–8%; raw the same |
-| Resource scaling | Google 2011 | noraw 4 of 4 2.1–2.2× slower; raw the same | noraw uses 41× more; raw the same |
+| Resource scaling | Google 2011 (`--real`) | noraw 4 of 4 2.1–2.2× slower; raw the same | noraw uses 41× more; raw the same |
 | Video experience | Synthetic | 3 of 3 5.5–6.8× faster | 3 of 3 use 62× more |
-| Video experience | Puffer 2024 | 3 of 3 3.9–5.5× faster | 3 of 3 use 89× more |
+| Video experience | Puffer 2024 (`--real`) | 3 of 3 3.9–5.5× faster | 3 of 3 use 89× more |
 | Canary release | Synthetic | noraw 4 of 4 45–70× faster; raw 1.1× faster | noraw saves 83–99%; raw the same |
-| Canary release | Alibaba 2021 | 5 of 5 162–224× faster | 5 of 5 save 94–99.6% |
+| Canary release | Alibaba 2021, 120 minutes (`--real native`) | 5 of 5 162–224× faster | 5 of 5 save 94–99.6% |
 | Rate limiting | Synthetic | 4 of 4 88–475× faster | 4 of 4 save 46–99% |
-| Rate limiting | CAIDA 2019 | 4 of 4 2,849–9,289× faster | 4 of 4 save 98–99.9% |
-| Rate limiting | MAWI 2019 | 4 of 4 1,564–6,152× faster | 4 of 4 save 97–99.9% |
-| Rate limiting | NASA 1995 | 4 of 4 1.3–6.2× faster | 4 of 4 use 1.2–8.5× more |
+| Rate limiting | CAIDA 2019 (`--real caida-2019`) | 4 of 4 2,849–9,289× faster | 4 of 4 save 98–99.9% |
+| Rate limiting | MAWI 2019 (`--real mawi-2019`) | 4 of 4 1,564–6,152× faster | 4 of 4 save 97–99.9% |
+| Rate limiting | NASA 1995 (`--real nasa`) | 4 of 4 1.3–6.2× faster | 4 of 4 use 1.2–8.5× more |
 
 ---
 
@@ -266,3 +266,7 @@
 | NASA 1995 | noraw-ignore-eps0.01 | 53.3% / 33.3% | Top-10 90.6%; others 100% | 1.8 | 0.48 | 3.7× faster | 0.03 | 0.16 | 5.1× more |
 | NASA 1995 | noraw-ignore-eps0.005 | 22.2% / 0 | Top-10 96.4%; others 100% | 1.8 | 0.56 | 3.1× faster | 0.03 | 0.27 | 8.5× more |
 | NASA 1995 | noraw-ignore-eps0.001 | 0 / 0 | All 100% | 1.8 | 1.4 | 1.3× faster | 0.03 | 0.17 | 5.2× more |
+
+## Reproduce
+
+`scripts/use_cases/run_use_case.py <use case>` runs one use case: the exact plan, then every arm, with rows written to `target/grafana-data`; add the `--real` option of the Data column for real data, and `--policy plain` for answers read without error intervals, as here. Use cases: 1 DDoS detection, 2 resource scaling, 3 video experience, 4 canary release, 5 rate limiting. `scripts/use_cases/run_all_use_cases.sh` builds `planeval`, runs every use case on its synthetic workload and serves the dashboards.

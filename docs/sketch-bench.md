@@ -34,6 +34,8 @@ The above exmple introduce the need of a `registry`.
 - which comparator scores it by default
 - what operations and metrics can be supported
 - which `row` builds it
+- a one-line description
+- whether its configuration takes a `seed` field (`takes_seed`), which `--trial-mode reseed` needs
 
 #### Two notes for the registry
 
@@ -46,7 +48,8 @@ The above exmple introduce the need of a `registry`.
 
 A row is the function a registry entry points to (`row: rows::row_...`).
 Rows are under [rows](../sketch-bench/src/rows/), grouped by algorithm.
-A row builds the wrapper at the item type asked for, and returns one closure per operation asked for.
+A row builds the wrapper at the item type asked for, and returns one measurement per (operation, metric) asked for.
+A measurement is one primed pass per run.
 The row is where a sketch meets the data: it decides which column of the generated table goes into the sketch.
 
 ### Wrapper
@@ -74,6 +77,14 @@ The process of common input is an overhead that cannot be avoided.
 In time-related benchmark, this is bad.
 Thus, a wrapper should not be a trait.
 
+### Parameters
+
+[params.rs](../sketch-bench/src/params.rs) defines the construction parameters, one struct per algorithm.
+Each struct implements `SketchParams`: `ALGORITHM` names the algorithm, and `canonical()` gives one configuration that builds.
+All libraries of one algorithm share its struct.
+`--config 'k1=v1 k2=v2'` is parsed into a `ParamSet` (`ParamSet::single`), and a wrapper reads it back as the algorithm's struct (`ParamSet::parse`).
+An unknown key is an error that names the key.
+
 ## Input
 
 Requirement that `aqpbm-cli` received from command line.
@@ -83,9 +94,11 @@ The requirement is passed as a `Requirement` struct (`request.rs`) that contains
 - library (the library that contains this implementation)
 - configuration and parameters, already parsed
 - item type to build the sketch at
+- worker threads, for the parallel-insert sketches (`*-parallel`)
 - merge shards and how the stream is split, for `merge`
 - group columns, for `hydra-*` sketches
 - comparator and quantile fractions, for accuracy
+- where to write per-group errors (`per_group_out`), for `hydra-*` sketches
 - runs, warm-up runs, and the trial index if any
 
 The operations and metrics to benchmark are passed next to it.
@@ -97,7 +110,7 @@ The `registry` describes available metrics, operations and capabilities of each 
 
 `registry::check` returns an error message if the requirement does not fit the sketch.
 Error message will states what is failed.
-Otherwise the row returns one closure per operation, ready for `aqpbm-core` to time.
+Otherwise the row returns one measurement per (operation, metric), each one primed pass per run, ready for `aqpbm-core` to time.
 
 ## Open questions
 

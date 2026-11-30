@@ -33,7 +33,7 @@ Sources: PromSketch (PVLDB 2025), Google Autopilot, Kubernetes, AWS, Microsoft A
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data. Q5 was checked over `[15m:5m]`.
 
-The workload (`usecase-study/workloads/uc2_autoscaling.json`) runs Q1 for CPU and memory (`p95_cpu`, `p95_memory`) every minute. Q2 to Q6 are not in the workload.
+The workload (`usecase-study/workloads/uc2_autoscaling.json`) runs, every minute: Q1 for CPU and memory (`p95_cpu`, `p95_memory`); Q2 over 1 hour instead of 7 days, as p50 and p95 of CPU and p99 of memory (`p50_cpu_1h`, `p95_cpu_1h`, `p99_memory_1h`); and Q4 over 1 hour instead of 15 minutes (`max_memory_1h`). The workload is 120 minutes long, so a window of days does not fit. Q3, Q5 and Q6 are not in the workload.
 
 ## 3. Data shape
 
@@ -44,11 +44,13 @@ Two metrics, CPU and memory, one series per container, one sample every 500 ms.
 | time | Timestamp | One sample per container every 500 ms | Current workload |
 | container | 200 containers in four groups: 120 `steady`, 40 `surge`, 20 `leak`, 20 `idle` | steady: no change. surge: CPU rises. leak: memory grows. idle: low CPU that later rises. | Current workload |
 | dimension | `used` | — | PromSketch query |
-| container_cpu | Cores | steady, surge and leak: Normal, mean 0.45, standard deviation 0.08. idle: mean 0.15, standard deviation 0.03. <br>surge: × 1.7 in minutes 30 to 80, ramping over 15 minutes, each container starting 30 s after the previous one. <br>idle: × 2.2 in minutes 50 to 100, ramping over 10 minutes, 30 s apart. | Current workload, around the rule's 0.8 and 0.4 core thresholds. Real data: Google Cluster Data 2019, `average_usage.cpus` with `start_time` as the time. |
-| container_memory | Bytes | steady, surge and leak: Normal, mean 0.9 GB, standard deviation 80 MB. idle: mean 350 MB, standard deviation 30 MB. <br>leak: × 1.8 from minute 40 to the end, ramping over 60 minutes, each container starting 60 s after the previous one. | Current workload, around the rule's 1.5 GB and 0.75 GB thresholds. Real data: Google Cluster Data 2019, `average_usage.memory` with `start_time` as the time, used by PromSketch. |
+| container_cpu | Cores | steady, surge and leak: Normal, mean 0.45, standard deviation 0.08. idle: mean 0.15, standard deviation 0.03. <br>surge: × 1.7 in minutes 30 to 80, ramping over 15 minutes, each container starting 30 s after the previous one. <br>idle: × 2.2 in minutes 50 to 100, ramping over 10 minutes, 30 s apart. | Current workload, around the rule's 0.8 and 0.4 core thresholds. Real data: Google cluster trace 2011, `task_usage` (`scripts/dataset_tools/real_data.py`): mean CPU rate × 16 cores. |
+| container_memory | Bytes | steady, surge and leak: Normal, mean 0.9 GB, standard deviation 80 MB. idle: mean 350 MB, standard deviation 30 MB. <br>leak: × 1.8 from minute 40 to the end, ramping over 60 minutes, each container starting 60 s after the previous one. | Current workload, around the rule's 1.5 GB and 0.75 GB thresholds. Real data: Google cluster trace 2011, `task_usage`: canonical memory usage × 64 GB. |
 | pod_number | Count | Not generated | PromSketch query `avg_over_time(pod_number[5m])` |
 
-The workload runs 120 minutes and has time, container, dimension, container_cpu and container_memory. Google Cluster Data 2019, which PromSketch uses, reports usage per 5-minute period, with a CPU usage histogram for each period ([ClusterData2019](https://github.com/google/cluster-data/blob/master/ClusterData2019.md)).
+The workload runs 120 minutes and has time, container, dimension, container_cpu and container_memory. PromSketch uses Google Cluster Data 2019, which reports usage per 5-minute period, with a CPU usage histogram for each period ([ClusterData2019](https://github.com/google/cluster-data/blob/master/ClusterData2019.md)).
+
+Real data (`uc2_autoscaling_real.json`, run with `--real`): 200 tasks, chosen at random among those present throughout one part (`part-00262-of-00500`) of the Google cluster trace 2011 `task_usage` table, one series per task, 85 minutes at the trace's own speed ([ClusterData2011](https://github.com/google/cluster-data/blob/master/ClusterData2011_2.md)).
 
 ## 4. Decision rules
 
@@ -74,7 +76,7 @@ Aggregation over multiple query results:
 - AWS Compute Optimizer, Azure Advisor, Uber, Grafana Labs: one recommendation from the lookback window, 14 days, 7 days, 14 days and 7 days.
 - Ours (current): act once per crossing.
 
-Ours, not from a public source, to study how a rule can use the error bound:
+Ours, not from a public source, to study how a rule can use the error bound. Both are implemented (`scripts/use_cases/bounds.py`) and chosen with `run_use_case.py --policy plain|bound|rerun`; by default every policy runs:
 
 - Each approximate result carries an interval from its error bound. A threshold is crossed when the whole interval is past it, not crossed when the whole interval is short of it, and unsure otherwise.
 - Same, but an unsure result reruns that one query with the exact plan.
@@ -85,28 +87,36 @@ Ours, not from a public source, to study how a rule can use the error bound:
 | --- | --- | --- | --- | --- | --- |
 | E1 | Q1 for CPU and memory, every minute | Up when p95 CPU > 0.8 cores or p95 memory > 1.5 GB; down when both are below 0.4 cores and 0.75 GB | Once per crossing | Current workload (PromSketch) | `decision.py` |
 | E2 | Q3, every 15 s | No change within 10% of the target; otherwise replicas scale with the ratio | Scale down to the highest recommendation of the last 300 s; scale up by at most 100% or 4 pods per 15 s | Kubernetes HPA | Not implemented |
-| E3 | Q2 with p90 for CPU, and Q4 for memory | Request = p90 × 1.15 | None | Kubernetes VPA | Not implemented |
+| E3 | Q2 over 1 hour with p50 and p95 for CPU (`p50_cpu_1h`, `p95_cpu_1h`), and Q4 over 1 hour for memory (`max_memory_1h`), every minute | Resize when the CPU request of 0.6 cores falls outside [p50, p95] × 1.15, or the memory peak × 1.15 exceeds the 1.6 GB request (requests ours; 1 hour instead of 8 days) | None | Kubernetes VPA | `vpa` in `cases/uc2_autoscaling.py` |
 | E4 | Q5 | Replicas = p95 / target average utilization | Deferred downscaling: the highest recommendation of the last 2 days | Google Autopilot | Not implemented; Q5 does not run |
-| E5 | Q1 as the alarm statistic | Step by breach size: from 60% add 10% of the group, from 70% add 30%; at 40% remove 10%, at 30% remove 30% | The alarm breaches for the set number of evaluation periods; new instances count after warmup | AWS EC2 Auto Scaling | Not implemented |
-| E6 | Q2 over 7 days: p95 for CPU, p99 for memory | A smaller size when, on it, p95 CPU ≤ 40% and p99 memory ≤ 60% | One recommendation per lookback | Azure Advisor | Not implemented |
-| E7 | Q2 over 7 days | Under-provisioned when p95 > request | One recommendation per lookback | Grafana Labs | Not implemented |
+| E5 | Q1 for CPU (`p95_cpu`) as the alarm statistic, every minute | Scale out at or above 60% of one core; scale in below 40%. Two alarms, no step sizes | The alarm breaches for 3 periods in a row (ours); no warmup | AWS EC2 Auto Scaling | `ec2_scale_out`, `ec2_scale_in` |
+| E6 | Q2 over 1 hour instead of 7 days: p95 for CPU, p99 for memory (`p95_cpu_1h`, `p99_memory_1h`), every minute | A smaller size, half of it (0.5 cores, 1 GB; ours), when on it p95 CPU ≤ 40% and p99 memory ≤ 60% | One recommendation per evaluation | Azure Advisor | `azure_advisor` |
+| E7 | Q2 over 1 hour instead of 7 days (`p95_cpu_1h`), every minute | Under-provisioned when p95 > the 0.6-core request (ours) | One recommendation per evaluation | Grafana Labs | `grafana_labs` |
 
 ## 6. Benchmark metrics
 
 | Group | Measure | Status |
 | --- | --- | --- |
-| Query accuracy | Rank error of each p95 CPU and p95 memory | Not yet |
-| Decision | For E1: up, down or none per container per evaluation, exact against approx; decision agreement; onset delay; extra and missed actions, matched within 2 evaluations | Not yet |
-| Decision | The same for E2 to E7 | Not yet |
-| Decision | Agreement with the injected load changes | Not yet |
-| Cost | Query latency per evaluation, without plan compile time | Not yet |
-| Cost | View refresh time and insert throughput; the sketch insertion is replayed in one batch per window, not streamed | Not yet |
-| Cost | Bytes per evaluation: sketch state bytes plus raw sample bytes read at query (samples × 16 bytes) | Not yet |
-| Cost | Plan compile time; planning time | Not yet |
-| Cost | Process peak memory and CPU time | Not yet |
+| Query accuracy | Rank error of each percentile answer; relative error of each maximum | Measured |
+| Decision | For E1: up, down or none per container per evaluation, exact against approx; decision agreement; onset delay; extra and missed actions, matched within 2 evaluations | Measured |
+| Decision | For E3, E5, E6 and E7: true positives, false positives and false negatives per container per evaluation; episodes and missed episodes; onset delay and gaps | Measured |
+| Decision | The same for E2 and E4 | Not yet; not implemented |
+| Decision | Agreement with the injected load changes: changes caught, per rule and arm | Measured |
+| Cost | Query latency per evaluation, without plan compile time | Measured |
+| Cost | View refresh time and insert throughput; the sketch insertion is replayed in one batch per window, not streamed | Measured |
+| Cost | Bytes per evaluation: sketch state bytes plus raw sample bytes read at query (samples × 16 bytes) | Measured |
+| Cost | Plan compile time; planning time | Measured |
+| Cost | Process peak memory, CPU time and wall time of each `planeval` run | Measured |
 
 Every exact and approximate plan comes from ASAPPlanner and runs in `planeval`.
 
 ## 7. Reproduce
 
-TODO
+```bash
+cargo build --release -p system-bench --features planeval
+python3 scripts/use_cases/run_use_case.py 2
+python3 tools/grafana/generate_dashboards.py
+tools/grafana/run.sh
+```
+
+`run_use_case.py` runs the exact plan once, then every arm once, and writes rows to `target/grafana-data`. Add `--real` for the Google cluster trace. Dashboard: `http://localhost:3000/d/autoscaling`.

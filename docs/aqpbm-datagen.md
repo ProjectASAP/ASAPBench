@@ -39,7 +39,7 @@ pub struct ColumnSpec {
     pub fan_out: Option<u64>, // children per parent value; required with child_of
     pub scale_by: Option<usize>, // index of an earlier string column whose values scale this f64 column; see scale_by below
     pub scale_range: Option<[f64; 2]>, // [lo, hi] the per-label factors are log-uniform in; required with scale_by
-    pub key_offset: Option<KeyOffset>, // a number added to every i64 key, or a text put before every string key
+    pub key_offset: Option<KeyOffset>, // Add: a number added to every i64, u64 (wrapping) or f64 key; Prefix: a text put before every string key
 }
 
 enum DataDistribution {
@@ -200,7 +200,9 @@ lazily. `into_samples()` yields the same samples from an iterator that owns
 the series, as `Result<(series_index, timestamp_ms, value)>`, for a reader
 that keeps the iterator beyond the borrow (the harness's refresh chunks);
 series `i`'s labels are `labels[i]` of the consumed series, so a reader
-takes `labels` before calling it.
+takes `labels` before calling it. `samples_of_series(range)` yields the
+same samples for the series in `range` only, as a `SeriesRangeSamples`
+iterator of `Result<(series_index, timestamp_ms, value)>`.
 
 - **Timestamps:** series `i`'s samples sit at `start_ms + k * sample_interval_ms`
   for every `k >= 1` with `k * sample_interval_ms <= duration_ms`
@@ -238,7 +240,9 @@ With default features the crate depends only on serde, rand, rand_distr,
 rand_xoshiro and thiserror, so another workspace can use it as a git
 dependency without the benchmark. The `files` feature adds serde_json and
 serde_norway for `TableDescription::from_path`; `import` adds polars, csv,
-chrono, flate2 and anyhow for external datasets.
+chrono, flate2 and anyhow for external datasets; `schema` adds schemars, so
+`aqpbm-core` can export a JSON schema of its report records, whose
+`workload` field holds a description.
 
 ## Bursts
 
@@ -271,7 +275,14 @@ A consumer then sees the same table shape as a synthetic run.
 - `dataset`: the file, relative to the data root (`$ASAP_DATASETS`, else `datasets/`)
 - `mode`: `scalar` (one value column) or `grouped` (values with group columns); `keyed` is not implemented yet (issue #122)
 - `value_column`, `group_columns`, `timestamp_column`: which columns to read
+- `end_timestamp_column`: the column where a row's interval ends (`custom` only); without it, rows are points in time
+- `key_columns`: for `keyed` mode only, so refused at this moment
+- `table`: the table of the dataset; `google` only reads `task_usage` (the default)
+- `variate`: which variate of a multivariate BOOM target to read
+- `timestamp_unit`: the unit of the timestamp column (`seconds`, `milliseconds`, `microseconds` or `nanoseconds`), read by `alibaba` (default milliseconds) and `custom` (default nanoseconds)
 - `window`: the half-open time window to load
+  - a bare integer is read as Unix nanoseconds whatever `timestamp_unit` says; an RFC 3339 timestamp, or a date and time without a zone (read as UTC), is also accepted
+- `sort_by_start_time`: sort the rows by start time after loading (default true)
 - `min_records`: a window with fewer records fails; an empty window is skipped
 
 Loading, decompression, validation, ordering and window selection all happen in `aqpbm-datagen`.

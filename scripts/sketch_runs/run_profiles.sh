@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # run_profiles.sh — CPU-accuracy and memory-accuracy profiles
 #
-# Runs the four sketch families (hll, kll, cms, countsketch)
-# across three workloads (zipf, uniform, file) using the default
-# config grids. Emits one JSONL file per (algorithm, workload) in
-# output/profiles/, plus a combined all.jsonl.
+# Runs the four sketch families (hll, kll, cms, countsketch) from
+# asap_sketchlib across two workloads (zipf, uniform), each at the three
+# configs in grid() below. Each config is run twice: insert throughput,
+# CPU and memory, then query accuracy (approxbench crosses operations with
+# metrics, and insert has no accuracy). Emits one JSONL file per
+# (algorithm, workload) in output/profiles/, plus a combined all.jsonl.
 #
 # Usage:
 #   scripts/sketch_runs/run_profiles.sh             # build + run everything
@@ -16,7 +18,7 @@
 #   .sketch                            algorithm name
 #   .impl                              impl name
 #   .sketch_config.params              config (lg_k / k / rows+cols / …)
-#   .workload.shape                    "zipf" | "uniform" | "file"
+#   .workload.synthetic.description    the generated data (distribution in column_spec)
 #
 # Memory (for memory-accuracy curve):
 #   .bench.memory_bytes                sketch's own declared footprint (bytes)
@@ -45,11 +47,6 @@
 #                  .bench.accuracy.l1_err
 #
 # Notes:
-# - the `*-parallel` algorithms have no accuracy comparator; they appear
-#   in output with .bench.accuracy absent.
-# - polars impls are DataFrame batch-insert baselines, not streaming
-#   sketches; their memory/CPU cost is not directly comparable.
-# - exact impls are zero-error baselines (unparameterized; run once).
 # - The heavy-hitter regime for cms/countsketch under zipf is read off
 #   the are_top1/10/100/1000 prefixes, not selected up front: the
 #   `--accuracy-min-count` threshold this script used to pass was
@@ -66,6 +63,17 @@ fi
 
 BINARY=./target/release/approxbench
 ALGORITHMS_DEFAULT="hll kll cms countsketch"
+
+# The variant and the three configs each algorithm is profiled at.
+grid() {
+    case "$1" in
+        hll)         echo "hll|lg_k=12|lg_k=14|lg_k=16" ;;
+        kll)         echo "kll-percall|k=50|k=200|k=800" ;;
+        cms)         echo "cms-regularpath-vector2d|rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192" ;;
+        countsketch) echo "countsketch-regularpath-vector2d|rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192" ;;
+        *) echo "unknown algorithm: $1" >&2; exit 1 ;;
+    esac
+}
 ALGORITHMS="${ALGORITHMS:-$ALGORITHMS_DEFAULT}"
 
 # ── Tune these ──────────────────────────────────────────────────
@@ -75,7 +83,6 @@ SIZE=1000000
 CARDINALITY=100000
 ZIPF_S=1.1
 SEED=42
-METRICS="cpu,memory,accuracy,throughput"
 # ────────────────────────────────────────────────────────────────
 
 OUT_DIR=output/profiles
@@ -95,8 +102,7 @@ fi
 # (the CLI opens with O_APPEND; clean slate on each script run).
 for ALGORITHM in $ALGORITHMS; do
     rm -f "$OUT_DIR/${ALGORITHM}_zipf.jsonl" \
-          "$OUT_DIR/${ALGORITHM}_uniform.jsonl" \
-          "$OUT_DIR/${ALGORITHM}_file.jsonl"
+          "$OUT_DIR/${ALGORITHM}_uniform.jsonl"
 done
 rm -f "$OUT_DIR/all.jsonl"
 
@@ -104,16 +110,26 @@ rm -f "$OUT_DIR/all.jsonl"
 bench() {
     local algorithm=$1; shift
     local label=$1; shift
-    echo ""
-    echo "─── $algorithm / $label ───────────────────────────────────"
-    "$BINARY" sketchbench \
-        --variant  "$algorithm" \
-        --runs      "$RUNS" \
-        --warmup-runs "$WARMUP" \
-        --metrics   "$METRICS" \
-        --accuracy \
-        --report    "$OUT_DIR/${algorithm}_${label}.jsonl" \
-        "$@"
+    local entry variant config
+    entry=$(grid "$algorithm")
+    variant="${entry%%|*}"
+    IFS='|' read -r -a configs <<< "${entry#*|}"
+    for config in "${configs[@]}"; do
+        echo ""
+        echo "─── $algorithm / $label / $config ───────────────────────────────────"
+        "$BINARY" sketchbench \
+            --variant  "$variant" --library lib --config "$config" \
+            --runs      "$RUNS" \
+            --warmup-runs "$WARMUP" \
+            --operations insert --metrics throughput,cpu,memory \
+            --report    "$OUT_DIR/${algorithm}_${label}.jsonl" \
+            "$@"
+        "$BINARY" sketchbench \
+            --variant  "$variant" --library lib --config "$config" \
+            --operations query --metrics accuracy \
+            --report    "$OUT_DIR/${algorithm}_${label}.jsonl" \
+            "$@"
+    done
 }
 
 for ALGORITHM in $ALGORITHMS; do
@@ -123,6 +139,7 @@ for ALGORITHM in $ALGORITHMS; do
         --size "$SIZE" \
         --cardinality "$CARDINALITY" \
         --zipf-s "$ZIPF_S" \
+        --dtype i64 \
         --seed "$SEED"
 
     # Uniform workload — all keys have similar counts
@@ -130,17 +147,13 @@ for ALGORITHM in $ALGORITHMS; do
         --dataset uniform \
         --size "$SIZE" \
         --cardinality "$CARDINALITY" \
+        --dtype i64 \
         --seed "$SEED"
-
-    # Pre-built binary file — 1M int64, seed 42
-    bench "$ALGORITHM" file \
-        --input input/benchmark_data_1m_int64.bin
 done
 
 # ── Combine ──────────────────────────────────────────────────────
 cat "$OUT_DIR"/*_zipf.jsonl \
     "$OUT_DIR"/*_uniform.jsonl \
-    "$OUT_DIR"/*_file.jsonl \
     2>/dev/null \
     > "$OUT_DIR/all.jsonl"
 

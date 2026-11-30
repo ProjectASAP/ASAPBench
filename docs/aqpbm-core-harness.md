@@ -23,7 +23,7 @@ engine arm; core's `benchmark_result` records stay per sketch.
 
 | Module (`aqpbm_core::harness::…`) | What it holds |
 |---|---|
-| `engine` | The traits an engine implements (`EngineUnderTest`, `InstalledArm`, `Calibratable`) and the records it exchanges with the harness (`StepReport`, `Answers`, `Footprint`, ...). |
+| `engine` | The traits an engine implements (`EngineUnderTest`, `InstalledArm`, `Calibratable`, `SampleWriter`) and the records it exchanges with the harness (`StepReport`, `Answers`, `Footprint`, ...). Write throughput is built on `InstalledArm::sample_writers`, which returns `None` unless the engine overrides it. |
 | `protocol` | The clocks, pinning, the idle check, `Protocol::run_job`, `measure_sizes`, the median and the noise band. |
 | `arm_run` | `run_arm`: one arm of one workload under the protocol. |
 | `data`, `data_stats` | Workload data as `aqpbm-datagen` descriptions, cut into refresh chunks; per-metric statistics (series count, sample interval, distinct label values, value range and sign). |
@@ -58,13 +58,21 @@ The engine's CPU is read where its `cpu_accounting()` says
 
 - `CallingThread` (in-process): the calling thread's CPU clock; the median is
   over thread CPU.
-- `Processes(pids)` (external servers): the servers' own CPU, never the
-  harness process's, at µs or ns resolution. When every pid is in one cgroup
-  v2 group of its own (not the harness's, not the root), the group's
-  `cpu.stat` `usage_usec`, which also counts exited threads and children;
-  otherwise the sum of `/proc/<pid>/task/*/schedstat` (ns on CPU of the live
-  threads). A pid that is missing or a zombie fails the job. The median is
-  over process CPU.
+- `Processes(pids)` (the ASAPQuery precompute engine): the servers' own CPU,
+  never the harness process's, at µs or ns resolution. When every pid is in
+  one cgroup v2 group of its own (not the harness's, not the root), the
+  group's `cpu.stat` `usage_usec`, which also counts exited threads and
+  children; otherwise the sum of `/proc/<pid>/task/*/schedstat` (ns on CPU of
+  the live threads). A pid that is missing or a zombie fails the job. The
+  median is over process CPU.
+- `Cgroup(CgroupSource)` (ClickHouse; VictoriaMetrics and ASAPQuery-backend
+  when given a cgroup): a server in its own cgroup v2 group, read on this
+  host or over SSH on the server host. CPU is the group's `cpu.stat`
+  `usage_usec`. A reading whose `nr_throttled` grew since the baseline fails
+  the job, because a CPU quota stopped the server. The median is over
+  process CPU.
+- `NotMeasured` (VictoriaMetrics and ASAPQuery-backend without a cgroup):
+  wall clock only; CPU reads 0.
 
 `run_arm` holds `warmup_runs + measured_runs` installs at once (6× one arm's
 memory by default), so that each step is one job whose k-th call goes to
@@ -118,3 +126,11 @@ A run directory is
 `workloads/`, `data/<metric>.datagen.json`, `plans/`,
 `results/<engine>/<workload>__<arm>.json` (one-shot queries:
 `<workload>__<configuration>.one-shot.json`) and `status.log`; an existing directory or result file is never overwritten.
+`approxbench benchmark-external run` also writes
+`results/<engine>/<workload>__<variant>.cell.json` per cell and
+`results/<engine>/engine-run-<UTC>.json` per run; write throughput appends to
+`results/<engine>/write-throughput.jsonl`.
+The reports write their files at the root of the run directory, replacing
+earlier ones: `summary.csv`, `summary.md`, `accuracy.csv` and `scores.csv`
+(`report`), and `one-shot-summary.csv`, `one-shot-summary.md` and
+`one-shot-tables.csv` (`one-shot-report`).

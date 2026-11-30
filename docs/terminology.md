@@ -57,7 +57,7 @@ There are four operations considered at this moment:
 - `merge`: if two objects can be combined into one, which is common for sketch
 
 Not all metrics is applicable to all operations.
-`accuracy` is only meaningful against `query`.
+`accuracy` is meaningful against `query` and `merge` (the merged sketch is asked the query's questions), not against `insert`.
 `query` doesn't have `latency`.
 `prepare` only have `latency`.
 
@@ -72,6 +72,7 @@ frequency           how many times did this key occur
 quantile            which value sits at this fraction
 topk                which k keys are heaviest, and how heavy
 heavy-hitter        heavy items and how heavy
+membership          is this key in the set
 subpop-cardinality  cardinality, within the records carrying a set of labels
 subpop-frequency    frequency, within the records carrying a set of labels
 subpop-quantile     quantile, within the records carrying a set of labels
@@ -84,6 +85,11 @@ keyed-cardinality   how many distinct items for a specific key
 keyed-entropy       entropy of values for a specific key
 keyed-l1-norm       L1-norm of values for a specific key
 keyed-l2-norm       L2-norm of values for a specific key
+sum-or-count        sum of values, or count, per group
+min                 smallest value per group
+max                 largest value per group
+rate-or-increase    how much a counter increased, per group
+key-set             which keys appeared in a window
 none                no capability and thus no score
 ```
 
@@ -99,11 +105,11 @@ For example, `&GeneratedTable` that a benchmark target will receive.
 
 However, sometime capabilities are hard to be deterministic.
 For example, quantile is a capability doesn't take specific argument.
-Quantile is currently set to be 101 quantile query.
-Thus, this is something user can change by modifying the source code.
+Quantile is asked at the fractions `--quantiles` gives; without it, at 101 fractions from 0 to 1.
 It's user's job to ensure these operations (from `wrapper` and in GroundTruth) are doing the same job.
 If the operation doesn't match, the accuracy will be inaccurate.
-Also, quantile error is calculated based on Rank-error instead of relative error.
+Also, quantile error of most sketches is calculated based on Rank-error instead of relative error.
+DDSketch is the exception: it is scored by relative value error (`relative-value-error`).
 Such difference can be outstanding sometime.
 
 Ground-truth is calculated by exact data structure.
@@ -125,17 +131,19 @@ pub struct SketchId {
     pub comparator: Option<&'static str>,
     pub operations: OperationMask,
     pub metrics: MetricsMask,
+    pub row: RowBinding,
+    pub takes_seed: bool,
 }
 ```
 
 Whether a full name is essential (i.e., `CountMin Sketch` vs `cms`) is undecided yet:
 
-- example: HyperLogLog vs HyperLogLog-MLE
-  - HyperLogLog: the classic algorithm
-  - HyperLogLog-MLE: adopted in data-fusion and Redis, identical to classical HyperLogLog except a special query algorithm to achieve cardinality estimation
+- example: `hll` vs `hll-ertl`
+  - `hll`: the classic algorithm
+  - `hll-ertl`: the same registers, with Ertl's estimator for the cardinality query
   - reason as a `variance`: both claim themselves to be "HyperLogLog"
-- another example: CountMin vs CountMin-FixedMatrix-FastPath
-  - FixedMatrix: the matrix is bounded in a `Box<[T]>` such that the size is pre-determined at compile time; thus there is no row/col configuration possible
+- another example: `cms` vs `cms-fastpath-fixedmatrix`
+  - FixedMatrix: the matrix shape is baked at compile time; `rows` and `cols` pick one of the shapes compiled in (`FIXED_SHAPES`)
   - FastPath: hash reuse optimization such that hash elment once and insert to multiple rows (instead of independent hash at each row, in a regular CountMin sketch algorithm)
   - reason as a `variance`: the same algorithm with some optimization techniques
 
@@ -150,6 +158,10 @@ Whether a full name is essential (i.e., `CountMin Sketch` vs `cms`) is undecided
 `operations`: what operation this sketch provides
 
 `metrics`: what metrics can this sketch be benchmarked against
+
+`row`: the function that builds this sketch and its closures
+
+`takes_seed`: whether the sketch has a `seed` in its config, which `--trial-mode reseed` needs
 
 ### Variant, library, algorithm and config
 
@@ -209,7 +221,7 @@ Terms of the harness (`aqpbm_core::harness`) and of `approxbench benchmark-exter
 ### Measurement protocol
 
 - `job`: one step (a refresh chunk, an evaluation, or a calibration size), measured `measured runs` times after the `warm-up runs`; the median is taken by the engine's CPU time.
-- `idle check`: a core busier than `max_core_busy_fraction` (default 10%) before or after a job marks it.
+- `idle check`: a core busier than `max_core_busy_fraction` (default 10%) before a job refuses the job; a core that turns busy during it marks the job.
 - `CPU accounting`: where the engine's CPU time is read: the calling thread (in-process engines), the server processes, or the server's cgroup.
 - `engine time` and `harness time`: the time the engine reports for itself, and the wall time the harness measures around the call.
 - `first run` and `hot runs`: the first run of a one-shot query, and the runs after it; with `COLD_FIRST_RUN=1` the first run follows an engine restart and a dropped page cache.

@@ -338,8 +338,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
-        "--summary",
-        default="/mydata/ASAPQuery/asap-tools/dataset-analysis/results/skew_summary.csv")
+        "--summary", required=True,
+        help="skew_summary.csv written by ASAPQuery's asap-tools/dataset-analysis")
     parser.add_argument("--curves", default="out_grid_1e7/saturation_curve.csv")
     parser.add_argument("--curves-big", default="out_1e9/saturation_curve.csv")
     parser.add_argument("--saturation", default="out_grid_1e7/saturation.csv")

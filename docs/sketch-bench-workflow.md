@@ -37,7 +37,7 @@ The following flag is the sketch instance selection:
 `--library` means which library it is from.
 `lib` means `asap_sketchlib`.
 `--config` is the configuration of sketch.
-The configuration is defined by the library providing the implementation.
+The configuration keys are defined per algorithm in [params.rs](../sketch-bench/src/params.rs) (`SketchParams`), and shared by every library of that algorithm.
 
 ### Input Data
 
@@ -100,6 +100,8 @@ Throughput of one run is the items inserted divided by the wall time of that run
 The 10 runs are folded into a mean and a standard deviation.
 
 Accuracy is measured once instead: `--runs` does not apply to it.
+To repeat accuracy, `--trials` runs independent trials, and `--trial-mode` says what each trial draws again.
+`--repeat-experiment` re-runs the whole invocation in separate processes; it is the only way to get `ci95`.
 
 More detail about `aqpbm-core` can be found at [aqpbm-core](./aqpbm-core.md).
 

@@ -12,7 +12,8 @@ into contiguous shards, sketch each, merge), and `merge_ratio_at_nmax.png`
 
 `recommendations_with_merge.csv`: `scripts/studies/recommend_config.py` rerun with these
 merge curves (`--merge-curves`), so top-k and KLL recommendations use the error
-at the query's shard count m = S / x instead of the single-sketch curve.
+at the query's shard count m = S / x instead of the single-sketch curve
+(S is the query's range, x the span one sketch instance covers, the step).
 
 Findings:
 - **DDSketch**: merged error equals single-sketch error everywhere (ratio 1.000).

@@ -4,7 +4,7 @@ This page has two parts:
 
 - **Conclusions** across three studies:
   - Task 1–2: worst-case data parameters from real traces (ProjectASAP/ASAPQuery#746).
-  - Task 3: the sketch saturation and cost study (this PR).
+  - Task 3: the sketch saturation and cost study.
   - Accuracy after merging (#131).
 - **The math** behind three of the results.
 
@@ -23,6 +23,8 @@ Notation:
 | k | KLL size parameter |
 | w | CMS / CountSketch width (cols) |
 | m | HLL register count (2^lg_k) when talking about HLL; otherwise the number of shards merged |
+| S | the query's range (lookback), e.g. 5 minutes |
+| x | the span of data one sketch instance covers, the step; a query over S merges m = S/x instances |
 
 ## Conclusions
 

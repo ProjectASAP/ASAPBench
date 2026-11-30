@@ -15,6 +15,8 @@ members = [
     "aqpbm-core",
     "sketch-bench",
     "aqpbm-cli",
+    "usecase-study",
+    "system-bench",
 ]
 ```
 
@@ -71,35 +73,33 @@ cli --->|"6: necessary components"| aqpbm-core
 aqpbm-core --->|"7: benchmark result"| cli
 
 usecase-study["`**usecase-study**
-- use case spec: data, queries, declared truth
-- sample generation
+- use case workloads: data, queries, declared truth
 - answer scoring`"]
 
 planeval["`**system-bench: planeval**
 - ASAPPlanner planner and executor in process
 - recurring queries at every evaluation time`"]
 
-aqpbm-systemeval["`**aqpbm-systemeval**
-- Prometheus Remote Write to a time series system
-- recurring queries at every evaluation time`"]
+system-bench["`**system-bench**
+- registry of external systems
+- adapters: ClickHouse, VictoriaMetrics, DuckDB, ...`"]
 
-usecase-study --->|"data generation requirement"| aqpbm-datagen
-usecase-study --->|"necessary components"| aqpbm-core
+usecase-study --->|"declared truth scoring"| aqpbm-core
+aqpbm-core --->|"time series generation"| aqpbm-datagen
 
 planeval ---> usecase-study
-aqpbm-systemeval ---> usecase-study
 
-class aqp-bench,runtime future
+cli --->|"benchmark-external"| system-bench
+system-bench --->|"harness: timing, CPU, memory"| aqpbm-core
 
 spacer~~~cli
 
 end
 
 commandline_input --->|"benchmark setup"| planeval
-commandline_input --->|"benchmark setup"| aqpbm-systemeval
 
 planeval ---->|"result"| output
-aqpbm-systemeval ---->|"result"| output
+system-bench ---->|"result: run directory"| output
 
 classDef future stroke-dasharray: 5 5
 classDef invisible fill:none,stroke:none,color:transparent

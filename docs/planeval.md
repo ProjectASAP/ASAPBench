@@ -40,6 +40,17 @@ The exact arm plans with no accuracy target.
 An approx arm plans with an accuracy target, for example `--max-error 0.01`.
 An arm can also say that raw samples are not kept.
 
+The flags of an arm and of a run:
+
+- `--max-error <e>`: the accuracy target the plan is sized for; omitted plans the exact answer
+- `--failure-probability <p>`: the probability the target may be missed (default 0.01)
+- `--no-raw`: plan for a deployment that keeps no raw samples
+- `--ignore-guarantees`: accept a plan whose output has no accuracy guarantee for the target
+- `--query <id>`: run only these queries; repeatable
+- `--check-reference`: also run the plan's query-time reference at every evaluation, and count disagreements
+- `--executor-max-bytes <n>`: bytes the executor may hold while running one evaluation
+- `--data-root <dir>`: the directory that imported datasets are relative to (default `$ASAP_DATASETS`, else `datasets`)
+
 ## How a Query is Run
 
 `ASAPPlanner` plans the query for the arm.
@@ -53,12 +64,17 @@ A plan can keep partial results as materialized views, refreshed as data arrives
 It has the answer of every query at every evaluation time.
 It also has the plan: the chosen sketches, their sizes and the predicted memory.
 For each sketch, `asap_sketchlib` gives its theoretical error bound and memory.
+Each evaluation also records its costs: `refresh_seconds`, `samples_ingested`, `query_seconds`, `compile_seconds`, `samples_read_at_query` and `state_bytes`.
+A query also records `computed_truth` (its answers scored against its declared truth, computed from the data) and, with `--check-reference`, `reference_disagreements`.
+A query that cannot be planned is recorded as `unsupported`, with the reason.
+The output layout and the scoring are defined in the `usecase-study` crate.
 
 ## Scoring Another System's Answers
 
 `planeval` can also score answers it did not compute.
 With `--score-answers <file>`, it plans and runs nothing.
 It reads another system's answers (in `planeval`'s output layout) and scores them against `--exact` and each query's declared truth.
+`--score-answers` needs `--exact`.
 `scripts/use_cases/run_use_case_on_systems.py` uses this to score VictoriaMetrics and ASAPQuery-backend.
 
 `--samples-out <file>` also writes every generated series, so another system can be fed the same samples.
@@ -79,6 +95,7 @@ python3 scripts/use_cases/run_use_case.py 4
 tools/grafana/run.sh
 ```
 
+The binary is `target/release/planeval`.
 `run_use_case.py` runs the exact arm and every approx arm of one use case.
 The results go to `target/grafana-data`.
 Grafana shows one dashboard per application.

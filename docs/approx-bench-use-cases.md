@@ -10,6 +10,10 @@ We measure the query result's error and the cost: latency, insert throughput, me
 The input is stage 1's approx results, over every configuration and trial.
 We measure the decision fidelity against the measured result error.
 
+Beyond the assumed rule of each use case below, ASAPBench implements rules from industry for each use case in `scripts/use_cases/cases/*.py`; the pages under [phase2-use-cases](phase2-use-cases/) list them with their sources ([DDoS detection](phase2-use-cases/ddos.md), [resource scaling](phase2-use-cases/resource-scaling.md), [video experience](phase2-use-cases/video-experience.md), [canary release](phase2-use-cases/canary.md), [rate limiting](phase2-use-cases/rate-limiting.md)).
+A rule can read an approximate answer as a point, or as the interval its error bound gives, taking no action or rerunning the exact plan when the interval leaves the check open (`run_use_case.py --policy plain|bound|rerun`, `scripts/use_cases/bounds.py`); rate limiting runs the plain policy only.
+Each rule's decisions are also scored against the incidents injected into the data (`scripts/use_cases/scenario.py`).
+
 ## 1. DDoS detection
 
 A TCP SYN flood is a DDoS attack.
@@ -40,7 +44,8 @@ It also uses synthetic data: 10M Zipf-distributed samples, 10M uniform samples i
 Every 5 seconds, the alerting rule receives the entropy of source IPs over the past 10 seconds, and the number of distinct source IPs over the past 10 and 5 seconds, for instance1.
 
 **Application.**
-An alert fires while any rule's condition holds.
+Each rule has its own alert, which fires while that rule's condition holds.
+ASAPBench also has a rule that fires when any of the three conditions holds at 4 evaluations in a row (`promsketch_for_15s`).
 The paper uses the alert to find the start and the end of an attack.
 
 ### Stage 1
@@ -82,6 +87,7 @@ A cloud platform scales resources up and down to save cost, for example the numb
 A scheduler decides when to scale.
 It decides from statistics of CPU, memory and pod count over a recent window.
 For example, every minute, recording rules compute each container's p95 CPU and p95 memory over the past 5 minutes, and the average pod count, as below.
+ASAPBench's workload (`uc2_autoscaling.json`) has no pod count metric, so it does not run the third query.
 The rules store the results.
 The scheduler reads the stored results and decides whether to scale each container.
 A standard Google Cloud cluster can have up to 256 pods per node and 100 nodes.
@@ -102,7 +108,7 @@ PromSketch evaluates `quantile_over_time` and `avg_over_time` on Google Cluster 
 It also uses the synthetic data of use case 1.
 
 **Application input data.**
-Every minute, the scheduler receives each container's p95 CPU and p95 memory over the past 5 minutes, and the average pod count.
+Every minute, the scheduler receives each container's p95 CPU and p95 memory over the past 5 minutes.
 
 **Application.**
 The scheduler reads the results every minute.
@@ -113,7 +119,7 @@ It acts once per crossing.
 ### Stage 1
 
 **Error.**
-Rank error of p95 CPU and p95 memory, and relative error of the average pod count.
+Rank error of p95 CPU and p95 memory.
 
 **Result.**
 Whether the error stays within the guarantee, and at what cost.
@@ -166,16 +172,17 @@ The trace is about 5 GB and clusters into up to 700K subpopulations.
 It also uses synthetic multidimensional data drawn from Zipf distributions with skewness from 0.7 to 0.99.
 
 **Application input data.**
-Every minute, the anomaly detector receives each city's entropy of bitrate and L1 norm of buffering ratio.
+ASAPBench's queries (`uc3_video.json`) do not filter or group by city: each returns one answer per subpopulation, one combination of city, ISP, CDN and device (named city.isp.cdn.device).
+Every minute, the anomaly detector receives each subpopulation's entropy of bitrate and L1 norm of buffering.
 
 **Application.**
 An anomaly detector reads the result every minute.
-It flags a city when its L1 norm of buffering is more than 3 standard deviations above its mean over the previous 30 minutes (assumed rule).
+It flags a subpopulation when its L1 norm of buffering is more than 3 standard deviations above its mean over the previous 30 minutes (assumed rule).
 
 ### Stage 1
 
 **Error.**
-Relative error of each city's entropy and L1 norm.
+Relative error of each subpopulation's entropy and L1 norm.
 
 **Result.**
 Whether the error stays within the guarantee, and at what cost.
@@ -183,29 +190,29 @@ Whether the error stays within the guarantee, and at what cost.
 ### Stage 2
 
 **Question.**
-Does the detector flag the same cities, at the same evaluations, on approx results as on exact results?
+Does the detector flag the same subpopulations, at the same evaluations, on approx results as on exact results?
 
 **Fidelity metrics.**
-- TP / FP / FN / TN per city per evaluation.
-- Onset delay: evaluations from a city's exact flag starting to its approx flag starting.
-- Gaps in a city's approx flag while its exact flag stays on.
+- TP / FP / FN / TN per subpopulation per evaluation.
+- Onset delay: evaluations from a subpopulation's exact flag starting to its approx flag starting.
+- Gaps in a subpopulation's approx flag while its exact flag stays on.
 
 **Example graph.**
 
 ```text
-evaluation            1 2 3 4 5 6 7 8
-city A flag  exact    . . █ █ █ █ █ .
-             approx   . . . █ █ . █ .
-                            a   b
-city B flag  exact    . . . . . . . .
-             approx   . . . . █ . . .
+evaluation                     1 2 3 4 5 6 7 8
+subpopulation A flag  exact    . . █ █ █ █ █ .
+                      approx   . . . █ █ . █ .
+                                     a   b
+subpopulation B flag  exact    . . . . . . . .
+                      approx   . . . . █ . . .
                               c
 
 a: onset delay   b: gap   c: FP
 ```
 
 **Result.**
-Whether the detector on approx results flags the cities with a buffering problem and no others, how many evaluations late, and up to which measured error.
+Whether the detector on approx results flags the subpopulations with a buffering problem and no others, how many evaluations late, and up to which measured error.
 
 ## 4. Canary release analysis
 
@@ -229,7 +236,7 @@ quantile_over_time(0.99, request_latency{version="canary"}[5m])
 **Query input data.**
 Real: no public data labels latency as canary or stable.
 The Alibaba microservices trace 2021 has real response times for each call. <https://github.com/alibaba/clusterdata/tree/master/cluster-trace-microservices-v2021>
-We split one service's calls into canary and stable by Flagger's traffic shares, and raise the canary's latency during chosen periods.
+We hash each call of one service into a fixed 5% canary share, the rest stable, and raise the canary's latency during the same periods as the synthetic data (`scripts/dataset_tools/real_data.py`).
 Synthetic (in ASAPBench): both versions draw latency from the same Pareto distribution, and the canary gets a fixed 5% of the samples.
 The canary's latency rises by 8%, which stays under the 10% tolerance, and later by 25%.
 
@@ -240,6 +247,7 @@ Every minute, the rollout controller receives the p99 latency of the canary and 
 A rollout controller reads the result every minute.
 It rolls back after the canary is judged slower in 3 consecutive checks (assumed rule).
 It promotes the canary after 10 checks with no 3 consecutive slower ones (assumed rule).
+ASAPBench also implements the rules of Flagger, Argo Rollouts, AWS CloudWatch and Keptn; they also read the canary's success rate and p95 latency (`success_rate_canary`, `p95_canary`).
 
 ### Stage 1
 
@@ -296,7 +304,8 @@ LIMIT 10
 ```
 
 **Query input data.**
-Real: the NASA-HTTP logs from 1995 have 3.46M requests, each with the client host and a 1-second timestamp, and may be freely redistributed. <https://ita.ee.lbl.gov/html/contrib/NASA-HTTP.html>
+Real: source IP addresses of packets from CAIDA traces of 2016 and 2019 and a MAWI trace of 2019, taken as client IDs.
+The NASA-HTTP logs from 1995 have 3.46M requests, each with the client host and a 1-second timestamp, and may be freely redistributed. <https://ita.ee.lbl.gov/html/contrib/NASA-HTTP.html>
 They average under 1 request per second, so a 5-minute window holds about 200 requests.
 Synthetic (in ASAPBench): 100K clients send requests following a Zipf distribution.
 Two groups of heavy clients appear in turn, sending 3% and then 2% of all requests.
@@ -355,7 +364,7 @@ Use case 3 can also feed a dashboard: when exact results show a city's buffering
 
 **Open items.**
 
-- Use case 3 has no synthetic workload in sketch-bench yet.
+- None. Use case 3's synthetic workload is in ASAPBench (`usecase-study/workloads/uc3_video.json`).
 
 <!--
 Original notes:

@@ -44,6 +44,21 @@ Some other metrics that are helpful includes:
 - cpu time
   - user and system cpu time from `getrusage`, measured apart from latency
 
+`aqpbm_core::metrics` also defines two masks.
+`MetricsMask` says which metrics a measurement records.
+`OperationMask` says which operations a registry entry admits.
+
+The `measure` module defines what core times:
+
+```rust
+pub type Pass = Box<dyn FnOnce() -> Report>;
+pub type Measurement = Vec<Pass>;
+pub fn runs_for(metric: Metric, runs: usize) -> usize;
+```
+
+A measurement is one primed pass per run; calling a pass is the work being timed.
+`runs_for` gives accuracy one run; other metrics take every run.
+
 ## Operations
 
 Operation is a general group of operations.
@@ -102,13 +117,11 @@ Ground-truth will take necessary arguments.
 For example, `k` value for `topk`.
 For example, input data that a benchmark target will receive.
 
-However, some capabilities is hard to be defined by parameter.
-For example, heavy-hitter is a capability doesn't take specific argument.
-It's hard to describe how heavy is the bound for heavy hitter.
-Thus, this is something adjustable.
-For accuracy comparison, user provide query closure for heavy hitter capabilities, that is supposed to match.
+Heavy-hitter takes the heaviness bound `phi` and the key column: `HeavyHitterGT { phi, column }` marks a key heavy when it occurs more than `phi * n` times in a stream of `n` items.
+The sketch under test has to be asked with the same bound.
 It's user's job to ensure these operations are doing the same job.
 If the operation doesn't match, the accuracy will be inaccurate.
+No registry entry declares the heavy-hitter capability at this moment, so nothing is scored as heavy-hitter yet.
 
 Ground-truth is calculated by exact data structure.
 For example, `cardinality` is calculated based on hash-set.
@@ -122,6 +135,7 @@ Some queries are asked again and again over a sliding window, such as the querie
 A query of a workload can also declare its ground-truth (`truth`): a quantile, entropy, distinct count or top-k of one metric.
 Its answers are then scored against that declared ground-truth, without parsing the query text.
 `usecase-study` scores the answers of the use cases this way.
+`approxbench benchmark-external report --truth declared` also scores each system's answers against the declared ground-truth.
 
 ## Results
 

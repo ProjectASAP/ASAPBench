@@ -38,18 +38,20 @@ approxbench benchmark-external write-throughput --help
 What to run comes from a run directory: the workloads, and the plans if a system runs planned queries.
 `scripts/plan-suite.sh` prepares a run directory from a suite.
 `scripts/one-shot-workload.sh` and `scripts/one-shot-clickbench.sh` prepare one and run every system for one-shot queries.
+`scripts/write-throughput-asapquery-precompute-engine.sh` measures the write throughput of an ASAPQuery precompute engine.
 
 ## Output
 
 Each system's results are written to `results/<system>/` in the run directory:
 
-- periodic queries: `<workload>__<arm>.json`
+- periodic queries: `<workload>__<variant>.cell.json`, and the arm's result beside it when the cell ran; each run also writes `engine-run-<UTC>.json`
 - one-shot queries: `<workload>__<configuration>.one-shot.json`
 - write throughput: `write-throughput.jsonl`
 
 Reports join the results of every system:
 
-- `approxbench benchmark-external report` writes `summary.csv`, `summary.md` and `accuracy.csv`
+- `approxbench benchmark-external report` writes `summary.csv`, `summary.md`, `accuracy.csv` and `scores.csv`
+  - `--truth` says what the answers are scored against: the answers of one system (`<engine>/<variant>`), or the ground truth each query declares (`declared`)
 - `approxbench benchmark-external one-shot-report` writes `one-shot-summary.csv`, `one-shot-summary.md` and `one-shot-tables.csv`
 
 ## Major Components
@@ -67,7 +69,8 @@ An adapter talks to the system: it loads data, sends queries and reads answers.
 An adapter never times anything; the harness does.
 The VictoriaMetrics, ASAPQuery-backend and ASAPQuery precompute engine adapters share a Prometheus Remote Write client and query client in [prometheus_api](../system-bench/src/prometheus_api/).
 
-Servers are started by `scripts/extbench-up*.sh`.
+Servers are started by `scripts/extbench-up*.sh`, except the ASAPQuery precompute engine.
+`scripts/write-throughput-asapquery-precompute-engine.sh` expects that engine already running, and takes its URL and process id.
 DuckDB and PilotDB are installed by `scripts/install-*.sh`.
 
 ### Plan file translation
@@ -85,7 +88,8 @@ The use-case study uses it in two ways:
 - to run the five use cases without an external system
 - to compute the exact answers and score each system's answers, when the use cases run on systems (`scripts/use_cases/run_use_case_on_systems.py`)
 
-It is the only part of `system-bench` that depends on ASAPPlanner, so it is built only with the `planeval` feature:
+It reads the use-case specs, scores the answers and writes its output through the `usecase-study` crate.
+It is the only part of `system-bench` that depends on ASAPPlanner or `usecase-study`, so it is built only with the `planeval` feature:
 
 ```sh
 cargo build --release -p system-bench --features planeval
@@ -103,4 +107,4 @@ The details are in [aqpbm-core harness module](./aqpbm-core-harness.md).
 ## Open questions
 
 - The use cases on systems still need `planeval` for the exact answers, so they depend on ASAPPlanner.
-  - Scoring itself does not need ASAPPlanner, but the exact values of every query would need an exact evaluator of its own.
+  - Scoring itself is in `usecase-study` and does not need ASAPPlanner, but the exact values of every query would need an exact evaluator of its own.

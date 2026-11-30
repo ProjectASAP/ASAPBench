@@ -26,13 +26,13 @@ Sources: Flagger, Argo Rollouts, AWS CloudWatch, Keptn, Kayenta (Spinnaker), Net
 | Q1 | Canary latency p99: `quantile_over_time(0.99, request_latency{version="canary"}[5m])` | Flagger, CloudWatch | Runs; without raw data at error target 0.01 the plan uses KLL |
 | Q2 | Canary p99 / stable p99: Q1 `/ ignoring(version)` the same for stable | Google (control at the same time), current workload | Runs; without raw data the plan uses DDSketch |
 | Q3 | `histogram_quantile(0.99, sum by (le) (rate(request_latency_bucket{version="canary"}[5m])))` | Flagger template | Runs; no sketch in the plan, even without raw data |
-| Q4 | Latency p95 per evaluation: Q1 with 0.95; an earlier window with `offset 1h` | Keptn | Both run; without raw data the plan uses KLL |
+| Q4 | Latency p95 per evaluation: Q1 with 0.95; an earlier window with `offset 1h` | Keptn | Both run; without raw data the plan uses KLL. The workload runs Q4 without `offset 1h` (`p95_canary`); the rule keeps the earlier results itself |
 | Q5 | Error rate: `sum(rate(requests_total{code=~"5.."}[5m])) / sum(rate(requests_total[5m]))` | Flagger, Argo Rollouts, Google | Runs; no sketch in the plan, even without raw data |
 | Q6 | Latency distribution of each version | Kayenta, Netflix | No PromQL function returns a distribution; not expressible today |
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data.
 
-The workload (`usecase-study/workloads/uc4_canary.json`) runs three queries: Q1 for canary (`p99_canary`) and for stable (`p99_stable`), with the ratio taken by the rule; and Q5 as a success rate, `sum(count_over_time(requests{version="canary", code="200"}[5m])) / sum(count_over_time(requests{version="canary"}[5m]))` (`success_rate_canary`), because the generator writes one sample per request, not a counter. Q2, Q3, Q4 and Q6 are not in the workload.
+The workload (`usecase-study/workloads/uc4_canary.json`) runs four queries: Q1 for canary (`p99_canary`) and for stable (`p99_stable`), with the ratio taken by the rule; Q4 for canary without `offset 1h` (`p95_canary`); and Q5 as a success rate, `sum(count_over_time(requests{version="canary", code="200"}[5m])) / sum(count_over_time(requests{version="canary"}[5m]))` (`success_rate_canary`), because the generator writes one sample per request, not a counter. Q2, Q3 and Q6 are not in the workload.
 
 ## 3. Data shape
 
@@ -47,6 +47,8 @@ One wide table, one row per request. Real setups query several columns of the sa
 | latency bucket counts | Counters per bucket bound `le` | Derived from latency: requests with latency ≤ each bound. Bounds not chosen yet. | Only for Q3 (Flagger template); not generated |
 
 The workload runs 250 minutes and has time, version, status_code and latency; the bucket counts are not generated.
+
+Real data: `uc4_canary_real.json` reads request latency from the Alibaba 2021 microservice trace (calls to one service), stretched in time to 250 minutes; `uc4_canary_real_native.json` reads the same trace at its own speed, 120 minutes. `scripts/dataset_tools/real_data.py` puts a fixed 5% of calls in the canary by hashing each call, then applies the latency incidents above to the canary calls. status_code is still generated, with the 20% bad-release share in the canary. Run them with `--real` and `--real native`.
 
 ## 4. Decision rules
 
@@ -67,11 +69,11 @@ Aggregation over multiple query results:
 - Flagger: roll back after 10 failed checks in total (`threshold: 10`); a passing check does not reset the count. Each passing check raises canary traffic by 2% (`stepWeight`); promote at 50% (`maxWeight`), so after at least 25 passing checks. A rollout therefore spans at most 34 checks, which does not line up with the 30-minute scenarios.
 - Argo Rollouts: measure every 5 minutes (`interval`), `count` times; fail, and roll back, when failures in total exceed 3 (`failureLimit`). Success needs `consecutiveSuccessLimit` passes in a row. We use `count: 10`.
 - CloudWatch: alarm when 4 of the last 5 data points breach, consecutive or not; CodeDeploy then rolls back. We cut checks into rollouts of 10.
-- Keptn: objectives are weighted into a total score; ≥ 90% passes, ≥ 75% warns, lower fails.
+- Keptn: objectives are weighted into a total score; ≥ 90% passes, ≥ 75% warns, lower fails. We use one objective, so there is no weighted score: one evaluation every 10 checks, and a failed evaluation rolls back.
 - Kayenta: a group's score is the share of its metrics that pass; the final score is the weighted average of groups. At or above the pass threshold passes, at or above the marginal threshold is marginal, lower fails. A critical metric that is High or Low sets the score to 0.
 - Ours (current, no public source): checks are cut into blocks of 10; 3 slower checks in a row in a block rolls back, otherwise the block promotes.
 
-Ours, not from a public source, to study how a rule can use the error bound:
+Ours, not from a public source, to study how a rule can use the error bound. Both are implemented (`scripts/use_cases/bounds.py`) and chosen with `run_use_case.py --policy plain|bound|rerun`; by default every policy runs:
 
 - Each approximate result carries an interval from its error bound. The check is slower when the whole interval is above the tolerance, not slower when it is wholly below, and unsure otherwise.
 - Same, but an unsure check reruns that one query with the exact plan.
@@ -84,21 +86,21 @@ Ours, not from a public source, to study how a rule can use the error bound:
 | E2 | Canary p99 latency and canary success rate, every minute | Fails when p99 > 500 ms or success rate < 99% | Roll back at 10 failures in total; promote after 25 passes | Flagger | `flagger` |
 | E3 | Canary success rate over 5 minutes, every 5 minutes | Fails when success rate < 0.95 | Roll back when failures exceed 3 of 10 | Argo Rollouts | `argo_rollouts` |
 | E4 | Canary p99 latency, every minute | Breaches when p99 > 500 ms | Roll back when 4 of the last 5 breach | CloudWatch | `cloudwatch` |
-| E5 | Canary p95 latency, once per evaluation | Fails when p95 is more than 10% above the average of the last 3 passing evaluations, or ≥ 600 ms | Score ≥ 90% passes, ≥ 75% warns | Keptn | Not yet |
+| E5 | Canary p95 latency (`p95_canary`), one evaluation every 10 checks | Fails when p95 is more than 10% above the average of the last 3 passing evaluations, or ≥ 600 ms | Each evaluation decides: a failed evaluation rolls back, otherwise promote; no weighted score | Keptn | `keptn` |
 | E6 | Latency samples of canary and of baseline | Mann-Whitney U test at 98% confidence | Score against the pass and marginal thresholds | Kayenta | Not yet |
 
 ## 6. Benchmark metrics
 
 | Group | Measure | Status |
 | --- | --- | --- |
-| Query accuracy | Rank error of each p99 answer; relative error of each success rate | Measured |
+| Query accuracy | Rank error of each p99 and p95 answer; relative error of each success rate | Measured |
 | Decision | Agreement with the exact plan's decision; false and missed rollbacks; decision delay; per rule | Measured |
-| Decision | Agreement with the injected scenario | Not yet |
+| Decision | Agreement with the injected scenario: injected incidents caught, per rule and arm | Measured |
 | Cost | Query latency per evaluation, without plan compile time | Measured |
 | Cost | View refresh time and insert throughput; the sketch insertion is replayed in one batch per window, not streamed | Measured |
 | Cost | Bytes per evaluation: sketch state bytes plus raw sample bytes read at query (samples × 16 bytes) | Measured |
 | Cost | Plan compile time; planning time | Measured |
-| Cost | Process peak memory and CPU time | Not yet |
+| Cost | Process peak memory, CPU time and wall time of each `planeval` run | Measured |
 
 Every exact and approximate plan comes from ASAPPlanner and runs in `planeval`; the exact plan's scan reads every series of the metric and filters by `version` afterwards, so raw bytes read count both versions.
 
@@ -111,4 +113,4 @@ python3 tools/grafana/generate_dashboards.py
 tools/grafana/run.sh
 ```
 
-`run_use_case.py` runs the exact plan once, then every arm three times, and writes rows to `target/grafana-data`. Dashboard: `http://localhost:3000/d/canary-release`.
+`run_use_case.py` runs the exact plan once, then every arm three times, and writes rows to `target/grafana-data`. Add `--real` or `--real native` for the Alibaba data. Dashboard: `http://localhost:3000/d/canary-release`.
