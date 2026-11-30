@@ -179,8 +179,9 @@ fn median_of_three(values: &[u64]) -> u64 {
 /// Through the protocol on the fake clock (50 ns per sample, 150 ns per
 /// series, 10 µs per call): ingesting 1,000 samples (4 series × 250 s) costs
 /// 60,000 ns and evaluating 4 series 10,600 ns, on the thread, process and
-/// wall clocks alike. The engine's `StepReport` holds only scanned bytes and
-/// its own CPU counter (none here): no time.
+/// wall clocks alike. The engine's `StepReport` holds only scanned bytes, its
+/// own CPU counter (none here) and each query's own time (the 600 ns of its
+/// 4 series): never the step's time.
 #[test]
 fn step_costs_come_from_the_harness_clock() {
     let engine = FakeEngine::default();
@@ -233,8 +234,31 @@ fn step_costs_come_from_the_harness_clock() {
     let StepReport {
         scanned_bytes: _,
         engine_reported_cpu_ns,
+        query_wall_ns,
     } = &evaluate.median.report;
     assert_eq!(*engine_reported_cpu_ns, None);
+    assert_eq!(
+        query_wall_ns.iter().collect::<Vec<_>>(),
+        [(&"q".to_string(), &600)]
+    );
+}
+
+#[test]
+fn a_step_report_without_query_times_reads_and_writes_as_before() {
+    let before: StepReport =
+        serde_json::from_str(r#"{"scanned_bytes":7,"engine_reported_cpu_ns":null}"#).unwrap();
+    assert!(before.query_wall_ns.is_empty());
+    assert_eq!(
+        serde_json::to_string(&before).unwrap(),
+        r#"{"scanned_bytes":7,"engine_reported_cpu_ns":null}"#
+    );
+    let timed = StepReport {
+        query_wall_ns: [("q".to_string(), 600)].into_iter().collect(),
+        ..before
+    };
+    let text = serde_json::to_string(&timed).unwrap();
+    assert!(text.contains(r#""query_wall_ns":{"q":600}"#), "{text}");
+    assert_eq!(serde_json::from_str::<StepReport>(&text).unwrap(), timed);
 }
 
 /// Two harness runs of the probe workload with seed 7 serialize to the same

@@ -1,10 +1,12 @@
 //! The engine under test: the traits every engine implements, and the
 //! records it exchanges with the harness.
 //!
-//! An engine never times itself. [`InstalledArm::ingest`] and
+//! An engine never times its steps. [`InstalledArm::ingest`] and
 //! [`InstalledArm::evaluate`] return a [`StepReport`] with the counters the
-//! engine keeps (scanned bytes, a per-query CPU counter of its own), and the
-//! harness builds the [`StepCost`] of the step from its own clock.
+//! engine keeps (scanned bytes, a per-query CPU counter of its own) and, from
+//! an adapter that asks each query by its own request, each request's wall
+//! time as the client saw it; the harness builds the [`StepCost`] of the step
+//! from its own clock.
 
 use std::collections::BTreeMap;
 
@@ -469,9 +471,11 @@ pub trait SampleWriter: Send {
     fn write(&mut self, samples: &[Sample]) -> Result<(), EngineError>;
 }
 
-/// What an engine reports about one step besides time. It never reports its
-/// own CPU time, only counters it keeps itself, such as ClickHouse's
-/// per-query CPU counter.
+/// What an engine reports about one step besides the step's time. It never
+/// reports its own CPU time, only counters it keeps itself, such as
+/// ClickHouse's per-query CPU counter, and, from an adapter that asks each
+/// query by its own request, the wall time of each request in ns by query
+/// id, timed by the client; empty when the adapter does not time them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepReport {
@@ -479,6 +483,8 @@ pub struct StepReport {
     pub scanned_bytes: Option<u64>,
     /// The engine's own CPU counter for the step, in ns, when it keeps one.
     pub engine_reported_cpu_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query_wall_ns: BTreeMap<String, u64>,
 }
 
 /// What the harness measured for one step.

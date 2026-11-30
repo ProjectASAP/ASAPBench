@@ -4,8 +4,9 @@
 //!
 //! The group's files are read either from a local directory or, when the
 //! server runs on another host than the harness, over SSH with `cat` on the
-//! server host. Only [`CGROUP_FILES`] and the host's `/proc/stat`
-//! ([`PROC_STAT`]) are read.
+//! server host. Only [`CGROUP_FILES`], the host's `/proc/stat`
+//! ([`PROC_STAT`]) and the group directory's inode number (with `stat` over
+//! SSH) are read.
 //!
 //! Example: `cpu.stat` with `usage_usec 2500` reads 2,500,000 ns; a group
 //! whose `nr_throttled` grows during a step was throttled by a CPU quota,
@@ -73,19 +74,26 @@ impl CgroupSource {
 
     fn read_path(&self, path: &Path) -> Result<String, CgroupError> {
         match self {
-            CgroupSource::Local(_) => std::fs::read_to_string(path).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    CgroupError::NotFound(path.display().to_string())
-                } else {
-                    CgroupError::Read {
-                        file: path.display().to_string(),
-                        message: error.to_string(),
-                    }
-                }
-            }),
+            CgroupSource::Local(_) => {
+                std::fs::read_to_string(path).map_err(|error| local_read_error(path, error))
+            }
             CgroupSource::Remote {
                 ssh_program, host, ..
-            } => ssh_read(ssh_program, host, path),
+            } => ssh_read(ssh_program, host, path, "cat"),
+        }
+    }
+
+    pub fn directory_inode(&self) -> Result<Option<u64>, CgroupError> {
+        match self {
+            CgroupSource::Local(directory) => local_inode(directory),
+            CgroupSource::Remote {
+                ssh_program,
+                host,
+                cgroup_directory,
+            } => {
+                let text = ssh_read(ssh_program, host, cgroup_directory, "stat -c %i")?;
+                parse_number("the group directory's inode number", text.trim()).map(Some)
+            }
         }
     }
 
@@ -227,13 +235,19 @@ const SSH_OPTIONS: [&str; 12] = [
 /// The exit status of the remote command when the file does not exist.
 const MISSING_FILE_EXIT_STATUS: i32 = 3;
 
-/// The text of `path` on `host`:
-/// `<ssh_program> <SSH_OPTIONS> -- <host> "test -e '<path>' || exit 3; exec cat -- '<path>'"`.
+/// The output of `<program> -- '<path>'` on `host` (`program` is `cat` for
+/// a file's text, `stat -c %i` for its inode number):
+/// `<ssh_program> <SSH_OPTIONS> -- <host> "test -e '<path>' || exit 3; exec <program> -- '<path>'"`.
 /// `--` keeps a host that starts with `-` from being read as an option.
 /// Exit status 255 is SSH's own failure (no connection, refused key); 3 is
 /// a missing file ([`CgroupError::NotFound`]), decided by the status, not by
-/// the server's locale-dependent error text; any other failure is `cat`'s.
-fn ssh_read(ssh_program: &str, host: &str, path: &Path) -> Result<String, CgroupError> {
+/// the server's locale-dependent error text; any other failure is `program`'s.
+fn ssh_read(
+    ssh_program: &str,
+    host: &str,
+    path: &Path,
+    program: &str,
+) -> Result<String, CgroupError> {
     let shown = format!("{host}:{}", path.display());
     let quoted = shell_quoted(&path.to_string_lossy());
     let output = Command::new(ssh_program)
@@ -241,7 +255,7 @@ fn ssh_read(ssh_program: &str, host: &str, path: &Path) -> Result<String, Cgroup
         .arg("--")
         .arg(host)
         .arg(format!(
-            "test -e {quoted} || exit {MISSING_FILE_EXIT_STATUS}; exec cat -- {quoted}"
+            "test -e {quoted} || exit {MISSING_FILE_EXIT_STATUS}; exec {program} -- {quoted}"
         ))
         .stdin(Stdio::null())
         .output()
@@ -268,6 +282,30 @@ fn ssh_read(ssh_program: &str, host: &str, path: &Path) -> Result<String, Cgroup
             message: stderr,
         }),
     }
+}
+
+fn local_read_error(path: &Path, error: std::io::Error) -> CgroupError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        CgroupError::NotFound(path.display().to_string())
+    } else {
+        CgroupError::Read {
+            file: path.display().to_string(),
+            message: error.to_string(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn local_inode(directory: &Path) -> Result<Option<u64>, CgroupError> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(directory)
+        .map(|metadata| Some(metadata.ino()))
+        .map_err(|error| local_read_error(directory, error))
+}
+
+#[cfg(not(unix))]
+fn local_inode(_directory: &Path) -> Result<Option<u64>, CgroupError> {
+    Ok(None)
 }
 
 fn temporary_path(path: &Path) -> PathBuf {

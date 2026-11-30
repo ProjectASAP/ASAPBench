@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
 import json
+import math
 import os
+import random
 import tempfile
 import unittest
 
@@ -121,6 +123,18 @@ class InjectTest(unittest.TestCase):
         self.assertEqual((high["not_expressed"], high["capped"]), (0, 30))
         self.assertLess(high["total"] / high["answers"], low["total"] / low["answers"])
         self.assertEqual((low["capped"], low["max"]), (0, 0.1))
+
+    def test_a_random_draw_under_one_sample_of_the_window_is_not_expressed(self):
+        exact = exact_document()
+        windows = self.windows()
+        values, _, reached = inject(exact, windows, injections_of([0.05], (RANDOM,), 1))
+        stream = random.Random(1)
+        draws = [stream.uniform(-1.0, 1.0) for _ in exact["queries"][0]["answers"]]
+        sizes = [len(windows["p99_canary"].sorted_at(a["time"], a["series"])) for a in exact["queries"][0]["answers"]]
+        kept = [n for n, (draw, size) in enumerate(zip(draws, sizes)) if math.floor(abs(0.05 * draw) * size) == 0]
+        self.assertGreater(len(kept), 0)
+        self.assertEqual(reached[0]["p99_canary"]["not_expressed"], len(kept))
+        self.assertTrue(all(values[0]["p99_canary"][n] == exact["queries"][0]["answers"][n]["value"] for n in kept))
 
     def test_a_relative_error_on_an_answer_of_zero_is_not_expressed(self):
         exact = exact_document()

@@ -48,7 +48,7 @@
 //! same way the server's `-streamAggr.config` file is replaced; without a
 //! cgroup the harness reads no CPU or memory, and an arm with a plan file is
 //! refused. VictoriaMetrics keeps no per-query CPU counter, so [`StepReport`]
-//! carries none.
+//! carries none, only each query request's wall time as the client saw it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -945,19 +945,28 @@ impl InstalledArm for VictoriaMetricsArm {
             wall_ms.rem_euclid(1000)
         );
         let mut answers = BTreeMap::new();
+        let mut query_wall_ns = BTreeMap::new();
         for query in &self.queries {
             if query.asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
                 continue;
             }
+            let asked = Instant::now();
             let body = self.http.get(
                 "/api/v1/query",
                 &[("query", &query.expr), ("time", &time), ("nocache", "1")],
             )?;
+            query_wall_ns.insert(query.id.clone(), asked.elapsed().as_nanos() as u64);
             let series = parse_answer(&body, query.metric_name.as_deref())
                 .map_err(|e| EngineError(format!("query {}: {e}", query.id)))?;
             answers.insert(query.id.clone(), series);
         }
-        Ok((Answers(answers), StepReport::default()))
+        Ok((
+            Answers(answers),
+            StepReport {
+                query_wall_ns,
+                ..StepReport::default()
+            },
+        ))
     }
 
     fn footprint(&self) -> Result<Footprint, EngineError> {
@@ -1030,14 +1039,13 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
-        let answers = ask_every_query(
+        ask_every_query(
             &self.http.agent,
             &self.http.url,
             &self.queries,
             at_ms,
             &[("nocache", "1")],
-        )?;
-        Ok((answers, StepReport::default()))
+        )
     }
 
     fn footprint(&self) -> Result<Footprint, EngineError> {

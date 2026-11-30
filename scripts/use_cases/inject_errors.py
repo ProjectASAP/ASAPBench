@@ -30,7 +30,8 @@ TABLE_FIELDS = ("run_id", "signal", "application", "shape", "size", "seed", "agr
                 "queries_capped")
 MARKS = (("queries_not_expressed", "n"), ("queries_capped", "c"))
 LEGEND = ("n: at this size a query the rule reads took no error in some answers: a rank step of "
-          "floor(size x window samples) = 0, or a relative error on an answer of 0\n"
+          "floor(|error| x window samples) = 0, the error being the size, or for the random shape the size times "
+          "that answer's draw, or a relative error on an answer of 0\n"
           "c: at this size a query the rule reads stopped at its window's smallest or largest sample in some "
           "answers, so its rank error there is less than the size (upward at most 1 - q for quantile q)")
 
@@ -140,12 +141,12 @@ def inject(exact, windows, injections):
                 if window is None:
                     value = shifted_by_ratio(a["value"], error)
                     achieved = scalar_error(a["value"], value)["relative_error"]
-                    stats["not_expressed"] += size > 0 and a["value"] == 0
+                    stats["not_expressed"] += error != 0 and a["value"] == 0
                 else:
                     value, capped = shifted_by_rank(window, a["value"], error)
                     achieved = rank_distance(window, a["value"], value)
                     ranks[k][q["id"]].append(achieved)
-                    stats["not_expressed"] += size > 0 and math.floor(size * len(window)) == 0
+                    stats["not_expressed"] += error != 0 and math.floor(abs(error) * len(window)) == 0
                     stats["capped"] += capped
                 values[k][q["id"]].append(value)
                 stats["total"] += achieved

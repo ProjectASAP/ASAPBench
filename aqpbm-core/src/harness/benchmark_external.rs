@@ -423,8 +423,8 @@ pub struct ReportRow {
     pub ingest_cpu_ns_per_sample: Option<f64>,
     /// Mean over evaluation times of the median evaluation CPU, in ms.
     pub query_cpu_ms_per_evaluation: Option<f64>,
-    /// The same for the engine's own per-query CPU counter; `None` when any
-    /// step lacks it.
+    /// The same for the engine's own per-query CPU counter (when the harness
+    /// measures no CPU, the counters' own median); `None` when any step lacks it.
     pub engine_counter_cpu_ms_per_evaluation: Option<f64>,
     /// A `cgroup` server's CPU over the whole arm, steps and the work between
     /// them, over every install, in ms.
@@ -452,6 +452,8 @@ pub struct ReportRow {
     pub query_cpu_ms_per_evaluation_measured_runs: Option<usize>,
     pub query_cpu_ms_per_evaluation_min: Option<f64>,
     pub query_cpu_ms_per_evaluation_max: Option<f64>,
+    pub ingest_cpu_ns_per_sample_median_run: Option<f64>,
+    pub query_cpu_ms_per_evaluation_median_run: Option<f64>,
 }
 
 /// Relative errors of answers against the truth over a set of points.
@@ -719,6 +721,8 @@ pub fn report(
             query_cpu_ms_per_evaluation_measured_runs: None,
             query_cpu_ms_per_evaluation_min: None,
             query_cpu_ms_per_evaluation_max: None,
+            ingest_cpu_ns_per_sample_median_run: None,
+            query_cpu_ms_per_evaluation_median_run: None,
         };
         if let Some(result) = result {
             fill_measurements(&mut row, result);
@@ -963,6 +967,8 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
         .map(|job| step_cpu_ns(&job.median))
         .sum();
     let measured_runs = |jobs: &[JobRecord]| jobs.iter().map(|job| job.samples.len()).min();
+    let median_run =
+        |totals: &[u64]| median_of(&totals.iter().map(|&ns| ns as f64).collect::<Vec<_>>());
     let run_totals = |jobs: &[JobRecord]| -> Vec<u64> {
         (0..measured_runs(jobs).unwrap_or(0))
             .map(|run| jobs.iter().map(|job| step_cpu_ns(&job.samples[run])).sum())
@@ -976,6 +982,8 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
         row.ingest_cpu_ns_per_sample_measured_runs = measured_runs(&result.ingest);
         row.ingest_cpu_ns_per_sample_min = totals.iter().copied().min().map(per_sample);
         row.ingest_cpu_ns_per_sample_max = totals.iter().copied().max().map(per_sample);
+        row.ingest_cpu_ns_per_sample_median_run =
+            median_run(&totals).map(|ns| ns / result.ingested_samples as f64);
     }
     let evaluations = result.evaluate.len();
     if measured && evaluations > 0 {
@@ -990,14 +998,33 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
         row.query_cpu_ms_per_evaluation_measured_runs = measured_runs(&result.evaluate);
         row.query_cpu_ms_per_evaluation_min = totals.iter().copied().min().map(per_evaluation);
         row.query_cpu_ms_per_evaluation_max = totals.iter().copied().max().map(per_evaluation);
+        row.query_cpu_ms_per_evaluation_median_run =
+            median_run(&totals).map(|ns| ns / 1e6 / evaluations as f64);
     }
     if evaluations > 0 {
-        row.engine_counter_cpu_ms_per_evaluation = result
-            .evaluate
-            .iter()
-            .map(|job| job.median.report.engine_reported_cpu_ns)
-            .sum::<Option<u64>>()
-            .map(|ns| ns as f64 / 1e6 / evaluations as f64);
+        let counter_ns = if measured {
+            result
+                .evaluate
+                .iter()
+                .map(|job| job.median.report.engine_reported_cpu_ns)
+                .sum::<Option<u64>>()
+                .map(|ns| ns as f64)
+        } else {
+            result
+                .evaluate
+                .iter()
+                .map(|job| {
+                    let counters = job
+                        .samples
+                        .iter()
+                        .map(|cost| cost.report.engine_reported_cpu_ns.map(|ns| ns as f64))
+                        .collect::<Option<Vec<f64>>>()?;
+                    median_of(&counters)
+                })
+                .sum::<Option<f64>>()
+        };
+        row.engine_counter_cpu_ms_per_evaluation =
+            counter_ns.map(|ns| ns / 1e6 / evaluations as f64);
     }
     row.server_cpu_ms_whole_arm = result.server_cpu_ns_whole_arm.map(|ns| ns as f64 / 1e6);
     row.server_memory_before_bytes = result
@@ -1026,7 +1053,7 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
 }
 
 /// The `summary.csv` header.
-pub const SUMMARY_CSV_HEADER: &str = "workload,engine,variant,status,cpu_accounting,ingest_cpu_ns_per_sample,query_cpu_ms_per_evaluation,engine_counter_cpu_ms_per_evaluation,server_cpu_ms_whole_arm,server_memory_before_bytes,server_memory_after_bytes,server_lifetime_peak_bytes,server_process_proportional_set_size_before_bytes,server_process_proportional_set_size_after_bytes,server_process_peak_resident_set_size_bytes,installs_held,stored_bytes_last_install,max_relative_error,median_relative_error,points,missing_points,extra_points,substitutions,sharing_lost,ingest_cpu_ns_per_sample_measured_runs,ingest_cpu_ns_per_sample_min,ingest_cpu_ns_per_sample_max,query_cpu_ms_per_evaluation_measured_runs,query_cpu_ms_per_evaluation_min,query_cpu_ms_per_evaluation_max";
+pub const SUMMARY_CSV_HEADER: &str = "workload,engine,variant,status,cpu_accounting,ingest_cpu_ns_per_sample,query_cpu_ms_per_evaluation,engine_counter_cpu_ms_per_evaluation,server_cpu_ms_whole_arm,server_memory_before_bytes,server_memory_after_bytes,server_lifetime_peak_bytes,server_process_proportional_set_size_before_bytes,server_process_proportional_set_size_after_bytes,server_process_peak_resident_set_size_bytes,installs_held,stored_bytes_last_install,max_relative_error,median_relative_error,points,missing_points,extra_points,substitutions,sharing_lost,ingest_cpu_ns_per_sample_measured_runs,ingest_cpu_ns_per_sample_min,ingest_cpu_ns_per_sample_max,query_cpu_ms_per_evaluation_measured_runs,query_cpu_ms_per_evaluation_min,query_cpu_ms_per_evaluation_max,ingest_cpu_ns_per_sample_median_run,query_cpu_ms_per_evaluation_median_run";
 
 pub const SCORES_CSV_HEADER: &str = "workload,engine,variant,query,score,max,median,points";
 
@@ -1067,7 +1094,7 @@ impl Report {
         let mut text = format!("{SUMMARY_CSV_HEADER}\n");
         for row in &self.rows {
             text.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 csv_text(&row.workload),
                 csv_text(&row.engine),
                 csv_text(&row.variant),
@@ -1094,6 +1121,8 @@ impl Report {
                 field(row.query_cpu_ms_per_evaluation_measured_runs),
                 field(row.query_cpu_ms_per_evaluation_min),
                 field(row.query_cpu_ms_per_evaluation_max),
+                field(row.ingest_cpu_ns_per_sample_median_run),
+                field(row.query_cpu_ms_per_evaluation_median_run),
             ));
         }
         text

@@ -274,8 +274,12 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     assert!(engine.install(&workload(), &with_plan).is_err());
     let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
     arm.ingest(&chunk()).unwrap();
-    let (answers, _) = arm.evaluate(60_000).unwrap();
+    let (answers, report) = arm.evaluate(60_000).unwrap();
     check_answers(&answers);
+    assert_eq!(
+        report.query_wall_ns.keys().collect::<Vec<_>>(),
+        answers.0.keys().collect::<Vec<_>>()
+    );
     let footprint = arm.footprint().unwrap();
     assert_eq!(
         (footprint.view_bytes, footprint.raw_retained_bytes),
@@ -444,11 +448,20 @@ fn a_query_is_asked_only_from_its_own_window_when_the_workload_says_so() {
             .filter(|r| r.target.starts_with("/api/v1/query?"))
             .count()
     };
-    let (answers, _) = arm.evaluate(60_000).unwrap();
+    let (answers, report) = arm.evaluate(60_000).unwrap();
     assert_eq!(answers.0.keys().collect::<Vec<_>>(), ["selector"]);
+    assert_eq!(
+        report.query_wall_ns.keys().collect::<Vec<_>>(),
+        ["selector"]
+    );
     assert_eq!(asked(&seen), 1);
-    let (answers, _) = arm.evaluate(120_000).unwrap();
+    let (answers, report) = arm.evaluate(120_000).unwrap();
     assert_eq!(answers.0.keys().collect::<Vec<_>>(), ["q", "selector"]);
+    assert_eq!(
+        report.query_wall_ns.keys().collect::<Vec<_>>(),
+        ["q", "selector"]
+    );
+    assert!(report.query_wall_ns.values().all(|&ns| ns > 0));
     assert_eq!(asked(&seen), 3);
 }
 

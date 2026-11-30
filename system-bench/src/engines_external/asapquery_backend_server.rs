@@ -198,14 +198,13 @@ impl InstalledArm for AsapqueryBackendArm {
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
-        let answers = ask_every_query(
+        ask_every_query(
             &self.connection.agent,
             &self.connection.base,
             &self.queries,
             at_ms,
             &[],
-        )?;
-        Ok((answers, StepReport::default()))
+        )
     }
 
     fn footprint(&self) -> Result<Footprint, EngineError> {

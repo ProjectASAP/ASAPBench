@@ -16,7 +16,7 @@ use aqpbm_core::harness::one_shot::{
     OneShotSetup, QueryRun, ResultTable, ResultValue,
 };
 use aqpbm_core::harness::protocol::{
-    ChildProcesses, PeakMemorySampler, SampledPeak, SAMPLES_PROCESS_MEMORY,
+    ChildProcesses, PeakMemorySampler, PeakMemorySource, SampledPeak, SAMPLES_PROCESS_MEMORY,
 };
 use aqpbm_core::harness::run_directory::RunDirectory;
 
@@ -672,13 +672,25 @@ fn the_harness_reads_the_cpu_and_peak_memory_of_each_runs_child_processes() {
         );
         assert!(run.harness_cpu_seconds.unwrap() > 0.0, "{run:?}");
         assert_eq!(
-            run.sampled_peak_memory_bytes.is_some_and(|bytes| bytes > 0),
+            run.memory_samples_during_run.is_some(),
             SAMPLES_PROCESS_MEMORY,
             "{run:?}"
         );
         assert_eq!(
-            run.memory_samples_during_run.is_some(),
+            run.sampled_peak_memory_bytes.is_some_and(|bytes| bytes > 0),
+            run.memory_samples_during_run
+                .is_some_and(|samples| samples > 0),
+            "{run:?}"
+        );
+        assert_eq!(
+            run.run_peak_memory_source.is_some(),
             SAMPLES_PROCESS_MEMORY,
+            "{run:?}"
+        );
+        assert_eq!(
+            run.run_peak_memory_bytes.is_some_and(|bytes| bytes > 0),
+            run.run_peak_memory_source
+                .is_some_and(|source| source != PeakMemorySource::NoReadingDuringRun),
             "{run:?}"
         );
         assert_eq!(
@@ -708,7 +720,9 @@ fn the_harness_reads_the_cpu_and_peak_memory_of_each_runs_child_processes() {
         .flat_map(|query| &query.runs)
         .all(|run| run.harness_cpu_seconds.is_none()
             && run.sampled_peak_memory_bytes.is_none()
-            && run.memory_samples_during_run.is_none()));
+            && run.memory_samples_during_run.is_none()
+            && run.run_peak_memory_bytes.is_none()
+            && run.run_peak_memory_source.is_none()));
 }
 
 #[test]
@@ -786,6 +800,11 @@ fn a_childs_peak_memory_is_its_own_and_its_descendants_not_the_harnesss() {
         "the harness holds {harness_peak_bytes} bytes: {peak}"
     );
     assert!(usage.memory_samples >= 1, "{usage:?}");
+    assert_eq!(
+        (usage.peak_memory_bytes, usage.peak_memory_source),
+        (Some(peak), Some(PeakMemorySource::LargestReading)),
+        "wait4's maximum resident set size is the harness's {harness_peak_bytes} bytes the shell shared until exec"
+    );
     std::hint::black_box(&held);
 }
 
@@ -903,12 +922,26 @@ fn the_harness_samples_a_local_servers_cgroup_during_each_run_and_refuses_a_thro
             .map(|run| (
                 run.harness_cpu_seconds,
                 run.sampled_peak_memory_bytes,
-                run.memory_peak_since_group_started_bytes
+                run.memory_peak_since_group_started_bytes,
+                run.run_peak_memory_bytes,
+                run.run_peak_memory_source
             ))
             .collect::<Vec<_>>(),
         vec![
-            (Some(0.0015), Some(2_001_000), None),
-            (Some(0.0015), Some(2_002_000), None)
+            (
+                Some(0.0015),
+                Some(2_001_000),
+                None,
+                Some(2_001_000),
+                Some(PeakMemorySource::LargestReading)
+            ),
+            (
+                Some(0.0015),
+                Some(2_002_000),
+                None,
+                Some(2_002_000),
+                Some(PeakMemorySource::LargestReading)
+            )
         ]
     );
     assert!(runs
@@ -991,12 +1024,14 @@ fn a_remote_servers_memory_is_the_peak_since_the_group_started_and_says_so() {
                 run.harness_cpu_seconds,
                 run.sampled_peak_memory_bytes,
                 run.memory_samples_during_run,
-                run.memory_peak_since_group_started_bytes
+                run.memory_peak_since_group_started_bytes,
+                run.run_peak_memory_bytes,
+                run.run_peak_memory_source
             ))
             .collect::<Vec<_>>(),
         vec![
-            (Some(0.0015), None, None, Some(90_000_000)),
-            (Some(0.0015), None, None, Some(90_000_000))
+            (Some(0.0015), None, None, Some(90_000_000), None, None),
+            (Some(0.0015), None, None, Some(90_000_000), None, None)
         ]
     );
 }
@@ -1041,8 +1076,10 @@ fn a_result_of_the_earlier_layout_reads_and_keeps_its_peak_memory_apart() {
             first.harness_cpu_seconds,
             first.peak_memory_bytes,
             first.sampled_peak_memory_bytes,
-            first.memory_peak_since_group_started_bytes
+            first.memory_peak_since_group_started_bytes,
+            first.run_peak_memory_bytes,
+            first.run_peak_memory_source
         ),
-        (Some(0.25), Some(123_456), None, None)
+        (Some(0.25), Some(123_456), None, None, None, None)
     );
 }

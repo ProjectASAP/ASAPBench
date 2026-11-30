@@ -394,8 +394,8 @@ fn server_job(ns: u64, counter_ns: Option<u64>) -> JobRecord {
         process_cpu_ns: ns,
         wall_ns: ns,
         report: StepReport {
-            scanned_bytes: None,
             engine_reported_cpu_ns: counter_ns,
+            ..StepReport::default()
         },
     })
 }
@@ -582,17 +582,17 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
     let csv = report.summary_csv();
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines[0], SUMMARY_CSV_HEADER);
-    assert_eq!(SUMMARY_CSV_HEADER.split(',').count(), 30);
+    assert_eq!(SUMMARY_CSV_HEADER.split(',').count(), 32);
     assert!(SUMMARY_CSV_HEADER.ends_with(
-        ",sharing_lost,ingest_cpu_ns_per_sample_measured_runs,ingest_cpu_ns_per_sample_min,ingest_cpu_ns_per_sample_max,query_cpu_ms_per_evaluation_measured_runs,query_cpu_ms_per_evaluation_min,query_cpu_ms_per_evaluation_max"
+        ",sharing_lost,ingest_cpu_ns_per_sample_measured_runs,ingest_cpu_ns_per_sample_min,ingest_cpu_ns_per_sample_max,query_cpu_ms_per_evaluation_measured_runs,query_cpu_ms_per_evaluation_min,query_cpu_ms_per_evaluation_max,ingest_cpu_ns_per_sample_median_run,query_cpu_ms_per_evaluation_median_run"
     ));
-    let empty_after_status = ",".repeat(26);
+    let empty_after_status = ",".repeat(28);
     let expected = [
-        "w1,a,v1,ok,thread,250,0.001,,,,,,,,,1,0,0,0,2,0,0,,,1,250,250,1,0.001,0.001".to_string(),
+        "w1,a,v1,ok,thread,250,0.001,,,,,,,,,1,0,0,0,2,0,0,,,1,250,250,1,0.001,0.001,250,0.001".to_string(),
         "w2,a,v1,no plan: ExcludedByDeployment".to_string() + &empty_after_status,
-        "w1,b,v1,ok,cgroup,2000,2,2,9,3145728,3145728,5242880,,,,6,120,0.1,0.05,2,0,1,quantileDD for Kll at node 3;x,\"node 4 for nodes 6, 7\",3,1250,3250,3,1.5,3.25".to_string(),
+        "w1,b,v1,ok,cgroup,2000,2,2,9,3145728,3145728,5242880,,,,6,120,0.1,0.05,2,0,1,quantileDD for Kll at node 3;x,\"node 4 for nodes 6, 7\",3,1250,3250,3,1.5,3.25,2000,2".to_string(),
         "w1,b,v2,no plan: ExcludedByDeployment".to_string() + &empty_after_status,
-        "w2,b,v1,ok,thread,250,0.001,,,,,,,,,1,0,,,,,,,,1,250,250,1,0.001,0.001".to_string(),
+        "w2,b,v1,ok,thread,250,0.001,,,,,,,,,1,0,,,,,,,,1,250,250,1,0.001,0.001,250,0.001".to_string(),
         "w1,c,v1,not run: refused: filter@node 3".to_string() + &empty_after_status,
     ];
     assert_eq!(
@@ -685,6 +685,111 @@ fn cpu_min_and_max_are_the_cheapest_and_dearest_whole_run() {
             row.query_cpu_ms_per_evaluation_max
         ),
         (Some(3), Some(5.5), Some(5.5))
+    );
+    assert_eq!(
+        (
+            row.ingest_cpu_ns_per_sample_median_run,
+            row.query_cpu_ms_per_evaluation_median_run
+        ),
+        (Some(11.0), Some(5.5))
+    );
+}
+
+#[test]
+fn the_median_whole_run_lies_between_the_cheapest_and_dearest_run() {
+    let temp = TempDir::new("median-run");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let steps = |unit: u64| -> Vec<JobRecord> {
+        [[1, 1, 10], [1, 10, 1], [10, 1, 1]]
+            .iter()
+            .map(|per_run: &[u64; 3]| {
+                let mut job = thread_job(unit);
+                job.samples = per_run
+                    .iter()
+                    .map(|&units| StepCost {
+                        thread_cpu_ns: Some(units * unit),
+                        process_cpu_ns: units * unit,
+                        wall_ns: units * unit,
+                        report: StepReport::default(),
+                    })
+                    .collect();
+                job.median_run = per_run.iter().position(|&units| units == 1).unwrap();
+                job
+            })
+            .collect()
+    };
+    let mut arm = result("a", "w1", "v1", truth_answers());
+    arm.ingest = steps(1);
+    arm.ingested_samples = 1;
+    arm.evaluate = steps(1_000_000);
+    put(&run, "a", "w1", "v1", CellOutcome::Ran, Some(arm));
+    let report = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "a".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap();
+    let row = &report.rows[0];
+    assert_eq!(
+        (
+            row.ingest_cpu_ns_per_sample,
+            row.ingest_cpu_ns_per_sample_min,
+            row.ingest_cpu_ns_per_sample_median_run,
+            row.ingest_cpu_ns_per_sample_max
+        ),
+        (Some(3.0), Some(12.0), Some(12.0), Some(12.0))
+    );
+    assert_eq!(
+        (
+            row.query_cpu_ms_per_evaluation,
+            row.query_cpu_ms_per_evaluation_min,
+            row.query_cpu_ms_per_evaluation_median_run,
+            row.query_cpu_ms_per_evaluation_max
+        ),
+        (Some(1.0), Some(4.0), Some(4.0), Some(4.0))
+    );
+    let csv = report.summary_csv();
+    let line = csv.lines().nth(1).unwrap();
+    assert!(line.ends_with(",3,12,12,3,4,4,12,4"), "{line}");
+}
+
+#[test]
+fn without_harness_cpu_the_engine_counter_is_the_median_of_its_own_values() {
+    let temp = TempDir::new("counter-median");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let mut job = server_job(0, Some(1_000_000));
+    job.samples = [5_000_000, 1_000_000, 3_000_000]
+        .map(|counter_ns| {
+            let mut cost = job.median.clone();
+            cost.report.engine_reported_cpu_ns = Some(counter_ns);
+            cost
+        })
+        .to_vec();
+    job.median_run = 1;
+    let mut arm = result("a", "w1", "v1", truth_answers());
+    arm.cpu_source = "not measured".into();
+    arm.evaluate = vec![job];
+    put(&run, "a", "w1", "v1", CellOutcome::Ran, Some(arm));
+    let report = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "a".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap();
+    let row = &report.rows[0];
+    assert_eq!(
+        (
+            row.cpu_accounting,
+            row.query_cpu_ms_per_evaluation,
+            row.engine_counter_cpu_ms_per_evaluation
+        ),
+        (Some("not measured"), None, Some(3.0))
     );
 }
 
@@ -1152,6 +1257,15 @@ fn a_workload_asking_each_query_from_its_own_window_answers_as_its_one_query_wor
         times(&asked(&combined, "long")),
         both.evaluation_times(&both.queries[1])
     );
+    for ((t, answers), job) in combined.answers.iter().zip(&combined.evaluate) {
+        for cost in job.samples.iter().chain([&job.median]) {
+            assert_eq!(
+                cost.report.query_wall_ns.keys().collect::<Vec<_>>(),
+                answers.0.keys().collect::<Vec<_>>(),
+                "{t}"
+            );
+        }
+    }
     for query in ["short", "long"] {
         assert_eq!(
             asked(&combined, query),

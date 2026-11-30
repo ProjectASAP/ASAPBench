@@ -14,7 +14,7 @@ requirements=(
 )
 
 mkdir -p "${1:?install dir}"
-install_dir=$(cd "$1" && pwd -P)
+install_dir=$(CDPATH= cd "$1" && pwd -P)
 source=$install_dir/PilotDB
 environment=$install_dir/venv
 [ -d "$source/.git" ] || git clone --quiet "$repository" "$source"

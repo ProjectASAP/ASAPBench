@@ -335,6 +335,42 @@ fn the_clickhouse_engine_refuses_speed() {
 }
 
 #[test]
+fn the_fake_and_clickhouse_engines_refuse_the_restart_commands() {
+    let clickhouse = [
+        "clickhouse",
+        "--clickhouse-url",
+        "http://127.0.0.1:1",
+        "--server-cgroup-directory",
+        "/sys/fs/cgroup/system.slice/docker-1.scope",
+    ];
+    for flag in [
+        "--victoriametrics-restart-command",
+        "--asapquery-backend-restart-command",
+    ] {
+        for engine in [&["fake"][..], &clickhouse[..]] {
+            let run = fixture(&format!("refuses-{}{flag}", engine[0]));
+            let mut args = vec![
+                "benchmark-external",
+                "run",
+                "--run-directory",
+                run.to_str().unwrap(),
+                "--engine",
+            ];
+            args.extend_from_slice(engine);
+            args.extend([flag, "true"]);
+            let out = approxbench(&args);
+            assert!(!out.status.success(), "{engine:?} {flag}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(flag) && !stderr.contains("127.0.0.1:1"),
+                "{engine:?} {flag}: {stderr}"
+            );
+            let _ = std::fs::remove_dir_all(run.parent().unwrap());
+        }
+    }
+}
+
+#[test]
 fn write_throughput_names_its_engines_and_needs_the_precompute_engine_url() {
     let run = fixture("write-throughput");
     let run_directory = run.to_str().unwrap();

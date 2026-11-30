@@ -8,7 +8,7 @@ use crate::harness::cgroup::CgroupSource;
 use crate::harness::engine::{EngineDescription, EngineError, SqlDialect, WorkloadSpec};
 use crate::harness::machine::MachineDescription;
 use crate::harness::protocol::{
-    CgroupCpuClock, ChildProcesses, CpuClock, PeakMemorySampler, ProtocolError,
+    CgroupCpuClock, ChildProcesses, CpuClock, PeakMemorySampler, PeakMemorySource, ProtocolError,
     MEMORY_SAMPLE_INTERVAL, SAMPLES_PROCESS_MEMORY,
 };
 
@@ -275,6 +275,10 @@ pub struct RunRecord {
     pub memory_samples_during_run: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_peak_since_group_started_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_peak_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_peak_memory_source: Option<PeakMemorySource>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +358,8 @@ struct RunUsage {
     sampled_peak_memory_bytes: Option<u64>,
     memory_samples_during_run: Option<u32>,
     memory_peak_since_group_started_bytes: Option<u64>,
+    run_peak_memory_bytes: Option<u64>,
+    run_peak_memory_source: Option<PeakMemorySource>,
 }
 
 impl CpuAndMemory {
@@ -395,7 +401,7 @@ impl CpuAndMemory {
                 cgroup_directory.display()
             ),
             CpuAndMemory::ChildProcesses(_) if SAMPLES_PROCESS_MEMORY => format!(
-                "the processes the adapter started for each run: their user and system CPU from wait4; VmHWM from /proc/<pid>/status, summed over each process and its descendants, read right after the process starts, {every} while it runs and right before it is reaped, the largest reading as the run's peak"
+                "the processes the adapter started for each run: their user and system CPU from wait4; the run's peak memory is the larger of wait4's maximum resident set size of the process and the descendants it waited for, taken only when above the harness's own VmHWM read after wait4 (below that it can be the harness's memory, which the process shared until exec), and the largest VmHWM from /proc/<pid>/status, summed over each process and its descendants, read {every} while it runs, taken only when at least one such reading got a value; empty when neither is taken; run_peak_memory_source names which"
             ),
             CpuAndMemory::ChildProcesses(_) => "the processes the adapter started for each run: their user and system CPU from wait4; memory not measured, as VmHWM is read from /proc/<pid>/status, which only Linux has".into(),
         }
@@ -444,6 +450,11 @@ impl CpuAndMemory {
                         sampled_peak_memory_bytes: memory.peak_bytes,
                         memory_samples_during_run: Some(memory.samples),
                         memory_peak_since_group_started_bytes: None,
+                        run_peak_memory_bytes: memory.peak_bytes,
+                        run_peak_memory_source: Some(match memory.peak_bytes {
+                            Some(_) => PeakMemorySource::LargestReading,
+                            None => PeakMemorySource::NoReadingDuringRun,
+                        }),
                     },
                     None => RunUsage {
                         cpu_seconds,
@@ -462,6 +473,8 @@ impl CpuAndMemory {
                         memory_samples_during_run: SAMPLES_PROCESS_MEMORY
                             .then_some(usage.memory_samples),
                         memory_peak_since_group_started_bytes: None,
+                        run_peak_memory_bytes: usage.peak_memory_bytes,
+                        run_peak_memory_source: usage.peak_memory_source,
                     },
                 })
             }
@@ -618,6 +631,8 @@ pub fn run_one_shot_queries(
                     sampled_peak_memory_bytes: None,
                     memory_samples_during_run: None,
                     memory_peak_since_group_started_bytes: None,
+                    run_peak_memory_bytes: None,
+                    run_peak_memory_source: None,
                     details: BTreeMap::new(),
                     result: None,
                     error: Some(error),
@@ -646,6 +661,8 @@ pub fn run_one_shot_queries(
                     memory_samples_during_run: usage.memory_samples_during_run,
                     memory_peak_since_group_started_bytes: usage
                         .memory_peak_since_group_started_bytes,
+                    run_peak_memory_bytes: usage.run_peak_memory_bytes,
+                    run_peak_memory_source: usage.run_peak_memory_source,
                     details: answer.details,
                     result: Some(answer.table),
                     error: None,
@@ -662,6 +679,8 @@ pub fn run_one_shot_queries(
                         memory_samples_during_run: usage.memory_samples_during_run,
                         memory_peak_since_group_started_bytes: usage
                             .memory_peak_since_group_started_bytes,
+                        run_peak_memory_bytes: usage.run_peak_memory_bytes,
+                        run_peak_memory_source: usage.run_peak_memory_source,
                         details: BTreeMap::new(),
                         result: None,
                         error: Some(error.0),

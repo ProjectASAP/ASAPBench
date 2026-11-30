@@ -2,6 +2,7 @@
 //! over SSH from the server host, the clock over them and a whole arm run
 //! on a fake server in its own group.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use aqpbm_core::harness::arm_run::{run_arm, ArmSchedule};
@@ -130,6 +131,11 @@ fn ssh_reads_the_same_values_as_the_directory_and_nothing_else() {
     };
     assert_eq!(remote.cpu().unwrap(), local.cpu().unwrap());
     assert_eq!(remote.memory().unwrap(), local.memory().unwrap());
+    assert!(local.directory_inode().unwrap().is_some());
+    assert_eq!(
+        remote.directory_inode().unwrap(),
+        local.directory_inode().unwrap()
+    );
     let arguments = std::fs::read_to_string(temp.0.join("ssh-arguments")).unwrap();
     assert!(arguments.contains("ControlMaster=auto"), "{arguments}");
     assert!(arguments.contains("BatchMode=yes"), "{arguments}");
@@ -439,6 +445,123 @@ fn installs_one_after_another_count_the_server_cpu_from_each_install() {
     assert_eq!(
         result.server_cpu_ns_whole_arm,
         Some(warmup_steps_ns + measured_steps_ns + 500_000)
+    );
+}
+
+struct RestartedBeforeEveryInstallAfterTheFirst {
+    engine: RefCell<FakeEngine>,
+    proc_root: PathBuf,
+    group: PathBuf,
+    restarts: Cell<u64>,
+}
+
+impl EngineUnderTest for RestartedBeforeEveryInstallAfterTheFirst {
+    fn description(&self) -> EngineDescription {
+        self.engine.borrow().description()
+    }
+    fn cpu_accounting(&self) -> CpuAccounting {
+        CpuAccounting::Cgroup(CgroupSource::Local(self.group.clone()))
+    }
+    fn install(
+        &self,
+        workload: &WorkloadSpec,
+        arm: &ArmSpec,
+    ) -> Result<Box<dyn InstalledArm>, EngineError> {
+        if self.engine.borrow().installs.get() > 0 {
+            let restart = self.restarts.get() + 1;
+            self.restarts.set(restart);
+            if restart == 2 {
+                std::fs::rename(&self.group, self.group.with_extension("stopped")).unwrap();
+            }
+            let server = FakeServer::start_in_cgroup(&self.proc_root, 4245, &self.group).unwrap();
+            if restart == 2 {
+                server.charge(50_000_000);
+            }
+            std::fs::write(
+                self.group.join("memory.current"),
+                format!("{}\n", (4 + restart) * 1_048_576),
+            )
+            .unwrap();
+            self.engine.borrow_mut().server = Some(server);
+        }
+        self.engine.borrow().install(workload, arm)
+    }
+    fn holds_one_install_at_a_time(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_server_restarted_at_an_install_counts_from_its_new_group() {
+    let temp = TempDir::new("restarted");
+    let group = temp.0.join("group");
+    let engine = RestartedBeforeEveryInstallAfterTheFirst {
+        engine: RefCell::new(FakeEngine {
+            server: Some(FakeServer::start_in_cgroup(&temp.0.join("proc"), 4245, &group).unwrap()),
+            ns_per_install: 500_000,
+            ns_per_series: 500,
+            ..FakeEngine::default()
+        }),
+        proc_root: temp.0.join("proc"),
+        group: group.clone(),
+        restarts: Cell::new(0),
+    };
+    let workload = two_series_workload();
+    let schedule = ArmSchedule {
+        refresh_ms: 10_000,
+        evaluate_at_ms: vec![61_000],
+    };
+    let arm = ArmSpec {
+        name: "exact".into(),
+        raw_data_retained: true,
+        engine_options: serde_json::Value::Null,
+    };
+    let cell = || {
+        run_arm(
+            &engine,
+            &workload,
+            std::path::Path::new("."),
+            &arm,
+            &schedule,
+            &Protocol {
+                warmup_runs: 0,
+                measured_runs: 1,
+                max_core_busy_fraction: 1.0,
+            },
+            0,
+            &mut IdleProbe,
+            &MeasurementClocks::with_calling_thread(&OsCpuClock),
+        )
+        .unwrap()
+    };
+    let steps_ns = |result: &aqpbm_core::harness::records::ArmResult| -> u64 {
+        result
+            .ingest
+            .iter()
+            .chain(&result.evaluate)
+            .flat_map(|job| &job.samples)
+            .map(|cost| cost.process_cpu_ns)
+            .sum()
+    };
+    let cells = [cell(), cell(), cell()];
+    assert_eq!(engine.restarts.get(), 2);
+    assert!(group.with_extension("stopped").is_dir());
+    let steps = steps_ns(&cells[0]);
+    assert!(steps > 0);
+    assert_eq!(cells.each_ref().map(steps_ns), [steps; 3]);
+    assert_eq!(
+        cells.each_ref().map(|cell| cell.server_cpu_ns_whole_arm),
+        [Some(steps + 500_000), Some(steps), Some(steps)]
+    );
+    assert_eq!(
+        cells
+            .each_ref()
+            .map(|cell| cell.server_memory_before.unwrap().current_bytes),
+        [3 * 1_048_576, 5 * 1_048_576, 6 * 1_048_576]
+    );
+    assert_eq!(
+        cells[2].server_memory_after.unwrap().current_bytes,
+        6 * 1_048_576
     );
 }
 
