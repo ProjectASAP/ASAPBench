@@ -427,7 +427,9 @@ class ReferenceBackendTest(unittest.TestCase):
             ("start_victoriametrics", lambda args, workdir, name: (
                 FakeServer(), ["--victoriametrics-url", "http://127.0.0.1:1"], os.path.join(root, "d"))),
             ("refused_queries", lambda url, queries, at_ms: {}),
-            ("backend_rev", lambda backend_dir: ("8263b22b", None)))]
+            ("backend_rev", lambda backend_dir: ("8263b22b", None)),
+            ("engine_run_record", lambda path, engine: {"harness_version": "0.1.0+fb194821",
+                                                        "machine": {"cpu_model": "Test CPU"}}))]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -450,6 +452,20 @@ class ReferenceBackendTest(unittest.TestCase):
                 report = json.load(f)
             self.assertEqual(report["per query"]["q1"]["ASAPQuery-backend"]["evaluations"], 1)
             self.assertTrue(report["per query"]["q1"]["VictoriaMetrics"]["supported"])
+            self.assertEqual((report["harness_version"], report["machine"]),
+                             ("0.1.0+fb194821", {"cpu_model": "Test CPU"}))
+
+    def test_the_harness_version_and_machine_come_from_the_newest_engine_run_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(run_use_case_on_systems.engine_run_record(root, "victoriametrics"), {})
+            results = os.path.join(root, "results", "victoriametrics")
+            os.makedirs(results)
+            for stamp, version in (("20261130T010000.000Z", "old"), ("20261130T020000.000Z", "new")):
+                with open(os.path.join(results, f"engine-run-{stamp}.json"), "w") as f:
+                    json.dump({"harness_version": version, "machine": {"cpu_model": version}}, f)
+            record = run_use_case_on_systems.engine_run_record(root, "victoriametrics")
+            self.assertEqual(run_use_case_on_systems.harness_fields(None, record, {"harness_version": "other"}),
+                             {"harness_version": "new", "machine": {"cpu_model": "new"}})
 
     def test_a_query_the_backend_cannot_plan_is_in_its_answers_as_unsupported(self):
         spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [],

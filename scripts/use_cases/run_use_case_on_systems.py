@@ -221,6 +221,18 @@ def cell_of(path, engine, workload_name_, variant):
     return None, {"failed": outcome["NotRun"]["error"]}
 
 
+def engine_run_record(path, engine):
+    results = os.path.join(path, "results", engine)
+    records = sorted(f for f in os.listdir(results) if f.startswith("engine-run-") and f.endswith(".json")) \
+        if os.path.isdir(results) else []
+    return read_json(os.path.join(results, records[-1])) if records else {}
+
+
+def harness_fields(*documents):
+    return {key: next((d[key] for d in documents if d and d.get(key) is not None), None)
+            for key in ("harness_version", "machine")}
+
+
 def threshold_of(query):
     return None if query.get("threshold") is None else float(query["threshold"])
 
@@ -277,13 +289,14 @@ def evaluation_steps(result):
             for (time_ms, by_query), job in zip(result["answers"], result["evaluate"])]
 
 
-def asked_document(spec, system, queries, outcome, speed):
+def asked_document(spec, system, queries, outcome, speed, record=None):
     result, why = outcome
     out = [answered_query(q, result) if result else unanswered_query(q, why) for q in queries]
     stats = write_stats([result])
     stats["speed"] = speed
     return {"schema_version": 1, "use_case": use_case_label(spec), "system": system, "samples": stats["samples"],
-            "run_seconds": None, "write": stats, "queries": out, "evaluation steps": evaluation_steps(result)}
+            "run_seconds": None, "write": stats, "queries": out, "evaluation steps": evaluation_steps(result),
+            **harness_fields(record)}
 
 
 def scored(args, spec_path, document, exact_path, out):
@@ -638,7 +651,7 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
     finally:
         server.stop()
     outcome = cell_of(path, engine, workload_, "query-text") if asked else (None, None)
-    document = asked_document(spec, NAMES[system], asked, outcome, args.speed)
+    document = asked_document(spec, NAMES[system], asked, outcome, args.speed, engine_run_record(path, engine))
     by_id = {q["id"]: q for q in document["queries"]}
     document["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, refused[q["id"]])
                            for q in spec["queries"]]
@@ -665,7 +678,7 @@ def run_group(args, system, spec_path, spec, planned, members, name, workdir, ex
     if not args.keep_data:
         shutil.rmtree(views, ignore_errors=True)
     outcome = cell_of(path, system, workload_, name)
-    document = asked_document(spec, NAMES[system], members, outcome, args.speed)
+    document = asked_document(spec, NAMES[system], members, outcome, args.speed, engine_run_record(path, system))
     document = scored_if_exact(args, spec_path, document, exact_path, os.path.join(workdir, f"{name}.json"))
     return document, system_summary(document, [outcome[0]], disk)
 
@@ -855,6 +868,7 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             f"{names[1]} instances": [g["queries"] for g in groups],
             "write mode": write_mode(args),
             "planner_rev": planner_pin,
+            **harness_fields(approx, reference),
             "backend_rev": rev,
             "systems": {names[0]: reference_summary, names[1]: candidate_summary},
             "per query": queries,
@@ -982,6 +996,7 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             "exact_plans": {q: source for q, source in sources.items()},
             "promql": {q["id"]: cases.promql(q) for q in spec["queries"]},
             "planner_rev": planner_pin,
+            **harness_fields(approx, reference),
             "backend_rev": rev,
             "dashboard": case["dashboard"],
             "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in spec["queries"]},
