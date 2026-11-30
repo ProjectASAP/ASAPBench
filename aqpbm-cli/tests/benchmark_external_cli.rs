@@ -309,6 +309,32 @@ fn the_fake_engine_refuses_server_flags() {
 }
 
 #[test]
+fn the_clickhouse_engine_refuses_speed() {
+    let run = fixture("clickhouse-speed");
+    let out = approxbench(&[
+        "benchmark-external",
+        "run",
+        "--run-directory",
+        run.to_str().unwrap(),
+        "--engine",
+        "clickhouse",
+        "--clickhouse-url",
+        "http://127.0.0.1:1",
+        "--server-cgroup-directory",
+        "/sys/fs/cgroup/system.slice/docker-1.scope",
+        "--speed",
+        "2",
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--speed") && !stderr.contains("127.0.0.1:1"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(run.parent().unwrap());
+}
+
+#[test]
 fn write_throughput_names_its_engines_and_needs_the_precompute_engine_url() {
     let run = fixture("write-throughput");
     let run_directory = run.to_str().unwrap();

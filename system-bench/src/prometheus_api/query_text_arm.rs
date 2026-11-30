@@ -41,10 +41,17 @@ impl Replay {
     }
 }
 
+pub const SLOWEST_SPEED: f64 = 0.001;
+
 pub fn check_speed(speed: Option<f64>) -> anyhow::Result<()> {
     match speed {
         Some(speed) if !(speed.is_finite() && speed > 0.0) => {
             anyhow::bail!("--speed must be a positive number, not {speed}")
+        }
+        Some(speed) if speed < SLOWEST_SPEED => {
+            anyhow::bail!(
+                "--speed must be at least {SLOWEST_SPEED} (a thousandth of the data's own rate), not {speed}"
+            )
         }
         _ => Ok(()),
     }

@@ -13,10 +13,10 @@ requirements=(
   python-dateutil==4.0.0 PyYAML==6.0.4 scipy==1.18.1 sqlglot==26.30.0 tzdata==2026.6 Werkzeug==3.1.9
 )
 
-install_dir=$(realpath -m "${1:?install dir}")
+mkdir -p "${1:?install dir}"
+install_dir=$(cd "$1" && pwd -P)
 source=$install_dir/PilotDB
 environment=$install_dir/venv
-mkdir -p "$install_dir"
 [ -d "$source/.git" ] || git clone --quiet "$repository" "$source"
 git -C "$source" fetch --quiet origin "$commit"
 git -C "$source" checkout --quiet --detach "$commit"

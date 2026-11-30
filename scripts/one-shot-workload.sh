@@ -317,6 +317,20 @@ if [ -n "${CPU_FREQUENCY_GOVERNOR:-}" ]; then
   common+=(--cpu-frequency-governor "$CPU_FREQUENCY_GOVERNOR")
 fi
 
+chown_run_and_databases() {
+  local database file
+  if [ ${#prefix[@]} -gt 0 ] && [ "${prefix[0]}" = sudo ]; then
+    sudo chown -R "$(id -u):$(id -g)" "$run"
+    for database in "$@"; do
+      for file in "$database" "$database.wal"; do
+        if [ -n "$database" ] && [ -e "$file" ]; then
+          sudo chown "$(id -u):$(id -g)" "$file"
+        fi
+      done
+    done
+  fi
+}
+
 one_shot() {
   local result=$run/results/$1/${name}__$2.one-shot.json
   if [ -f "$result" ]; then
@@ -403,8 +417,15 @@ PY
   } <<<"$configurations"
   eval "report=($report_line)"
   status=0
+  databases=()
   for line in "${lines[@]}"; do
     eval "words=($line)"
+    for ((i = 4; i < ${#words[@]}; i++)); do
+      case "${words[i]}" in
+        --duckdb-database) databases+=("${words[i + 1]:-}") ;;
+        --duckdb-database=*) databases+=("${words[i]#*=}") ;;
+      esac
+    done
     variant=()
     if [ -n "${words[3]}" ]; then
       variant=(--query-variant "${words[3]}")
@@ -414,9 +435,7 @@ PY
         "${words[@]:4}" || status=$?
     fi
   done
-  if [ ${#prefix[@]} -gt 0 ] && [ "${prefix[0]}" = sudo ]; then
-    sudo chown -R "$(id -u):$(id -g)" "$run"
-  fi
+  chown_run_and_databases ${databases[@]+"${databases[@]}"}
   [ "$status" -eq 0 ] || exit "$status"
   "$approxbench" benchmark-external one-shot-report --run-directory "$run" ${report[@]+"${report[@]}"}
   exit 0
@@ -507,14 +526,7 @@ if [ "$status" -eq 0 ] && [ -n "$pilotdb_python" ]; then
     --pilotdb-relative-error "$relative_error" \
     --pilotdb-failure-probability "$failure_probability" || status=$?
 fi
-if [ ${#prefix[@]} -gt 0 ] && [ "${prefix[0]}" = sudo ]; then
-  sudo chown -R "$(id -u):$(id -g)" "$run"
-  for file in "$database" "$database.wal"; do
-    if [ -e "$file" ]; then
-      sudo chown "$(id -u):$(id -g)" "$file"
-    fi
-  done
-fi
+chown_run_and_databases "$database"
 [ "$status" -eq 0 ] || exit "$status"
 
 "$approxbench" benchmark-external one-shot-report --run-directory "$run" \

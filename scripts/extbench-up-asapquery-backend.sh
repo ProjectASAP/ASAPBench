@@ -37,8 +37,12 @@ built() {
   [ -d "$source/.git" ] || { echo "no build in $1; run: $0 build $1" >&2; exit 1; }
   [ "$(git -C "$source" rev-parse HEAD)" = "$commit" ] \
     || { echo "$source is not at $commit; run: $0 build $1" >&2; exit 1; }
+  [ -f "$1/build.txt" ] && [ "$(sed -n 's/^commit //p' "$1/build.txt")" = "$commit" ] \
+    || { echo "$1 has no finished build of $commit; run: $0 build $1" >&2; exit 1; }
   for binary in control_plane data_plane; do
     [ -x "$1/target/release/$binary" ] || { echo "no $binary in $1; run: $0 build $1" >&2; exit 1; }
+    [ "$(sha256sum "$1/target/release/$binary" | cut -d' ' -f1)" = "$(sed -n "s/^${binary}_sha256 //p" "$1/build.txt")" ] \
+      || { echo "$1/target/release/$binary is not the $binary $1/build.txt records; run: $0 build $1" >&2; exit 1; }
   done
 }
 
@@ -64,6 +68,7 @@ case "$action" in
     git -C "$source" fetch --quiet origin "$commit"
     git -C "$source" checkout --quiet --detach "$commit"
     [ -z "$(git -C "$source" status --porcelain)" ] || { echo "refused: $source has local changes" >&2; exit 1; }
+    rm -f "$build_dir/build.txt"
     (cd "$source" && "${CARGO:-cargo}" build --release --locked --target-dir "$build_dir/target" \
       -p control_plane -p data_plane)
     { echo "commit $commit"
