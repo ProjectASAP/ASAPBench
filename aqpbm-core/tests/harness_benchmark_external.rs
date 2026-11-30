@@ -629,6 +629,65 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
     assert!(report_error(&run, "a", "v9").contains("a/v9"));
 }
 
+#[test]
+fn cpu_min_and_max_are_the_cheapest_and_dearest_whole_run() {
+    let temp = TempDir::new("run-totals");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let steps = |per_step: [[u64; 3]; 2]| -> Vec<JobRecord> {
+        per_step
+            .iter()
+            .map(|samples| {
+                let mut job = thread_job(samples[1]);
+                job.samples = samples
+                    .iter()
+                    .map(|&ns| StepCost {
+                        thread_cpu_ns: Some(ns),
+                        process_cpu_ns: ns,
+                        wall_ns: ns,
+                        report: StepReport::default(),
+                    })
+                    .collect();
+                job.median_run = 1;
+                job
+            })
+            .collect()
+    };
+    let mut arm = result("a", "w1", "v1", truth_answers());
+    arm.ingest = steps([[1, 5, 10], [10, 6, 1]]);
+    arm.ingested_samples = 1;
+    arm.evaluate = steps([
+        [1_000_000, 5_000_000, 10_000_000],
+        [10_000_000, 6_000_000, 1_000_000],
+    ]);
+    put(&run, "a", "w1", "v1", CellOutcome::Ran, Some(arm));
+    let report = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "a".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap();
+    let row = &report.rows[0];
+    assert_eq!(
+        (
+            row.ingest_cpu_ns_per_sample_measured_runs,
+            row.ingest_cpu_ns_per_sample_min,
+            row.ingest_cpu_ns_per_sample_max
+        ),
+        (Some(3), Some(11.0), Some(11.0))
+    );
+    assert_eq!(
+        (
+            row.query_cpu_ms_per_evaluation_measured_runs,
+            row.query_cpu_ms_per_evaluation_min,
+            row.query_cpu_ms_per_evaluation_max
+        ),
+        (Some(3), Some(5.5), Some(5.5))
+    );
+}
+
 fn report_error(run: &RunDirectory, engine: &str, variant: &str) -> String {
     report(
         run,

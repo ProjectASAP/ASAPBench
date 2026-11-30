@@ -958,21 +958,19 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
         .map(|job| step_cpu_ns(&job.median))
         .sum();
     let measured_runs = |jobs: &[JobRecord]| jobs.iter().map(|job| job.samples.len()).min();
-    let sum_of_step = |jobs: &[JobRecord], least: bool| -> u64 {
-        jobs.iter()
-            .map(|job| {
-                let samples = job.samples.iter().map(step_cpu_ns);
-                if least { samples.min() } else { samples.max() }.unwrap_or(0)
-            })
-            .sum()
+    let run_totals = |jobs: &[JobRecord]| -> Vec<u64> {
+        (0..measured_runs(jobs).unwrap_or(0))
+            .map(|run| jobs.iter().map(|job| step_cpu_ns(&job.samples[run])).sum())
+            .collect()
     };
     row.ingest_cpu_ns_per_sample = (measured && result.ingested_samples > 0)
         .then(|| ingest_ns as f64 / result.ingested_samples as f64);
     if measured && result.ingested_samples > 0 {
-        let per_sample = |ns: u64| Some(ns as f64 / result.ingested_samples as f64);
+        let per_sample = |ns: u64| ns as f64 / result.ingested_samples as f64;
+        let totals = run_totals(&result.ingest);
         row.ingest_cpu_ns_per_sample_measured_runs = measured_runs(&result.ingest);
-        row.ingest_cpu_ns_per_sample_min = per_sample(sum_of_step(&result.ingest, true));
-        row.ingest_cpu_ns_per_sample_max = per_sample(sum_of_step(&result.ingest, false));
+        row.ingest_cpu_ns_per_sample_min = totals.iter().copied().min().map(per_sample);
+        row.ingest_cpu_ns_per_sample_max = totals.iter().copied().max().map(per_sample);
     }
     let evaluations = result.evaluate.len();
     if measured && evaluations > 0 {
@@ -982,10 +980,11 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
             .map(|job| step_cpu_ns(&job.median))
             .sum();
         row.query_cpu_ms_per_evaluation = Some(query_ns as f64 / 1e6 / evaluations as f64);
-        let per_evaluation = |ns: u64| Some(ns as f64 / 1e6 / evaluations as f64);
+        let per_evaluation = |ns: u64| ns as f64 / 1e6 / evaluations as f64;
+        let totals = run_totals(&result.evaluate);
         row.query_cpu_ms_per_evaluation_measured_runs = measured_runs(&result.evaluate);
-        row.query_cpu_ms_per_evaluation_min = per_evaluation(sum_of_step(&result.evaluate, true));
-        row.query_cpu_ms_per_evaluation_max = per_evaluation(sum_of_step(&result.evaluate, false));
+        row.query_cpu_ms_per_evaluation_min = totals.iter().copied().min().map(per_evaluation);
+        row.query_cpu_ms_per_evaluation_max = totals.iter().copied().max().map(per_evaluation);
         row.engine_counter_cpu_ms_per_evaluation = result
             .evaluate
             .iter()
