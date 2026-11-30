@@ -153,10 +153,11 @@ pub struct OneShotReportRow {
     pub hot_min_harness_cpu_seconds: Option<f64>,
     pub hot_median_harness_cpu_seconds: Option<f64>,
     pub hot_max_harness_cpu_seconds: Option<f64>,
-    pub first_run_peak_memory_bytes: Option<f64>,
-    pub hot_min_peak_memory_bytes: Option<f64>,
-    pub hot_median_peak_memory_bytes: Option<f64>,
-    pub hot_max_peak_memory_bytes: Option<f64>,
+    pub first_run_sampled_peak_memory_bytes: Option<f64>,
+    pub hot_min_sampled_peak_memory_bytes: Option<f64>,
+    pub hot_median_sampled_peak_memory_bytes: Option<f64>,
+    pub hot_max_sampled_peak_memory_bytes: Option<f64>,
+    pub memory_peak_since_group_started_bytes: Option<f64>,
     pub hot_max_wall_seconds: Option<f64>,
     pub hot_max_engine_seconds: Option<f64>,
     pub hot_min_engine_cpu_seconds: Option<f64>,
@@ -202,7 +203,7 @@ struct Timing {
     engine: FirstAndHot,
     engine_cpu: FirstAndHot,
     harness_cpu: FirstAndHot,
-    peak_memory: FirstAndHot,
+    sampled_peak_memory: FirstAndHot,
 }
 
 fn every<'a>(
@@ -237,8 +238,20 @@ fn timing_of(query: &QueryRecord) -> Timing {
         engine: first_and_hot(query, |run| run.engine_reported_seconds),
         engine_cpu: first_and_hot(query, |run| run.engine_reported_cpu_seconds),
         harness_cpu: first_and_hot(query, |run| run.harness_cpu_seconds),
-        peak_memory: first_and_hot(query, |run| run.peak_memory_bytes.map(|bytes| bytes as f64)),
+        sampled_peak_memory: first_and_hot(query, |run| {
+            run.sampled_peak_memory_bytes.map(|bytes| bytes as f64)
+        }),
     }
+}
+
+fn memory_peak_since_group_started(query: &QueryRecord) -> Option<f64> {
+    query
+        .runs
+        .iter()
+        .filter(|run| run.error.is_none())
+        .filter_map(|run| run.memory_peak_since_group_started_bytes)
+        .max()
+        .map(|bytes| bytes as f64)
 }
 
 pub fn one_shot_report(
@@ -311,10 +324,11 @@ pub fn one_shot_report(
                 hot_min_harness_cpu_seconds: timing.harness_cpu.hot_min,
                 hot_median_harness_cpu_seconds: timing.harness_cpu.hot_median,
                 hot_max_harness_cpu_seconds: timing.harness_cpu.hot_max,
-                first_run_peak_memory_bytes: timing.peak_memory.first,
-                hot_min_peak_memory_bytes: timing.peak_memory.hot_min,
-                hot_median_peak_memory_bytes: timing.peak_memory.hot_median,
-                hot_max_peak_memory_bytes: timing.peak_memory.hot_max,
+                first_run_sampled_peak_memory_bytes: timing.sampled_peak_memory.first,
+                hot_min_sampled_peak_memory_bytes: timing.sampled_peak_memory.hot_min,
+                hot_median_sampled_peak_memory_bytes: timing.sampled_peak_memory.hot_median,
+                hot_max_sampled_peak_memory_bytes: timing.sampled_peak_memory.hot_max,
+                memory_peak_since_group_started_bytes: memory_peak_since_group_started(query),
                 hot_max_wall_seconds: timing.wall.hot_max,
                 hot_max_engine_seconds: timing.engine.hot_max,
                 hot_min_engine_cpu_seconds: timing.engine_cpu.hot_min,
@@ -493,10 +507,11 @@ impl OneShotReport {
                 "hot_min_harness_cpu_seconds",
                 "hot_median_harness_cpu_seconds",
                 "hot_max_harness_cpu_seconds",
-                "first_run_peak_memory_bytes",
-                "hot_min_peak_memory_bytes",
-                "hot_median_peak_memory_bytes",
-                "hot_max_peak_memory_bytes",
+                "first_run_sampled_peak_memory_bytes",
+                "hot_min_sampled_peak_memory_bytes",
+                "hot_median_sampled_peak_memory_bytes",
+                "hot_max_sampled_peak_memory_bytes",
+                "memory_peak_since_group_started_bytes",
                 "hot_max_wall_seconds",
                 "hot_max_engine_seconds",
                 "hot_min_engine_cpu_seconds",
@@ -545,10 +560,11 @@ impl OneShotReport {
                     format_number(row.hot_min_harness_cpu_seconds),
                     format_number(row.hot_median_harness_cpu_seconds),
                     format_number(row.hot_max_harness_cpu_seconds),
-                    format_number(row.first_run_peak_memory_bytes),
-                    format_number(row.hot_min_peak_memory_bytes),
-                    format_number(row.hot_median_peak_memory_bytes),
-                    format_number(row.hot_max_peak_memory_bytes),
+                    format_number(row.first_run_sampled_peak_memory_bytes),
+                    format_number(row.hot_min_sampled_peak_memory_bytes),
+                    format_number(row.hot_median_sampled_peak_memory_bytes),
+                    format_number(row.hot_max_sampled_peak_memory_bytes),
+                    format_number(row.memory_peak_since_group_started_bytes),
                     format_number(row.hot_max_wall_seconds),
                     format_number(row.hot_max_engine_seconds),
                     format_number(row.hot_min_engine_cpu_seconds),
@@ -651,7 +667,7 @@ impl OneShotReport {
             "truth runs agree".into(),
             "answered exactly".into(),
             "hot median harness CPU s".into(),
-            "hot median peak memory MiB".into(),
+            "hot median sampled peak memory MiB".into(),
         ]);
         text.push_str(&format!("| {} |\n", header.join(" | ")));
         text.push_str(&format!("|{}\n", " --- |".repeat(header.len())));
@@ -681,7 +697,7 @@ impl OneShotReport {
                     .map_or_else(String::new, |exact| format!("{exact}/{}", row.runs)),
                 format_for_reading(row.hot_median_harness_cpu_seconds),
                 format_for_reading(
-                    row.hot_median_peak_memory_bytes
+                    row.hot_median_sampled_peak_memory_bytes
                         .map(|bytes| bytes / (1024.0 * 1024.0)),
                 ),
             ]);

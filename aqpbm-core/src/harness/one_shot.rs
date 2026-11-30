@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::harness::cgroup::CgroupSource;
 use crate::harness::engine::{EngineDescription, EngineError, SqlDialect, WorkloadSpec};
 use crate::harness::machine::MachineDescription;
-use crate::harness::protocol::{CgroupCpuClock, ChildProcesses, CpuClock, ProtocolError};
+use crate::harness::protocol::{
+    CgroupCpuClock, ChildProcesses, CpuClock, PeakMemorySampler, ProtocolError,
+    MEMORY_SAMPLE_INTERVAL, SAMPLES_PROCESS_MEMORY,
+};
 
 pub const LINUX_DROP_CACHES: &str = "/proc/sys/vm/drop_caches";
 
@@ -266,6 +269,12 @@ pub struct RunRecord {
     pub harness_cpu_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_peak_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_samples_during_run: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_peak_since_group_started_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,23 +343,29 @@ enum CpuAndMemory {
     ChildProcesses(ChildProcesses),
 }
 
-struct RunUsage {
-    cpu_seconds: Option<f64>,
-    peak_memory_bytes: Option<u64>,
+struct RunStart {
+    cpu_ns: u64,
+    memory: Option<PeakMemorySampler>,
 }
 
-const NOT_MEASURED: RunUsage = RunUsage {
-    cpu_seconds: None,
-    peak_memory_bytes: None,
-};
+#[derive(Default)]
+struct RunUsage {
+    cpu_seconds: Option<f64>,
+    sampled_peak_memory_bytes: Option<u64>,
+    memory_samples_during_run: Option<u32>,
+    memory_peak_since_group_started_bytes: Option<u64>,
+}
 
 impl CpuAndMemory {
     fn new(accounting: OneShotCpuAccounting) -> Result<CpuAndMemory, ProtocolError> {
         Ok(match accounting {
-            OneShotCpuAccounting::Cgroup(source) => CpuAndMemory::Cgroup {
-                clock: Box::new(CgroupCpuClock::new(source.clone())?),
-                source,
-            },
+            OneShotCpuAccounting::Cgroup(source) => {
+                let clock = Box::new(CgroupCpuClock::new(source.clone())?);
+                if let CgroupSource::Local(_) = &source {
+                    source.memory_current_bytes()?;
+                }
+                CpuAndMemory::Cgroup { source, clock }
+            }
             OneShotCpuAccounting::ChildProcesses(children) => {
                 CpuAndMemory::ChildProcesses(children)
             }
@@ -358,11 +373,15 @@ impl CpuAndMemory {
     }
 
     fn source(&self) -> String {
-        let group = match self {
+        let every = format!("every {} ms", MEMORY_SAMPLE_INTERVAL.as_millis());
+        match self {
             CpuAndMemory::Cgroup {
                 source: CgroupSource::Local(directory),
                 ..
-            } => directory.display().to_string(),
+            } => format!(
+                "cgroup {}: cpu.stat around each run; memory.current read right before each run, {every} during it and right after it, the largest reading as the run's peak",
+                directory.display()
+            ),
             CpuAndMemory::Cgroup {
                 source:
                     CgroupSource::Remote {
@@ -371,43 +390,78 @@ impl CpuAndMemory {
                         ..
                     },
                 ..
-            } => format!("{host}:{} over SSH", cgroup_directory.display()),
-            CpuAndMemory::ChildProcesses(_) => {
-                return "the processes the adapter started for each run: their user and system CPU and largest resident set size, from wait4".into();
-            }
-        };
-        format!("cgroup {group}: cpu.stat around each run, memory.peak since the group started")
+            } => format!(
+                "cgroup {host}:{} over SSH: cpu.stat around each run; memory.peak after each run, the most the group has held since the group started, as SSH cannot read memory.current {every}",
+                cgroup_directory.display()
+            ),
+            CpuAndMemory::ChildProcesses(_) if SAMPLES_PROCESS_MEMORY => format!(
+                "the processes the adapter started for each run: their user and system CPU from wait4; VmHWM from /proc/<pid>/status, summed over each process and its descendants, read right after the process starts, {every} while it runs and right before it is reaped, the largest reading as the run's peak"
+            ),
+            CpuAndMemory::ChildProcesses(_) => "the processes the adapter started for each run: their user and system CPU from wait4; memory not measured, as VmHWM is read from /proc/<pid>/status, which only Linux has".into(),
+        }
     }
 
-    fn before_run(&self) -> u64 {
+    fn before_run(&self) -> RunStart {
         match self {
-            CpuAndMemory::Cgroup { clock, .. } => clock.process_cpu_ns(),
+            CpuAndMemory::Cgroup { source, clock } => {
+                let memory = match source {
+                    CgroupSource::Local(_) => {
+                        let source = source.clone();
+                        Some(PeakMemorySampler::start(
+                            MEMORY_SAMPLE_INTERVAL,
+                            move || source.memory_current_bytes().ok(),
+                        ))
+                    }
+                    CgroupSource::Remote { .. } => None,
+                };
+                RunStart {
+                    cpu_ns: clock.process_cpu_ns(),
+                    memory,
+                }
+            }
             CpuAndMemory::ChildProcesses(children) => {
                 children.take();
-                0
+                RunStart {
+                    cpu_ns: 0,
+                    memory: None,
+                }
             }
         }
     }
 
-    fn after_run(&self, cpu_ns_before: u64) -> Result<RunUsage, ProtocolError> {
+    fn after_run(&self, start: RunStart) -> Result<RunUsage, ProtocolError> {
         match self {
             CpuAndMemory::Cgroup { source, clock } => {
-                let cpu_ns = clock.process_cpu_ns().saturating_sub(cpu_ns_before);
+                let cpu_seconds =
+                    Some(clock.process_cpu_ns().saturating_sub(start.cpu_ns) as f64 / 1e9);
+                let memory = start.memory.map(PeakMemorySampler::finish);
                 if let Some(error) = clock.take_read_error() {
                     return Err(error);
                 }
-                Ok(RunUsage {
-                    cpu_seconds: Some(cpu_ns as f64 / 1e9),
-                    peak_memory_bytes: source.memory()?.lifetime_peak_bytes,
+                Ok(match memory {
+                    Some(memory) => RunUsage {
+                        cpu_seconds,
+                        sampled_peak_memory_bytes: memory.peak_bytes,
+                        memory_samples_during_run: Some(memory.samples),
+                        memory_peak_since_group_started_bytes: None,
+                    },
+                    None => RunUsage {
+                        cpu_seconds,
+                        memory_peak_since_group_started_bytes: source.memory()?.lifetime_peak_bytes,
+                        ..RunUsage::default()
+                    },
                 })
             }
             CpuAndMemory::ChildProcesses(children) => {
                 let usage = children.take();
                 Ok(match usage.processes {
-                    0 => NOT_MEASURED,
+                    0 => RunUsage::default(),
                     _ => RunUsage {
                         cpu_seconds: Some(usage.cpu_ns as f64 / 1e9),
-                        peak_memory_bytes: Some(usage.peak_resident_set_size_bytes),
+                        sampled_peak_memory_bytes: usage.sampled_peak_memory_bytes,
+                        memory_samples_during_run: SAMPLES_PROCESS_MEMORY
+                            .then_some(usage.memory_samples),
+                        memory_peak_since_group_started_bytes: None,
                     },
                 })
             }
@@ -561,19 +615,22 @@ pub fn run_one_shot_queries(
                     engine_reported_cpu_seconds: None,
                     harness_cpu_seconds: None,
                     peak_memory_bytes: None,
+                    sampled_peak_memory_bytes: None,
+                    memory_samples_during_run: None,
+                    memory_peak_since_group_started_bytes: None,
                     details: BTreeMap::new(),
                     result: None,
                     error: Some(error),
                 });
                 break;
             }
-            let cpu_ns_before = cpu_and_memory.as_ref().map(CpuAndMemory::before_run);
+            let run_start = cpu_and_memory.as_ref().map(CpuAndMemory::before_run);
             let start = Instant::now();
             let outcome = engine.run_query(sql);
             let wall_seconds = start.elapsed().as_secs_f64();
-            let usage = match (&cpu_and_memory, cpu_ns_before) {
-                (Some(cpu_and_memory), Some(before)) => cpu_and_memory.after_run(before)?,
-                _ => NOT_MEASURED,
+            let usage = match (&cpu_and_memory, run_start) {
+                (Some(cpu_and_memory), Some(run_start)) => cpu_and_memory.after_run(run_start)?,
+                _ => RunUsage::default(),
             };
             match outcome {
                 Ok(answer) => runs.push(RunRecord {
@@ -584,7 +641,11 @@ pub fn run_one_shot_queries(
                         .engine_reported_cpu_seconds
                         .or_else(|| engine.last_query_cpu_seconds()),
                     harness_cpu_seconds: usage.cpu_seconds,
-                    peak_memory_bytes: usage.peak_memory_bytes,
+                    peak_memory_bytes: None,
+                    sampled_peak_memory_bytes: usage.sampled_peak_memory_bytes,
+                    memory_samples_during_run: usage.memory_samples_during_run,
+                    memory_peak_since_group_started_bytes: usage
+                        .memory_peak_since_group_started_bytes,
                     details: answer.details,
                     result: Some(answer.table),
                     error: None,
@@ -596,7 +657,11 @@ pub fn run_one_shot_queries(
                         engine_reported_seconds: None,
                         engine_reported_cpu_seconds: None,
                         harness_cpu_seconds: usage.cpu_seconds,
-                        peak_memory_bytes: usage.peak_memory_bytes,
+                        peak_memory_bytes: None,
+                        sampled_peak_memory_bytes: usage.sampled_peak_memory_bytes,
+                        memory_samples_during_run: usage.memory_samples_during_run,
+                        memory_peak_since_group_started_bytes: usage
+                            .memory_peak_since_group_started_bytes,
                         details: BTreeMap::new(),
                         result: None,
                         error: Some(error.0),

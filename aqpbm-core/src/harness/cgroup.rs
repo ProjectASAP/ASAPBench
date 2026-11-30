@@ -117,9 +117,13 @@ impl CgroupSource {
         CgroupCpu::parse(&self.read("cpu.stat")?)
     }
 
+    pub fn memory_current_bytes(&self) -> Result<u64, CgroupError> {
+        parse_number("memory.current", self.read("memory.current")?.trim())
+    }
+
     /// The memory files read once; `memory.peak` is absent before Linux 5.19.
     pub fn memory(&self) -> Result<CgroupMemory, CgroupError> {
-        let current_bytes = parse_number("memory.current", self.read("memory.current")?.trim())?;
+        let current_bytes = self.memory_current_bytes()?;
         let lifetime_peak_bytes = match self.read("memory.peak") {
             Ok(text) => Some(parse_number("memory.peak", text.trim())?),
             Err(CgroupError::NotFound(_)) => None,

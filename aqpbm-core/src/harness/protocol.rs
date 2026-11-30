@@ -8,8 +8,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::metrics::{CpuTimeSampler, ThreadCpuTime};
 
@@ -402,11 +402,164 @@ pub fn processes_memory(proc_root: &Path, pids: &[u32]) -> Result<ProcessesMemor
     Ok(memory)
 }
 
+pub const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
+
+pub const SAMPLES_PROCESS_MEMORY: bool = cfg!(target_os = "linux");
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SampledPeak {
+    pub peak_bytes: Option<u64>,
+    pub samples: u32,
+}
+
+impl SampledPeak {
+    fn include(&mut self, bytes: Option<u64>) {
+        self.peak_bytes = self.peak_bytes.max(bytes);
+    }
+}
+
+type MemoryRead = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+type StopSignal = Arc<(Mutex<bool>, Condvar)>;
+
+pub struct PeakMemorySampler {
+    read: MemoryRead,
+    first_reading: Option<u64>,
+    stop: StopSignal,
+    thread: Option<std::thread::JoinHandle<SampledPeak>>,
+}
+
+impl PeakMemorySampler {
+    pub fn start(
+        interval: Duration,
+        read: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    ) -> PeakMemorySampler {
+        let read: MemoryRead = Arc::new(read);
+        let first_reading = read();
+        let stop: StopSignal = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread = {
+            let read = Arc::clone(&read);
+            let stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("memory-sampler".into())
+                .spawn(move || sample_until_stopped(interval, read.as_ref(), &stop))
+                .ok()
+        };
+        PeakMemorySampler {
+            read,
+            first_reading,
+            stop,
+            thread,
+        }
+    }
+
+    pub fn finish(mut self) -> SampledPeak {
+        self.signal_stop();
+        let mut peak = self
+            .thread
+            .take()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_default();
+        peak.include(self.first_reading);
+        peak.include((self.read)());
+        peak
+    }
+
+    fn signal_stop(&self) {
+        let (stopped, wake) = &*self.stop;
+        *stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_all();
+    }
+}
+
+impl Drop for PeakMemorySampler {
+    fn drop(&mut self) {
+        self.signal_stop();
+    }
+}
+
+fn sample_until_stopped(
+    interval: Duration,
+    read: &(dyn Fn() -> Option<u64> + Send + Sync),
+    stop: &(Mutex<bool>, Condvar),
+) -> SampledPeak {
+    let (stopped, wake) = stop;
+    let mut peak = SampledPeak::default();
+    let mut next = Instant::now() + interval;
+    loop {
+        let mut guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if *guard {
+                return peak;
+            }
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            guard = wake
+                .wait_timeout(guard, next - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(guard);
+        let bytes = read();
+        if bytes.is_some() {
+            peak.samples += 1;
+        }
+        peak.include(bytes);
+        next = (next + interval).max(Instant::now());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_tree_peak_resident_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
+    let mut pending = vec![pid];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = None;
+    while let Some(pid) = pending.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let process = proc_root.join(pid.to_string());
+        let Ok(bytes) = proc_file_bytes(pid, &process.join("status"), "VmHWM:") else {
+            continue;
+        };
+        total = Some(total.unwrap_or(0) + bytes);
+        let Ok(tasks) = std::fs::read_dir(process.join("task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            if let Ok(children) = std::fs::read_to_string(task.path().join("children")) {
+                pending.extend(
+                    children
+                        .split_whitespace()
+                        .filter_map(|child| child.parse::<u32>().ok()),
+                );
+            }
+        }
+    }
+    total
+}
+
+#[cfg(target_os = "linux")]
+fn process_memory_sampler(pid: u32) -> Option<PeakMemorySampler> {
+    Some(PeakMemorySampler::start(
+        MEMORY_SAMPLE_INTERVAL,
+        move || process_tree_peak_resident_bytes(Path::new("/proc"), pid),
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_memory_sampler(_pid: u32) -> Option<PeakMemorySampler> {
+    None
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChildUsage {
     pub processes: u32,
     pub cpu_ns: u64,
-    pub peak_resident_set_size_bytes: u64,
+    pub sampled_peak_memory_bytes: Option<u64>,
+    pub memory_samples: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -419,9 +572,10 @@ impl ChildProcesses {
         if let Some(usage) = usage {
             total.processes += 1;
             total.cpu_ns += usage.cpu_ns;
-            total.peak_resident_set_size_bytes = total
-                .peak_resident_set_size_bytes
-                .max(usage.peak_resident_set_size_bytes);
+            total.sampled_peak_memory_bytes = total
+                .sampled_peak_memory_bytes
+                .max(usage.sampled_peak_memory_bytes);
+            total.memory_samples += usage.memory_samples;
         }
         Ok(output)
     }
@@ -440,6 +594,7 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let memory = process_memory_sampler(child.id());
     let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
     let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
     let stderr_reader = std::thread::spawn(move || {
@@ -452,6 +607,7 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
     let stderr = stderr_reader
         .join()
         .unwrap_or_else(|_| Err(std::io::Error::other("reading stderr panicked")));
+    let memory = memory.map(PeakMemorySampler::finish).unwrap_or_default();
     let pid = child.id() as libc::pid_t;
     let mut status = 0;
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
@@ -469,11 +625,6 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
     stdout_read?;
     let stderr = stderr?;
     let microseconds = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
-    let resident_set_size_unit: u64 = if cfg!(target_vendor = "apple") {
-        1
-    } else {
-        1024
-    };
     Ok((
         Output {
             status: std::process::ExitStatus::from_raw(status),
@@ -483,7 +634,8 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
         Some(ChildUsage {
             processes: 1,
             cpu_ns: (microseconds(usage.ru_utime) + microseconds(usage.ru_stime)) * 1_000,
-            peak_resident_set_size_bytes: usage.ru_maxrss.max(0) as u64 * resident_set_size_unit,
+            sampled_peak_memory_bytes: memory.peak_bytes,
+            memory_samples: memory.samples,
         }),
     ))
 }

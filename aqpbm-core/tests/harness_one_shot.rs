@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::engine::{
@@ -12,7 +15,9 @@ use aqpbm_core::harness::one_shot::{
     run_one_shot_queries, OneShotCpuAccounting, OneShotError, OneShotQueryEngine, OneShotSchedule,
     OneShotSetup, QueryRun, ResultTable, ResultValue,
 };
-use aqpbm_core::harness::protocol::ChildProcesses;
+use aqpbm_core::harness::protocol::{
+    ChildProcesses, PeakMemorySampler, SampledPeak, SAMPLES_PROCESS_MEMORY,
+};
 use aqpbm_core::harness::run_directory::RunDirectory;
 
 struct TempDirectory(PathBuf);
@@ -647,11 +652,13 @@ fn the_harness_reads_the_cpu_and_peak_memory_of_each_runs_child_processes() {
         &mut |_| {},
     )
     .unwrap();
-    assert!(result
-        .cpu_and_memory_source
-        .as_deref()
-        .unwrap()
-        .contains("wait4"));
+    let source = result.cpu_and_memory_source.as_deref().unwrap();
+    assert!(source.contains("CPU from wait4"), "{source}");
+    assert_eq!(
+        source.contains("VmHWM from /proc/<pid>/status"),
+        SAMPLES_PROCESS_MEMORY,
+        "{source}"
+    );
     let runs: Vec<_> = result
         .queries
         .iter()
@@ -664,7 +671,23 @@ fn the_harness_reads_the_cpu_and_peak_memory_of_each_runs_child_processes() {
             vec![vec![ResultValue::Integer(20000)]]
         );
         assert!(run.harness_cpu_seconds.unwrap() > 0.0, "{run:?}");
-        assert!(run.peak_memory_bytes.unwrap() > 0, "{run:?}");
+        assert_eq!(
+            run.sampled_peak_memory_bytes.is_some_and(|bytes| bytes > 0),
+            SAMPLES_PROCESS_MEMORY,
+            "{run:?}"
+        );
+        assert_eq!(
+            run.memory_samples_during_run.is_some(),
+            SAMPLES_PROCESS_MEMORY,
+            "{run:?}"
+        );
+        assert_eq!(
+            (
+                run.peak_memory_bytes,
+                run.memory_peak_since_group_started_bytes
+            ),
+            (None, None)
+        );
     }
 
     let mut unmeasured = ScriptedEngine {
@@ -683,24 +706,117 @@ fn the_harness_reads_the_cpu_and_peak_memory_of_each_runs_child_processes() {
         .queries
         .iter()
         .flat_map(|query| &query.runs)
-        .all(|run| run.harness_cpu_seconds.is_none() && run.peak_memory_bytes.is_none()));
+        .all(|run| run.harness_cpu_seconds.is_none()
+            && run.sampled_peak_memory_bytes.is_none()
+            && run.memory_samples_during_run.is_none()));
+}
+
+#[test]
+fn the_sampler_keeps_the_largest_reading_and_counts_the_samples_between_the_first_and_last_reads() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&calls);
+    let sampler = PeakMemorySampler::start(Duration::from_millis(5), move || {
+        Some(10 * (counted.fetch_add(1, Ordering::SeqCst) + 1))
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    let peak = sampler.finish();
+    let calls = calls.load(Ordering::SeqCst);
+    assert!(calls >= 3, "{calls}");
+    assert_eq!(
+        peak,
+        SampledPeak {
+            peak_bytes: Some(10 * calls),
+            samples: calls as u32 - 2,
+        }
+    );
+
+    let reads = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&reads);
+    let gone_after_the_first_read = PeakMemorySampler::start(Duration::from_millis(5), move || {
+        (counted.fetch_add(1, Ordering::SeqCst) == 0).then_some(42)
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        gone_after_the_first_read.finish(),
+        SampledPeak {
+            peak_bytes: Some(42),
+            samples: 0,
+        }
+    );
+    assert!(reads.load(Ordering::SeqCst) >= 3);
+}
+
+#[cfg(target_os = "linux")]
+fn own_peak_resident_bytes() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kilobytes: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.trim().strip_suffix("kB"))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap();
+    kilobytes * 1024
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_childs_peak_memory_is_its_own_and_its_descendants_not_the_harnesss() {
+    let mut held = vec![0u8; 384 << 20];
+    for page in held.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    let harness_peak_bytes = own_peak_resident_bytes();
+    assert!(harness_peak_bytes >= 384 << 20, "{harness_peak_bytes}");
+    let children = ChildProcesses::default();
+    let output = children
+        .output(Command::new("sh").args([
+            "-c",
+            "dd if=/dev/zero of=/dev/null bs=32M count=40 2>/dev/null; sleep 0.05",
+        ]))
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let usage = children.take();
+    let peak = usage.sampled_peak_memory_bytes.unwrap();
+    assert!(
+        peak >= 32 << 20,
+        "dd, a child of the shell, fills a 32 MiB buffer and frees it before the shell exits: {peak}"
+    );
+    assert!(
+        peak < 128 << 20,
+        "the harness holds {harness_peak_bytes} bytes: {peak}"
+    );
+    assert!(usage.memory_samples >= 1, "{usage:?}");
+    std::hint::black_box(&held);
 }
 
 struct CgroupServerEngine {
     group: PathBuf,
+    ssh_program: Option<String>,
     usage_usec: u64,
     throttle_on_call: Option<u32>,
     calls: u32,
 }
 
-fn write_group(group: &Path, usage_usec: u64, nr_throttled: u64, peak_bytes: u64) {
+impl CgroupServerEngine {
+    fn new(group: &Path) -> CgroupServerEngine {
+        CgroupServerEngine {
+            group: group.to_path_buf(),
+            ssh_program: None,
+            usage_usec: 10_000,
+            throttle_on_call: None,
+            calls: 0,
+        }
+    }
+}
+
+fn write_group(group: &Path, usage_usec: u64, nr_throttled: u64, current_bytes: u64) {
     std::fs::write(
         group.join("cpu.stat"),
         format!("usage_usec {usage_usec}\nnr_throttled {nr_throttled}\n"),
     )
     .unwrap();
-    std::fs::write(group.join("memory.current"), "1048576\n").unwrap();
-    std::fs::write(group.join("memory.peak"), format!("{peak_bytes}\n")).unwrap();
+    std::fs::write(group.join("memory.current"), format!("{current_bytes}\n")).unwrap();
+    std::fs::write(group.join("memory.peak"), "90000000\n").unwrap();
     std::fs::write(group.join("memory.stat"), "anon 524288\nfile 262144\n").unwrap();
 }
 
@@ -733,7 +849,7 @@ impl OneShotQueryEngine for CgroupServerEngine {
             &self.group,
             self.usage_usec,
             throttled,
-            4_000_000 + u64::from(self.calls),
+            2_000_000 + 1_000 * u64::from(self.calls),
         );
         Ok(QueryRun {
             table: ResultTable {
@@ -746,27 +862,27 @@ impl OneShotQueryEngine for CgroupServerEngine {
         })
     }
     fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
-        Some(OneShotCpuAccounting::Cgroup(CgroupSource::Local(
-            self.group.clone(),
-        )))
+        Some(OneShotCpuAccounting::Cgroup(match &self.ssh_program {
+            Some(ssh_program) => CgroupSource::Remote {
+                ssh_program: ssh_program.clone(),
+                host: "bench@192.0.2.1".into(),
+                cgroup_directory: self.group.clone(),
+            },
+            None => CgroupSource::Local(self.group.clone()),
+        }))
     }
 }
 
 #[test]
-fn the_harness_reads_a_servers_cgroup_around_each_run_and_refuses_a_throttled_one() {
+fn the_harness_samples_a_local_servers_cgroup_during_each_run_and_refuses_a_throttled_one() {
     let directory = TempDirectory::new("cgroup");
     let drop_caches = directory.0.join("drop_caches");
     let group = directory.0.join("group");
     std::fs::create_dir_all(&group).unwrap();
-    write_group(&group, 10_000, 0, 4_000_000);
+    write_group(&group, 10_000, 0, 1_048_576);
     let mut chosen = schedule(2, false);
     chosen.queries = vec!["1".into()];
-    let mut engine = CgroupServerEngine {
-        group: group.clone(),
-        usage_usec: 10_000,
-        throttle_on_call: None,
-        calls: 0,
-    };
+    let mut engine = CgroupServerEngine::new(&group);
     let result = run_one_shot_queries(
         &mut engine,
         &workload(),
@@ -776,27 +892,34 @@ fn the_harness_reads_a_servers_cgroup_around_each_run_and_refuses_a_throttled_on
     .unwrap();
     let source = result.cpu_and_memory_source.unwrap();
     assert!(
-        source.starts_with(&format!("cgroup {}", group.display())),
+        source.starts_with(&format!("cgroup {}: ", group.display()))
+            && source.contains("memory.current read right before each run, every 10 ms")
+            && !source.contains("since the group started"),
         "{source}"
     );
     let runs = &result.queries[0].runs;
     assert_eq!(
         runs.iter()
-            .map(|run| (run.harness_cpu_seconds, run.peak_memory_bytes))
+            .map(|run| (
+                run.harness_cpu_seconds,
+                run.sampled_peak_memory_bytes,
+                run.memory_peak_since_group_started_bytes
+            ))
             .collect::<Vec<_>>(),
         vec![
-            (Some(0.0015), Some(4_000_001)),
-            (Some(0.0015), Some(4_000_002))
+            (Some(0.0015), Some(2_001_000), None),
+            (Some(0.0015), Some(2_002_000), None)
         ]
     );
+    assert!(runs
+        .iter()
+        .all(|run| run.memory_samples_during_run.is_some()));
 
     let mut throttled = CgroupServerEngine {
-        group: group.clone(),
-        usage_usec: 10_000,
         throttle_on_call: Some(2),
-        calls: 0,
+        ..CgroupServerEngine::new(&group)
     };
-    write_group(&group, 10_000, 0, 4_000_000);
+    write_group(&group, 10_000, 0, 1_048_576);
     let error = run_one_shot_queries(
         &mut throttled,
         &workload(),
@@ -807,10 +930,8 @@ fn the_harness_reads_a_servers_cgroup_around_each_run_and_refuses_a_throttled_on
     assert!(matches!(error, OneShotError::Measurement(_)), "{error}");
 
     let mut missing = CgroupServerEngine {
-        group: directory.0.join("no-such-group"),
         usage_usec: 0,
-        throttle_on_call: None,
-        calls: 0,
+        ..CgroupServerEngine::new(&directory.0.join("no-such-group"))
     };
     let error = run_one_shot_queries(
         &mut missing,
@@ -821,4 +942,107 @@ fn the_harness_reads_a_servers_cgroup_around_each_run_and_refuses_a_throttled_on
     .unwrap_err();
     assert!(matches!(error, OneShotError::Measurement(_)), "{error}");
     assert_eq!(missing.calls, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_remote_servers_memory_is_the_peak_since_the_group_started_and_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDirectory::new("cgroup-over-ssh");
+    let drop_caches = directory.0.join("drop_caches");
+    let group = directory.0.join("group");
+    std::fs::create_dir_all(&group).unwrap();
+    write_group(&group, 10_000, 0, 1_048_576);
+    let fake_ssh = directory.0.join("fake-ssh");
+    std::fs::write(
+        &fake_ssh,
+        "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut chosen = schedule(2, false);
+    chosen.queries = vec!["1".into()];
+    let mut engine = CgroupServerEngine {
+        ssh_program: Some(fake_ssh.display().to_string()),
+        ..CgroupServerEngine::new(&group)
+    };
+    let result = run_one_shot_queries(
+        &mut engine,
+        &workload(),
+        &setup(&chosen, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap();
+    let source = result.cpu_and_memory_source.unwrap();
+    assert!(
+        source.starts_with(&format!(
+            "cgroup bench@192.0.2.1:{} over SSH: ",
+            group.display()
+        )) && source.contains(
+            "memory.peak after each run, the most the group has held since the group started"
+        ),
+        "{source}"
+    );
+    assert_eq!(
+        result.queries[0]
+            .runs
+            .iter()
+            .map(|run| (
+                run.harness_cpu_seconds,
+                run.sampled_peak_memory_bytes,
+                run.memory_samples_during_run,
+                run.memory_peak_since_group_started_bytes
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(0.0015), None, None, Some(90_000_000)),
+            (Some(0.0015), None, None, Some(90_000_000))
+        ]
+    );
+}
+
+#[test]
+fn a_result_of_the_earlier_layout_reads_and_keeps_its_peak_memory_apart() {
+    let directory = TempDirectory::new("earlier-layout");
+    let run = directory.0.join("run");
+    for sub in ["workloads", "data", "plans", "results/scripted"] {
+        std::fs::create_dir_all(run.join(sub)).unwrap();
+    }
+    let drop_caches = directory.0.join("drop_caches");
+    let schedule = schedule(1, false);
+    let mut engine = ScriptedEngine {
+        rows: Some(10),
+        ..ScriptedEngine::default()
+    };
+    let result = run_one_shot_queries(
+        &mut engine,
+        &workload(),
+        &setup(&schedule, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap();
+    let mut earlier = serde_json::to_value(&result).unwrap();
+    earlier["cpu_and_memory_source"] =
+        "the processes the adapter started for each run: their user and system CPU and largest resident set size, from wait4".into();
+    earlier["queries"][0]["runs"][0]["harness_cpu_seconds"] = 0.25.into();
+    earlier["queries"][0]["runs"][0]["peak_memory_bytes"] = 123_456.into();
+    std::fs::write(
+        run.join("results/scripted/clickbench__exact.one-shot.json"),
+        serde_json::to_string_pretty(&earlier).unwrap(),
+    )
+    .unwrap();
+    let read = RunDirectory::open(&run)
+        .unwrap()
+        .read_one_shot_results()
+        .unwrap();
+    let first = &read[0].queries[0].runs[0];
+    assert_eq!(
+        (
+            first.harness_cpu_seconds,
+            first.peak_memory_bytes,
+            first.sampled_peak_memory_bytes,
+            first.memory_peak_since_group_started_bytes
+        ),
+        (Some(0.25), Some(123_456), None, None)
+    );
 }
