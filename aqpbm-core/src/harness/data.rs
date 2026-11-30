@@ -557,7 +557,7 @@ const PHASE_CHOICE_TAG: u64 = u64::MAX;
 fn tagged_seed(seed: u64, tag: u64) -> u64 {
     match tag {
         0 => seed,
-        tag => seed ^ splitmix64(tag),
+        tag => splitmix64(seed ^ splitmix64(tag)),
     }
 }
 

@@ -61,7 +61,7 @@ fn the_use_case_1_spec_draws_a_fixed_sample_stream() {
         }
     }
     assert_eq!(series[0].points.len(), 11_340_033);
-    assert_eq!(hash, 0xca5a_35a0_1056_68dc);
+    assert_eq!(hash, 0xe0fe_1275_cc4b_add1);
 }
 
 #[test]
