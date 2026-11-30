@@ -698,6 +698,35 @@ class ReferenceBackendTest(unittest.TestCase):
             self.assertEqual(reference["queries"], [run_use_case_on_systems.unsupported_query(spec["queries"][0],
                                                                                               "refused")])
 
+    def test_a_query_the_candidate_backend_cannot_plan_is_in_no_instance_and_has_no_cost_rows(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [],
+                "queries": [text_query("q1"), text_query("q2")]}
+        args = argparse.Namespace(**{**vars(self.args("")), "reference": "victoriametrics",
+                                     "candidate": "asapquery-backend"})
+        with tempfile.TemporaryDirectory() as root:
+            self.systems(root, {"q1"}, {"q2"})
+            args.backend_dir = root
+            with mock.patch("sys.stderr"), mock.patch.object(run_use_case_on_systems, "describe_backend_plan",
+                                                             lambda plan, promql: "exact (0 materialized views)"):
+                run_use_case_on_systems.run_spec_trial(args, os.path.join(root, "spec.json"), spec, "x", root)
+                approx, _, _, unsupported = run_use_case_on_systems.run_system(
+                    args, "asapquery-backend", "spec.json", spec, "noraw", root, "exact.json")
+            with open(os.path.join(root, "noraw-summary.json")) as f:
+                report = json.load(f)
+            self.assertEqual(report["ASAPQuery-backend instances"], [["q1"]])
+            self.assertEqual(report["supported by ASAPQuery-backend"], 1)
+            self.assertEqual(report["per query"]["q2"]["ASAPQuery-backend"], {"supported": False, "reason": "refused"})
+            self.assertEqual(([q["id"] for q in approx["queries"]], unsupported), (["q1"], {"q2": "refused"}))
+            timed = [{"time": 1000, "series_returned": 1, "query_seconds": 0.001}]
+            exact = {"use_case": "x", "queries": [{"id": i, "unit": "s", "answers": [], "costs": timed}
+                                                  for i in ("q1", "q2")]}
+            case = {"signal": lambda query: "s", "split": {}, "supported_rules": lambda rows, planned: []}
+            run_use_case_on_systems.write_arm(os.path.join(root, "data"), case, "r", exact, approx, unsupported,
+                                              {}, spec)
+            with open(os.path.join(root, "data", "runs", "r", "low_level.json")) as f:
+                self.assertEqual({(r["labels"]["query"], r["labels"]["arm"]) for r in json.load(f)},
+                                 {("q1", "approx"), ("q1", "exact")})
+
 
 class TrialsTest(unittest.TestCase):
     def test_runs_after_the_first_are_named_as_run_use_case_names_them(self):

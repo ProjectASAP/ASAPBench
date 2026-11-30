@@ -880,9 +880,6 @@ def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     for q in asked["queries"]:
         if "unsupported" in q:
             unsupported[q["id"]] = q["unsupported"]
-    by_id = {q["id"]: q for q in asked["queries"]}
-    asked["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, unsupported[q["id"]])
-                        for q in spec["queries"] if q["id"] in by_id or q["id"] in unsupported]
     summary["unsupported"] = dict(unsupported)
     plans = {q["id"]: plan for plan, members in installed for q in members}
     return asked, summary, plans, unsupported
@@ -962,7 +959,10 @@ def run_reference(args, spec_path, spec, workdir, truth_path):
     asked, summary, plans, unsupported = run_system(args, args.reference, spec_path, spec, REFERENCE_ARM, workdir,
                                                     truth_path)
     if asked is None:
-        asked = unanswered_document(spec, args.reference, unsupported)
+        return unanswered_document(spec, args.reference, unsupported), summary, plans, unsupported
+    by_id = {q["id"]: q for q in asked["queries"]}
+    asked["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, unsupported[q["id"]])
+                        for q in spec["queries"] if q["id"] in by_id or q["id"] in unsupported]
     return asked, summary, plans, unsupported
 
 
@@ -995,7 +995,8 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
         approx, candidate_summary, plans, unsupported = run_system(args, args.candidate, spec_path, spec, arm,
                                                                    workdir, exact_path)
         queries = query_report(spec, reference, approx, unsupported, plans, names)
-        groups = (approx.get("groups") or [{"queries": [q["id"] for q in approx["queries"]]}]) if approx else []
+        groups = (approx.get("groups") or [{"queries": [q["id"] for q in approx["queries"]
+                                                        if q["id"] not in unsupported]}]) if approx else []
         report = {
             "spec": spec_path,
             "use_case": use_case_label(spec),
