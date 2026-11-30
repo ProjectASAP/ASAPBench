@@ -230,7 +230,7 @@ quantile_over_time(0.99, request_latency{version="canary"}[5m])
 Real: no public data labels latency as canary or stable.
 The Alibaba microservices trace 2021 has real response times for each call. <https://github.com/alibaba/clusterdata/tree/master/cluster-trace-microservices-v2021>
 We split one service's calls into canary and stable by Flagger's traffic shares, and raise the canary's latency during chosen periods.
-Synthetic (in sketch-bench): both versions draw latency from the same Pareto distribution, and the canary gets a fixed 5% of the samples.
+Synthetic (in ASAPBench): both versions draw latency from the same Pareto distribution, and the canary gets a fixed 5% of the samples.
 The canary's latency rises by 8%, which stays under the 10% tolerance, and later by 25%.
 
 **Application input data.**
@@ -298,7 +298,7 @@ LIMIT 10
 **Query input data.**
 Real: the NASA-HTTP logs from 1995 have 3.46M requests, each with the client host and a 1-second timestamp, and may be freely redistributed. <https://ita.ee.lbl.gov/html/contrib/NASA-HTTP.html>
 They average under 1 request per second, so a 5-minute window holds about 200 requests.
-Synthetic (in sketch-bench): 100K clients send requests following a Zipf distribution.
+Synthetic (in ASAPBench): 100K clients send requests following a Zipf distribution.
 Two groups of heavy clients appear in turn, sending 3% and then 2% of all requests.
 
 **Application input data.**

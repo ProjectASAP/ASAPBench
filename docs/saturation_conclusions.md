@@ -79,7 +79,7 @@ Notation:
       - Quantile sketches pass 100× from 1e5–1e6 items, because exact computation sorts.
       - Top-k at high skew is slower per item than exact; its benefit is memory only.
     - Real windows hold millions of items, so sketches save at least one to two orders of magnitude of memory.
-13. **Worst-case parameters → configuration is automated** in `scripts/recommend_config.py`. Examples:
+13. **Worst-case parameters → configuration is automated** in `scripts/studies/recommend_config.py`. Examples:
 
     | Query | Recommendation |
     |---|---|

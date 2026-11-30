@@ -1,6 +1,6 @@
 # Sketchlib-Rust Micro-benchmarks
 
-Criterion benchmarks for individual sketch operations (insert, estimate, hashing, etc.) from [sketchlib-rust](https://github.com/ProjectASAP/sketchlib-rust).
+Criterion benchmarks for individual sketch operations (insert, estimate, hashing, etc.) from [asap_sketchlib](https://github.com/ProjectASAP/asap_sketchlib).
 
 ## Running
 

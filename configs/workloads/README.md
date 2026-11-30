@@ -23,7 +23,7 @@ For complete one-minute tumbling windows, use the standard-library sweep
 driver. It invokes one benchmark process per window and appends JSONL records:
 
 \`\`\`sh
-python3 scripts/run_external_sweep.py \
+python3 scripts/dataset_tools/run_external_sweep.py \
   --workload-spec configs/workloads/google/task-usage-cpu.yaml \
   --data-root ../../benchmarks/metrics_observability/data \
   --start 1970-01-16T04:52:15Z --end 1970-01-16T05:52:15Z \

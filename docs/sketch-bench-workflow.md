@@ -6,7 +6,7 @@ In this document, the following is the example usage:
 
 ```sh
 % ./target/release/approxbench sketchbench \
-      --algorithm hll --impl lib --config 'lg_k=14' \
+      --variant hll --library lib --config 'lg_k=14' \
       --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 \
       --runs 10 --warmup-runs 3 \
       --operations insert --metrics throughput
@@ -27,16 +27,14 @@ Command group refers to benchmark against wrappers defined in `sketch-bench`.
 
 ### Sketch Instance
 
-**rename underway** be careful, will change after rename finishes
-
 The following flag is the sketch instance selection:
 
 ```sh
---algorithm hll --impl lib --config 'lg_k=14'
+--variant hll --library lib --config 'lg_k=14'
 ```
 
-`--algorithm` means the algorithm to be tested is `hll`, shorthand of HyperLogLog.
-`--impl` means which library it is from.
+`--variant` means the variant to be tested is `hll`, shorthand of HyperLogLog.
+`--library` means which library it is from.
 `lib` means `asap_sketchlib`.
 `--config` is the configuration of sketch.
 The configuration is defined by the library providing the implementation.
@@ -55,8 +53,6 @@ The example input data is interpreted as "1M data under zipf distribution, with 
 More detail about data generation can be found at [aqpbm-datagen](./aqpbm-datagen.md).
 
 ### Benchmark Specification
-
-**rename underway** will update later
 
 The following two lines are about benchmark experiment specification:
 

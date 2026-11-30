@@ -73,7 +73,7 @@ The requirement is passed as a string contains the following:
 - metrics to benchmark
   - not all metrics are supported by all sketch
 - operations to benchmark
-  - for example, `prepare_for_query` as an operation exists for KLL but missing for most sketches
+  - for example, `prepare` as an operation exists for KLL but missing for most sketches
 
 The requirement is passed as `enum` in `aqpbm-core`.
 The `registry` will register different `enum` instance for sketch instance to describe available metrics, operations and capabilities.

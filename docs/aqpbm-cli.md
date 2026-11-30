@@ -69,7 +69,7 @@ approxbench sketchbench \
 
 The first adapter slice supports BOOM Arrow, Google Cluster `task_usage`, and
 Alibaba microservice metrics. Each invocation loads one half-open window before
-measurement; the sweep helper in `scripts/run_external_sweep.py` runs complete
+measurement; the sweep helper in `scripts/dataset_tools/run_external_sweep.py` runs complete
 tumbling windows. Rows crossing an interval boundary are excluded, and empty
 windows are skipped. Missing selected values, malformed rows, NaN, and infinite
 values fail loudly. Keyed external input is tracked separately in issue #122.

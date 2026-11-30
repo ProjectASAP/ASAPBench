@@ -31,7 +31,7 @@ Sources: PromSketch (PVLDB 2025), Cloudflare, AWS Shield, Google Cloud Armor, Da
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data.
 
-The workload (`aqpbm-planeval/workloads/uc1_syn_flood.json`) runs Q1 over 10 s and 5 s (`distinct_10s`, `distinct_5s`) and Q2 over 10 s (`entropy_10s`), every 5 s. Q3 and Q4 are not in the workload.
+The workload (`aqpbm-usecase/workloads/uc1_syn_flood.json`) runs Q1 over 10 s and 5 s (`distinct_10s`, `distinct_5s`) and Q2 over 10 s (`entropy_10s`), every 5 s. Q3 and Q4 are not in the workload.
 
 ## 3. Data shape
 
@@ -78,7 +78,7 @@ Ours, not from a public source, to study how a rule can use the error bound:
 
 ## 5. End-to-end candidates
 
-| ID | Query | On each result | Aggregation | From | Rule in `scripts/` |
+| ID | Query | On each result | Aggregation | From | Rule in `scripts/use_cases/` |
 | --- | --- | --- | --- | --- | --- |
 | E1 | Q1 over 10 s and 5 s, and Q2 over 10 s, every 5 s | Holds when `distinct_10s` > 3,000, `distinct_5s` > 1,700 or `entropy_10s` > 8.5 | Fires while any condition holds | Current workload (PromSketch) | `threshold_alert.py` |
 | E2 | Q1 | Unique source IPs deviate from the baseline | None | Datadog | Not implemented |

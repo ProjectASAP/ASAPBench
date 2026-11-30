@@ -5,12 +5,12 @@
 - KLL k {50, 200, 800} and DDSketch alpha_dd {0.005, 0.01, 0.02, 0.05} x Pareto a {1.1, 1.5, 2, 3}, 10 seeds.
 
 Run on an otherwise idle machine (accuracy only). Plots by
-`scripts/plot_saturation_merge.py`: one `merge_error_vs_N__<sketch>__<config>.png`
+`scripts/studies/plot_saturation_merge.py`: one `merge_error_vs_N__<sketch>__<config>.png`
 per config (m = 1 is one sketch over all N items; m = 4/16/64 split the stream
 into contiguous shards, sketch each, merge), and `merge_ratio_at_nmax.png`
 (merged / single error at N = 1e7; precision for top-k, so < 1 is worse).
 
-`recommendations_with_merge.csv`: `scripts/recommend_config.py` rerun with these
+`recommendations_with_merge.csv`: `scripts/studies/recommend_config.py` rerun with these
 merge curves (`--merge-curves`), so top-k and KLL recommendations use the error
 at the query's shard count m = S / x instead of the single-sketch curve.
 

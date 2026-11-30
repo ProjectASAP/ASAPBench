@@ -18,8 +18,6 @@ members = [
 ]
 ```
 
-Notice: the `sketch-runtime` is a placeholder, which doesn't contain anything essential or meaningful or executable or understandable at this moment.
-
 ### Idea to keep in mind
 
 The benchmark framework should add minimal overhead as well as not optimize away what is being benchmarked.
@@ -77,7 +75,7 @@ aqpbm-usecase["`**aqpbm-usecase**
 - sample generation
 - answer scoring`"]
 
-aqpbm-planeval["`**aqpbm-planeval**
+planeval["`**system-bench: planeval**
 - ASAPPlanner planner and executor in process
 - recurring queries at every evaluation time`"]
 
@@ -88,7 +86,7 @@ aqpbm-systemeval["`**aqpbm-systemeval**
 aqpbm-usecase --->|"data generation requirement"| aqpbm-datagen
 aqpbm-usecase --->|"necessary components"| aqpbm-core
 
-aqpbm-planeval ---> aqpbm-usecase
+planeval ---> aqpbm-usecase
 aqpbm-systemeval ---> aqpbm-usecase
 
 class aqp-bench,runtime future
@@ -97,10 +95,10 @@ spacer~~~cli
 
 end
 
-commandline_input --->|"benchmark setup"| aqpbm-planeval
+commandline_input --->|"benchmark setup"| planeval
 commandline_input --->|"benchmark setup"| aqpbm-systemeval
 
-aqpbm-planeval ---->|"result"| output
+planeval ---->|"result"| output
 aqpbm-systemeval ---->|"result"| output
 
 classDef future stroke-dasharray: 5 5

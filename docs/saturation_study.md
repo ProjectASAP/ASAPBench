@@ -8,7 +8,7 @@ length N* past which an exact answer costs 10x (100x) more than the sketch.
 It is stacked on PR #129 (`dev-milind-turboprom`) and does not change
 `rqe-optimizer` (now in ASAPQuery) or its atomic-cost table; it only adds a Pareto generator
 (`--dataset pareto`, at `--dtype f64` or `i64`) and
-`scripts/study_saturation.py`.
+`scripts/studies/study_saturation.py`.
 
 ## Definition of N_sat
 
@@ -160,7 +160,7 @@ really gets expensive a bit sooner).
 
 ## From data parameters to a configuration
 
-`scripts/recommend_config.py` turns the worst case each query's data shows
+`scripts/studies/recommend_config.py` turns the worst case each query's data shows
 into a recommended config per sketch family, writing `out/recommendations.csv`
 (`dataset, query_id, range, family, config, est_error, target, meets_target,
 n_sat, flags`, the cost columns `memory_bytes, insert_ns_per_item,
@@ -206,9 +206,9 @@ used), `N below grid`, `not saturated` (never saturated in the grid),
 rows=3`, `target not met`.
 
 ```bash
-python3 scripts/recommend_config.py \
+python3 scripts/studies/recommend_config.py \
   --merge-curves ../sketch-bench-merged/out_merge/saturation_merge_curve.csv
-python3 scripts/test_recommend_config.py
+python3 scripts/studies/test_recommend_config.py
 ```
 
 ## Running
@@ -237,21 +237,21 @@ works as is); it exits if a listed point is outside the grid.
 cargo build -p aqpbm-cli --release
 
 # Full grid to 1e7 (the run below): accuracy now, cost later on a quiet machine.
-python3 scripts/study_saturation.py --phase accuracy --n-max 1e7 --seeds 3 \
+python3 scripts/studies/study_saturation.py --phase accuracy --n-max 1e7 --seeds 3 \
     --jobs 16 --out out_grid_1e7            # add --resume after an interruption
-python3 scripts/study_saturation.py --phase cost --n-max 1e7 --seeds 3 \
+python3 scripts/studies/study_saturation.py --phase cost --n-max 1e7 --seeds 3 \
     --cost-rows 3 --out out_grid_1e7
 
 # 1e9 subset: the points listed in out_1e9/points.csv (see Results).
-python3 scripts/study_saturation.py --phase accuracy --n-max 1e9 --seeds 3 \
+python3 scripts/studies/study_saturation.py --phase accuracy --n-max 1e9 --seeds 3 \
     --jobs 8 --points-from out_1e9/points.csv --out out_1e9
 
-python3 scripts/test_study_saturation.py
+python3 scripts/studies/test_study_saturation.py
 
 # Figures (need matplotlib, pandas, numpy).
-python3 scripts/plot_saturation_curves.py out/saturation_curve.csv out/
-python3 scripts/plot_saturation_curves.py out_1e9/saturation_curve.csv out_1e9/
-python3 scripts/plot_saturation_cost.py out/cost_cpu_memory.png out/saturation_cost.jsonl
+python3 scripts/studies/plot_saturation_curves.py out/saturation_curve.csv out/
+python3 scripts/studies/plot_saturation_curves.py out_1e9/saturation_curve.csv out_1e9/
+python3 scripts/studies/plot_saturation_cost.py out/cost_cpu_memory.png out/saturation_cost.jsonl
 ```
 
 Restrict the grid with `--families`, `--thetas`, `--cardinalities`,
@@ -311,7 +311,7 @@ and rerun by the next `--resume`.
 
 ```sh
 # Node i of 5 (0-based), 48 parallel runs:
-python3 scripts/study_saturation.py --phase hydra --jobs 48 \
+python3 scripts/studies/study_saturation.py --phase hydra --jobs 48 \
     --hydra-shard i/5 --out out_hydra_i         # add --resume after an interruption
 # Then, in one place:
 awk 'FNR > 1 || NR == 1' out_hydra_*/hydra_saturation.csv > hydra_saturation.csv

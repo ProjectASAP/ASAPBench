@@ -77,7 +77,7 @@ Capability-related ground-truth and comparators are defined in `aqpbm-core`.
 
 Ground-truth is defined based on capabilities.
 Ground-truth will take necessary arguments.
-For example, `k` value for `top-k`.
+For example, `k` value for `topk`.
 For example, `&GeneratedTable` that a benchmark target will receive.
 
 However, sometime capabilities are hard to be deterministic.

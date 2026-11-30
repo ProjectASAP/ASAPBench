@@ -33,7 +33,7 @@ Sources: PromSketch (PVLDB 2025), Google Autopilot, Kubernetes, AWS, Microsoft A
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data. Q5 was checked over `[15m:5m]`.
 
-The workload (`aqpbm-planeval/workloads/uc2_autoscaling.json`) runs Q1 for CPU and memory (`p95_cpu`, `p95_memory`) every minute. Q2 to Q6 are not in the workload.
+The workload (`aqpbm-usecase/workloads/uc2_autoscaling.json`) runs Q1 for CPU and memory (`p95_cpu`, `p95_memory`) every minute. Q2 to Q6 are not in the workload.
 
 ## 3. Data shape
 
@@ -81,7 +81,7 @@ Ours, not from a public source, to study how a rule can use the error bound:
 
 ## 5. End-to-end candidates
 
-| ID | Query | On each result | Aggregation | From | Rule in `scripts/` |
+| ID | Query | On each result | Aggregation | From | Rule in `scripts/use_cases/` |
 | --- | --- | --- | --- | --- | --- |
 | E1 | Q1 for CPU and memory, every minute | Up when p95 CPU > 0.8 cores or p95 memory > 1.5 GB; down when both are below 0.4 cores and 0.75 GB | Once per crossing | Current workload (PromSketch) | `decision.py` |
 | E2 | Q3, every 15 s | No change within 10% of the target; otherwise replicas scale with the ratio | Scale down to the highest recommendation of the last 300 s; scale up by at most 100% or 4 pods per 15 s | Kubernetes HPA | Not implemented |

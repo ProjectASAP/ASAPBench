@@ -29,7 +29,7 @@ engine arm; core's `benchmark_result` records stay per sketch.
 | `data`, `data_stats` | Workload data as `aqpbm-datagen` descriptions, cut into refresh chunks; per-metric statistics (series count, sample interval, distinct label values, value range and sign). |
 | `fit` | Relative-weighted least squares over named cost constants, and leave-one-setting-out validation. |
 | `error_quantiles` | Error quantiles and the worst accuracy curve over merge counts. Core's `accuracy` comparators produce the per-trial errors it takes. |
-| `machine`, `records`, `rundir` | The machine key, the JSON records of a run, and the run directory they are written to. |
+| `machine`, `records`, `run_directory` | The machine key, the JSON records of a run, and the run directory they are written to. |
 | `gate`, `sweep` | The gate verdict (selected arm against exact) and sweep arithmetic (regret, ranking agreement). |
 | `fake`, `conformance` | A deterministic fake engine on a fake clock, and the checks every engine adapter must pass. |
 

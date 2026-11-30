@@ -82,7 +82,7 @@ Ours, not from a public source, to study how a rule can use the error bound:
 
 ## 5. End-to-end candidates
 
-| ID | Query | On each result | Aggregation | From | Rule in `scripts/` |
+| ID | Query | On each result | Aggregation | From | Rule in `scripts/use_cases/` |
 | --- | --- | --- | --- | --- | --- |
 | E1 | Q1 and Q2 per city, every minute; Q6 for the band | L1 > mean + 3 standard deviations of the previous 30 minutes | None | Current rule (Hydra) | Not implemented |
 | E2 | Q3 per city, ISP, CDN and their combinations, every minute; Q6 for the band | Above mean + k standard deviations of history, k not public; at least 25 plays per minute | The same alert at most once per hour | Conviva AI Alerts | Not implemented |

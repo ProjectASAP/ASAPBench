@@ -10,8 +10,6 @@ members = [
     "system-bench",
 ]
 
-exclude = ["sketch-runtime"]
-
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
@@ -65,7 +63,6 @@ aqpbm-core = { path = "aqpbm-core", default-features = false }
 sketch-bench = { path = "sketch-bench" }
 aqpbm-usecase = { path = "aqpbm-usecase" }
 system-bench = { path = "system-bench" }
-# sketch-runtime = { path = "sketch-runtime" }  # parked;
 
 [profile.release]
 opt-level = 3

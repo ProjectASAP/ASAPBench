@@ -1,15 +1,15 @@
-# `aqpbm-planeval` design
+# `planeval` design
 
-`aqpbm-planeval` is still being implemented, and this doc will keep changing.
+`planeval` is still being implemented, and this doc will keep changing.
 
-The crate `aqpbm-planeval` is trying to answer one question:
+`planeval`, the `planeval` feature of the crate `system-bench`, is trying to answer one question:
 if a query is approximated, does the application still make the same decisions.
 
 This is phase 2 of aqpbm.
 The query is planned and executed by `ASAPPlanner`.
 The use cases are described in `approx-bench-use-cases.md`.
 
-This design doc of `aqpbm-planeval` contains the following contents:
+This design doc of `planeval` contains the following contents:
 
 - input
 - how a query is run
@@ -19,7 +19,7 @@ This design doc of `aqpbm-planeval` contains the following contents:
 
 ## Input
 
-Input is a spec file in `aqpbm-planeval/workloads/`.
+Input is a spec file in `aqpbm-usecase/workloads/`.
 There is one spec for each use case.
 A spec has two parts: the data and the queries.
 
@@ -46,7 +46,7 @@ An arm can also say that raw samples are not kept.
 
 `ASAPPlanner` plans the query for the arm.
 `ASAPPlanner`'s executor runs the plan at every evaluation time.
-Both run in the same process as `aqpbm-planeval`.
+Both run in the same process as `planeval`.
 A plan can keep partial results as materialized views, refreshed as data arrives.
 
 ## Output
@@ -67,7 +67,7 @@ The relative error of each query result is also recorded.
 ## How to Run
 
 ```bash
-cargo build --release -p aqpbm-planeval
+cargo build --release -p system-bench --features planeval
 python3 scripts/use_cases/run_use_case.py 4
 tools/grafana/run.sh
 ```

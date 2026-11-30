@@ -32,7 +32,7 @@ Sources: Flagger, Argo Rollouts, AWS CloudWatch, Keptn, Kayenta (Spinnaker), Net
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data.
 
-The workload (`aqpbm-planeval/workloads/uc4_canary.json`) runs three queries: Q1 for canary (`p99_canary`) and for stable (`p99_stable`), with the ratio taken by the rule; and Q5 as a success rate, `sum(count_over_time(requests{version="canary", code="200"}[5m])) / sum(count_over_time(requests{version="canary"}[5m]))` (`success_rate_canary`), because the generator writes one sample per request, not a counter. Q2, Q3, Q4 and Q6 are not in the workload.
+The workload (`aqpbm-usecase/workloads/uc4_canary.json`) runs three queries: Q1 for canary (`p99_canary`) and for stable (`p99_stable`), with the ratio taken by the rule; and Q5 as a success rate, `sum(count_over_time(requests{version="canary", code="200"}[5m])) / sum(count_over_time(requests{version="canary"}[5m]))` (`success_rate_canary`), because the generator writes one sample per request, not a counter. Q2, Q3, Q4 and Q6 are not in the workload.
 
 ## 3. Data shape
 
@@ -78,7 +78,7 @@ Ours, not from a public source, to study how a rule can use the error bound:
 
 ## 5. End-to-end candidates
 
-| ID | Query | On each result | Aggregation | From | Rule in `scripts/rollout.py` |
+| ID | Query | On each result | Aggregation | From | Rule in `scripts/use_cases/rollout.py` |
 | --- | --- | --- | --- | --- | --- |
 | E1 | p99 latency of canary and of stable over 5 minutes, every minute | Slower when canary p99 > 1.1 × stable p99 | Blocks of 10 checks; 3 slower in a row rolls back, otherwise promote | Current workload | `ours` |
 | E2 | Canary p99 latency and canary success rate, every minute | Fails when p99 > 500 ms or success rate < 99% | Roll back at 10 failures in total; promote after 25 passes | Flagger | `flagger` |
@@ -105,7 +105,7 @@ Every exact and approximate plan comes from ASAPPlanner and runs in `planeval`; 
 ## 7. Reproduce
 
 ```bash
-cargo build --release -p aqpbm-planeval
+cargo build --release -p system-bench --features planeval
 python3 scripts/use_cases/run_use_case.py 4 --trials 3
 python3 tools/grafana/generate_dashboards.py
 tools/grafana/run.sh

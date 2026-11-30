@@ -31,7 +31,7 @@ Sources: Cloudflare, AWS WAF, Google Cloud Armor, Microsoft Azure Front Door, Fa
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data.
 
-The workload (`aqpbm-planeval/workloads/uc5_top_clients.json`) runs Q1 (`top10_clients`) every minute. Q2, Q3 and Q4 are not in the workload.
+The workload (`aqpbm-usecase/workloads/uc5_top_clients.json`) runs Q1 (`top10_clients`) every minute. Q2, Q3 and Q4 are not in the workload.
 
 ## 3. Data shape
 
@@ -81,7 +81,7 @@ Ours, not from a public source, to study how a rule can use the error bound:
 
 ## 5. End-to-end candidates
 
-| ID | Query | On each result | Aggregation | From | Rule in `scripts/` |
+| ID | Query | On each result | Aggregation | From | Rule in `scripts/use_cases/` |
 | --- | --- | --- | --- | --- | --- |
 | E1 | Q1, every minute | In the top 10 | Capped until the next evaluation | Current workload | `topk_set.py` |
 | E2 | Q2 | > 2,000 | Limited while over; released within about 30 s; at most 10,000 keys, the highest first | AWS WAF | Not implemented |

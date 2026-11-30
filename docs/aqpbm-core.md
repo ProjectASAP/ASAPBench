@@ -80,7 +80,7 @@ different targets can be compared to the same ground-truth without re-writing gr
 
 As introduced previously, ground-truth is defined based on capabilities.
 Ground-truth will take necessary arguments.
-For example, `k` value for `top-k`.
+For example, `k` value for `topk`.
 For example, input data that a benchmark target will receive.
 
 However, some capabilities is hard to be defined by parameter.

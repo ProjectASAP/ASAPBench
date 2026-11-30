@@ -1,6 +1,6 @@
 # Accuracy after merging
 
-Drawn by `scripts/plot_saturation_merge.py` from `saturation_merge_curve.csv`
+Drawn by `scripts/studies/plot_saturation_merge.py` from `saturation_merge_curve.csv`
 (`--merge-shards-list 1,4,16,64`, first config per sketch, N up to 1e7,
 3 seeds, theta 0.5/1.0/1.5 x K 1e3/1e5/1e7, Pareto alpha 1.1/2).
 
