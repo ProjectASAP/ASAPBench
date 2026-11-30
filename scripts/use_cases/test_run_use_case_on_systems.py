@@ -9,9 +9,10 @@ from unittest import mock
 import run_use_case
 import run_use_case_on_systems
 from run_use_case_on_systems import (answered_query, backend_arms, backend_commit, backend_rev, cell_of,
-                                     describe_backend_plan, evaluation_counts, harness_measurements, latency,
-                                     merged_exact, merged_groups, pinned_backend_commit, plan_groups, run_directory,
-                                     trial_name, truth_errors, workload, workload_name)
+                                     describe_backend_plan, evaluation_counts, evaluation_steps,
+                                     harness_measurements, latency, merged_exact, merged_groups,
+                                     pinned_backend_commit, plan_groups, run_directory, trial_name, truth_errors,
+                                     workload, workload_name)
 
 SPEC = {
     "metrics": [
@@ -97,18 +98,19 @@ class ExactTest(unittest.TestCase):
 
 
 class LatencyTest(unittest.TestCase):
-    def test_unsupported_queries_are_left_out(self):
-        document = {"queries": [{"id": "a", "costs": [{"query_seconds": s} for s in (0.001, 0.002, 0.003)]},
-                                {"id": "b", "unsupported": "x", "costs": [{"query_seconds": 9.0}]}]}
+    def test_latency_is_over_the_harness_evaluations_of_the_server(self):
+        document = {"queries": [{"id": "a"}, {"id": "b"}],
+                    "evaluation steps": [{"time": 1, "seconds": 0.001, "queries": ["a"]},
+                                         {"time": 2, "seconds": 0.002, "queries": ["a", "b"]},
+                                         {"time": 3, "seconds": 0.003, "queries": ["a", "b"]}]}
         out = latency(document)
         self.assertAlmostEqual(out["mean query ms"], 2.0)
         self.assertAlmostEqual(out["median query ms"], 2.0)
         self.assertEqual(out["evaluations"], 3)
+        self.assertAlmostEqual(out["queries per evaluation"], 5 / 3)
 
-    def test_failed_evaluations_are_left_out(self):
-        document = {"queries": [{"id": "a", "costs": [{"query_seconds": 0.001, "series_returned": 2},
-                                                      {"query_seconds": 5.0, "series_returned": None}]}]}
-        self.assertEqual(latency(document)["evaluations"], 1)
+    def test_no_evaluation_no_latency(self):
+        self.assertEqual(latency({"queries": [{"id": "a", "unsupported": "x"}], "evaluation steps": []}), {})
 
 
 def plan_node(node, payload, parameters=None, lifetime="None"):
@@ -178,15 +180,18 @@ class MergedGroupsTest(unittest.TestCase):
         def ran(ids, cpu, peak):
             asked = {"use_case": "u", "run_seconds": 1.0, "write": {"samples": 1},
                      "queries": [{"id": i, "costs": [{"query_seconds": 0.002}], "failed_evaluations": 0}
-                                 for i in ids]}
-            return asked, {"cpu seconds": cpu, "peak resident bytes": peak, "failed evaluations": {}}
+                                 for i in ids],
+                     "evaluation steps": [{"time": 60000, "seconds": 0.002, "queries": ids}]}
+            return asked, {"cpu seconds": cpu, "peak resident bytes": peak, "failed evaluations": {},
+                           "data writes": 1}
         asked, summary = merged_groups(spec_of("a", "b", "c"), [ran(["c"], 1.0, 10), ran(["a", "b"], 2.0, 30)])
         self.assertEqual([q["id"] for q in asked["queries"]], ["a", "b", "c"])
         self.assertEqual([g["queries"] for g in asked["groups"]], [["c"], ["a", "b"]])
         self.assertEqual(summary["instances"], 2)
+        self.assertEqual(summary["data writes"], 2)
         self.assertEqual(summary["cpu seconds"], 3.0)
         self.assertEqual(summary["peak resident bytes"], 30)
-        self.assertEqual(summary["evaluations"], 3)
+        self.assertEqual(summary["evaluations"], 2)
 
     def test_one_group_is_returned_unchanged(self):
         only = ({"queries": []}, {"cpu seconds": 1.0})
@@ -202,16 +207,19 @@ class EvaluationCountsTest(unittest.TestCase):
 
 
 class BenchmarkExternalTest(unittest.TestCase):
-    def test_each_query_is_its_own_workload_of_the_spec(self):
+    def test_one_workload_holds_every_query_of_the_server_each_asked_from_its_own_window(self):
         spec = {"name": "uc", "start_ms": 0, "duration_ms": 60000, "seed": 1, "metrics": [],
                 "queries": [QUERY, {**QUERY, "id": "p99 canary"}]}
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "run")
-            names = run_directory(path, spec, spec["queries"], "noraw-eps0.05")
-            self.assertEqual(names, {"p95": "p95", "p99 canary": "p99-canary"})
-            with open(os.path.join(path, "workloads", "p99-canary.json")) as f:
+            name = run_directory(path, spec, spec["queries"], "noraw-eps0.05", "noraw-eps0.05 group")
+            self.assertEqual(name, "noraw-eps0.05-group")
+            self.assertEqual(os.listdir(os.path.join(path, "workloads")), ["noraw-eps0.05-group.json"])
+            with open(os.path.join(path, "workloads", "noraw-eps0.05-group.json")) as f:
                 written = json.load(f)
-            self.assertEqual((written["name"], [q["id"] for q in written["queries"]]), ("p99-canary", ["p99 canary"]))
+            self.assertEqual((written["name"], [q["id"] for q in written["queries"]]),
+                             ("noraw-eps0.05-group", ["p95", "p99 canary"]))
+            self.assertIs(written["each_query_from_own_window"], True)
             self.assertEqual(written["seed"], 1)
             with open(os.path.join(path, "plans", "noraw-eps0.05", "variant.json")) as f:
                 self.assertEqual(json.load(f), {"substitutions_allowed": True, "plans": False})
@@ -242,6 +250,20 @@ class BenchmarkExternalTest(unittest.TestCase):
                                           {"time": 120000, "query_seconds": 0.001, "series_returned": 0}])
         self.assertEqual((query["promql"], query["unit"], query["threshold"], query["evaluations"]),
                          ("quantile_over_time(0.95, cpu[5m])", "s", 1.5, 2))
+
+    def test_a_query_is_answered_only_where_it_was_asked_and_timed_only_where_asked_alone(self):
+        result = {"answers": [[60000, {"short": [[{}, 1.0]]}],
+                              [120000, {"short": [[{}, 2.0]], "p95": [[{}, 3.0]]}]],
+                  "evaluate": [{"median": {"wall_ns": 1_000_000}}, {"median": {"wall_ns": 3_000_000}}]}
+        query = answered_query(QUERY, result)
+        self.assertEqual(query["answers"], [{"time": 120000, "series": {}, "value": 3.0}])
+        self.assertEqual(query["costs"], [{"time": 120000, "series_returned": 1}])
+        self.assertEqual(query["evaluations"], 1)
+        short = answered_query({**QUERY, "id": "short"}, result)
+        self.assertEqual(short["costs"], [{"time": 60000, "series_returned": 1, "query_seconds": 0.001},
+                                          {"time": 120000, "series_returned": 1}])
+        self.assertEqual(evaluation_steps(result), [{"time": 60000, "seconds": 0.001, "queries": ["short"]},
+                                                    {"time": 120000, "seconds": 0.003, "queries": ["p95", "short"]}])
         self.assertEqual(workload_name("a/b__c"), "a-b_c")
         self.assertEqual(workload_name("top10_clients"), "top10_clients")
 

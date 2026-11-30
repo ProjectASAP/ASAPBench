@@ -170,25 +170,26 @@ class Server:
         self.log.close()
 
 
+def use_case_label(spec):
+    return cases.use_case_of(spec)
+
+
 def workload_name(query_id):
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", query_id)
     return re.sub(r"_{2,}", "_", name).strip("-.") or "query"
 
 
-def run_directory(path, spec, queries, variant):
+def run_directory(path, spec, queries, variant, name):
     shutil.rmtree(path, ignore_errors=True)
     for sub in ("workloads", "data", "plans", "results"):
         os.makedirs(os.path.join(path, sub))
-    names = {}
-    for q in queries:
-        name = workload_name(q["id"])
-        names[q["id"]] = name
-        with open(os.path.join(path, "workloads", f"{name}.json"), "w") as f:
-            json.dump({**spec, "name": name, "queries": [q]}, f)
+    name = workload_name(name)
+    with open(os.path.join(path, "workloads", f"{name}.json"), "w") as f:
+        json.dump({**spec, "name": name, "queries": list(queries), "each_query_from_own_window": True}, f)
     os.makedirs(os.path.join(path, "plans", variant))
     with open(os.path.join(path, "plans", variant, "variant.json"), "w") as f:
         json.dump({"substitutions_allowed": True, "plans": False}, f)
-    return names
+    return name
 
 
 def benchmark_external(args, engine, path, flags, server):
@@ -226,14 +227,18 @@ def threshold_of(query):
 def answered_query(query, result):
     answers, costs, not_finite = [], [], 0
     for (time_ms, by_query), job in zip(result["answers"], result["evaluate"]):
-        pairs = by_query.get(query["id"], [])
+        if query["id"] not in by_query:
+            continue
+        pairs = by_query[query["id"]]
         for labels, value in pairs:
             if value is None:
                 not_finite += 1
             else:
                 answers.append({"time": time_ms, "series": labels, "value": value})
-        costs.append({"time": time_ms, "query_seconds": job["median"]["wall_ns"] / 1e9,
-                      "series_returned": len(pairs)})
+        cost = {"time": time_ms, "series_returned": len(pairs)}
+        if len(by_query) == 1:
+            cost["query_seconds"] = job["median"]["wall_ns"] / 1e9
+        costs.append(cost)
     return {"id": query["id"], "promql": cases.promql(query), "unit": query.get("unit", ""),
             "threshold": threshold_of(query), "evaluations": len(costs), "failed_evaluations": 0,
             "failures": [], "not_finite_answers": not_finite, "costs": costs, "answers": answers}
@@ -256,15 +261,20 @@ def write_stats(results):
             "max_lag_seconds": None, "status": None, "cells": len(ran)}
 
 
-def asked_document(spec, system, queries, outcomes, speed):
-    out = []
-    for q in queries:
-        result, reason = outcomes[q["id"]]
-        out.append(answered_query(q, result) if result else unsupported_query(q, reason))
-    stats = write_stats([outcomes[q["id"]][0] for q in queries])
+def evaluation_steps(result):
+    if not result:
+        return []
+    return [{"time": time_ms, "seconds": job["median"]["wall_ns"] / 1e9, "queries": sorted(by_query)}
+            for (time_ms, by_query), job in zip(result["answers"], result["evaluate"])]
+
+
+def asked_document(spec, system, queries, outcome, speed):
+    result, reason = outcome
+    out = [answered_query(q, result) if result else unsupported_query(q, reason) for q in queries]
+    stats = write_stats([result])
     stats["speed"] = speed
-    return {"schema_version": 1, "use_case": cases.use_case_of(spec), "system": system, "samples": stats["samples"],
-            "run_seconds": None, "write": stats, "queries": out}
+    return {"schema_version": 1, "use_case": use_case_label(spec), "system": system, "samples": stats["samples"],
+            "run_seconds": None, "write": stats, "queries": out, "evaluation steps": evaluation_steps(result)}
 
 
 def scored(args, spec_path, document, exact_path, out):
@@ -279,14 +289,15 @@ def scored(args, spec_path, document, exact_path, out):
 
 
 def latency(document):
-    seconds = [c["query_seconds"] for q in document["queries"] if "unsupported" not in q for c in q["costs"]
-               if c.get("series_returned", 0) is not None]
+    steps = document.get("evaluation steps", [])
+    seconds = [step["seconds"] for step in steps]
     if not seconds:
         return {}
     ordered = sorted(seconds)
     return {"mean query ms": statistics.fmean(seconds) * 1e3, "median query ms": ordered[len(ordered) // 2] * 1e3,
             "p99 query ms": ordered[min(len(ordered) - 1, int(0.99 * len(ordered)))] * 1e3,
-            "evaluations": len(seconds)}
+            "evaluations": len(seconds), "queries per evaluation": statistics.fmean(len(s["queries"]) for s in steps),
+            "an evaluation asks": "every query due at that time, one after another"}
 
 
 def harness_measurements(results):
@@ -425,7 +436,7 @@ def plan_groups(binary, spec, arm, workdir, calls=None):
 def query_costs(run_id, use_case, signal, query, arm):
     labels = {"use_case": use_case, "signal": signal, "query": query["id"], "arm": arm}
     return [row(c["time"], "low_level", run_id, labels, "query_latency", c["query_seconds"], "s")
-            for c in query["costs"] if c.get("series_returned", 0) is not None]
+            for c in query["costs"] if c.get("series_returned", 0) is not None and "query_seconds" in c]
 
 
 def write_arm(data, case, run_id, exact, approx, unsupported, details, spec, candidate=BACKEND):
@@ -556,49 +567,45 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
     engine = system
     name = engine
     path = os.path.join(workdir, f"{name}-run")
-    names = run_directory(path, spec, spec["queries"], "query-text")
+    workload_ = run_directory(path, spec, spec["queries"], "query-text", name)
     server, flags, data = start_victoriametrics(args, workdir, name)
     try:
         benchmark_external(args, engine, path, flags, server)
         disk = directory_bytes(data)
     finally:
         server.stop()
-    outcomes = {q["id"]: cell_of(path, engine, names[q["id"]], "query-text") for q in spec["queries"]}
-    document = asked_document(spec, NAMES[system], spec["queries"], outcomes, args.speed)
+    outcome = cell_of(path, engine, workload_, "query-text")
+    document = asked_document(spec, NAMES[system], spec["queries"], outcome, args.speed)
     if truth_path:
         document = scored(args, spec_path, document, truth_path, os.path.join(workdir, f"{name}.json"))
     else:
         with open(os.path.join(workdir, f"{name}.json"), "w") as f:
             json.dump(document, f)
-    summary = system_summary(document, [outcomes[q["id"]][0] for q in spec["queries"]],
-                             max(disk, directory_bytes(data)))
+    summary = system_summary(document, [outcome[0]], max(disk, directory_bytes(data)))
     if not args.keep_data:
         shutil.rmtree(data, ignore_errors=True)
     return document, summary
 
 
 def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path):
-    outcomes, disk = {}, 0
-    for q in members:
-        query_name = f"{name}-{workload_name(q['id'])}"
-        path = os.path.join(workdir, f"{query_name}-run")
-        names = run_directory(path, spec, [q], name)
-        try:
-            server, flags, views = start_backend(args, workdir, query_name, spec, planned)
-        except RuntimeError as refused:
-            lines = str(refused).strip().splitlines()
-            return None, f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
-        try:
-            benchmark_external(args, system, path, flags, server)
-            disk = max(disk, directory_bytes(views))
-        finally:
-            server.stop()
-        if not args.keep_data:
-            shutil.rmtree(views, ignore_errors=True)
-        outcomes[q["id"]] = cell_of(path, system, names[q["id"]], name)
-    document = asked_document(spec, NAMES[system], members, outcomes, args.speed)
+    path = os.path.join(workdir, f"{name}-run")
+    workload_ = run_directory(path, spec, members, name, name)
+    try:
+        server, flags, views = start_backend(args, workdir, name, spec, planned)
+    except RuntimeError as refused:
+        lines = str(refused).strip().splitlines()
+        return None, f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
+    try:
+        benchmark_external(args, system, path, flags, server)
+        disk = directory_bytes(views)
+    finally:
+        server.stop()
+    if not args.keep_data:
+        shutil.rmtree(views, ignore_errors=True)
+    outcome = cell_of(path, system, workload_, name)
+    document = asked_document(spec, NAMES[system], members, outcome, args.speed)
     document = scored(args, spec_path, document, exact_path, os.path.join(workdir, f"{name}.json"))
-    return document, system_summary(document, [outcomes[q["id"]][0] for q in members], disk)
+    return document, system_summary(document, [outcome[0]], disk)
 
 
 def merged_groups(spec, ran):
@@ -607,12 +614,14 @@ def merged_groups(spec, ran):
     by_id = {q["id"]: q for asked, _ in ran for q in asked["queries"]}
     asked = {**ran[0][0], "queries": [by_id[q["id"]] for q in spec["queries"] if q["id"] in by_id],
              "run_seconds": None, "write": None,
+             "evaluation steps": [step for a, _ in ran for step in a.get("evaluation steps", [])],
              "groups": [{"queries": [q["id"] for q in a["queries"]], "write": a["write"],
                          "run_seconds": a["run_seconds"]} for a, _ in ran]}
     summaries = [s for _, s in ran]
     cpu = [s["cpu seconds"] for s in summaries]
     peaks = [s["peak resident bytes"] for s in summaries if s["peak resident bytes"] is not None]
     summary = {"instances": len(ran), "per instance": summaries,
+               "data writes": sum(s.get("data writes") or 0 for s in summaries),
                "cpu seconds": None if None in cpu else sum(cpu),
                "peak resident bytes": max(peaks) if peaks else None}
     summary.update(latency(asked))
@@ -761,7 +770,7 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
         groups = (approx.get("groups") or [{"queries": [q["id"] for q in approx["queries"]]}]) if approx else []
         report = {
             "spec": spec_path,
-            "use_case": cases.use_case_of(spec),
+            "use_case": use_case_label(spec),
             "start_ms": spec["start_ms"],
             "duration_ms": spec["duration_ms"],
             "queries": len(spec["queries"]),
