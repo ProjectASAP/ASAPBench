@@ -117,16 +117,25 @@ class ExactTest(unittest.TestCase):
 
 
 class LatencyTest(unittest.TestCase):
-    def test_latency_is_over_the_harness_evaluations_of_the_server(self):
-        document = {"queries": [{"id": "a"}, {"id": "b"}],
-                    "evaluation steps": [{"time": 1, "seconds": 0.001, "queries": ["a"]},
-                                         {"time": 2, "seconds": 0.002, "queries": ["a", "b"]},
-                                         {"time": 3, "seconds": 0.003, "queries": ["a", "b"]}]}
+    def test_query_latency_is_per_query_evaluation_and_the_step_has_its_own_keys(self):
+        document = {"queries": [{"id": "a", "costs": [{"time": 1, "query_seconds": 0.001},
+                                                      {"time": 2, "query_seconds": 0.001},
+                                                      {"time": 3, "query_seconds": 0.001}]},
+                                {"id": "b", "costs": [{"time": 2, "query_seconds": 0.002},
+                                                      {"time": 3, "query_seconds": 0.005}]},
+                                {"id": "c", "unsupported": "x", "costs": [{"time": 1, "query_seconds": 9.0}]}],
+                    "evaluation steps": [{"time": 1, "step seconds": 0.001, "queries": ["a"]},
+                                         {"time": 2, "step seconds": 0.003, "queries": ["a", "b"]},
+                                         {"time": 3, "step seconds": 0.006, "queries": ["a", "b"]}]}
         out = latency(document)
         self.assertAlmostEqual(out["mean query ms"], 2.0)
-        self.assertAlmostEqual(out["median query ms"], 2.0)
-        self.assertEqual(out["evaluations"], 3)
-        self.assertAlmostEqual(out["queries per evaluation"], 5 / 3)
+        self.assertAlmostEqual(out["median query ms"], 1.0)
+        self.assertAlmostEqual(out["p99 query ms"], 5.0)
+        self.assertEqual(out["evaluations"], 5)
+        self.assertAlmostEqual(out["mean evaluation step ms"], 10 / 3)
+        self.assertAlmostEqual(out["median evaluation step ms"], 3.0)
+        self.assertEqual(out["evaluation steps"], 3)
+        self.assertAlmostEqual(out["queries per evaluation step"], 5 / 3)
 
     def test_no_evaluation_no_latency(self):
         self.assertEqual(latency({"queries": [{"id": "a", "unsupported": "x"}], "evaluation steps": []}), {})
@@ -200,7 +209,7 @@ class MergedGroupsTest(unittest.TestCase):
             asked = {"use_case": "u", "run_seconds": 1.0, "write": {"samples": 1},
                      "queries": [{"id": i, "costs": [{"query_seconds": 0.002}], "failed_evaluations": 0}
                                  for i in ids],
-                     "evaluation steps": [{"time": 60000, "seconds": 0.002, "queries": ids}]}
+                     "evaluation steps": [{"time": 60000, "step seconds": 0.002, "queries": ids}]}
             return asked, {"cpu seconds": cpu, "peak resident bytes": peak, "failed evaluations": {},
                            "data writes": 1}
         asked, summary = merged_groups(spec_of("a", "b", "c"), [ran(["c"], 1.0, 10), ran(["a", "b"], 2.0, 30)])
@@ -210,7 +219,8 @@ class MergedGroupsTest(unittest.TestCase):
         self.assertEqual(summary["data writes"], 2)
         self.assertEqual(summary["cpu seconds"], 3.0)
         self.assertEqual(summary["peak resident bytes"], 30)
-        self.assertEqual(summary["evaluations"], 2)
+        self.assertEqual(summary["evaluations"], 3)
+        self.assertEqual(summary["evaluation steps"], 2)
 
     def test_one_group_is_returned_unchanged(self):
         only = ({"queries": []}, {"cpu seconds": 1.0})
@@ -295,7 +305,8 @@ class BenchmarkExternalTest(unittest.TestCase):
     def test_an_arm_result_becomes_answers_and_per_evaluation_costs(self):
         result = {"answers": [[60000, {"p95": [[{"host": "a"}, 2.0], [{"host": "b"}, None]]}],
                               [120000, {"p95": []}]],
-                  "evaluate": [{"median": {"wall_ns": 2_000_000}}, {"median": {"wall_ns": 1_000_000}}]}
+                  "evaluate": [{"median": {"wall_ns": 2_500_000, "report": {"query_wall_ns": {"p95": 2_000_000}}}},
+                               {"median": {"wall_ns": 1_500_000, "report": {"query_wall_ns": {"p95": 1_000_000}}}}]}
         self.assertEqual(answered_query({**QUERY, "threshold": 3000}, result)["threshold"], 3000.0)
         self.assertIsInstance(answered_query({**QUERY, "threshold": 3000}, result)["threshold"], float)
         query = answered_query({**QUERY, "unit": "s", "threshold": 1.5}, result)
@@ -306,19 +317,25 @@ class BenchmarkExternalTest(unittest.TestCase):
         self.assertEqual((query["promql"], query["unit"], query["threshold"], query["evaluations"]),
                          ("quantile_over_time(0.95, cpu[5m])", "s", 1.5, 2))
 
-    def test_a_query_is_answered_only_where_it_was_asked_and_timed_only_where_asked_alone(self):
+    def test_a_query_is_answered_and_timed_only_where_it_was_asked_each_by_its_own_request(self):
         result = {"answers": [[60000, {"short": [[{}, 1.0]]}],
                               [120000, {"short": [[{}, 2.0]], "p95": [[{}, 3.0]]}]],
-                  "evaluate": [{"median": {"wall_ns": 1_000_000}}, {"median": {"wall_ns": 3_000_000}}]}
+                  "evaluate": [{"median": {"wall_ns": 1_000_000, "report": {"query_wall_ns": {"short": 900_000}}}},
+                               {"median": {"wall_ns": 3_000_000,
+                                           "report": {"query_wall_ns": {"short": 1_000_000, "p95": 1_800_000}}}}]}
         query = answered_query(QUERY, result)
         self.assertEqual(query["answers"], [{"time": 120000, "series": {}, "value": 3.0}])
-        self.assertEqual(query["costs"], [{"time": 120000, "series_returned": 1}])
+        self.assertEqual(query["costs"], [{"time": 120000, "series_returned": 1, "query_seconds": 0.0018}])
         self.assertEqual(query["evaluations"], 1)
         short = answered_query({**QUERY, "id": "short"}, result)
-        self.assertEqual(short["costs"], [{"time": 60000, "series_returned": 1, "query_seconds": 0.001},
-                                          {"time": 120000, "series_returned": 1}])
-        self.assertEqual(evaluation_steps(result), [{"time": 60000, "seconds": 0.001, "queries": ["short"]},
-                                                    {"time": 120000, "seconds": 0.003, "queries": ["p95", "short"]}])
+        self.assertEqual(short["costs"], [{"time": 60000, "series_returned": 1, "query_seconds": 0.0009},
+                                          {"time": 120000, "series_returned": 1, "query_seconds": 0.001}])
+        self.assertEqual(evaluation_steps(result),
+                         [{"time": 60000, "step seconds": 0.001, "queries": ["short"]},
+                          {"time": 120000, "step seconds": 0.003, "queries": ["p95", "short"]}])
+        untimed = {**result, "evaluate": [{"median": {"wall_ns": 1_000_000}}, {"median": {"wall_ns": 3_000_000}}]}
+        self.assertEqual(answered_query({**QUERY, "id": "short"}, untimed)["costs"],
+                         [{"time": 60000, "series_returned": 1}, {"time": 120000, "series_returned": 1}])
         self.assertEqual(workload_name("a/b__c"), "a-b_c")
         self.assertEqual(workload_name("top10_clients"), "top10_clients")
 

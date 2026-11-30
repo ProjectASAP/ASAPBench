@@ -249,8 +249,9 @@ def answered_query(query, result):
             else:
                 answers.append({"time": time_ms, "series": labels, "value": value})
         cost = {"time": time_ms, "series_returned": len(pairs)}
-        if len(by_query) == 1:
-            cost["query_seconds"] = job["median"]["wall_ns"] / 1e9
+        query_wall_ns = job["median"].get("report", {}).get("query_wall_ns", {})
+        if query["id"] in query_wall_ns:
+            cost["query_seconds"] = query_wall_ns[query["id"]] / 1e9
         costs.append(cost)
     return {"id": query["id"], "promql": cases.promql(query), "unit": query.get("unit", ""),
             "threshold": threshold_of(query), "evaluations": len(costs), "failed_evaluations": 0,
@@ -285,7 +286,7 @@ def write_stats(results):
 def evaluation_steps(result):
     if not result:
         return []
-    return [{"time": time_ms, "seconds": job["median"]["wall_ns"] / 1e9, "queries": sorted(by_query)}
+    return [{"time": time_ms, "step seconds": job["median"]["wall_ns"] / 1e9, "queries": sorted(by_query)}
             for (time_ms, by_query), job in zip(result["answers"], result["evaluate"])]
 
 
@@ -324,16 +325,26 @@ def unanswered_document(spec, system, unsupported):
             "queries": [unsupported_query(q, unsupported[q["id"]]) for q in spec["queries"]]}
 
 
-def latency(document):
-    steps = document.get("evaluation steps", [])
-    seconds = [step["seconds"] for step in steps]
-    if not seconds:
-        return {}
+def milliseconds(what, seconds):
     ordered = sorted(seconds)
-    return {"mean query ms": statistics.fmean(seconds) * 1e3, "median query ms": ordered[len(ordered) // 2] * 1e3,
-            "p99 query ms": ordered[min(len(ordered) - 1, int(0.99 * len(ordered)))] * 1e3,
-            "evaluations": len(seconds), "queries per evaluation": statistics.fmean(len(s["queries"]) for s in steps),
-            "an evaluation asks": "every query due at that time, one after another"}
+    return {f"mean {what} ms": statistics.fmean(seconds) * 1e3, f"median {what} ms": ordered[len(ordered) // 2] * 1e3,
+            f"p99 {what} ms": ordered[min(len(ordered) - 1, int(0.99 * len(ordered)))] * 1e3}
+
+
+def latency(document):
+    seconds = [c["query_seconds"] for q in document["queries"] if "unsupported" not in q for c in q["costs"]
+               if "query_seconds" in c]
+    steps = document.get("evaluation steps", [])
+    out = {}
+    if seconds:
+        out.update(milliseconds("query", seconds))
+        out["evaluations"] = len(seconds)
+    if steps:
+        out.update(milliseconds("evaluation step", [step["step seconds"] for step in steps]))
+        out["evaluation steps"] = len(steps)
+        out["queries per evaluation step"] = statistics.fmean(len(s["queries"]) for s in steps)
+        out["an evaluation step asks"] = "every query due at that time, one after another"
+    return out
 
 
 def harness_measurements(results):
