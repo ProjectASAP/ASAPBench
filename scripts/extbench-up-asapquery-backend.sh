@@ -2,6 +2,7 @@
 #   scripts/extbench-up-asapquery-backend.sh build <build-dir>
 #   scripts/extbench-up-asapquery-backend.sh plan  <build-dir> <planner-workload> <plan-file>
 #   scripts/extbench-up-asapquery-backend.sh up    <build-dir> <data-dir> <cores> <numa-node> <http-port> <plan-file> [<name>]
+#   scripts/extbench-up-asapquery-backend.sh restart <data-dir> [<name>]
 #   scripts/extbench-up-asapquery-backend.sh down  <data-dir> [<name>]
 #
 # Environment:
@@ -41,7 +42,18 @@ built() {
   done
 }
 
-action=${1:?build|plan|up|down}
+cgroup_of() {
+  echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$1").scope"
+}
+
+wait_ready() {
+  for _ in $(seq 1 60); do
+    curl -sf "http://$1/-/ready" >/dev/null && return 0; sleep 1
+  done
+  curl -sf "http://$1/-/ready" >/dev/null || { echo "the server did not start" >&2; docker logs "$2" >&2; exit 1; }
+}
+
+action=${1:?build|plan|up|restart|down}
 
 case "$action" in
   build)
@@ -66,6 +78,24 @@ case "$action" in
     build_dir=$(realpath -m "${2:?build dir}"); workload=${3:?planner workload}; plan=${4:?plan file}
     built "$build_dir"
     "$build_dir/target/release/control_plane" --workload "$workload" --out "$plan"
+    exit 0
+    ;;
+  restart)
+    data_dir=$(realpath -m "${2:?data dir}")
+    name=${3:-extbench-asapquery-backend}
+    [ -f "$data_dir/$marker" ] || { echo "refused: $data_dir was not made by this script" >&2; exit 1; }
+    views=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/views"}}{{.Source}}{{end}}{{end}}' "$name") \
+      || { echo "no container $name; start it with: $0 up" >&2; exit 1; }
+    [ "$views" = "$data_dir/views" ] \
+      || { echo "refused: container $name keeps its views in ${views:-no directory}, not $data_dir/views" >&2; exit 1; }
+    docker stop "$name" >/dev/null
+    find "$data_dir/views" -mindepth 1 -delete
+    docker start "$name" >/dev/null
+    wait_ready "$(docker inspect -f '{{range .Args}}{{println .}}{{end}}' "$name" | sed -n '/^--listen$/{n;p;}')" "$name"
+    group=$(cgroup_of "$name")
+    [ "$group" = "$(sed -n 's/^cgroup //p' "$data_dir/versions.txt")" ] && [ -d "$group" ] \
+      || { echo "the server's cgroup is now $group, not the one in $data_dir/versions.txt" >&2; exit 1; }
+    echo "cgroup $group"
     exit 0
     ;;
   down)
@@ -104,13 +134,9 @@ docker run -d --name "$name" --network host \
   -v "$data_dir/views:/views" \
   "$image" /usr/local/bin/data_plane --plan /plan.json --no-forward \
   --listen "$LISTEN_HOST:$http_port" --view-dir /views ${extra[@]+"${extra[@]}"} >/dev/null
-for _ in $(seq 1 60); do
-  curl -sf "http://$LISTEN_HOST:$http_port/-/ready" >/dev/null && break; sleep 1
-done
-curl -sf "http://$LISTEN_HOST:$http_port/-/ready" >/dev/null || { echo "the server did not start" >&2; docker logs "$name" >&2; exit 1; }
+wait_ready "$LISTEN_HOST:$http_port" "$name"
 
-id=$(docker inspect -f '{{.Id}}' "$name")
-group="/sys/fs/cgroup/system.slice/docker-$id.scope"
+group=$(cgroup_of "$name")
 [ -d "$group" ] || { echo "no cgroup at $group (is docker on the systemd cgroup driver?)" >&2; exit 1; }
 
 siblings() {
