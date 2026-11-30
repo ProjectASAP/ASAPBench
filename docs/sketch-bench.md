@@ -2,10 +2,13 @@
 
 `sketch-bench` provides a group of wrappers over sketch instance being tested.
 
-This crate has two major functionalities:
+This crate has three major functionalities:
 
 - a `registry` that let user (through `aqpbm-cli`) knows what sketches are included, and what benchmarks are related to that sketch
+- a `row` per registry entry that builds the sketch and hands it to the benchmark runtime
 - a thin wrapper that ships the sketch instance to the benchmark runtime
+
+The list of capabilities a sketch can have is also defined here (`request.rs`).
 
 ## Major Components
 
@@ -28,7 +31,9 @@ The above exmple introduce the need of a `registry`.
   - in `asap_sketchlib`, "CountMin Sketch" can depends on different data structure; it's easier to register them differently
 - what "capability" this sketch is supposed to have
   - take "CountMin Sketch" as an example, common usage includes "frequency estimation" and "heavy hitters"
+- which comparator scores it by default
 - what operations and metrics can be supported
+- which `row` builds it
 
 #### Two notes for the registry
 
@@ -36,6 +41,13 @@ The above exmple introduce the need of a `registry`.
   - it's okay to register many targets that are never tested
   - run-time dynamic dispatch (`dyn` Trait) should be avoided
 - for simplicity, if a sketch instance has more than one capability to compare against, the sketch will be registered multiple time
+
+### Row
+
+A row is the function a registry entry points to (`row: rows::row_...`).
+Rows are under [rows](../sketch-bench/src/rows/), grouped by algorithm.
+A row builds the wrapper at the item type asked for, and returns one closure per operation asked for.
+The row is where a sketch meets the data: it decides which column of the generated table goes into the sketch.
 
 ### Wrapper
 
@@ -49,7 +61,7 @@ This is the wrapper's job to provide how a sketch is used.
 
 To achieve the functionality that a wrapper can pass a sketch around, a closure can be a good choice.
 Inside the closure, how sketch is used is accomodated.
-`aqpbm-cli` can pass this closure around to `aqpbm-core` alongside the data received from `aqpbm-datagen` for benchmark result.
+The row builds these closures, and `aqpbm-cli` passes them to `aqpbm-core` alongside the data received from `aqpbm-datagen` for benchmark result.
 
 #### Wrapper shoud not be a trait
 
@@ -65,28 +77,29 @@ Thus, a wrapper should not be a trait.
 ## Input
 
 Requirement that `aqpbm-cli` received from command line.
-The requirement is passed as a string contains the following:
+The requirement is passed as a `Requirement` struct (`request.rs`) that contains the following:
 
-- algorithm name
-- implementation (the library that contains this implementation)
-- configuration and parameters
-- metrics to benchmark
-  - not all metrics are supported by all sketch
-- operations to benchmark
-  - for example, `prepare` as an operation exists for KLL but missing for most sketches
+- variant name
+- library (the library that contains this implementation)
+- configuration and parameters, already parsed
+- item type to build the sketch at
+- merge shards and how the stream is split, for `merge`
+- group columns, for `hydra-*` sketches
+- comparator and quantile fractions, for accuracy
+- runs, warm-up runs, and the trial index if any
 
-The requirement is passed as `enum` in `aqpbm-core`.
-The `registry` will register different `enum` instance for sketch instance to describe available metrics, operations and capabilities.
+The operations and metrics to benchmark are passed next to it.
+Not all metrics and operations are supported by all sketch.
+For example, `prepare` as an operation exists for `kll-cdf` and the `polars` exact baselines but missing for most sketches.
+The `registry` describes available metrics, operations and capabilities of each sketch instance with `OperationMask`, `MetricsMask` and `Capability`.
 
 ## Output
 
-An `Result` that contains a `closure option` or error message.
+`registry::check` returns an error message if the requirement does not fit the sketch.
 Error message will states what is failed.
+Otherwise the row returns one closure per operation, ready for `aqpbm-core` to time.
 
 ## Open questions
-
-- **What the sampling and universal algorithms are scored under.** No capability in core's list fits a moment estimate or a heavy-hitter set.
-  Scoring them means adding a statistic to core, a wider change than adding a row here.
 
 - **How wide the compiled-in matrix table should be.** A CMS row whose shape is baked at compile time runs only at the shapes some build instantiated.
   The table therefore decides what is measurable without recompiling.

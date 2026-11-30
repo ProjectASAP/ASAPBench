@@ -32,6 +32,10 @@ engine arm; core's `benchmark_result` records stay per sketch.
 | `machine`, `records`, `run_directory` | The machine key, the JSON records of a run, and the run directory they are written to. |
 | `gate`, `sweep` | The gate verdict (selected arm against exact) and sweep arithmetic (regret, ranking agreement). |
 | `fake`, `conformance` | A deterministic fake engine on a fake clock, and the checks every engine adapter must pass. |
+| `benchmark_external` | Engine runs over one run directory (`approxbench benchmark-external run`), and the report that joins them. |
+| `one_shot`, `one_shot_report` | One-shot queries: the `OneShotQueryEngine` trait, `run_one_shot_queries`, and the report that compares each configuration with the truth and the baselines. |
+| `write_throughput` | `run_write_throughput`: concurrent sample writers against one engine, and the acknowledged samples per second. |
+| `cgroup`, `cpu_frequency` | CPU and memory of a server in its own cgroup v2 group, on this host or over SSH; holding a CPU frequency governor during a run. |
 
 ## The measurement protocol
 
@@ -64,7 +68,9 @@ The engine's CPU is read where its `cpu_accounting()` says
 
 `run_arm` holds `warmup_runs + measured_runs` installs at once (6× one arm's
 memory by default), so that each step is one job whose k-th call goes to
-install k and every measured ingest is a first ingest. Each call's answers
+install k and every measured ingest is a first ingest. An engine whose
+`holds_one_install_at_a_time()` is true (the VictoriaMetrics and
+ASAPQuery-backend servers) instead runs the arm once per run, one install at a time. Each call's answers
 are moved out of the timed call and freed after the job; the answers of the
 last run are recorded.
 
@@ -87,6 +93,7 @@ pub trait EngineUnderTest {
     fn cpu_accounting(&self) -> CpuAccounting;
     fn install(&self, workload: &WorkloadSpec, arm: &ArmSpec) -> Result<Box<dyn InstalledArm>, EngineError>;
     fn calibration(&mut self) -> Option<&mut dyn Calibratable> { None }
+    fn holds_one_install_at_a_time(&self) -> bool { false }
 }
 
 impl Protocol {
@@ -94,7 +101,7 @@ impl Protocol {
         job: &mut dyn FnMut() -> Result<StepReport, EngineError>) -> Result<JobRecord, ProtocolError>;
 }
 
-pub fn run_arm(engine: &dyn EngineUnderTest, workload: &WorkloadSpec, arm: &ArmSpec,
+pub fn run_arm(engine: &dyn EngineUnderTest, workload: &WorkloadSpec, data_root: &Path, arm: &ArmSpec,
     schedule: &ArmSchedule, protocol: &Protocol, core: usize, probe: &mut dyn LoadProbe,
     clocks: &MeasurementClocks) -> Result<ArmResult, ArmRunError>;
 
@@ -108,5 +115,6 @@ pub fn check(engine: &mut dyn EngineUnderTest, clocks: &MeasurementClocks)
 
 A run directory is
 `<root>/runs/<machine key>/<UTC>-<subcommand>-<label>/` with `run.json`,
-`data/<metric>.datagen.json`, `results/<engine>/<workload>__<arm>.json` and
-`status.log`; an existing directory or result file is never overwritten.
+`workloads/`, `data/<metric>.datagen.json`, `plans/`,
+`results/<engine>/<workload>__<arm>.json` (one-shot queries:
+`<workload>__<configuration>.one-shot.json`) and `status.log`; an existing directory or result file is never overwritten.

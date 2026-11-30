@@ -15,7 +15,7 @@ The description includes:
 - column data distribution
   - different distribution takes different parameters
 - special rule
-  - increment only, integer only, etc.
+  - increment only, at this moment
 
 The input requirement can be defined as this:
 
@@ -39,6 +39,7 @@ pub struct ColumnSpec {
     pub fan_out: Option<u64>, // children per parent value; required with child_of
     pub scale_by: Option<usize>, // index of an earlier string column whose values scale this f64 column; see scale_by below
     pub scale_range: Option<[f64; 2]>, // [lo, hi] the per-label factors are log-uniform in; required with scale_by
+    pub key_offset: Option<KeyOffset>, // a number added to every i64 key, or a text put before every string key
 }
 
 enum DataDistribution {
@@ -212,9 +213,10 @@ takes `labels` before calling it.
   with `s = seed ^ value_distribution.seed`, so the distribution's own seed
   changes every value and leaves the label sets alone. At 0 it leaves `seed`
   alone in charge.
-- **One grid and one seed rule for every generator:** `usecase-study` draws its
-  synthetic series through the same `sample_offsets_ms` and
-  `series_stream_seed`, and keeps only its label templates and phases on top.
+- **One grid and one seed rule for every generator:** the harness of
+  `aqpbm-core` (`harness/data.rs`) draws the use cases' synthetic series
+  through the same `sample_offsets_ms` and `series_stream_seed`, and keeps
+  only its label templates and phases on top.
   A use-case group of 3 series from `Normal(0.45, 0.08)` with seed 22 and a
   `TimeSeriesDescription` with one label of cardinality 3, `seed: 0` and the
   same distribution give the same timestamps and bit-identical values per
@@ -237,6 +239,44 @@ rand_xoshiro and thiserror, so another workspace can use it as a git
 dependency without the benchmark. The `files` feature adds serde_json and
 serde_norway for `TableDescription::from_path`; `import` adds polars, csv,
 chrono, flate2 and anyhow for external datasets.
+
+## Bursts
+
+Real traffic is not smooth: some intervals carry much more data than others.
+`BurstSpec` adds such bursts on top of a generated stream:
+
+```rust
+pub struct BurstSpec {
+    pub interval_rows: usize,   // rows per interval
+    pub burst_intervals: usize, // how many intervals get a burst
+    pub extra_fraction: f64,    // extra rows per burst interval, relative to its size
+    pub seed: u64,
+}
+```
+
+The stream is cut into intervals of `interval_rows` rows.
+`burst_intervals` of them are picked at random, and each picked interval gets extra rows resampled from its own rows.
+The base stream is kept as is, so a burst only adds rows.
+The same spec and seed always give the same stream.
+`approxbench sketchbench` sets it with `--burst-interval-rows`, `--burst-intervals` and `--burst-extra-fraction`.
+
+## External datasets
+
+Besides generating data, `aqpbm-datagen` can load a recorded dataset into the same `GeneratedTable` (feature `import`).
+A consumer then sees the same table shape as a synthetic run.
+
+`ExternalTableDescription` describes what to load:
+
+- `source`: the dataset format: `boom`, `google`, `alibaba`, or `custom` (a CSV, optionally gzip-compressed)
+- `dataset`: the file, relative to the data root (`$ASAP_DATASETS`, else `datasets/`)
+- `mode`: `scalar` (one value column) or `grouped` (values with group columns); `keyed` is not implemented yet (issue #122)
+- `value_column`, `group_columns`, `timestamp_column`: which columns to read
+- `window`: the half-open time window to load
+- `min_records`: a window with fewer records fails; an empty window is skipped
+
+Loading, decompression, validation, ordering and window selection all happen in `aqpbm-datagen`.
+A missing value, a malformed row, NaN or infinity fails loudly instead of being skipped.
+Example descriptions are in `configs/workloads/`.
 
 ## What is promised
 

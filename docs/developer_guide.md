@@ -12,7 +12,7 @@ The crates and what each holds are listed in [terminology](./terminology.md#repo
 
 ## Wire New Sketch
 
-To add a new sketch, either from a new library or just a new algorithm / variance, will need to touch `wrappers`.
+To add a new sketch, either from a new library or just a new algorithm / variance, will need to touch `wrappers`, `rows` and the `registry`.
 
 ### Location
 
@@ -43,10 +43,16 @@ Ground-truth is categorized by functionality.
 ### Adjustment of existing functionality
 
 Some functionalities (like `quantile`) require a parameter.
-At this moment, there is no place for user to specify the parameter.
-Thus, the ground-truth logic is hard-coded.
-For example, `quantile` ground truth means 101 quereis from `p0` `p1` to `p100`.
-If user need to know `quantile` accuracy under different meaning (i.e., `p50` only), user need to re-write the ground-truth file and adjust the wrapper accordingly.
+`--quantiles` gives the fractions a quantile sketch is asked at, for example `--quantiles 0.5,0.99`.
+Without it, `quantile` ground truth means 101 queries from `p0` `p1` to `p100`.
+`quantile` error is rank error for most sketches; DDSketch is scored by relative value error (`relative-value-error`).
+
+### Add a new ground-truth
+
+1. Implement the `GroundTruth` trait in [accuracy](../aqpbm-core/src/accuracy/): the exact answer (`truth`), what to ask the sketch (`probes`), and the error metrics (`score`).
+2. In `sketch-bench`, add a row helper that scores with it, next to the existing ones in [statistic.rs](../sketch-bench/src/rows/statistic.rs).
+3. Name it as the `comparator` of the registry entries it scores, and add the name to the list the registry test checks (`every_declared_comparator_is_one_core_ships`).
+4. If it answers a new kind of question, add a `Capability` in [request.rs](../sketch-bench/src/request.rs).
 
 ## Wire New Data Generation
 
@@ -86,6 +92,16 @@ A use case needs a workload, a module of rules, and a page.
 - Workload: a `WorkloadSpec` JSON in [usecase-study/workloads](../usecase-study/workloads/), with each query's `truth` declared where it is a quantile, entropy, distinct count or top-k.
 - Module: `scripts/use_cases/cases/uc<N>_<name>.py`, with an `ID` and a `CASE` dictionary: the workload file (`spec`), the arms, the rules, and how answers are turned into decisions (`derive`). `scripts/use_cases/cases/__init__.py` loads every module in that directory, so `run_use_case.py <N>` and `run_use_case_on_systems.py <N>` pick it up.
 - Page: `docs/phase2-use-cases/<name>.md`, describing the queries, the rules and where each rule comes from.
+
+## Check the Output
+
+A number that looks fine can still be wrong.
+A few checks help:
+
+- **Run the exact baseline.** The same command with `--library polars` computes the exact answer through the same machinery. Its error should be 0; any error it shows is the benchmark's, not the sketch's.
+- **Compare with the theory.** For example, HyperLogLog with `lg_k=14` has a standard error of about `1.04 / sqrt(2^14)` ≈ 0.008. A relative error far above that points to a wrong configuration or a wrong comparator.
+- **Check the memory.** `memory_bytes` should match the configuration: `lg_k=14` is 2^14 registers, and the record says 16400 bytes.
+- **Check the spread.** `stddev` of throughput should be small next to `mean`, and `n` should equal `--runs`. A large spread usually means something else is running on the machine.
 
 <!-- ## TO-ADD: data generation ( as shared functionality )
 

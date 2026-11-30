@@ -1,7 +1,5 @@
 # `planeval` design
 
-`planeval` is still being implemented, and this doc will keep changing.
-
 `planeval`, the `planeval` feature of the crate `system-bench`, is trying to answer one question:
 if a query is approximated, does the application still make the same decisions.
 
@@ -20,7 +18,7 @@ This design doc of `planeval` contains the following contents:
 ## Input
 
 Input is a spec file in `usecase-study/workloads/`.
-There is one spec for each use case.
+There is one synthetic spec for each use case, and more specs (`*_real*`) that import recorded datasets for the same use case.
 A spec has two parts: the data and the queries.
 
 ### Data
@@ -55,6 +53,15 @@ A plan can keep partial results as materialized views, refreshed as data arrives
 It has the answer of every query at every evaluation time.
 It also has the plan: the chosen sketches, their sizes and the predicted memory.
 For each sketch, `asap_sketchlib` gives its theoretical error bound and memory.
+
+## Scoring Another System's Answers
+
+`planeval` can also score answers it did not compute.
+With `--score-answers <file>`, it plans and runs nothing.
+It reads another system's answers (in `planeval`'s output layout) and scores them against `--exact` and each query's declared truth.
+`scripts/use_cases/run_use_case_on_systems.py` uses this to score VictoriaMetrics and ASAPQuery-backend.
+
+`--samples-out <file>` also writes every generated series, so another system can be fed the same samples.
 
 ## Fidelity
 

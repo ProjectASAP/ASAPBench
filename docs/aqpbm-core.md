@@ -20,10 +20,12 @@ This design doc tracks necessary functionalities as is.
 
 `aqpbm-core` executes tasks based on request received by `aqpbm-cli`.
 `aqpbm-cli` will call corresponding function in `aqpbm-core` to actually perform the benchmark.
+`sketch-bench`, `system-bench` and `usecase-study` also call `aqpbm-core` directly.
 
 ## Output
 
-Structured benchmark result will be returned to `aqpbm-cli`.
+Structured benchmark result will be returned to the caller.
+The harness also writes its records to a run directory.
 
 ## Metrics
 
@@ -40,7 +42,7 @@ Some other metrics that are helpful includes:
 - memory usage
   - especially heap usage tracking
 - cpu time
-  - at this moment, the same with latency
+  - user and system cpu time from `getrusage`, measured apart from latency
 
 ## Operations
 
@@ -53,11 +55,12 @@ There are four operations considered at this moment:
 - `merge`: if two objects can be combined into one, which is common for sketch
 
 Not all metrics is applicable to all operations.
-For example, `accuracy` is only meaningful against `query`.
+For example, `accuracy` is meaningful against `query` and `merge` (the merged sketch is asked the query's questions), but not against `insert`.
 
 ## Capabilities
 
-One important aspect of `aqpbm-core` is defined capabilities.
+One important aspect is defined capabilities.
+Capabilities are listed in `sketch-bench`; the ground-truth each one is compared to stays in `aqpbm-core`.
 
 Capability is defined as the general, high-level target of an operation.
 Current capabilites includes:
@@ -66,11 +69,27 @@ Current capabilites includes:
 cardinality         how many distinct items are there
 frequency           how many times did this key occur
 quantile            which value sits at this fraction
-top-k               which k keys are heaviest, and how heavy
+topk                which k keys are heaviest, and how heavy
 heavy-hitter        heavy items and how heavy
+membership          is this key in the set
 subpop-cardinality  cardinality, within the records carrying a set of labels
 subpop-frequency    frequency, within the records carrying a set of labels
 subpop-quantile     quantile, within the records carrying a set of labels
+subpop-cdf          share at or below a value, within the records carrying a set of labels
+subpop-l1-norm      L1-norm of values, within the records carrying a set of labels
+subpop-l2-norm      L2-norm of values, within the records carrying a set of labels
+subpop-entropy      entropy of values, within the records carrying a set of labels
+subpop-sum          sum of values, within the records carrying a set of labels
+keyed-cardinality   how many distinct items for a specific key
+keyed-entropy       entropy of values for a specific key
+keyed-l1-norm       L1-norm of values for a specific key
+keyed-l2-norm       L2-norm of values for a specific key
+sum-or-count        sum of values, or count, per group
+min                 smallest value per group
+max                 largest value per group
+rate-or-increase    how much a counter increased, per group
+key-set             which keys appeared in a window
+none                no capability and thus no score
 ```
 
 Define capabilities brings one advantage:
@@ -94,6 +113,28 @@ If the operation doesn't match, the accuracy will be inaccurate.
 Ground-truth is calculated by exact data structure.
 For example, `cardinality` is calculated based on hash-set.
 For example, `frequency` and `heavy-hitter` are both supported by a hash-map.
+
+### Windowed and Declared Ground-Truth
+
+Some queries are asked again and again over a sliding window, such as the queries of the use cases.
+`Windowed` scores a ground-truth over each window `(t - width, t]`, per group of label columns.
+
+A query of a workload can also declare its ground-truth (`truth`): a quantile, entropy, distinct count or top-k of one metric.
+Its answers are then scored against that declared ground-truth, without parsing the query text.
+`usecase-study` scores the answers of the use cases this way.
+
+## Results
+
+One measurement produces one record.
+The runs of one measurement are folded into a mean and a standard deviation, and the record keeps every run's sample.
+Records are written as JSONL.
+`schema_version` (5 at this moment) names the layout of a record.
+
+`--flat` folds all records of one invocation into one row, with one slot per operation.
+The `workload` field says where the input data came from:
+
+- `synthetic`: a datagen description, and the burst if any
+- `external`: a recorded dataset and the window loaded from it
 
 ## Open Question
 

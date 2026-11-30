@@ -115,13 +115,13 @@ Before the run:
 
 The Quickstart above runs one example of each level. For more:
 
-- Sketch benchmark, step by step: [workflow](./docs/sketch-bench-workflow.md) (under construction).
+- Sketch benchmark, step by step: [workflow](./docs/sketch-bench-workflow.md).
 - System benchmark: [system-bench](./docs/system-bench.md).
 - Use-case study: [usecase-study](./usecase-study/README.md).
 
 ## Want to add more?
 
-Check this (under construction) [developer_guide](./docs/developer_guide.md) about how to add a sketch instance, ground truth, data generation, a system or a use case.
+Check this [developer_guide](./docs/developer_guide.md) about how to add a sketch instance, ground truth, data generation, a system or a use case.
 Terms used across the repository are in [terminology](./docs/terminology.md).
 
 ## Reference
