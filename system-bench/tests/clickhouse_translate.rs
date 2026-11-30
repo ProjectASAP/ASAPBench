@@ -560,19 +560,19 @@ fn a_label_filter_leads_the_source_sorting_key() {
         .ends_with("ORDER BY (`job`, `$promql_series_identity`, ts)"));
 }
 
-/// The goldens run on ClickHouse 26.8.39.13 (the 26.8 LTS build for CPUs without AVX2) and give the hand-computed
+/// The goldens run on ClickHouse 26.8.39.19 (the v26.8.39.19-lts release build) and give the hand-computed
 /// answers. Needs a `clickhouse local` of that release: set
 /// `AQPBM_CLICKHOUSE_LOCAL` to a shell command that runs it reading SQL on
 /// stdin (e.g. `clickhouse local`, or the same through `docker run -i` or
 /// `ssh`). The query parameter `t` is appended as `--param_t=<ms>`.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn goldens_run_on_clickhouse() {
-    assert_eq!(version("version()"), "26.8.39.13");
-    // The 26.8 amd64compat build in use (sha256 aae73dc5…fe36ca) reports this git hash.
+    assert_eq!(version("version()"), "26.8.39.19");
+    // The release build in use (sha256 47829ea3…f2dad0) reports this git hash.
     assert_eq!(
         version("(SELECT value FROM system.build_options WHERE name = 'VERSION_GITHASH')"),
-        "d5bbb64d525197f84f9dd21489f5f6d6fdb966e5"
+        "ed6dc0f3556499bed6bb0c41bf48eeb01f7293fe"
     );
     // sum_over_time_1h_stored_sum: series a/1 = 1.0, a/2 = 0.5, b/1 = 2.0 every second for 1 h; at t = 1 h:
     // a = 3600 · 1.0 + 3600 · 0.5 = 5400, b = 3600 · 2.0 = 7200.

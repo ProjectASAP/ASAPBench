@@ -189,7 +189,7 @@ fn the_server_is_the_pinned_binary() {
     let description: EngineDescription = engine(1).description();
     assert_eq!(
         description.version,
-        "26.8.39.13 (d5bbb64d525197f84f9dd21489f5f6d6fdb966e5)"
+        "26.8.39.19 (ed6dc0f3556499bed6bb0c41bf48eeb01f7293fe)"
     );
     assert_eq!(description.build_profile, "max_threads=1");
 }

@@ -1,4 +1,4 @@
-//! Translations run on ClickHouse 26.8.39.13 (`#[ignore]`: set
+//! Translations run on ClickHouse 26.8.39.19 (`#[ignore]`: set
 //! `AQPBM_CLICKHOUSE_LOCAL` to a shell command that runs its `clickhouse
 //! local` reading SQL on stdin; `t` is appended as `--param_t=<ms>`).
 //! Expected answers are computed by hand in the comments.
@@ -95,7 +95,7 @@ fn ten_second_inserts(rows: &str) -> Vec<String> {
 /// later), end gap 0: rate = 299 m · 300 / 299 / 300 = m. Per job, the sum of
 /// m over its 200 counters.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn stored_rate_is_right_under_parallel_reads() {
     let deployment = translate(&fixture("rate_5m_stored")).unwrap();
     let rows = "SELECT fromUnixTimestamp64Milli(toInt64(s * 1000)) AS ts, \
@@ -168,7 +168,7 @@ fn stored_rate_is_right_under_parallel_reads() {
 ///   10 s, start and end gaps 5 s: rate 290 · 300 / 290 / 300 = 1, both
 ///   ways.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn stored_rate_differs_from_promql_by_the_first_value_after_each_reset() {
     let rows = "SELECT fromUnixTimestamp64Milli(toInt64(s * 1000)) AS ts, v AS value, j AS job, \
                 concat('requests_total{job=\"', j, '\"}') AS id, s * 1000 AS s_ms FROM ( \
@@ -208,7 +208,7 @@ fn stored_rate_differs_from_promql_by_the_first_value_after_each_reset() {
 /// Overlapping segments (an insert that goes back in time) are an error, not
 /// a wrong rate.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn overlapping_stored_segments_are_an_error() {
     let deployment = translate(&fixture("rate_5m_stored")).unwrap();
     let rows = |from: u64, to: u64| {
@@ -230,7 +230,7 @@ fn overlapping_stored_segments_are_an_error() {
 
 /// A stored read at a time that is not a window end fails.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn unaligned_evaluation_time_is_an_error() {
     let deployment = translate(&fixture("sum_over_time_1h_stored_sum")).unwrap();
     let setup = vec![insert(
@@ -254,7 +254,7 @@ fn unaligned_evaluation_time_is_an_error() {
 /// The TTL statements are accepted, and a NULL value is refused
 /// under `INSERT_SETTINGS` in both a `VALUES` and an `INSERT … SELECT`.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn ttl_statements_apply_and_null_values_are_refused() {
     for name in ["sum_over_time_1h_stored_sum", "rate_5m_query_time"] {
         let deployment = translate(&fixture(name)).unwrap();
@@ -284,7 +284,7 @@ fn ttl_statements_apply_and_null_values_are_refused() {
 /// two series, 1.0 and 0.5 each second, job b one series of 2.0; over
 /// (60 s, 120 s]: a = 60 · 1.5 = 90, b = 120.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn grouped_query_time_sum_answers() {
     let deployment = translate(&public_fixture(
         "sum_over_time__1m_1hz_10s",
@@ -307,7 +307,7 @@ fn grouped_query_time_sum_answers() {
 /// instances i1..i5 at rate r (`v = r · s`) and i6 at NaN. k = 2 keeps i5 and
 /// i4; k = 5 keeps i1..i5: NaN ranks below every number, as in PromQL.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn top_k_answers() {
     let setup = vec![insert(
         "src_requests_total",
@@ -336,7 +336,7 @@ fn top_k_answers() {
 /// only at t − 5 ms, outside (t − 5 ms, t]; s3 (a) at t (2); s4 (b) at
 /// t − 1 ms (4). a = 1 + 2 = 3, b = 4.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn instant_selector_answers() {
     let deployment =
         translate(&public_fixture("range_heavy", "clickhouse.equivalent-only")).unwrap();
@@ -360,7 +360,7 @@ fn instant_selector_answers() {
 /// p90s of 1.5e308 the sum overflows to inf: the checked division is an
 /// error, not inf.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn average_as_sum_over_count_answers() {
     let deployment = translate(&public_fixture("mixed-03", "clickhouse.equivalent-only")).unwrap();
     let series = |values: &str| {
@@ -388,7 +388,7 @@ fn average_as_sum_over_count_answers() {
 /// second for 2 h, at the first multiple of every query's step from 1 h.
 /// This checks the SQL, not the answers.
 #[test]
-#[ignore = "needs ClickHouse 26.8.39.13 (AQPBM_CLICKHOUSE_LOCAL)"]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
 fn public_translations_run() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plans/public");
     let mut failures = Vec::new();

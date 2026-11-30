@@ -70,7 +70,7 @@ pub fn fixture_value_public(workload: &str, variant: &str) -> Value {
 }
 
 /// The `clickhouse local` command of `AQPBM_CLICKHOUSE_LOCAL`: a shell
-/// command that runs ClickHouse 26.8.39.13 reading SQL on stdin.
+/// command that runs ClickHouse 26.8.39.19 reading SQL on stdin.
 pub fn clickhouse_local() -> String {
     std::env::var("AQPBM_CLICKHOUSE_LOCAL").expect("AQPBM_CLICKHOUSE_LOCAL")
 }
