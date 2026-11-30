@@ -423,6 +423,36 @@ fn two_answers_for_one_series_are_refused() {
 }
 
 #[test]
+fn a_query_is_asked_only_from_its_own_window_when_the_workload_says_so() {
+    let (url, seen) = recording_server();
+    let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        url,
+        cgroup: Some(cgroup()),
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+    })
+    .unwrap();
+    let mut spec = workload();
+    spec.queries[0].window_ms = 120_000;
+    spec.each_query_from_own_window = true;
+    let mut arm = engine.install(&spec, &query_text_arm()).unwrap();
+    let asked = |seen: &Arc<Mutex<Vec<Request>>>| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.target.starts_with("/api/v1/query?"))
+            .count()
+    };
+    let (answers, _) = arm.evaluate(60_000).unwrap();
+    assert_eq!(answers.0.keys().collect::<Vec<_>>(), ["selector"]);
+    assert_eq!(asked(&seen), 1);
+    let (answers, _) = arm.evaluate(120_000).unwrap();
+    assert_eq!(answers.0.keys().collect::<Vec<_>>(), ["q", "selector"]);
+    assert_eq!(asked(&seen), 3);
+}
+
+#[test]
 fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
     let (url, seen) = recording_server();
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {

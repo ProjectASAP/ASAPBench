@@ -293,6 +293,9 @@ impl EngineUnderTest for VictoriaMetricsEngine {
                 .zip(&deployment.queries)
                 .zip(&plan.roots)
                 .map(|((id, query), &root)| RootQuery {
+                    asked_from_ms: workload
+                        .query(&id)
+                        .and_then(|query| workload.asked_from_ms(query)),
                     id,
                     expr: query.expr.clone(),
                     metric_name: answer_metric_name(&plan, root, query),
@@ -723,6 +726,7 @@ struct RootQuery {
     id: String,
     expr: String,
     metric_name: Option<String>,
+    asked_from_ms: Option<i64>,
 }
 
 /// The `__name__` the answers of `query` (the translation of `root`) keep:
@@ -942,6 +946,9 @@ impl InstalledArm for VictoriaMetricsArm {
         );
         let mut answers = BTreeMap::new();
         for query in &self.queries {
+            if query.asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
+                continue;
+            }
             let body = self.http.get(
                 "/api/v1/query",
                 &[("query", &query.expr), ("time", &time), ("nocache", "1")],

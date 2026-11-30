@@ -166,6 +166,9 @@ impl EngineUnderTest for ClickHouseEngine {
                 .zip(&deployment.queries)
                 .zip(&plan.roots)
                 .map(|((id, sql), &root)| RootQuery {
+                    asked_from_ms: workload
+                        .query(&id)
+                        .and_then(|query| workload.asked_from_ms(query)),
                     id,
                     sql: sql.clone(),
                     keeps_metric_name: matches!(
@@ -309,6 +312,7 @@ struct RootQuery {
     /// function or aggregation drops it, e.g. `quantile_over_time(0.99,
     /// latency[1m])` answers `{instance="i1", job="a"}`.
     keeps_metric_name: bool,
+    asked_from_ms: Option<i64>,
 }
 
 /// A source table and its `INSERT … FORMAT TabSeparated` statement.
@@ -409,8 +413,12 @@ impl InstalledArm for ClickHouseArm {
             id,
             sql,
             keeps_metric_name,
+            asked_from_ms,
         } in &self.queries
         {
+            if asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
+                continue;
+            }
             let (text, read_bytes) = self.run(
                 &format!("{sql} FORMAT TabSeparatedWithNames"),
                 &[("param_t", &t)],

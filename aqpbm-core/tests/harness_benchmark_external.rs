@@ -1089,6 +1089,94 @@ fn a_workload_of_series_groups_runs_and_answers_over_its_generated_samples() {
 }
 
 #[test]
+fn a_workload_asking_each_query_from_its_own_window_answers_as_its_one_query_workloads_do() {
+    let temp = TempDir::new("own-window");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let query = |id: &str, window_s: u64| {
+        serde_json::json!({"id": id, "texts": [{"language": "PromQl",
+            "text": format!("sum_over_time(m[{window_s}s])")}],
+            "window_ms": window_s * 1000, "evaluation_interval_ms": 10000,
+            "truth": {"statistic": "distinct", "metric": "m"}})
+    };
+    let spec = |name: &str, queries: Vec<serde_json::Value>, own_window: bool| -> WorkloadSpec {
+        let mut spec = serde_json::json!({
+            "name": name, "start_ms": 0, "duration_ms": 60000, "seed": 7,
+            "metrics": [{"name": "m", "sample_interval_ms": 1000, "series": [
+                {"count": 2, "labels": {"s": "s{i}"},
+                 "baseline": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 10.0, "seed": 1}}]}],
+            "queries": queries
+        });
+        if own_window {
+            spec["each_query_from_own_window"] = serde_json::Value::Bool(true);
+        }
+        serde_json::from_value(spec).unwrap()
+    };
+    let both = spec("both", vec![query("short", 10), query("long", 30)], true);
+    for workload in [
+        &both,
+        &spec("short", vec![query("short", 10)], false),
+        &spec("long", vec![query("long", 30)], false),
+    ] {
+        write(
+            &run.path().join(format!("workloads/{}.json", workload.name)),
+            &serde_json::to_string(workload).unwrap(),
+        );
+    }
+    write(
+        &run.path().join("plans/text/variant.json"),
+        r#"{"substitutions_allowed": false, "plans": false}"#,
+    );
+    let cells = run_fake(&run, None).unwrap();
+    assert!(cells.iter().all(|cell| cell.outcome == CellOutcome::Ran));
+    let combined = read_result(&run, "both", "text");
+    let asked = |result: &ArmResult, query: &str| -> Vec<(i64, Vec<(SeriesLabels, f64)>)> {
+        result
+            .answers
+            .iter()
+            .filter_map(|(t, answers)| {
+                answers
+                    .0
+                    .get(query)
+                    .map(|series| (*t, series.clone().into_iter().collect()))
+            })
+            .collect()
+    };
+    let times = |answers: &[(i64, Vec<(SeriesLabels, f64)>)]| -> Vec<i64> {
+        answers.iter().map(|(t, _)| *t).collect()
+    };
+    assert_eq!(
+        combined.answers.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        (1..=6).map(|k| k * 10_000).collect::<Vec<i64>>()
+    );
+    assert_eq!(
+        times(&asked(&combined, "long")),
+        both.evaluation_times(&both.queries[1])
+    );
+    for query in ["short", "long"] {
+        assert_eq!(
+            asked(&combined, query),
+            asked(&read_result(&run, query, "text"), query),
+            "{query}"
+        );
+    }
+    let report = report(&run, &ReportTruth::Declared, Path::new(".")).unwrap();
+    let scored = |workload: &str, query: &str| {
+        report
+            .accuracy
+            .iter()
+            .find(|a| a.workload == workload && a.query == query)
+            .unwrap()
+            .errors
+            .clone()
+    };
+    for query in ["short", "long"] {
+        assert_eq!(scored("both", query), scored(query, query), "{query}");
+    }
+    assert_eq!(scored("both", "long").missing_points, 0);
+    assert_eq!(scored("both", "long").points, 8);
+}
+
+#[test]
 fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
     use aqpbm_core::harness::engine::CpuAccounting;
     use aqpbm_core::harness::protocol::{load_probe_for, JobMark, ProcessCpuFiles, PINS_THREADS};

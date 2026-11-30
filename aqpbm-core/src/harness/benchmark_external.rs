@@ -869,12 +869,17 @@ fn declared_scores(
     series: &[Series],
     result: &ArmResult,
 ) -> Result<BTreeMap<String, DeclaredQuery>, String> {
-    let ends: Vec<i64> = result.answers.iter().map(|(t, _)| *t).collect();
     let mut per_query = BTreeMap::new();
     for query in &workload.queries {
         let Some(declared) = &query.truth else {
             continue;
         };
+        let ends: Vec<i64> = result
+            .answers
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|t| workload.is_due(query, *t))
+            .collect();
         let answered: Vec<AnswerAt> = result
             .answers
             .iter()

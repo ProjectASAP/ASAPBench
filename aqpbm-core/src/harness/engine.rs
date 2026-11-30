@@ -100,6 +100,8 @@ pub struct WorkloadSpec {
     pub seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metrics: Vec<MetricSpec>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub each_query_from_own_window: bool,
 }
 
 impl WorkloadSpec {
@@ -118,6 +120,7 @@ impl WorkloadSpec {
             duration_ms: None,
             seed: None,
             metrics: Vec::new(),
+            each_query_from_own_window: false,
         }
     }
 
@@ -136,6 +139,7 @@ impl WorkloadSpec {
             duration_ms: None,
             seed: None,
             metrics: Vec::new(),
+            each_query_from_own_window: false,
         }
     }
 
@@ -195,19 +199,44 @@ impl WorkloadSpec {
     }
 
     pub fn evaluation_times(&self, query: &WorkloadQuery) -> Vec<i64> {
-        let (Some(start_ms), Some(end_ms)) = (self.data_start_ms(), self.data_end_ms()) else {
+        let (Some(first), Some(end_ms)) = (self.first_evaluation_ms(query), self.data_end_ms())
+        else {
             return Vec::new();
         };
         let interval_ms = query.evaluation_interval_ms as i64;
-        if interval_ms <= 0 {
-            return Vec::new();
-        }
-        let first = start_ms + query.window_ms as i64;
-        let first = first + (interval_ms - first.rem_euclid(interval_ms)) % interval_ms;
         (0..)
             .map(|i| first + i * interval_ms)
             .take_while(|&t| t <= end_ms)
             .collect()
+    }
+
+    pub fn first_evaluation_ms(&self, query: &WorkloadQuery) -> Option<i64> {
+        let start_ms = self.data_start_ms()?;
+        let interval_ms = query.evaluation_interval_ms as i64;
+        if interval_ms <= 0 {
+            return None;
+        }
+        let first = start_ms + query.window_ms as i64;
+        Some(first + (interval_ms - first.rem_euclid(interval_ms)) % interval_ms)
+    }
+
+    pub fn asked_from_ms(&self, query: &WorkloadQuery) -> Option<i64> {
+        if self.each_query_from_own_window {
+            self.first_evaluation_ms(query)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_due(&self, query: &WorkloadQuery, at_ms: i64) -> bool {
+        self.asked_from_ms(query)
+            .is_none_or(|from_ms| at_ms >= from_ms)
+    }
+
+    pub fn queries_due_at(&self, at_ms: i64) -> impl Iterator<Item = &WorkloadQuery> {
+        self.queries
+            .iter()
+            .filter(move |query| self.is_due(query, at_ms))
     }
 
     pub fn check(&self) -> Result<(), String> {

@@ -341,6 +341,7 @@ impl EngineUnderTest for FakeEngine {
                 function,
                 metric,
                 window_ms: query.window_ms as i64,
+                asked_from_ms: workload.asked_from_ms(query),
             });
         }
         Ok(Box::new(FakeArm {
@@ -483,6 +484,7 @@ struct FakeQuery {
     function: OverTime,
     metric: String,
     window_ms: i64,
+    asked_from_ms: Option<i64>,
 }
 
 /// Per series of one metric, its `(ts_ms, value)` samples in time order.
@@ -596,6 +598,9 @@ impl InstalledArm for FakeArm {
         self.charge_node("scan", self.ns_per_call);
         let mut answers: BTreeMap<String, BTreeMap<SeriesLabels, f64>> = BTreeMap::new();
         for query in self.queries.clone() {
+            if query.asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
+                continue;
+            }
             let start_ms = at_ms - query.window_ms;
             // The first sample in the window: after its start, or on it
             // under `CountsWindowStart`.

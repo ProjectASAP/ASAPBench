@@ -62,6 +62,7 @@ pub struct QueryToAsk {
     pub id: String,
     pub text: String,
     pub keeps_metric_name: bool,
+    pub asked_from_ms: Option<i64>,
 }
 
 pub fn queries_to_ask(
@@ -79,6 +80,7 @@ pub fn queries_to_ask(
                     id: query.id.clone(),
                     text: text.text.clone(),
                     keeps_metric_name: is_bare_selector(&text.text),
+                    asked_from_ms: workload.asked_from_ms(query),
                 })
                 .ok_or_else(|| {
                     EngineError(format!("query {} has no text in {:?}", query.id, languages))
@@ -145,6 +147,9 @@ pub fn ask_every_query(
 ) -> Result<Answers, EngineError> {
     let mut answers = BTreeMap::new();
     for query in queries {
+        if query.asked_from_ms.is_some_and(|from_ms| at_ms < from_ms) {
+            continue;
+        }
         let asked = ask_with_parameters(agent, base, &query.text, at_ms, parameters);
         let samples = asked
             .outcome

@@ -29,11 +29,15 @@ impl ArmSchedule {
     /// The schedule every engine run uses for `workload`: refresh every evaluation
     /// interval, and evaluate at every multiple of the interval
     /// (`t mod interval = 0`) from the data start plus the longest window
-    /// through the data end.
+    /// through the data end; with `each_query_from_own_window`, from the data
+    /// start plus the shortest window, each query asked only from the data
+    /// start plus its own window ([`WorkloadSpec::queries_due_at`]).
     /// The data start must be a multiple of the interval, so each evaluation
     /// time is a chunk end.
     /// Example: windows 30 s and 20 s, every 10 s, data from 0 ms for
-    /// 120 s: refresh 10 s, evaluations at 30,000, 40,000, ..., 120,000 ms.
+    /// 120 s: refresh 10 s, evaluations at 30,000, 40,000, ..., 120,000 ms;
+    /// with `each_query_from_own_window`, at 20,000, 30,000, ..., 120,000 ms,
+    /// the 30 s query asked from 30,000 ms.
     pub fn for_workload(workload: &WorkloadSpec) -> Result<ArmSchedule, ScheduleError> {
         let first = workload.queries.first().ok_or(ScheduleError::NoQueries {
             workload: workload.name.clone(),
@@ -62,6 +66,16 @@ impl ArmSchedule {
             .map(|q| q.window_ms)
             .max()
             .unwrap_or(0);
+        let first_window_ms = if workload.each_query_from_own_window {
+            workload
+                .queries
+                .iter()
+                .map(|q| q.window_ms)
+                .min()
+                .unwrap_or(0)
+        } else {
+            longest_window_ms
+        };
         let start_ms = workload.data_start_ms().ok_or(ScheduleError::NoData {
             workload: workload.name.clone(),
         })?;
@@ -76,24 +90,26 @@ impl ArmSchedule {
                 interval_ms,
             });
         }
-        let earliest_ms = start_ms + longest_window_ms as i64;
-        let first_ms = earliest_ms.div_euclid(interval) * interval
-            + if earliest_ms.rem_euclid(interval) == 0 {
-                0
-            } else {
-                interval
-            };
-        let evaluate_at_ms: Vec<i64> = (0..)
-            .map(|k| first_ms + k * interval)
-            .take_while(|&at_ms| at_ms <= end_ms)
-            .collect();
-        if evaluate_at_ms.is_empty() {
+        let on_or_after = |earliest_ms: i64| {
+            earliest_ms.div_euclid(interval) * interval
+                + if earliest_ms.rem_euclid(interval) == 0 {
+                    0
+                } else {
+                    interval
+                }
+        };
+        if on_or_after(start_ms + longest_window_ms as i64) > end_ms {
             return Err(ScheduleError::NoEvaluationTime {
                 workload: workload.name.clone(),
                 longest_window_ms,
                 data_ms: (end_ms - start_ms) as u64,
             });
         }
+        let first_ms = on_or_after(start_ms + first_window_ms as i64);
+        let evaluate_at_ms: Vec<i64> = (0..)
+            .map(|k| first_ms + k * interval)
+            .take_while(|&at_ms| at_ms <= end_ms)
+            .collect();
         Ok(ArmSchedule {
             refresh_ms: interval_ms,
             evaluate_at_ms,
