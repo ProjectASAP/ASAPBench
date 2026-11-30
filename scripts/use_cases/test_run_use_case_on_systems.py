@@ -107,6 +107,14 @@ class ExactTest(unittest.TestCase):
                                         {"id": "b", "unsupported": "x"}]})
         self.assertEqual(out, {"a": {"max relative error": 0.1, "answers differing": 1, "answers": 2}})
 
+    def test_the_reference_check_against_truth_is_named_after_the_role(self):
+        reference = {"queries": [{"id": "a", "answers": answers((1.1, 0.1))}]}
+        checked = {"a": {"max relative error": 0.1, "answers differing": 1, "answers": 1}}
+        self.assertEqual(run_use_case_on_systems.truth_check_fields(reference, "VictoriaMetrics"),
+                         {"reference_vs_truth": checked, "victoriametrics_vs_truth": checked})
+        self.assertEqual(run_use_case_on_systems.truth_check_fields(reference, "ASAPQuery-backend"),
+                         {"reference_vs_truth": checked})
+
 
 class LatencyTest(unittest.TestCase):
     def test_latency_is_over_the_harness_evaluations_of_the_server(self):

@@ -392,6 +392,13 @@ def truth_errors(reference):
     return out
 
 
+def truth_check_fields(reference, name):
+    out = {"reference_vs_truth": truth_errors(reference)}
+    if name == VICTORIAMETRICS:
+        out["victoriametrics_vs_truth"] = out["reference_vs_truth"]
+    return out
+
+
 def reachable(dag, root):
     producers = {}
     for edge in dag.get("edges", []):
@@ -1021,7 +1028,7 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in spec["queries"]},
             "write mode": write_mode(args),
             "systems": {names[0]: reference_summary, names[1]: candidate_summary},
-            "victoriametrics_vs_truth": truth_errors(reference),
+            **truth_check_fields(reference, names[0]),
         }
         if "rules" in case:
             details["rules"] = {name: rule["description"] for name, rule in case["rules"].items()}
