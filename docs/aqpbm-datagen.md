@@ -212,7 +212,7 @@ takes `labels` before calling it.
   with `s = seed ^ value_distribution.seed`, so the distribution's own seed
   changes every value and leaves the label sets alone. At 0 it leaves `seed`
   alone in charge.
-- **One grid and one seed rule for every generator:** `aqpbm-usecase` draws its
+- **One grid and one seed rule for every generator:** `usecase-study` draws its
   synthetic series through the same `sample_offsets_ms` and
   `series_stream_seed`, and keeps only its label templates and phases on top.
   A use-case group of 3 series from `Normal(0.45, 0.08)` with seed 22 and a

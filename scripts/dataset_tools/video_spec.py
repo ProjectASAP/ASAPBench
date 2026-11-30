@@ -6,7 +6,7 @@ import json
 import os
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT = os.path.join(REPO, "aqpbm-usecase", "workloads", "uc3_video.json")
+OUT = os.path.join(REPO, "usecase-study", "workloads", "uc3_video.json")
 
 START_MS = 1767225600000
 MINUTE = 60000

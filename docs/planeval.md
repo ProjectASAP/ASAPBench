@@ -19,7 +19,7 @@ This design doc of `planeval` contains the following contents:
 
 ## Input
 
-Input is a spec file in `aqpbm-usecase/workloads/`.
+Input is a spec file in `usecase-study/workloads/`.
 There is one spec for each use case.
 A spec has two parts: the data and the queries.
 

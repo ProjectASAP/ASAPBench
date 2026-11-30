@@ -32,7 +32,7 @@ Sources: Flagger, Argo Rollouts, AWS CloudWatch, Keptn, Kayenta (Spinnaker), Net
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data.
 
-The workload (`aqpbm-usecase/workloads/uc4_canary.json`) runs three queries: Q1 for canary (`p99_canary`) and for stable (`p99_stable`), with the ratio taken by the rule; and Q5 as a success rate, `sum(count_over_time(requests{version="canary", code="200"}[5m])) / sum(count_over_time(requests{version="canary"}[5m]))` (`success_rate_canary`), because the generator writes one sample per request, not a counter. Q2, Q3, Q4 and Q6 are not in the workload.
+The workload (`usecase-study/workloads/uc4_canary.json`) runs three queries: Q1 for canary (`p99_canary`) and for stable (`p99_stable`), with the ratio taken by the rule; and Q5 as a success rate, `sum(count_over_time(requests{version="canary", code="200"}[5m])) / sum(count_over_time(requests{version="canary"}[5m]))` (`success_rate_canary`), because the generator writes one sample per request, not a counter. Q2, Q3, Q4 and Q6 are not in the workload.
 
 ## 3. Data shape
 

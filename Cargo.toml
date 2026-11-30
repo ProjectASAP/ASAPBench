@@ -6,7 +6,7 @@ members = [
     "aqpbm-core",
     "sketch-bench",
     "aqpbm-cli",
-    "aqpbm-usecase",
+    "usecase-study",
     "system-bench",
 ]
 
@@ -61,7 +61,7 @@ asap_sketchlib = { git = "https://github.com/ProjectASAP/asap_sketchlib", rev = 
 aqpbm-datagen = { path = "aqpbm-datagen" }
 aqpbm-core = { path = "aqpbm-core", default-features = false }
 sketch-bench = { path = "sketch-bench" }
-aqpbm-usecase = { path = "aqpbm-usecase" }
+usecase-study = { path = "usecase-study" }
 system-bench = { path = "system-bench" }
 
 [profile.release]

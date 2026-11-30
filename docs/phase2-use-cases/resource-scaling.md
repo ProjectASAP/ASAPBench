@@ -33,7 +33,7 @@ Sources: PromSketch (PVLDB 2025), Google Autopilot, Kubernetes, AWS, Microsoft A
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data. Q5 was checked over `[15m:5m]`.
 
-The workload (`aqpbm-usecase/workloads/uc2_autoscaling.json`) runs Q1 for CPU and memory (`p95_cpu`, `p95_memory`) every minute. Q2 to Q6 are not in the workload.
+The workload (`usecase-study/workloads/uc2_autoscaling.json`) runs Q1 for CPU and memory (`p95_cpu`, `p95_memory`) every minute. Q2 to Q6 are not in the workload.
 
 ## 3. Data shape
 

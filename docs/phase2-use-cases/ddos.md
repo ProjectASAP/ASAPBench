@@ -31,7 +31,7 @@ Sources: PromSketch (PVLDB 2025), Cloudflare, AWS Shield, Google Cloud Armor, Da
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data.
 
-The workload (`aqpbm-usecase/workloads/uc1_syn_flood.json`) runs Q1 over 10 s and 5 s (`distinct_10s`, `distinct_5s`) and Q2 over 10 s (`entropy_10s`), every 5 s. Q3 and Q4 are not in the workload.
+The workload (`usecase-study/workloads/uc1_syn_flood.json`) runs Q1 over 10 s and 5 s (`distinct_10s`, `distinct_5s`) and Q2 over 10 s (`entropy_10s`), every 5 s. Q3 and Q4 are not in the workload.
 
 ## 3. Data shape
 

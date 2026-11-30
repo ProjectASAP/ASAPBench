@@ -70,7 +70,7 @@ aqpbm-datagen --->|"5:generated data"| cli
 cli --->|"6: necessary components"| aqpbm-core
 aqpbm-core --->|"7: benchmark result"| cli
 
-aqpbm-usecase["`**aqpbm-usecase**
+usecase-study["`**usecase-study**
 - use case spec: data, queries, declared truth
 - sample generation
 - answer scoring`"]
@@ -83,11 +83,11 @@ aqpbm-systemeval["`**aqpbm-systemeval**
 - Prometheus Remote Write to a time series system
 - recurring queries at every evaluation time`"]
 
-aqpbm-usecase --->|"data generation requirement"| aqpbm-datagen
-aqpbm-usecase --->|"necessary components"| aqpbm-core
+usecase-study --->|"data generation requirement"| aqpbm-datagen
+usecase-study --->|"necessary components"| aqpbm-core
 
-planeval ---> aqpbm-usecase
-aqpbm-systemeval ---> aqpbm-usecase
+planeval ---> usecase-study
+aqpbm-systemeval ---> usecase-study
 
 class aqp-bench,runtime future
 

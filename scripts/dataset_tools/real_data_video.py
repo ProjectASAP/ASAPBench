@@ -18,7 +18,7 @@ import video_spec
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DAY = "2024-01-01T11_2024-01-02T11"
-SPEC = os.path.join(REPO, "aqpbm-usecase", "workloads", "uc3_video_real.json")
+SPEC = os.path.join(REPO, "usecase-study", "workloads", "uc3_video_real.json")
 WINDOW_START_MS = 1704132000000
 MINUTE = 60000
 CHUNK_SECONDS = 2.002

@@ -31,7 +31,7 @@ Sources: Cloudflare, AWS WAF, Google Cloud Armor, Microsoft Azure Front Door, Fa
 
 Checked by running each query through `planeval` on a small synthetic spec, exact and at error target 0.01 without raw data.
 
-The workload (`aqpbm-usecase/workloads/uc5_top_clients.json`) runs Q1 (`top10_clients`) every minute. Q2, Q3 and Q4 are not in the workload.
+The workload (`usecase-study/workloads/uc5_top_clients.json`) runs Q1 (`top10_clients`) every minute. Q2, Q3 and Q4 are not in the workload.
 
 ## 3. Data shape
 

@@ -4,7 +4,7 @@ import os
 import pkgutil
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-WORKLOADS = os.path.join(REPO, "aqpbm-usecase", "workloads")
+WORKLOADS = os.path.join(REPO, "usecase-study", "workloads")
 
 
 def load():
