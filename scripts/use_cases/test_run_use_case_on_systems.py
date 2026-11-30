@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import argparse
 import json
 import os
 import tempfile
@@ -293,6 +294,98 @@ class BackendPinTest(unittest.TestCase):
                 run_use_case_on_systems.check_backend_pin(parser, args)
             run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
                 reference="victoriametrics", candidate="asapquery-backend", backend_dir=binaries))
+
+
+class FakeServer:
+    cgroup_directory = None
+
+    def stop(self):
+        pass
+
+
+def ran_result(ids):
+    job = {"median": {"wall_ns": 1_000_000}, "marks": []}
+    return {"answers": [[1000, {i: [[{}, 1.0]] for i in ids}]], "evaluate": [job], "ingest": [job],
+            "ingested_samples": 10, "cpu_source": "not measured"}
+
+
+def text_query(i):
+    return {"id": i, "texts": [{"language": "PromQl", "text": f"sum({i})"}], "window_ms": 1000,
+            "evaluation_interval_ms": 1000}
+
+
+class ReferenceBackendTest(unittest.TestCase):
+    def systems(self, root, planned, unplannable):
+        def plan_groups_(binary, spec, arm, workdir, calls=None):
+            members = [q for q in spec["queries"] if q["id"] in planned]
+            return ([("plan.json", {}, members)] if members else []), {i: "refused" for i in unplannable}
+
+        def cell_of_(path, engine, workload_, variant):
+            with open(os.path.join(path, "workloads", f"{workload_}.json")) as f:
+                return ran_result([q["id"] for q in json.load(f)["queries"]]), None
+
+        scored_with = []
+
+        def scored_(args, spec_path, document, exact_path, out):
+            scored_with.append(exact_path)
+            return document
+
+        patches = [mock.patch.object(run_use_case_on_systems, name, value) for name, value in (
+            ("plan_groups", plan_groups_), ("cell_of", cell_of_), ("scored", scored_),
+            ("benchmark_external", lambda *a, **k: None),
+            ("start_backend", lambda args, workdir, name, spec, plan: (FakeServer(), [], os.path.join(root, "v"))),
+            ("start_victoriametrics", lambda args, workdir, name: (FakeServer(), [], os.path.join(root, "d"))),
+            ("backend_rev", lambda backend_dir: ("8263b22b", None)))]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return scored_with
+
+    def args(self, root):
+        return argparse.Namespace(reference="asapquery-backend", candidate="victoriametrics", backend_dir=root,
+                                  planeval="planeval", data_root="d", speed=None, keep_data=True, arm=None,
+                                  trials=1, approxbench="approxbench", max_core_busy=0.1, own_cgroup=False)
+
+    def test_a_spec_runs_with_the_backend_as_reference_and_is_scored_against_its_answers(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
+        with tempfile.TemporaryDirectory() as root:
+            scored_with = self.systems(root, {"q1"}, set())
+            with mock.patch("sys.stderr"):
+                run_use_case_on_systems.run_spec_trial(self.args(root), os.path.join(root, "spec.json"), spec, "x",
+                                                       root)
+            self.assertEqual(scored_with, [os.path.join(root, "asapquery-backend.json")])
+            with open(os.path.join(root, "victoriametrics-summary.json")) as f:
+                report = json.load(f)
+            self.assertEqual(report["per query"]["q1"]["ASAPQuery-backend"]["evaluations"], 1)
+            self.assertTrue(report["per query"]["q1"]["VictoriaMetrics"]["supported"])
+
+    def test_a_query_the_backend_cannot_plan_is_in_its_answers_as_unsupported(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [],
+                "queries": [text_query("q1"), text_query("q2")]}
+        with tempfile.TemporaryDirectory() as root:
+            self.systems(root, {"q1"}, {"q2"})
+            with mock.patch("sys.stderr"):
+                reference, _, _, unsupported = run_use_case_on_systems.run_reference(
+                    self.args(root), "spec.json", spec, root, "truth.json")
+            self.assertEqual([q["id"] for q in reference["queries"]], ["q1", "q2"])
+            self.assertEqual((reference["queries"][1]["unsupported"], unsupported), ("refused", {"q2": "refused"}))
+            truth = {"queries": [{"id": "q1", "answers": []}, {"id": "q2", "answers": answers((2.0, 0.0))}]}
+            exact, sources = merged_exact(reference, truth, "ASAPQuery-backend")
+            self.assertEqual(exact["queries"][1]["answers"][0]["value"], 2.0)
+            self.assertIn("does not support", sources["q2"])
+            report = run_use_case_on_systems.query_report(
+                spec, reference, {"queries": [{"id": "q1", "costs": []}, {"id": "q2", "costs": []}]}, {}, {},
+                ("ASAPQuery-backend", "VictoriaMetrics"))
+            self.assertEqual(report["q2"]["ASAPQuery-backend"]["unsupported"], "refused")
+
+    def test_a_backend_that_plans_nothing_is_a_reference_of_unsupported_queries(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
+        with tempfile.TemporaryDirectory() as root:
+            self.systems(root, set(), {"q1"})
+            reference, _, _, _ = run_use_case_on_systems.run_reference(self.args(root), "spec.json", spec, root,
+                                                                       None)
+            self.assertEqual(reference["queries"], [run_use_case_on_systems.unsupported_query(spec["queries"][0],
+                                                                                              "refused")])
 
 
 class TrialsTest(unittest.TestCase):

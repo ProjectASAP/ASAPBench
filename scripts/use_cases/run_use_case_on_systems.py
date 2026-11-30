@@ -288,6 +288,20 @@ def scored(args, spec_path, document, exact_path, out):
     return read_json(out)
 
 
+def scored_if_exact(args, spec_path, document, exact_path, out):
+    if exact_path:
+        return scored(args, spec_path, document, exact_path, out)
+    with open(out, "w") as f:
+        json.dump(document, f)
+    return document
+
+
+def unanswered_document(spec, system, unsupported):
+    return {"schema_version": 1, "use_case": use_case_label(spec), "system": NAMES[system], "samples": 0,
+            "run_seconds": None, "write": None, "evaluation steps": [],
+            "queries": [unsupported_query(q, unsupported[q["id"]]) for q in spec["queries"]]}
+
+
 def latency(document):
     steps = document.get("evaluation steps", [])
     seconds = [step["seconds"] for step in steps]
@@ -576,11 +590,7 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
         server.stop()
     outcome = cell_of(path, engine, workload_, "query-text")
     document = asked_document(spec, NAMES[system], spec["queries"], outcome, args.speed)
-    if truth_path:
-        document = scored(args, spec_path, document, truth_path, os.path.join(workdir, f"{name}.json"))
-    else:
-        with open(os.path.join(workdir, f"{name}.json"), "w") as f:
-            json.dump(document, f)
+    document = scored_if_exact(args, spec_path, document, truth_path, os.path.join(workdir, f"{name}.json"))
     summary = system_summary(document, [outcome[0]], max(disk, directory_bytes(data)))
     if not args.keep_data:
         shutil.rmtree(data, ignore_errors=True)
@@ -604,7 +614,7 @@ def run_group(args, system, spec_path, spec, planned, members, name, workdir, ex
         shutil.rmtree(views, ignore_errors=True)
     outcome = cell_of(path, system, workload_, name)
     document = asked_document(spec, NAMES[system], members, outcome, args.speed)
-    document = scored(args, spec_path, document, exact_path, os.path.join(workdir, f"{name}.json"))
+    document = scored_if_exact(args, spec_path, document, exact_path, os.path.join(workdir, f"{name}.json"))
     return document, system_summary(document, [outcome[0]], disk)
 
 
@@ -661,6 +671,9 @@ def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     for q in asked["queries"]:
         if "unsupported" in q:
             unsupported[q["id"]] = q["unsupported"]
+    by_id = {q["id"]: q for q in asked["queries"]}
+    asked["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, unsupported[q["id"]])
+                        for q in spec["queries"] if q["id"] in by_id or q["id"] in unsupported]
     summary["unsupported"] = dict(unsupported)
     plans = {q["id"]: plan for plan, members in installed for q in members}
     return asked, summary, plans, unsupported
@@ -735,7 +748,11 @@ def write_mode(args):
 
 
 def run_reference(args, spec_path, spec, workdir, truth_path):
-    return run_system(args, args.reference, spec_path, spec, REFERENCE_ARM, workdir, truth_path)
+    asked, summary, plans, unsupported = run_system(args, args.reference, spec_path, spec, REFERENCE_ARM, workdir,
+                                                    truth_path)
+    if asked is None:
+        asked = unanswered_document(spec, args.reference, unsupported)
+    return asked, summary, plans, unsupported
 
 
 def trial_name(name, trial):
