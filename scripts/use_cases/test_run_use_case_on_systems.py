@@ -341,6 +341,27 @@ class BackendPinTest(unittest.TestCase):
             run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
                 reference="victoriametrics", candidate="asapquery-backend", backend_dir=binaries))
 
+    def test_another_commit_runs_when_accepted_and_the_output_records_it(self):
+        pinned = pinned_backend_commit()
+        with tempfile.TemporaryDirectory() as root:
+            other = self.build(os.path.join(root, "other"), "0" * 40)
+            parser = run_use_case_on_systems.argparse.ArgumentParser()
+            accepted = run_use_case_on_systems.argparse.Namespace(
+                reference="victoriametrics", candidate="asapquery-backend", backend_dir=other,
+                accept_backend_commit="00000000")
+            with mock.patch("sys.stderr"):
+                run_use_case_on_systems.check_backend_pin(parser, accepted)
+            self.assertEqual(run_use_case_on_systems.backend_pin_fields(accepted),
+                             {"backend_rev_accepted": "00000000", "backend_pinned_rev": pinned[:8]})
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
+                    reference="victoriametrics", candidate="asapquery-backend", backend_dir=other,
+                    accept_backend_commit="11111111"))
+            self.assertEqual(run_use_case_on_systems.backend_pin_fields(run_use_case_on_systems.argparse.Namespace(
+                accept_backend_commit=None)), {})
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            run_use_case_on_systems.main(["5", "--accept-backend-commit", "abc"])
+
 
 class FakeServer:
     cgroup_directory = None

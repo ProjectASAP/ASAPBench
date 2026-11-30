@@ -577,13 +577,23 @@ def check_backend_pin(parser, args):
     if BACKEND not in (NAMES[args.reference], NAMES[args.candidate]):
         return
     pinned, commit = pinned_backend_commit(), backend_commit(args.backend_dir)
+    accepted = getattr(args, "accept_backend_commit", None)
     if commit is None:
         print(f"cannot tell which commit the {BACKEND} in {args.backend_dir} is; this script writes the planner "
               f"input of {pinned[:8]}, the commit scripts/extbench-up-asapquery-backend.sh builds", file=sys.stderr)
+    elif commit != pinned and accepted and commit.startswith(accepted.lower()):
+        print(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, accepted by --accept-backend-commit; this script "
+              f"writes the planner input of {pinned[:8]}", file=sys.stderr)
     elif commit != pinned:
         parser.error(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, but this script writes the planner input "
                      f"of {pinned[:8]}: build it with scripts/extbench-up-asapquery-backend.sh build <dir> and pass "
-                     f"--backend-dir <dir>/target/release")
+                     f"--backend-dir <dir>/target/release, or accept {commit[:8]} with --accept-backend-commit")
+
+
+def backend_pin_fields(args):
+    if not getattr(args, "accept_backend_commit", None):
+        return {}
+    return {"backend_rev_accepted": args.accept_backend_commit, "backend_pinned_rev": pinned_backend_commit()[:8]}
 
 
 def default_backend_dir():
@@ -870,6 +880,7 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             "planner_rev": planner_pin,
             **harness_fields(approx, reference),
             "backend_rev": rev,
+            **backend_pin_fields(args),
             "systems": {names[0]: reference_summary, names[1]: candidate_summary},
             "per query": queries,
         }
@@ -900,6 +911,10 @@ def main(argv=None):
                              "commit scripts/extbench-up-asapquery-backend.sh pins (its build action writes them to "
                              "<build-dir>/target/release); default "
                              f"${BACKEND_ENV}, else ../ASAPQuery-backend/target/release beside this repository")
+    parser.add_argument("--accept-backend-commit", metavar="COMMIT",
+                        help=f"run a {BACKEND} built from this commit (a prefix of its hash, at least 8 characters) "
+                             "although scripts/extbench-up-asapquery-backend.sh pins another; the output records "
+                             "both; default refuses any commit but the pinned one")
     parser.add_argument("--victoriametrics", default=shutil.which("victoria-metrics") or "victoria-metrics")
     parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data", "phase3"))
     parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "systems"))
@@ -927,6 +942,9 @@ def main(argv=None):
         parser.error("give either a use case or --spec")
     if args.reference == args.candidate:
         parser.error("--reference and --candidate name the same system")
+    if args.accept_backend_commit is not None and not re.fullmatch(r"[0-9a-fA-F]{8,40}",
+                                                                  args.accept_backend_commit):
+        parser.error("--accept-backend-commit needs 8 to 40 hexadecimal characters of a commit hash")
     check_backend_pin(parser, args)
     args.own_cgroup = own_cgroup_available()
     if not args.own_cgroup:
@@ -998,6 +1016,7 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             "planner_rev": planner_pin,
             **harness_fields(approx, reference),
             "backend_rev": rev,
+            **backend_pin_fields(args),
             "dashboard": case["dashboard"],
             "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in spec["queries"]},
             "write mode": write_mode(args),
