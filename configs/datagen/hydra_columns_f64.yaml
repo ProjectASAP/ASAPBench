@@ -1,15 +1,15 @@
 # `hydra_columns.yaml` with an `f64` value column, for the record-ingesting rows
-# whose item is a float: `hydra-kll` and `hydra-kll-cdf`, which order their
+# whose item is a float: `hydra-kll` and `hydra-kll-cumulative-distribution`, which order their
 # values rather than count them.
 #
-#   approxbench sketchbench --variant hydra-kll --library lib \
+#   approxbench sketchbench --variant hydra-kll --library asap_sketchlib \
 #     --spec configs/datagen/hydra_columns_f64.yaml \
 #     --config "rows=3 cols=1024 cell_k=200" \
 #     --operations query --metrics accuracy
 #
 # The label columns and every distribution parameter match `hydra_columns.yaml`
 # exactly, so the two files describe the same workload read at two value types —
-# which is what makes a `hydra-kll` number comparable with a `hydra-cms` one.
+# which is what makes a `hydra-kll` number comparable with a `hydra-count-min-sketch` one.
 #
 # A description states one `data_type` per column and the row's item type has to
 # agree with it, so this is a separate file rather than a flag on the other one:

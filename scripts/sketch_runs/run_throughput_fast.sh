@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Run approxbench's slim throughput path on the canonical four
-# algorithms (kll/cms/countsketch/hll):
+# algorithms (kll/count-min-sketch/count-sketch/hyperloglog):
 #
-#   kll-cdf                              k=200
-#   hll                                  lg_k=14
-#   cms-fastpath-fixedmatrix          rows=5 cols=2048
-#   countsketch-fastpath-fixedmatrix  rows=5 cols=2048
+#   kll-cumulative-distribution            k=200
+#   hyperloglog                            lg_k=14
+#   count-min-sketch-fastpath-fixedmatrix  rows=5 cols=2048
+#   count-sketch-fastpath-fixedmatrix      rows=5 cols=2048
 #
 # Wraps the run in CPU pin / governor / pre-warm logic — single
 # core, performance governor, an optional no-turbo lock, and a 2s
@@ -14,7 +14,7 @@
 #
 # Usage:
 #   scripts/sketch_runs/run_throughput_fast.sh                       # all four
-#   scripts/sketch_runs/run_throughput_fast.sh kll cms               # subset
+#   scripts/sketch_runs/run_throughput_fast.sh kll count-min-sketch  # subset
 #   PIN_CORE=2 LOCK_FREQUENCY=1 scripts/sketch_runs/run_throughput_fast.sh
 #
 # Env knobs:
@@ -41,7 +41,7 @@ SIZE="${SIZE:-1000000}"
 
 ALGORITHMS=("$@")
 if [[ ${#ALGORITHMS[@]} -eq 0 ]]; then
-    ALGORITHMS=(kll cms countsketch hll)
+    ALGORITHMS=(kll count-min-sketch count-sketch hyperloglog)
 fi
 
 # Canonical (variant, impl, --config) tuples, keyed by the short algorithm name
@@ -49,10 +49,10 @@ fi
 # detail; the impl is the library.
 config_for() {
     case "$1" in
-        kll)          echo "kll-cdf|lib|k=200" ;;
-        hll)          echo "hll|lib|lg_k=14" ;;
-        cms)          echo "cms-fastpath-fixedmatrix|lib|rows=5 cols=2048" ;;
-        countsketch)  echo "countsketch-fastpath-fixedmatrix|lib|rows=5 cols=2048" ;;
+        kll)              echo "kll-cumulative-distribution|asap_sketchlib|k=200" ;;
+        hyperloglog)      echo "hyperloglog|asap_sketchlib|lg_k=14" ;;
+        count-min-sketch) echo "count-min-sketch-fastpath-fixedmatrix|asap_sketchlib|rows=5 cols=2048" ;;
+        count-sketch)     echo "count-sketch-fastpath-fixedmatrix|asap_sketchlib|rows=5 cols=2048" ;;
         *) echo "unknown algorithm: $1" >&2; exit 1 ;;
     esac
 }

@@ -271,7 +271,7 @@ mod tests {
             },
             1000,
         );
-        let mut rec = Record::new("cms", "oxide", wd, Mode::Bench, 1);
+        let mut rec = Record::new("count-min-sketch", "sketch_oxide", wd, Mode::Bench, 1);
         rec.bench = Some(BenchSection {
             operation: Some(operation.into()),
             metric: Some(metric.into()),

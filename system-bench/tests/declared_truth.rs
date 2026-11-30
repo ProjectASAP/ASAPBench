@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use aqpbm_core::accuracy::declared_truth::{Statistic, Truth};
-use usecase_study::data::read_workload;
 use asap_types::ir::operator::{AggIntent, Reduction, Source};
 use asap_types::ir::scalar::{CompareOpKind, ScalarValue};
 use asap_types::ir::{NonASAPOp, Operator, OperatorNode, QueryRoot, ScalarExpr, TimeRangeKind};
 use asap_types::workload::PlanningWorkload;
 use system_bench::planeval::plan::{workload, Arm};
+use usecase_study::data::read_workload;
 
 fn aggregate(node: &OperatorNode) -> Option<(&Reduction, &AggIntent, &OperatorNode)> {
     let Operator::NonASAP(NonASAPOp::Aggregate {

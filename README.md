@@ -24,13 +24,13 @@ Compares: how fast a HyperLogLog from `asap_sketchlib` takes 1M Zipf keys, and h
 
 ```sh
 ./target/release/approxbench sketchbench \
-    --variant hll --library lib --config 'lg_k=14' \
+    --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
     --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
     --runs 10 --warmup-runs 3 \
     --operations insert --metrics throughput,memory --flat --pretty-print
 
 ./target/release/approxbench sketchbench \
-    --variant hll --library lib --config 'lg_k=14' \
+    --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
     --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
     --operations query --metrics accuracy --flat --pretty-print
 ```
@@ -39,8 +39,8 @@ What to expect: one JSON record per command. The first has `insert_throughput_it
 
 | Flag | Meaning |
 |---|---|
-| `--variant`, `--library` | which sketch, from which library (`lib` = `asap_sketchlib`); `--list-impls` lists every pair |
-| `--config` | the sketch's parameters; `hll` takes `lg_k`, log2 of the register count |
+| `--variant`, `--library` | which sketch, from which library; `--list-impls` lists every pair |
+| `--config` | the sketch's parameters; `hyperloglog` takes `lg_k`, log2 of the register count |
 | `--dataset`, `--size`, `--zipf-s`, `--cardinality` | the generated data: distribution, row count, skew, key space |
 | `--dtype` | item type: `i64`, `u64`, `f64` or `string` |
 | `--runs`, `--warmup-runs` | measured runs, and runs discarded before them |
@@ -53,7 +53,7 @@ Compares: the cost of Hydra with UnivMon cells, which keeps one UnivMon for ever
 
 ```sh
 ./target/release/approxbench sketchbench \
-    --variant hydra-univmon-cardinality --library lib \
+    --variant hydra-univmon-cardinality --library asap_sketchlib \
     --spec configs/datagen/hydra_univmon_columns.yaml --dtype i64 \
     --config "rows=2 cols=8 cell_heap_size=1000 cell_sketch_row=5 cell_sketch_col=2048 cell_layer_size=8" \
     --operations insert,merge --metrics throughput \

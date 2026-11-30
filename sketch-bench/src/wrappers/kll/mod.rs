@@ -13,9 +13,9 @@ pub mod oxide;
 pub mod polars;
 pub mod sketchlib;
 
-/// A nominal footprint for the `oxide` rows, `4 · k` items: `sketch_oxide`'s
+/// A nominal footprint for the `sketch_oxide` rows, `4 · k` items: `sketch_oxide`'s
 /// KLL grows its buffers as it fills, so there is no fixed allocation to
-/// report. The `lib` rows report the library's own `memory_bytes` instead.
+/// report. The `asap_sketchlib` rows report the library's own `memory_bytes` instead.
 fn kll_footprint<T>(k: u32) -> usize {
     (k as usize) * std::mem::size_of::<T>() * 4
 }
@@ -24,13 +24,13 @@ fn kll_footprint<T>(k: u32) -> usize {
 /// capacity, and the floor it silently raises a smaller `k` to.
 pub(crate) const KLL_LIB_MIN_LEVEL: usize = 8;
 
-// The lib rows refuse a `k` below the library's floor rather than let it be
+// The asap_sketchlib rows refuse a `k` below the library's floor rather than let it be
 // raised silently, so the two must agree.
 const _: () = assert!(LIB_K_MIN as usize == KLL_LIB_MIN_LEVEL);
 
 /// The range `asap_sketchlib::Kll::new` keeps a `k` in. Below the floor it
 /// raises `k` to `m`, above the ceiling it caps; both silently. Reproduced here
-/// so the two `lib` rows refuse instead, which is the only way the `k` in the
+/// so the two `asap_sketchlib` rows refuse instead, which is the only way the `k` in the
 /// record is the `k` that ran. The `hydra-kll` row bounds its `cell_k` the same
 /// way, against the same library and the same limits.
 pub const LIB_K_MIN: u32 = 8;

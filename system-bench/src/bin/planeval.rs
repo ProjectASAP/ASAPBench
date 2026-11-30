@@ -7,6 +7,8 @@ use clap::Parser;
 
 use aqpbm_core::harness::data::workload_series;
 use aqpbm_core::harness::engine::QueryLanguage;
+use system_bench::planeval::plan::{plan, summary, Arm};
+use system_bench::planeval::run::Driver;
 use usecase_study::accuracy::AnswerAt;
 use usecase_study::data::{read_workload, Series};
 use usecase_study::output::{
@@ -14,8 +16,6 @@ use usecase_study::output::{
     OUTPUT_SCHEMA_VERSION,
 };
 use usecase_study::score::{read_answers, score};
-use system_bench::planeval::plan::{plan, summary, Arm};
-use system_bench::planeval::run::Driver;
 
 #[derive(Parser, Debug)]
 #[command(

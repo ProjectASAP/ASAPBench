@@ -83,7 +83,7 @@ fn start_stub(rules: Vec<Box<Rule>>) -> Stub {
 fn default_reply(request: &Request) -> Option<Reply> {
     let statement = request.statement();
     if statement.contains("SELECT version()") {
-        return Some((200, vec![], "26.8.39.13\td5bbb64d\n".into()));
+        return Some((200, vec![], "26.8.39.19\ted6dc0f3\n".into()));
     }
     if statement.contains("system.databases") {
         return Some((200, vec![], String::new()));
@@ -650,7 +650,7 @@ fn description_and_cpu_accounting() {
     let engine = engine(&stub);
     let description = engine.description();
     assert_eq!(description.id, "clickhouse");
-    assert_eq!(description.version, "26.8.39.13 (d5bbb64d)");
+    assert_eq!(description.version, "26.8.39.19 (ed6dc0f3)");
     assert_eq!(description.build_profile, "max_threads=1");
     assert_eq!(
         engine.cpu_accounting(),

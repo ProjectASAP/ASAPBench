@@ -48,8 +48,8 @@ pub enum Cmd {
     override_usage = "approxbench sketchbench [OPTIONS] --variant <VARIANT> --library <LIBRARY>\n       approxbench sketchbench --list-impls"
 )]
 pub struct SketchbenchArgs {
-    /// Accumulator variant, structural detail included: `cms` and
-    /// `cms-fastpath-vector2d` are two of them, because a different hash
+    /// Accumulator variant, structural detail included: `count-min-sketch` and
+    /// `count-min-sketch-fastpath-vector2d` are two of them, because a different hash
     /// strategy gives different estimates. Matched exactly, since one
     /// invocation measures one target. `--list-impls` prints every
     /// (variant, library) pair, grouped by the algorithm they share knobs with.
@@ -59,7 +59,7 @@ pub struct SketchbenchArgs {
         help_heading = "Identity"
     )]
     pub variant: Option<String>,
-    /// Implementing library, and only that: `oxide`, `datasketches`, `lib` or
+    /// Implementing library, and only that: `sketch_oxide`, `datasketches`, `asap_sketchlib` or
     /// `polars`. `--list-impls` shows which the variant offers. One
     /// invocation measures one (library, config) point; to race several, invoke
     /// once per library.

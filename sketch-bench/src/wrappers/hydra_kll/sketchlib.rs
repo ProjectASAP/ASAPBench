@@ -52,7 +52,7 @@ impl HydraKll {
     }
 
     /// `HydraQuery::Cdf`: the share of the group at or below `x`, the question
-    /// the `hydra-kll-cdf` row asks.
+    /// the `hydra-kll-cumulative-distribution` row asks.
     #[inline]
     pub fn estimate_subpop_cdf(&self, labels: &[Option<&str>], x: f64) -> f64 {
         query(&self.inner, labels, &HydraQuery::Cdf(x), "hydra-kll")

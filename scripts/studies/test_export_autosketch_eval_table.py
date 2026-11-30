@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from sketch_names import current  # noqa: E402
 from study_saturation import COST_KEYS, COST_PARETO_ALPHA, COST_THETA  # noqa: E402
 from export_autosketch_eval_table import (  # noqa: E402
     SCHEMA_TEMPLATES, SCHEMAS, SYNTHETIC_DEFAULT, SYNTHETIC_GRID, SYNTHETIC_TEMPLATE_SETS,
@@ -29,7 +30,7 @@ SUMMARY_HEADER = [
     "worst_alpha_rank", "worst_alpha_memory", "target_are_top100",
     "target_precision_at_k", "target_hll_rel_err", "target_rank_err", "tail_class",
 ]
-CMS, KLL = "cms-fastpath-vector2d", "kll-percall"
+CMS, KLL = "count-min-sketch-fastpath-vector2d", "kll-percall"
 MERGE_HEADER = CURVE_COLUMNS[:7] + ["shards"] + CURVE_COLUMNS[7:]
 
 
@@ -135,7 +136,7 @@ class ExportTest(unittest.TestCase):
         kll, dd = rqes["quantile_over_time_p0.5/15m"]["families"]
         self.assertEqual((kll["sketch"], kll["grid_param"], kll["grid_K"]),
                          ("kll-percall", COST_PARETO_ALPHA, None))
-        self.assertEqual(dd["sketch"], "dd")
+        self.assertEqual(dd["sketch"], "ddsketch")
         # Every table carries the e2e block; `all` has classic and schema metrics.
         with open(os.path.join(out, default)) as f:
             self.assertEqual({m: v["type"] for m, v in
@@ -398,6 +399,9 @@ class SchemaTemplatesTest(unittest.TestCase):
                                        name.replace("templatesclassic", "templatesall"))) as f:
                     committed = json.load(f)
                 rqes = committed["workloads"][0]["rqes"]
+                for r in rqes:
+                    for family in r["families"]:
+                        family["sketch"] = current(family["sketch"])
                 rqes[:] = [r for r in rqes if not r["query_id"].startswith(DROPPED)]
                 for r in rqes:  # instant RQEs now read one scrape (5 ms)
                     if r["range"] == "1s":
@@ -475,7 +479,7 @@ class SchemaTemplatesTest(unittest.TestCase):
         r = rqes["t14_distinct_users_by_region,service/5m"]
         self.assertEqual((r["grouping"], r["covers_share"], r["label_set"]["groups"]),
                          (["region", "service"], 0.01, 100))
-        self.assertEqual(r["families"][0]["sketch"], "hll")
+        self.assertEqual(r["families"][0]["sketch"], "hyperloglog")
         self.assertEqual((r["families"][0]["grid_param"], r["families"][0]["grid_K"]),
                          (0.8, 1_000_000))
         self.assertIsNone(rqes["t17_distinct_users_by_service,endpoint/15m"]

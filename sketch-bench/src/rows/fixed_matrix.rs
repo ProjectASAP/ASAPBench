@@ -93,7 +93,7 @@ macro_rules! fixed_matrix_row {
 fixed_matrix_row!(
     row_cms_fastpath_fixedmatrix_lib,
     crate::params::CmsParams,
-    "cms-fastpath-fixedmatrix",
+    "count-min-sketch-fastpath-fixedmatrix",
     cms,
     insert_cms_lib_fixedmatrix,
     insert_step_cms_lib_fixedmatrix,
@@ -106,7 +106,7 @@ fixed_matrix_row!(
 fixed_matrix_row!(
     row_countsketch_fastpath_fixedmatrix_lib,
     crate::params::CountSketchParams,
-    "countsketch-fastpath-fixedmatrix",
+    "count-sketch-fastpath-fixedmatrix",
     cs,
     insert_cs_lib_fixedmatrix,
     insert_step_cs_lib_fixedmatrix,

@@ -186,9 +186,9 @@ mod tests {
 
     #[test]
     fn only_a_power_of_two_width_builds() {
-        let ok = ParamSet::single("bloom", "rows=4 cols=65536").unwrap();
+        let ok = ParamSet::single("bloom-filter", "rows=4 cols=65536").unwrap();
         assert!(build_bloom_lib(&ok).is_ok());
-        let odd = ParamSet::single("bloom", "rows=4 cols=60000").unwrap();
+        let odd = ParamSet::single("bloom-filter", "rows=4 cols=60000").unwrap();
         assert!(build_bloom_lib(&odd).is_err());
     }
 }

@@ -136,13 +136,13 @@ pub struct SketchId {
 }
 ```
 
-Whether a full name is essential (i.e., `CountMin Sketch` vs `cms`) is undecided yet:
+Sketch names follow the papers' names (`count-min-sketch`, `hyperloglog`, `ddsketch`, `kll`, `univmon`). Two examples of variants:
 
-- example: `hll` vs `hll-ertl`
-  - `hll`: the classic algorithm
-  - `hll-ertl`: the same registers, with Ertl's estimator for the cardinality query
+- example: `hyperloglog` vs `hyperloglog-ertl`
+  - `hyperloglog`: the classic algorithm
+  - `hyperloglog-ertl`: the same registers, with Ertl's estimator for the cardinality query
   - reason as a `variance`: both claim themselves to be "HyperLogLog"
-- another example: `cms` vs `cms-fastpath-fixedmatrix`
+- another example: `count-min-sketch` vs `count-min-sketch-fastpath-fixedmatrix`
   - FixedMatrix: the matrix shape is baked at compile time; `rows` and `cols` pick one of the shapes compiled in (`FIXED_SHAPES`)
   - FastPath: hash reuse optimization such that hash elment once and insert to multiple rows (instead of independent hash at each row, in a regular CountMin sketch algorithm)
   - reason as a `variance`: the same algorithm with some optimization techniques
@@ -165,8 +165,8 @@ Whether a full name is essential (i.e., `CountMin Sketch` vs `cms`) is undecided
 
 ### Variant, library, algorithm and config
 
-- `variant`: one sketch instance to measure, such as `hll` or `hydra-univmon-cardinality` (`--variant`).
-- `library`: where the implementation comes from (`--library`): `lib` is `asap_sketchlib`; `polars` is an exact baseline answering the same question.
+- `variant`: one sketch instance to measure, such as `hyperloglog` or `hydra-univmon-cardinality` (`--variant`).
+- `library`: where the implementation comes from (`--library`): `asap_sketchlib`, `sketch_oxide`, `datasketches`; `polars` is an exact baseline answering the same question.
 - `algorithm`: the family a variant belongs to; variants of one algorithm share the same configuration knobs.
 - `config`: the variant's parameters (`--config`), such as `lg_k=14`.
 

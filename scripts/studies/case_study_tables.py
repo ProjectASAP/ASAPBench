@@ -23,7 +23,7 @@ import export_autosketch_eval_table as exporter  # noqa: E402
 
 QUANTILE_FAMILIES = [
     {"family": "kll", "sketch": "kll-percall", "target": 0.01, "grid_param": 2.0, "grid_K": None},
-    {"family": "dd", "sketch": "dd", "target": 0.01, "grid_param": 2.0, "grid_K": None},
+    {"family": "dd", "sketch": "ddsketch", "target": 0.01, "grid_param": 2.0, "grid_K": None},
 ]
 # Batch latency SLAs (ms) each case's (or knob's) tables are also solved
 # under: around its cheapest plan's latency (perf 24 s, anomaly 3.3 ms, with

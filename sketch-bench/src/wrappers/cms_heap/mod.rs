@@ -1,5 +1,5 @@
 //! `asap_sketchlib::CountMinSketchWithHeap` wrappers — a Count-Min sketch paired with a
-//! top-k heap. A separate algorithm from `cms`: it takes a different knob set
+//! top-k heap. A separate algorithm from `count-min-sketch`: it takes a different knob set
 //! (`heap`, the heap's capacity, and `topk_k`, the answered `k`, default
 //! `sketchlib::TOPK_K`)
 //! and answers two different questions (per-key frequency, and top-k), so it
@@ -19,7 +19,7 @@ mod tests {
     #[test]
     fn top_k_is_not_a_config_field() {
         let bad = ParamSet {
-            variant: "cms-heap-fastpath-vector2d".into(),
+            variant: "count-min-sketch-heap-fastpath-vector2d".into(),
             params: serde_json::json!({"rows": 3, "cols": 256, "top_k": 64}),
         };
         let err = build_cms_heap_lib_vector2d_fast(&bad)
@@ -51,7 +51,7 @@ mod tests {
 
     /// `Vector2D::init` takes `cols.ilog2()`, which aborts at 0, and a
     /// zero-row matrix builds happily and then answers every query out of an
-    /// empty fold — the same failure mode `cms`'s Vector2D rows guard against.
+    /// empty fold — the same failure mode `count-min-sketch`'s Vector2D rows guard against.
     #[test]
     fn degenerate_shapes_are_refused_by_name() {
         for (rows, cols) in [(0usize, 256usize), (3, 0), (0, 0)] {

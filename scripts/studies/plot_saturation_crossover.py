@@ -11,6 +11,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from sketch_names import current  # noqa: E402
+
 cost_dir, out = sys.argv[1], sys.argv[2]
 INK, INK2, MUTED, SURF = "#0b0b0b", "#52514e", "#898781", "#fcfcfb"
 EXACT = {1000: "#2a78d6", 100000: "#eb6834", 10000000: "#1baf7a", None: "#2a78d6"}
@@ -49,7 +51,7 @@ exact = {}
 lines = [json.loads(x) for x in open(os.path.join(cost_dir, "exact_cost.jsonl"))]
 for timed, prepared in zip(lines[0::2], lines[1::2]):
     dist, n = dist_of(timed)
-    exact.setdefault((timed["sketch"], dist), []).append(
+    exact.setdefault((current(timed["sketch"]), dist), []).append(
         (n, prepared["memory_bytes"], cpu(timed, "insert") + one_query(timed)
          + cpu(prepared, "prepare")))
 
@@ -59,15 +61,15 @@ for line in open(os.path.join(cost_dir, "saturation_cost.jsonl")):
     r = json.loads(line)
     dist, n = dist_of(r)
     cfg = " ".join(f"{k}={v}" for k, v in sorted(r["sketch_config"]["params"].items()))
-    sketch[(r["sketch"], cfg, dist)] = (n, r.get("memory_bytes"), cpu(r, "insert"), one_query(r))
+    sketch[(current(r["sketch"]), cfg, dist)] = (n, r.get("memory_bytes"), cpu(r, "insert"), one_query(r))
 
 PANELS = [
-    ("CMS (frequency)", "cms", "cms-fastpath-vector2d", ("zipf", 1.0)),
-    ("CountSketch (frequency)", "cms", "countsketch-fastpath-vector2d", ("zipf", 1.0)),
-    ("HLL (cardinality)", "hll", "hll", ("zipf", 1.0)),
-    ("KLL (quantile)", "kll-cdf", "kll-percall", ("pareto", 1.5)),
-    ("DDSketch (quantile)", "kll-cdf", "dd", ("pareto", 1.5)),
-    ("CMS-heap top-k", "cms", "cms-heap-topk-fastpath-vector2d", ("zipf", 1.0)),
+    ("CMS (frequency)", "count-min-sketch", "count-min-sketch-fastpath-vector2d", ("zipf", 1.0)),
+    ("CountSketch (frequency)", "count-min-sketch", "count-sketch-fastpath-vector2d", ("zipf", 1.0)),
+    ("HLL (cardinality)", "hyperloglog", "hyperloglog", ("zipf", 1.0)),
+    ("KLL (quantile)", "kll-cumulative-distribution", "kll-percall", ("pareto", 1.5)),
+    ("DDSketch (quantile)", "kll-cumulative-distribution", "ddsketch", ("pareto", 1.5)),
+    ("CMS-heap top-k", "count-min-sketch", "count-min-sketch-heap-topk-fastpath-vector2d", ("zipf", 1.0)),
 ]
 fig, axes = plt.subplots(2, len(PANELS), figsize=(4.6 * len(PANELS), 8.2), constrained_layout=True)
 for col, (title, exact_kind, sk, (kind, param)) in enumerate(PANELS):

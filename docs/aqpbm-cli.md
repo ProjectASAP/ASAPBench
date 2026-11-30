@@ -70,7 +70,7 @@ Example is:
 
 ```sh
 approxbench sketchbench \
-    --variant cms-fastpath-vector2d --library lib \
+    --variant count-min-sketch-fastpath-vector2d --library asap_sketchlib \
     --config 'rows=5 cols=2048' \
     --dataset uniform --size 1000000 --cardinality 100000 \
     --dtype i64 \
@@ -92,7 +92,7 @@ External traces can be selected with `--workload-spec` and `--data-root`:
 approxbench sketchbench \
     --workload-spec configs/workloads/google/task-usage-cpu.yaml \
     --data-root <dataset-dir> \
-    --variant hll --library oxide --config 'lg_k=12' --dtype f64 \
+    --variant hyperloglog --library sketch_oxide --config 'lg_k=12' --dtype f64 \
     --operations insert --metrics throughput
 ```
 

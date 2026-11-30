@@ -219,7 +219,7 @@ SYNTHETIC_INTERVAL = 60
 SYNTHETIC_QUANTILES = ["0.5", "0.75", "0.9", "0.95", "0.99"]
 SYNTHETIC_FAMILIES = {"sum": ["exact-sum"], "rate": ["exact-increase"], "topk": ["topk"],
                       "quantile": ["kll", "dd"], "cardinality": ["hll"]}
-SYNTHETIC_SKETCHES = {**FAMILIES, "hll": ("hll", "target_hll_rel_err", False)}
+SYNTHETIC_SKETCHES = {**FAMILIES, "hll": ("hyperloglog", "target_hll_rel_err", False)}
 EXACT_SKETCH = {"exact-sum": "exact-sum", "exact-increase": "exact-increase"}
 WINDOW_SECS = {"1m": 60, "5m": 300, "10m": 600, "15m": 900, "1h": 3600, "6h": 21600,
                "24h": 86400}

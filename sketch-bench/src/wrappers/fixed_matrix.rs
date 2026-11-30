@@ -225,7 +225,7 @@ mod tests {
     /// no rebuild at all.
     #[test]
     fn the_refusal_is_a_recipe_and_not_just_a_refusal() {
-        let msg = unsupported_shape("cms-fastpath-fixedmatrix", 5, 3000);
+        let msg = unsupported_shape("count-min-sketch-fastpath-fixedmatrix", 5, 3000);
         for expected in [
             "5x3000",                                    // what was asked for
             "M5x3000 => (5, 3000),",                     // the line to add

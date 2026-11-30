@@ -6,7 +6,7 @@ In this document, the following is the example usage:
 
 ```sh
 % ./target/release/approxbench sketchbench \
-      --variant hll --library lib --config 'lg_k=14' \
+      --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
       --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
       --runs 10 --warmup-runs 3 \
       --operations insert --metrics throughput
@@ -30,12 +30,11 @@ Command group refers to benchmark against wrappers defined in `sketch-bench`.
 The following flag is the sketch instance selection:
 
 ```sh
---variant hll --library lib --config 'lg_k=14'
+--variant hyperloglog --library asap_sketchlib --config 'lg_k=14'
 ```
 
-`--variant` means the variant to be tested is `hll`, shorthand of HyperLogLog.
+`--variant` means the variant to be tested is `hyperloglog`.
 `--library` means which library it is from.
-`lib` means `asap_sketchlib`.
 `--config` is the configuration of sketch.
 The configuration keys are defined per algorithm in [params.rs](../sketch-bench/src/params.rs) (`SketchParams`), and shared by every library of that algorithm.
 
@@ -73,7 +72,7 @@ Possible operation are wrapped under closure to pass across the benchmark.
 
 ### Find the Sketch
 
-CLI looks up `hll` from `lib` in the `registry` of `sketch-bench`.
+CLI looks up `hyperloglog` from `asap_sketchlib` in the `registry` of `sketch-bench`.
 The registry entry says this HyperLogLog answers `cardinality`, which operations and metrics it supports, and which row builds it.
 
 Before any data is generated, `registry::check` refuses a request the sketch cannot do.

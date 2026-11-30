@@ -1,7 +1,7 @@
 # `hydra_columns.yaml` with a `u64` value column, for the record-ingesting rows
 # read at that width: every `hydra-*` row builds at `u64`.
 #
-#   approxbench sketchbench --variant hydra-cms --library lib \
+#   approxbench sketchbench --variant hydra-count-min-sketch --library asap_sketchlib \
 #     --spec configs/datagen/hydra_columns_u64.yaml --dtype u64 \
 #     --config "rows=3 cols=1024 cell_rows=3 cell_cols=1024" \
 #     --operations query --metrics accuracy

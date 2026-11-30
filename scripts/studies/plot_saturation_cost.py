@@ -10,25 +10,27 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from sketch_names import current  # noqa: E402
+
 INK, INK2, MUTED, SURF = "#0b0b0b", "#52514e", "#898781", "#fcfcfb"
 CAT = {1000: "#2a78d6", 100000: "#eb6834", 10000000: "#1baf7a"}
 KLAB = {1000: "K=1K", 100000: "K=100K", 10000000: "K=10M"}
 SKETCHES = [
-    ("cms-fastpath-vector2d", "CMS (rows=3 cols=1024)"),
-    ("countsketch-fastpath-vector2d", "CountSketch (rows=3 cols=1024)"),
-    ("cms-heap-topk-fastpath-vector2d", "CMS-heap top-k (rows=3 cols=1024)"),
-    ("hll", "HLL (lg_k=12)"),
+    ("count-min-sketch-fastpath-vector2d", "CMS (rows=3 cols=1024)"),
+    ("count-sketch-fastpath-vector2d", "CountSketch (rows=3 cols=1024)"),
+    ("count-min-sketch-heap-topk-fastpath-vector2d", "CMS-heap top-k (rows=3 cols=1024)"),
+    ("hyperloglog", "HLL (lg_k=12)"),
     ("kll-percall", "KLL (k=200)"),
-    ("dd", "DDSketch (alpha=0.01)"),
+    ("ddsketch", "DDSketch (alpha=0.01)"),
 ]
 # The config each column shows; the JSONL may hold the whole config grid.
 PARAMS = {
-    "cms-fastpath-vector2d": {"rows": 3, "cols": 1024},
-    "countsketch-fastpath-vector2d": {"rows": 3, "cols": 1024},
-    "cms-heap-topk-fastpath-vector2d": {"rows": 3, "cols": 1024},
-    "hll": {"lg_k": 12},
+    "count-min-sketch-fastpath-vector2d": {"rows": 3, "cols": 1024},
+    "count-sketch-fastpath-vector2d": {"rows": 3, "cols": 1024},
+    "count-min-sketch-heap-topk-fastpath-vector2d": {"rows": 3, "cols": 1024},
+    "hyperloglog": {"lg_k": 12},
     "kll-percall": {"k": 200},
-    "dd": {"alpha": 0.01},
+    "ddsketch": {"alpha": 0.01},
 }
 plt.rcParams.update({
     "font.size": 9, "axes.edgecolor": MUTED, "axes.labelcolor": INK2,
@@ -52,6 +54,7 @@ recs = {}
 for path in sys.argv[2:]:
     for line in open(path):
         r = json.loads(line)
+        r["sketch"] = current(r["sketch"])
         if r["sketch_config"]["params"] != PARAMS.get(r["sketch"]):
             continue
         d = r["workload"]["synthetic"]["description"]["column_spec"][0]["distribution"]

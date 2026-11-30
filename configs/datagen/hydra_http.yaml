@@ -9,7 +9,7 @@
 #   status 4 values, Zipf 2.0
 #   user_id Zipf 0.8 over 1e6 (distinct users)
 #
-#   approxbench sketchbench --variant hydra-hll --library lib \
+#   approxbench sketchbench --variant hydra-hyperloglog --library asap_sketchlib \
 #     --spec configs/datagen/hydra_http.yaml --dtype i64 \
 #     --config "rows=3 cols=1024" --group-columns 0,1 \
 #     --operations query --metrics accuracy

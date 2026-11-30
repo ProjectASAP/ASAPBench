@@ -44,7 +44,7 @@ pub fn memory_hll_lib<R: asap_sketchlib::HllRegisterStorage>(sketch: &HllLib<R>)
 /// every register upgrade pays a few fp ops — so query is O(1) rather than
 /// Classic's O(m) scan. That trade is what this algorithm exists to measure,
 /// and it is a different estimator, so it is its own algorithm and not an impl
-/// of `hll`.
+/// of `hyperloglog`.
 pub struct HllLibHip<R: asap_sketchlib::HllRegisterStorage = asap_sketchlib::HllRegistersP14> {
     pub(super) inner: asap_sketchlib::hll::HyperLogLogHipImpl<R>,
 }

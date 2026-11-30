@@ -65,6 +65,8 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from sketch_names import current
+
 FREQ_CONFIGS = [f"rows={r} cols={c}" for r in (3, 5) for c in (256, 1024, 4096, 16384)]
 
 # (family, variant, configs, comparator, error metric). The error metric is
@@ -72,13 +74,13 @@ FREQ_CONFIGS = [f"rows={r} cols={c}" for r in (3, 5) for c in (256, 1024, 4096, 
 # is compiled at lg_k 12, 14, 16 only); KLL steps 2x in k and DDSketch adds
 # alpha 0.1, so a looser accuracy target has a cheaper config to move to.
 SKETCHES = [
-    ("frequency", "cms-fastpath-vector2d", FREQ_CONFIGS, "frequency", "are_top100"),
-    ("frequency", "countsketch-fastpath-vector2d", FREQ_CONFIGS, "frequency", "are_top100"),
-    ("topk", "cms-heap-topk-fastpath-vector2d", FREQ_CONFIGS, "topk", "precision_at_k"),
-    ("cardinality", "hll", ["lg_k=12", "lg_k=14", "lg_k=16"], "cardinality", "relative_error"),
+    ("frequency", "count-min-sketch-fastpath-vector2d", FREQ_CONFIGS, "frequency", "are_top100"),
+    ("frequency", "count-sketch-fastpath-vector2d", FREQ_CONFIGS, "frequency", "are_top100"),
+    ("topk", "count-min-sketch-heap-topk-fastpath-vector2d", FREQ_CONFIGS, "topk", "precision_at_k"),
+    ("cardinality", "hyperloglog", ["lg_k=12", "lg_k=14", "lg_k=16"], "cardinality", "relative_error"),
     ("quantile", "kll-percall", ["k=25", "k=50", "k=100", "k=200", "k=400", "k=800"],
      "rank-error", "mean_rank_err"),
-    ("quantile", "dd", ["alpha=0.005", "alpha=0.01", "alpha=0.02", "alpha=0.05", "alpha=0.1"],
+    ("quantile", "ddsketch", ["alpha=0.005", "alpha=0.01", "alpha=0.02", "alpha=0.05", "alpha=0.1"],
      # Mean over probes, like KLL: both answer the same quantile query.
      "relative-value-error", "mean_relative_value_error"),
 ]
@@ -86,10 +88,10 @@ SKETCHES = [
 # The exact polars baseline (variant, config) each family is compared with.
 # The config is parsed and ignored; top-k shares the frequency group_by.
 EXACT = {
-    "frequency": ("cms", "rows=3 cols=256"),
-    "topk": ("cms", "rows=3 cols=256"),
-    "cardinality": ("hll", "lg_k=12"),
-    "quantile": ("kll-cdf", "k=200"),
+    "frequency": ("count-min-sketch", "rows=3 cols=256"),
+    "topk": ("count-min-sketch", "rows=3 cols=256"),
+    "cardinality": ("hyperloglog", "lg_k=12"),
+    "quantile": ("kll-cumulative-distribution", "k=200"),
 }
 CROSSOVER_FACTORS = (10, 100)
 
@@ -150,18 +152,18 @@ HYDRA_R = 3
 # 32 GB; this one is ~100 KB.
 HYDRA_UNIVMON_CELL = "cell_heap_size=64 cell_sketch_row=3 cell_sketch_col=256 cell_layer_size=8"
 HYDRA_CELLS = {
-    "hydra-cms": "cell_rows=3 cell_cols=512",
-    "hydra-cs": "cell_rows=3 cell_cols=512",
-    "hydra-hll": "",
+    "hydra-count-min-sketch": "cell_rows=3 cell_cols=512",
+    "hydra-count-sketch": "cell_rows=3 cell_cols=512",
+    "hydra-hyperloglog": "",
     "hydra-kll": "cell_k=200",
-    "hydra-kll-cdf": "cell_k=200",
+    "hydra-kll-cumulative-distribution": "cell_k=200",
     **{f"hydra-univmon-{s}": HYDRA_UNIVMON_CELL
        for s in ("cardinality", "l1-norm", "l2-norm", "entropy", "sum")},
 }
 # The statistic each variant answers, a column of hydra_saturation.csv.
 HYDRA_STATISTICS = {
-    "hydra-cms": "frequency", "hydra-cs": "frequency", "hydra-hll": "cardinality",
-    "hydra-kll": "quantile", "hydra-kll-cdf": "cdf",
+    "hydra-count-min-sketch": "frequency", "hydra-count-sketch": "frequency", "hydra-hyperloglog": "cardinality",
+    "hydra-kll": "quantile", "hydra-kll-cumulative-distribution": "cdf",
     "hydra-univmon-cardinality": "cardinality", "hydra-univmon-l1-norm": "l1_norm",
     "hydra-univmon-l2-norm": "l2_norm", "hydra-univmon-entropy": "entropy",
     "hydra-univmon-sum": "sum",
@@ -170,8 +172,8 @@ HYDRA_STATISTICS = {
 # record of generated data plus its exact per-group truth: --hydra-mem-gb
 # admits a run only while the running ones' estimates fit. A merge holds all
 # m shard grids at once.
-HYDRA_CELL_BYTES = {"hydra-cms": 6_500, "hydra-cs": 6_500, "hydra-hll": 17_000,
-                    "hydra-kll": 10_000, "hydra-kll-cdf": 10_000}
+HYDRA_CELL_BYTES = {"hydra-count-min-sketch": 6_500, "hydra-count-sketch": 6_500, "hydra-hyperloglog": 17_000,
+                    "hydra-kll": 10_000, "hydra-kll-cumulative-distribution": 10_000}
 HYDRA_UNIVMON_CELL_BYTES = 100_000
 HYDRA_RECORD_BYTES = 250
 # (sweep, datasets as (yaml stem, value dtype, variants), W, N, merge shards,
@@ -179,8 +181,8 @@ HYDRA_RECORD_BYTES = 250
 # log-uniform in [1, 10] and redrawn per seed (hydra_spec offsets the seed);
 # no endpoint anomaly is injected.
 HYDRA_SWEEPS = {
-    "eval": ([("hydra_http", "i64", ["hydra-hll", "hydra-univmon-cardinality"]),
-              ("hydra_flows", "i64", ["hydra-hll", "hydra-univmon-cardinality"]),
+    "eval": ([("hydra_http", "i64", ["hydra-hyperloglog", "hydra-univmon-cardinality"]),
+              ("hydra_flows", "i64", ["hydra-hyperloglog", "hydra-univmon-cardinality"]),
               ("hydra_http_latency", "f64", ["hydra-kll"])],
              (1024, 4096, 16384, 65536), (100_000, 1_000_000, 10_000_000), (1, 4, 16), 3),
     "generic": ([(stem, "i64", list(HYDRA_CELLS))
@@ -309,7 +311,7 @@ def point_key(sketch, config, dist, param, cardinality):
     """How a point is matched across CSVs: param and cardinality compared as
     numbers, so a CSV round-tripped through pandas ("1000.0") still matches."""
     card = str(int(float(cardinality))) if str(cardinality) != "" else ""
-    return (sketch, config, dist, float(param), card)
+    return (current(sketch), config, dist, float(param), card)
 
 
 def load_curves(path, shards=False):
@@ -446,7 +448,7 @@ def optimizer_cost(args, families):
         for config in configs[:1] if args.one_config else configs:
             heaps = [f" heap={h}" for h in TOPK_HEAPS] if family == "topk" else [""]
             for heap in heaps:
-                rows.append((variant, "lib", ["--config", config + heap], comparator,
+                rows.append((variant, "asap_sketchlib", ["--config", config + heap], comparator,
                              cost_dataset(family)))
     # --sketches/--configs add rows to an existing table, which has the exact
     # ones.
@@ -479,7 +481,7 @@ def optimizer_cost(args, families):
                     if (hydra_ws and w not in hydra_ws) or w > HYDRA_MAX_W.get(variant, w):
                         continue
                     config = hydra_config(variant, w)
-                    rows.append((variant, "lib", ["--config", config], None,
+                    rows.append((variant, "asap_sketchlib", ["--config", config], None,
                                  ["--spec", spec, "--dtype", dtype]))
                     # The reducer reads the schema width off the scores; the
                     # dataset is the one thing the record cannot name.
@@ -783,7 +785,7 @@ def hydra(args):
         budget.acquire(need)
         try:
             record = run(args.binary, [
-                "--variant", variant, "--library", "lib", "--config", config,
+                "--variant", variant, "--library", "asap_sketchlib", "--config", config,
                 "--spec", os.path.join(spec_dir, f"{stem}_n{n}_s{seed}.yaml"),
                 "--dtype", dtype,
                 "--group-columns", ",".join(str(labels.index(g)) for g in grouping),
@@ -972,7 +974,7 @@ def main():
         # One shard is the plain query; more score the sketch merged from them.
         operation = ["query"] if shards == 1 else ["merge", "--merge-shards", str(shards)]
         return run(args.binary, [
-            "--variant", variant, "--library", "lib", "--config", config,
+            "--variant", variant, "--library", "asap_sketchlib", "--config", config,
             "--operations", *operation, "--metrics", "accuracy",
             "--comparator", comparator, "--runs", "1", "--warmup-runs", "0",
             "--size", str(n), "--seed", str(seed),
@@ -1111,7 +1113,7 @@ def main():
                                   cost_path)
         elif cost and not skip:
             record = run(args.binary, [
-                "--variant", variant, "--library", "lib", "--config", config,
+                "--variant", variant, "--library", "asap_sketchlib", "--config", config,
                 "--operations", "insert,query,merge",
                 "--metrics", "throughput,cpu,memory",
                 "--merge-shards", str(MERGE_SHARDS), "--runs", "3", "--warmup-runs", "1",

@@ -31,7 +31,7 @@ mod tests {
             &mut sketch.inner,
             &r.0,
             &asap_sketchlib::DataInput::I64(r.1),
-            "hydra-hll",
+            "hydra-hyperloglog",
         );
     }
 
@@ -92,7 +92,7 @@ mod tests {
         };
         let err = err.to_string();
         assert!(
-            err.contains("hydra-hll"),
+            err.contains("hydra-hyperloglog"),
             "error should name the row: {err}"
         );
         assert!(err.contains("cols"), "error should name the field: {err}");

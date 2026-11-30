@@ -39,10 +39,10 @@ sketch whose error is still moving at the top of the grid is reported
 
 | family | sketches | data | error metric |
 |---|---|---|---|
-| frequency | `cms-fastpath-vector2d`, `countsketch-fastpath-vector2d` | Zipf(theta) over K keys, i64 | `are_top100` (falls back to `are_all` when fewer than 100 keys were seen) |
-| topk | `cms-heap-topk-fastpath-vector2d` | Zipf(theta) over K keys, i64 | `precision_at_k`, per k in `--topk-ks` (10, 32, 100; `topk_k=` in the config, absent for 32) |
-| cardinality | `hll` | Zipf(theta) over K keys, i64 | `relative_error` |
-| quantile | `kll-percall`, `dd` | floor(Pareto(alpha, scale 1000)), i64 | `mean_rank_err` |
+| frequency | `count-min-sketch-fastpath-vector2d`, `count-sketch-fastpath-vector2d` | Zipf(theta) over K keys, i64 | `are_top100` (falls back to `are_all` when fewer than 100 keys were seen) |
+| topk | `count-min-sketch-heap-topk-fastpath-vector2d` | Zipf(theta) over K keys, i64 | `precision_at_k`, per k in `--topk-ks` (10, 32, 100; `topk_k=` in the config, absent for 32) |
+| cardinality | `hyperloglog` | Zipf(theta) over K keys, i64 | `relative_error` |
+| quantile | `kll-percall`, `ddsketch` | floor(Pareto(alpha, scale 1000)), i64 | `mean_rank_err` |
 
 Zipf with `--zipf-s 0` is uniform over the K keys (rand_distr accepts s = 0),
 so theta = 0 needs no separate dataset. The quantile streams are Pareto draws
@@ -61,7 +61,7 @@ as a power of it):
 | sketch | configs | predicted plateau |
 |---|---|---|
 | CMS, CountSketch, CMS-heap top-k | cols 256, 1024, 4096, 16384 x rows 3, 5 | CMS ∝ 1/w, CountSketch ∝ 1/sqrt(w) |
-| HLL (`lib`) | lg_k 12, 14, 16 | ∝ 1/sqrt(2^lg_k) |
+| HLL (`asap_sketchlib`) | lg_k 12, 14, 16 | ∝ 1/sqrt(2^lg_k) |
 | KLL | k 50, 200, 800 | ∝ ~1/k |
 | DDSketch | alpha 0.005, 0.01, 0.02, 0.05 | ∝ alpha |
 
@@ -109,9 +109,9 @@ alpha for Pareto; frequency and top-k share one run):
 
 | family | exact baseline (`--library polars`) | what it holds |
 |---|---|---|
-| frequency, topk | `cms`: `group_by(v).agg(len)` | the buffered stream, then a key→count table (grows with distinct keys seen, so with K) |
-| cardinality | `hll`: `n_unique()` | the buffered stream |
-| quantile | `kll-cdf`: 101-point quantile grid | the buffered stream |
+| frequency, topk | `count-min-sketch`: `group_by(v).agg(len)` | the buffered stream, then a key→count table (grows with distinct keys seen, so with K) |
+| cardinality | `hyperloglog`: `n_unique()` | the buffered stream |
+| quantile | `kll-cumulative-distribution`: 101-point quantile grid | the buffered stream |
 
 Two serial runs per (baseline, distribution, N), 3 runs + 1 warmup each:
 `--operations insert,query --metrics throughput,cpu,memory` and
@@ -301,7 +301,7 @@ fanned-out mass `N·(2^d − 1)`, not on a per-key shape, so it is measured on
 data with the §6.3 eval's own schemas rather than on the Zipf grid above
 (ASAPQuery `rqe-optimizer/docs/rqe_optimizer_hydra.md`). `HYDRA_SWEEPS` holds two sweeps:
 
-- `eval`: `hydra-hll` and `hydra-univmon-cardinality` on
+- `eval`: `hydra-hyperloglog` and `hydra-univmon-cardinality` on
   `configs/datagen/hydra_http.yaml` and `hydra_flows.yaml`, `hydra-kll` on
   `hydra_http_latency.yaml` (the specs follow `export_autosketch_eval_table.py`'s
   `SCHEMAS`; their headers say what is not modelled). Latency is Pareto(a = 2,
@@ -533,39 +533,39 @@ an otherwise idle 56-core machine. Each cell is `N_sat (error at N = 1e7)`.
 
 | sketch (config) | metric | theta | K=1e3 | K=1e5 | K=1e7 |
 |---|---|---|---|---|---|
-| cms-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.0 | 3.2e5 (0.254) | not sat. (65.9) | not sat. (1.19e+03) |
-| cms-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.5 | 5623 (0.0627) | 1e5 (3.63) | 5.6e5 (40.2) |
-| cms-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.8 | 1e5 (0.031) | 3.2e4 (0.666) | 1e5 (2.3) |
-| cms-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.0 | 1.8e4 (0.0194) | 5.6e4 (0.237) | 3.2e4 (0.464) |
-| cms-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.2 | 5623 (0.0121) | 5.6e4 (0.0924) | 5.6e4 (0.126) |
-| cms-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.5 | 5.6e4 (0.00615) | 1.8e5 (0.0266) | 1.8e5 (0.0288) |
-| cms-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 2.0 | 3.2e5 (0.00184) | 1.8e6 (0.00472) | 1.8e6 (0.00472) |
-| countsketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.0 | not sat. (0.342) | not sat. (2.33) | not sat. (4.9) |
-| countsketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.5 | 3.2e4 (0.157) | 1e5 (0.348) | not sat. (0.42) |
-| countsketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.8 | 1778 (0.0855) | 1e5 (0.133) | 1e6 (0.135) |
-| countsketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.0 | 3162 (0.0586) | 5.6e4 (0.0779) | 5.6e4 (0.081) |
-| countsketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.2 | 1000 (0.0404) | 1e5 (0.0495) | 1e5 (0.0492) |
-| countsketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.5 | 1.8e5 (0.0235) | 3.2e5 (0.0265) | 5.6e5 (0.0257) |
-| countsketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 2.0 | 3162 (0.0106) | 1e5 (0.0115) | 1.8e6 (0.0118) |
-| cms-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 0.0 | not sat. (0.104) | 1.8e4 (0) | 1000 (0) |
-| cms-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 0.5 | 1000 (0.823) | 5.6e4 (0.531) | not sat. (0.333) |
-| cms-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 0.8 | 1000 (1) | 5623 (0.917) | not sat. (0.688) |
-| cms-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 1.0 | 1000 (1) | 1778 (0.969) | not sat. (0.719) |
-| cms-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 1.2 | 1000 (1) | 1000 (0.969) | 3.2e5 (0.865) |
-| cms-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 1.5 | 1000 (1) | 1000 (0.979) | 1000 (0.948) |
-| cms-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 2.0 | 1778 (1) | 3162 (0.99) | 3162 (1) |
-| hll (lg_k=12) | relative_error | 0.0 | 1000 (0.011) | 3.2e5 (0.0114) | 3.2e5 (0.0131) |
-| hll (lg_k=12) | relative_error | 0.5 | 1000 (0.011) | 1e5 (0.0114) | 1e6 (0.00814) |
-| hll (lg_k=12) | relative_error | 0.8 | 1778 (0.011) | 1.8e4 (0.0114) | 1e6 (0.014) |
-| hll (lg_k=12) | relative_error | 1.0 | 3.2e4 (0.011) | 1e6 (0.0114) | 3162 (0.0116) |
-| hll (lg_k=12) | relative_error | 1.2 | 1778 (0.011) | 1e6 (0.0101) | not sat. (0.0109) |
-| hll (lg_k=12) | relative_error | 1.5 | 3.2e4 (0.011) | 1.8e5 (0.0135) | 5.6e5 (0.0234) |
-| hll (lg_k=12) | relative_error | 2.0 | 1.8e6 (0.011) | 5.6e4 (0.00604) | not sat. (0.0113) |
+| count-min-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.0 | 3.2e5 (0.254) | not sat. (65.9) | not sat. (1.19e+03) |
+| count-min-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.5 | 5623 (0.0627) | 1e5 (3.63) | 5.6e5 (40.2) |
+| count-min-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.8 | 1e5 (0.031) | 3.2e4 (0.666) | 1e5 (2.3) |
+| count-min-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.0 | 1.8e4 (0.0194) | 5.6e4 (0.237) | 3.2e4 (0.464) |
+| count-min-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.2 | 5623 (0.0121) | 5.6e4 (0.0924) | 5.6e4 (0.126) |
+| count-min-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.5 | 5.6e4 (0.00615) | 1.8e5 (0.0266) | 1.8e5 (0.0288) |
+| count-min-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 2.0 | 3.2e5 (0.00184) | 1.8e6 (0.00472) | 1.8e6 (0.00472) |
+| count-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.0 | not sat. (0.342) | not sat. (2.33) | not sat. (4.9) |
+| count-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.5 | 3.2e4 (0.157) | 1e5 (0.348) | not sat. (0.42) |
+| count-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 0.8 | 1778 (0.0855) | 1e5 (0.133) | 1e6 (0.135) |
+| count-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.0 | 3162 (0.0586) | 5.6e4 (0.0779) | 5.6e4 (0.081) |
+| count-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.2 | 1000 (0.0404) | 1e5 (0.0495) | 1e5 (0.0492) |
+| count-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 1.5 | 1.8e5 (0.0235) | 3.2e5 (0.0265) | 5.6e5 (0.0257) |
+| count-sketch-fastpath-vector2d (rows=3 cols=1024) | are_top100 | 2.0 | 3162 (0.0106) | 1e5 (0.0115) | 1.8e6 (0.0118) |
+| count-min-sketch-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 0.0 | not sat. (0.104) | 1.8e4 (0) | 1000 (0) |
+| count-min-sketch-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 0.5 | 1000 (0.823) | 5.6e4 (0.531) | not sat. (0.333) |
+| count-min-sketch-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 0.8 | 1000 (1) | 5623 (0.917) | not sat. (0.688) |
+| count-min-sketch-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 1.0 | 1000 (1) | 1778 (0.969) | not sat. (0.719) |
+| count-min-sketch-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 1.2 | 1000 (1) | 1000 (0.969) | 3.2e5 (0.865) |
+| count-min-sketch-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 1.5 | 1000 (1) | 1000 (0.979) | 1000 (0.948) |
+| count-min-sketch-heap-topk-fastpath-vector2d (rows=3 cols=1024) | precision_at_k | 2.0 | 1778 (1) | 3162 (0.99) | 3162 (1) |
+| hyperloglog (lg_k=12) | relative_error | 0.0 | 1000 (0.011) | 3.2e5 (0.0114) | 3.2e5 (0.0131) |
+| hyperloglog (lg_k=12) | relative_error | 0.5 | 1000 (0.011) | 1e5 (0.0114) | 1e6 (0.00814) |
+| hyperloglog (lg_k=12) | relative_error | 0.8 | 1778 (0.011) | 1.8e4 (0.0114) | 1e6 (0.014) |
+| hyperloglog (lg_k=12) | relative_error | 1.0 | 3.2e4 (0.011) | 1e6 (0.0114) | 3162 (0.0116) |
+| hyperloglog (lg_k=12) | relative_error | 1.2 | 1778 (0.011) | 1e6 (0.0101) | not sat. (0.0109) |
+| hyperloglog (lg_k=12) | relative_error | 1.5 | 3.2e4 (0.011) | 1.8e5 (0.0135) | 5.6e5 (0.0234) |
+| hyperloglog (lg_k=12) | relative_error | 2.0 | 1.8e6 (0.011) | 5.6e4 (0.00604) | not sat. (0.0113) |
 
 | sketch (config) | metric | alpha=1.1 | alpha=1.5 | alpha=2.0 | alpha=3.0 |
 |---|---|---|---|---|---|
 | kll-percall (k=200) | mean_rank_err | 1.8e6 (0.00318) | 1.8e5 (0.00345) | 1.8e6 (0.00321) | 1e6 (0.00338) |
-| dd (alpha=0.01) | mean_rank_err | 3162 (0.00257) | 1000 (0.00378) | 1000 (0.00485) | 1000 (0.00721) |
+| ddsketch (alpha=0.01) | mean_rank_err | 3162 (0.00257) | 1000 (0.00378) | 1000 (0.00485) | 1000 (0.00721) |
 
 ### Figures
 

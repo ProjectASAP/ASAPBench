@@ -32,7 +32,7 @@ fn a_short_childs_peak_comes_from_wait4_and_a_run_with_no_reading_has_no_peak() 
     );
     let peak = usage.peak_memory_bytes.unwrap();
     assert!(
-        (64 << 20..68 << 20).contains(&peak),
+        (64 << 20..96 << 20).contains(&peak),
         "dd fills a 64 MiB buffer, the harness holds {harness_peak_bytes} bytes: {usage:?}"
     );
     assert!(

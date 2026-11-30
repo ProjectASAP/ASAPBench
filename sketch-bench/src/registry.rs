@@ -37,9 +37,9 @@ pub struct SketchId {
 pub const REGISTRY: &[SketchId] = &[
     // -------- CMS (frequency) --------
     SketchId {
-        algorithm: "cms",
-        variant: "cms",
-        library: "oxide",
+        algorithm: "count-min-sketch",
+        variant: "count-min-sketch",
+        library: "sketch_oxide",
         description: "sketch_oxide::frequency::CountMinSketch",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -55,8 +55,8 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "cms",
-        variant: "cms",
+        algorithm: "count-min-sketch",
+        variant: "count-min-sketch",
         library: "datasketches",
         description: "datasketches::countmin::CountMinSketch",
         capability: Capability::Frequency,
@@ -73,8 +73,8 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "cms",
-        variant: "cms",
+        algorithm: "count-min-sketch",
+        variant: "count-min-sketch",
         library: "polars",
         description: "polars exact: group_by(v).agg(len)",
         capability: Capability::Frequency,
@@ -91,9 +91,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "cms",
-        variant: "cms-fastpath-fixedmatrix",
-        library: "lib",
+        algorithm: "count-min-sketch",
+        variant: "count-min-sketch-fastpath-fixedmatrix",
+        library: "asap_sketchlib",
         description: "asap CMS, FixedMatrix (shape baked at compile time), FastPath",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -109,9 +109,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "cms",
-        variant: "cms-fastpath-vector2d",
-        library: "lib",
+        algorithm: "count-min-sketch",
+        variant: "count-min-sketch-fastpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CMS, Vector2D, FastPath",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -127,9 +127,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "cms",
-        variant: "cms-regularpath-vector2d",
-        library: "lib",
+        algorithm: "count-min-sketch",
+        variant: "count-min-sketch-regularpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CMS, Vector2D, RegularPath",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -146,9 +146,9 @@ pub const REGISTRY: &[SketchId] = &[
     },
     // Parallel insert: no `ask`, so nothing scores it and no query is offered.
     SketchId {
-        algorithm: "cms",
-        variant: "cms-fastpath-fixedmatrix-32k-parallel",
-        library: "lib",
+        algorithm: "count-min-sketch",
+        variant: "count-min-sketch-fastpath-fixedmatrix-32k-parallel",
+        library: "asap_sketchlib",
         description: "asap CMS, FastPath, parallel insert on M5x32K",
         capability: Capability::None,
         comparator: None,
@@ -160,7 +160,7 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     // -------- CMS + heap (frequency, and top-k) --------
-    // A separate algorithm from `cms`: `CmsHeapParams` adds the heap's
+    // A separate algorithm from `count-min-sketch`: `CmsHeapParams` adds the heap's
     // capacity (`heap`) and the answered k (`topk_k`, default
     // wrappers::cms_heap::sketchlib::TOPK_K),
     // so it's a different knob set, and `CountMinSketchWithHeap` answers two different
@@ -169,9 +169,9 @@ pub const REGISTRY: &[SketchId] = &[
     // `FixedMatrix` or parallel-insert variant yet (see the follow-up issue
     // linked from #95).
     SketchId {
-        algorithm: "cms-heap",
-        variant: "cms-heap-fastpath-vector2d",
-        library: "lib",
+        algorithm: "count-min-sketch-heap",
+        variant: "count-min-sketch-heap-fastpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CountMinSketchWithHeap, Vector2D, FastPath — per-key estimate() query",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -187,9 +187,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "cms-heap",
-        variant: "cms-heap-topk-fastpath-vector2d",
-        library: "lib",
+        algorithm: "count-min-sketch-heap",
+        variant: "count-min-sketch-heap-topk-fastpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CountMinSketchWithHeap, Vector2D, FastPath — heap dump, top-k query. \
             Merge is heavier than plain CMS: it re-estimates every heap \
             candidate from both sides against the merged matrix.",
@@ -207,9 +207,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "cms-heap",
-        variant: "cms-heap-regularpath-vector2d",
-        library: "lib",
+        algorithm: "count-min-sketch-heap",
+        variant: "count-min-sketch-heap-regularpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CountMinSketchWithHeap, Vector2D, RegularPath — per-key estimate() query",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -225,9 +225,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "cms-heap",
-        variant: "cms-heap-topk-regularpath-vector2d",
-        library: "lib",
+        algorithm: "count-min-sketch-heap",
+        variant: "count-min-sketch-heap-topk-regularpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CountMinSketchWithHeap, Vector2D, RegularPath — heap dump, top-k query. \
             Merge is heavier than plain CMS: it re-estimates every heap \
             candidate from both sides against the merged matrix.",
@@ -247,9 +247,9 @@ pub const REGISTRY: &[SketchId] = &[
     // -------- CountSketch (frequency) --------
     // No `datasketches` entry: that library ships no CountSketch.
     SketchId {
-        algorithm: "countsketch",
-        variant: "countsketch",
-        library: "oxide",
+        algorithm: "count-sketch",
+        variant: "count-sketch",
+        library: "sketch_oxide",
         description: "sketch_oxide::frequency::CountSketch",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -265,8 +265,8 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "countsketch",
-        variant: "countsketch",
+        algorithm: "count-sketch",
+        variant: "count-sketch",
         library: "polars",
         description: "polars exact: group_by(v).agg(len)",
         capability: Capability::Frequency,
@@ -283,9 +283,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "countsketch",
-        variant: "countsketch-fastpath-fixedmatrix",
-        library: "lib",
+        algorithm: "count-sketch",
+        variant: "count-sketch-fastpath-fixedmatrix",
+        library: "asap_sketchlib",
         description: "asap CountSketch, FixedMatrix (shape baked at compile time), FastPath",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -301,9 +301,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "countsketch",
-        variant: "countsketch-fastpath-vector2d",
-        library: "lib",
+        algorithm: "count-sketch",
+        variant: "count-sketch-fastpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CountSketch, Vector2D, FastPath",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -319,9 +319,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "countsketch",
-        variant: "countsketch-regularpath-vector2d",
-        library: "lib",
+        algorithm: "count-sketch",
+        variant: "count-sketch-regularpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CountSketch, Vector2D, RegularPath",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -337,9 +337,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "countsketch",
-        variant: "countsketch-fastpath-fixedmatrix-32k-parallel",
-        library: "lib",
+        algorithm: "count-sketch",
+        variant: "count-sketch-fastpath-fixedmatrix-32k-parallel",
+        library: "asap_sketchlib",
         description: "asap CountSketch, FastPath, parallel insert on M5x32K",
         capability: Capability::None,
         comparator: None,
@@ -352,9 +352,9 @@ pub const REGISTRY: &[SketchId] = &[
     },
     // -------- CountSketch + heap (top-k) --------
     SketchId {
-        algorithm: "countsketch-heap",
-        variant: "countsketch-heap-topk-fastpath-vector2d",
-        library: "lib",
+        algorithm: "count-sketch-heap",
+        variant: "count-sketch-heap-topk-fastpath-vector2d",
+        library: "asap_sketchlib",
         description: "asap CountSketchWithHeap, Vector2D, FastPath — heap dump, top-k query",
         capability: Capability::TopK,
         comparator: Some("topk"),
@@ -370,12 +370,12 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     // -------- HLL (cardinality) --------
-    // The three `lib` precisions are one entry: one variant at one library, with
+    // The three `asap_sketchlib` precisions are one entry: one variant at one library, with
     // `lg_k` the knob that moves between them.
     SketchId {
-        algorithm: "hll",
-        variant: "hll",
-        library: "oxide",
+        algorithm: "hyperloglog",
+        variant: "hyperloglog",
+        library: "sketch_oxide",
         description: "sketch_oxide::cardinality::HyperLogLog (lg_k 4..=18)",
         capability: Capability::Cardinality,
         comparator: Some("cardinality"),
@@ -391,8 +391,8 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hll",
-        variant: "hll",
+        algorithm: "hyperloglog",
+        variant: "hyperloglog",
         library: "datasketches",
         description: "datasketches::hll::HllSketch (Hll8)",
         capability: Capability::Cardinality,
@@ -409,9 +409,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hll",
-        variant: "hll",
-        library: "lib",
+        algorithm: "hyperloglog",
+        variant: "hyperloglog",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::HyperLogLog<Classic>: O(m) estimate, lg_k in {12,14,16}",
         capability: Capability::Cardinality,
         comparator: Some("cardinality"),
@@ -427,8 +427,8 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hll",
-        variant: "hll",
+        algorithm: "hyperloglog",
+        variant: "hyperloglog",
         library: "polars",
         description: "polars exact: DataFrame.n_unique()",
         capability: Capability::Cardinality,
@@ -444,13 +444,13 @@ pub const REGISTRY: &[SketchId] = &[
         row: rows::row_hll_polars,
         takes_seed: false,
     },
-    // Its own variant, not an impl of `hll`: the estimate is maintained on the
+    // Its own variant, not an impl of `hyperloglog`: the estimate is maintained on the
     // insert path instead of scanned at query time. It also supplies no `merge`,
     // which is why its operations stop at query.
     SketchId {
-        algorithm: "hll",
-        variant: "hll-hip",
-        library: "lib",
+        algorithm: "hyperloglog",
+        variant: "hyperloglog-hip",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::HyperLogLogHip: O(1) estimate, lg_k in {12,14,16}",
         capability: Capability::Cardinality,
         comparator: Some("cardinality"),
@@ -464,9 +464,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hll",
-        variant: "hll-fastpath-parallel",
-        library: "lib",
+        algorithm: "hyperloglog",
+        variant: "hyperloglog-fastpath-parallel",
+        library: "asap_sketchlib",
         description: "asap HLL Ertl, FastPath, parallel insert",
         capability: Capability::None,
         comparator: None,
@@ -484,7 +484,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "kll",
         variant: "kll-percall",
-        library: "oxide",
+        library: "sketch_oxide",
         description: "sketch_oxide KllSketch: quantile() per call",
         capability: Capability::Quantile,
         comparator: Some("rank-error"),
@@ -502,7 +502,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "kll",
         variant: "kll-percall",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Kll: quantile() per call, k in [8, 26602]",
         capability: Capability::Quantile,
         comparator: Some("rank-error"),
@@ -519,8 +519,8 @@ pub const REGISTRY: &[SketchId] = &[
     },
     SketchId {
         algorithm: "kll",
-        variant: "kll-cdf",
-        library: "oxide",
+        variant: "kll-cumulative-distribution",
+        library: "sketch_oxide",
         description: "sketch_oxide KllSketch: cdf() built in prepare",
         capability: Capability::Quantile,
         comparator: Some("rank-error"),
@@ -538,8 +538,8 @@ pub const REGISTRY: &[SketchId] = &[
     },
     SketchId {
         algorithm: "kll",
-        variant: "kll-cdf",
-        library: "lib",
+        variant: "kll-cumulative-distribution",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Kll: cdf() built in prepare, k in [8, 26602]",
         capability: Capability::Quantile,
         comparator: Some("rank-error"),
@@ -558,7 +558,7 @@ pub const REGISTRY: &[SketchId] = &[
     // The exact baseline is i64 only, unlike the four sketch entries above it.
     SketchId {
         algorithm: "kll",
-        variant: "kll-cdf",
+        variant: "kll-cumulative-distribution",
         library: "polars",
         description: "polars exact: 101-point quantile grid",
         capability: Capability::Quantile,
@@ -576,9 +576,9 @@ pub const REGISTRY: &[SketchId] = &[
     },
     // -------- DDSketch (quantile) --------
     SketchId {
-        algorithm: "dd",
-        variant: "dd",
-        library: "lib",
+        algorithm: "ddsketch",
+        variant: "ddsketch",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::DdSketch: relative-error buckets, alpha in (0, 1)",
         capability: Capability::Quantile,
         comparator: Some("relative-value-error"),
@@ -594,9 +594,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "dd",
-        variant: "dd",
-        library: "oxide",
+        algorithm: "ddsketch",
+        variant: "ddsketch",
+        library: "sketch_oxide",
         description: "sketch_oxide::quantiles::DDSketch: relative-error buckets, alpha in (0, 1)",
         capability: Capability::Quantile,
         comparator: Some("relative-value-error"),
@@ -616,9 +616,9 @@ pub const REGISTRY: &[SketchId] = &[
     // grid answers, so each cell type gets its own params vocabulary and its own
     // comparator. See `wrappers/hydra/mod.rs`.
     SketchId {
-        algorithm: "hydra-cms",
-        variant: "hydra-cms",
-        library: "lib",
+        algorithm: "hydra-count-min-sketch",
+        variant: "hydra-count-min-sketch",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over Count-Min cells (subpopulation frequency)",
         capability: Capability::SubpopFrequency,
         comparator: Some("subpop-frequency"),
@@ -634,8 +634,8 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hydra-cms",
-        variant: "hydra-cms",
+        algorithm: "hydra-count-min-sketch",
+        variant: "hydra-count-min-sketch",
         library: "polars",
         description: "polars exact: group_by(subset, v).agg(len) over every label subset",
         capability: Capability::SubpopFrequency,
@@ -652,9 +652,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hydra-cs",
-        variant: "hydra-cs",
-        library: "lib",
+        algorithm: "hydra-count-sketch",
+        variant: "hydra-count-sketch",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over Count Sketch cells (subpopulation frequency)",
         capability: Capability::SubpopFrequency,
         comparator: Some("subpop-frequency"),
@@ -670,8 +670,8 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hydra-cs",
-        variant: "hydra-cs",
+        algorithm: "hydra-count-sketch",
+        variant: "hydra-count-sketch",
         library: "polars",
         description: "polars exact: group_by(subset, v).agg(len) over every label subset",
         capability: Capability::SubpopFrequency,
@@ -688,9 +688,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hydra-hll",
-        variant: "hydra-hll",
-        library: "lib",
+        algorithm: "hydra-hyperloglog",
+        variant: "hydra-hyperloglog",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over HyperLogLog cells (subpopulation cardinality)",
         capability: Capability::SubpopCardinality,
         comparator: Some("subpop-cardinality"),
@@ -706,8 +706,8 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hydra-hll",
-        variant: "hydra-hll",
+        algorithm: "hydra-hyperloglog",
+        variant: "hydra-hyperloglog",
         library: "polars",
         description: "polars exact: group_by(subset).agg(v.n_unique()) over every label subset",
         capability: Capability::SubpopCardinality,
@@ -726,7 +726,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "hydra-kll",
         variant: "hydra-kll",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over KLL cells (subpopulation quantile)",
         capability: Capability::SubpopQuantile,
         comparator: Some("subpop-rank-error"),
@@ -761,8 +761,8 @@ pub const REGISTRY: &[SketchId] = &[
     },
     SketchId {
         algorithm: "hydra-kll",
-        variant: "hydra-kll-cdf",
-        library: "lib",
+        variant: "hydra-kll-cumulative-distribution",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over KLL cells: Cdf(x) per subpopulation",
         capability: Capability::SubpopCdf,
         comparator: Some("subpop-cdf-error"),
@@ -779,7 +779,7 @@ pub const REGISTRY: &[SketchId] = &[
     },
     SketchId {
         algorithm: "hydra-kll",
-        variant: "hydra-kll-cdf",
+        variant: "hydra-kll-cumulative-distribution",
         library: "polars",
         description: "polars exact: sorted values per label subset, share at or below x",
         capability: Capability::SubpopCdf,
@@ -798,7 +798,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "hydra-univmon",
         variant: "hydra-univmon-cardinality",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over UnivMon cells: estimate_cardinality per subpopulation",
         capability: Capability::SubpopCardinality,
         comparator: Some("subpop-cardinality"),
@@ -834,7 +834,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "hydra-univmon",
         variant: "hydra-univmon-l1-norm",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over UnivMon cells: estimate_l1 per subpopulation",
         capability: Capability::SubpopL1Norm,
         comparator: Some("subpop-l1-norm"),
@@ -870,7 +870,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "hydra-univmon",
         variant: "hydra-univmon-l2-norm",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over UnivMon cells: estimate_l2 per subpopulation",
         capability: Capability::SubpopL2Norm,
         comparator: Some("subpop-l2-norm"),
@@ -906,7 +906,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "hydra-univmon",
         variant: "hydra-univmon-entropy",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over UnivMon cells: estimate_entropy per subpopulation",
         capability: Capability::SubpopEntropy,
         comparator: Some("subpop-entropy"),
@@ -942,7 +942,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "hydra-univmon",
         variant: "hydra-univmon-sum",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::Hydra over UnivMon cells, each value inserted with itself as count: estimate_l1 per subpopulation",
         capability: Capability::SubpopSum,
         comparator: Some("subpop-sum"),
@@ -978,7 +978,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon",
         variant: "univmon-cardinality",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::UnivMon: estimate_cardinality, the keys carrying a non-zero total",
         capability: Capability::KeyedCardinality,
         comparator: Some("keyed-cardinality"),
@@ -996,7 +996,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon",
         variant: "univmon-l1-norm",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::UnivMon: estimate_l1, the sum of the per-key totals",
         capability: Capability::KeyedL1Norm,
         comparator: Some("keyed-l1-norm"),
@@ -1014,7 +1014,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon",
         variant: "univmon-l1-norm",
-        library: "oxide",
+        library: "sketch_oxide",
         description: "sketch_oxide::universal::UnivMon: estimate_l1, summed on the insert path",
         capability: Capability::KeyedL1Norm,
         comparator: Some("keyed-l1-norm"),
@@ -1032,7 +1032,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon",
         variant: "univmon-l2-norm",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::UnivMon: estimate_l2, the root of the summed squared totals",
         capability: Capability::KeyedL2Norm,
         comparator: Some("keyed-l2-norm"),
@@ -1050,7 +1050,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon",
         variant: "univmon-l2-norm",
-        library: "oxide",
+        library: "sketch_oxide",
         description: "sketch_oxide::universal::UnivMon: estimate_l2, a Count Sketch self product",
         capability: Capability::KeyedL2Norm,
         comparator: Some("keyed-l2-norm"),
@@ -1068,7 +1068,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon",
         variant: "univmon-entropy",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap_sketchlib::UnivMon: estimate_entropy, Shannon entropy of the key shares",
         capability: Capability::KeyedEntropy,
         comparator: Some("keyed-entropy"),
@@ -1086,7 +1086,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon",
         variant: "univmon-entropy",
-        library: "oxide",
+        library: "sketch_oxide",
         description: "sketch_oxide::universal::UnivMon: estimate_entropy, over its sampled layers",
         capability: Capability::KeyedEntropy,
         comparator: Some("keyed-entropy"),
@@ -1104,7 +1104,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon",
         variant: "univmon-topk",
-        library: "lib",
+        library: "asap_sketchlib",
         description:
             "asap_sketchlib::UnivMon: layer-0 heap, top-k over a one-column stream (weight 1)",
         capability: Capability::TopK,
@@ -1121,9 +1121,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "hll",
-        variant: "hll-ertl",
-        library: "lib",
+        algorithm: "hyperloglog",
+        variant: "hyperloglog-ertl",
+        library: "asap_sketchlib",
         description: "asap HyperLogLog<Ertl>, single-threaded, lg_k 12/14/16",
         capability: Capability::Cardinality,
         comparator: Some("cardinality"),
@@ -1141,7 +1141,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "kmv",
         variant: "kmv",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap Kmv (k minimum values)",
         capability: Capability::Cardinality,
         comparator: Some("cardinality"),
@@ -1157,9 +1157,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "bloom",
-        variant: "bloom",
-        library: "lib",
+        algorithm: "bloom-filter",
+        variant: "bloom-filter",
+        library: "asap_sketchlib",
         description: "asap Bloom, partitioned, RegularPath",
         capability: Capability::Membership,
         comparator: Some("membership"),
@@ -1177,7 +1177,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "space-saving",
         variant: "space-saving",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap SpaceSaving, per-key estimate",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1195,7 +1195,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "space-saving",
         variant: "space-saving-topk",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap SpaceSaving, top-k",
         capability: Capability::TopK,
         comparator: Some("topk"),
@@ -1211,9 +1211,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "count-min-space-saving",
-        variant: "count-min-space-saving",
-        library: "lib",
+        algorithm: "count-min-sketch-space-saving",
+        variant: "count-min-sketch-space-saving",
+        library: "asap_sketchlib",
         description: "asap CountMinSketchWithSpaceSaving, Vector2D, RegularPath, per-key estimate",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1229,9 +1229,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "count-min-space-saving",
-        variant: "count-min-space-saving-topk",
-        library: "lib",
+        algorithm: "count-min-sketch-space-saving",
+        variant: "count-min-sketch-space-saving-topk",
+        library: "asap_sketchlib",
         description: "asap CountMinSketchWithSpaceSaving, Vector2D, RegularPath, top-k",
         capability: Capability::TopK,
         comparator: Some("topk"),
@@ -1249,7 +1249,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "count-sketch-space-saving",
         variant: "count-sketch-space-saving",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap CountSketchWithSpaceSaving, Vector2D, RegularPath, per-key estimate",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1267,7 +1267,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "count-sketch-space-saving",
         variant: "count-sketch-space-saving-topk",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap CountSketchWithSpaceSaving, Vector2D, RegularPath, top-k",
         capability: Capability::TopK,
         comparator: Some("topk"),
@@ -1283,9 +1283,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "count-min-fold",
-        variant: "count-min-fold",
-        library: "lib",
+        algorithm: "count-min-sketch-fold",
+        variant: "count-min-sketch-fold",
+        library: "asap_sketchlib",
         description: "asap CountMinSketchFold, per-key estimate",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1301,9 +1301,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "count-min-fold",
-        variant: "count-min-fold-topk",
-        library: "lib",
+        algorithm: "count-min-sketch-fold",
+        variant: "count-min-sketch-fold-topk",
+        library: "asap_sketchlib",
         description: "asap CountMinSketchFold, heap top-k",
         capability: Capability::TopK,
         comparator: Some("topk"),
@@ -1321,7 +1321,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "count-sketch-fold",
         variant: "count-sketch-fold",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap CountSketchFold, per-key estimate",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1339,7 +1339,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "count-sketch-fold",
         variant: "count-sketch-fold-topk",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap CountSketchFold, heap top-k",
         capability: Capability::TopK,
         comparator: Some("topk"),
@@ -1357,7 +1357,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "count-sketch-l2-norm",
         variant: "count-sketch-l2-norm",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap CountSketchWithL2Norm, L2 norm over (key, weight)",
         capability: Capability::KeyedL2Norm,
         comparator: Some("keyed-l2-norm"),
@@ -1373,9 +1373,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "count-min-hll",
-        variant: "count-min-hll",
-        library: "lib",
+        algorithm: "count-min-sketch-hyperloglog",
+        variant: "count-min-sketch-hyperloglog",
+        library: "asap_sketchlib",
         description: "asap CountMinHll keyed by every label subset, distinct values per group",
         capability: Capability::SubpopCardinality,
         comparator: Some("subpop-cardinality"),
@@ -1391,9 +1391,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "elastic",
-        variant: "elastic",
-        library: "lib",
+        algorithm: "elastic-sketch",
+        variant: "elastic-sketch",
+        library: "asap_sketchlib",
         description: "asap ElasticSketch, per-key estimate (string keys)",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1409,9 +1409,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "elastic",
-        variant: "elastic-topk",
-        library: "lib",
+        algorithm: "elastic-sketch",
+        variant: "elastic-sketch-topk",
+        library: "asap_sketchlib",
         description: "asap ElasticSketch, top-k (string keys)",
         capability: Capability::TopK,
         comparator: Some("topk"),
@@ -1427,9 +1427,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "coco",
-        variant: "coco",
-        library: "lib",
+        algorithm: "cocosketch",
+        variant: "cocosketch",
+        library: "asap_sketchlib",
         description: "asap CocoSketch, full-key estimate (string keys)",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1447,7 +1447,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "kll",
         variant: "kll-dynamic",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap KllDynamic, seeded from `seed`",
         capability: Capability::Quantile,
         comparator: Some("rank-error"),
@@ -1465,7 +1465,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "uniform-sampling",
         variant: "uniform-sampling",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UniformSampling, quantile read off the sorted sample",
         capability: Capability::Quantile,
         comparator: Some("rank-error"),
@@ -1483,7 +1483,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon-two-tier",
         variant: "univmon-two-tier-cardinality",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UnivMonTwoTier, cardinality over (key, weight)",
         capability: Capability::KeyedCardinality,
         comparator: Some("keyed-cardinality"),
@@ -1501,7 +1501,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon-two-tier",
         variant: "univmon-two-tier-l1-norm",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UnivMonTwoTier, L1 norm over (key, weight)",
         capability: Capability::KeyedL1Norm,
         comparator: Some("keyed-l1-norm"),
@@ -1519,7 +1519,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon-two-tier",
         variant: "univmon-two-tier-l2-norm",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UnivMonTwoTier, L2 norm over (key, weight)",
         capability: Capability::KeyedL2Norm,
         comparator: Some("keyed-l2-norm"),
@@ -1537,7 +1537,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon-two-tier",
         variant: "univmon-two-tier-entropy",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UnivMonTwoTier, entropy over (key, weight)",
         capability: Capability::KeyedEntropy,
         comparator: Some("keyed-entropy"),
@@ -1555,7 +1555,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon-q",
         variant: "univmon-q-quantile",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UnivMonQ, quantile",
         capability: Capability::Quantile,
         comparator: Some("rank-error"),
@@ -1573,7 +1573,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon-q",
         variant: "univmon-q-cardinality",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UnivMonQ, cardinality",
         capability: Capability::Cardinality,
         comparator: Some("cardinality"),
@@ -1591,7 +1591,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon-q",
         variant: "univmon-q-frequency",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UnivMonQ, per-value frequency",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1609,7 +1609,7 @@ pub const REGISTRY: &[SketchId] = &[
     SketchId {
         algorithm: "univmon-q",
         variant: "univmon-q-topk",
-        library: "lib",
+        library: "asap_sketchlib",
         description: "asap UnivMonQ, heavy hitters as top-k",
         capability: Capability::TopK,
         comparator: Some("topk"),
@@ -1625,9 +1625,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: false,
     },
     SketchId {
-        algorithm: "nitro",
-        variant: "nitro-count-min",
-        library: "lib",
+        algorithm: "nitrosketch",
+        variant: "nitrosketch-count-min-sketch",
+        library: "asap_sketchlib",
         description: "asap NitroBatch over Count-Min FastPath, one batch per stream (i64)",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
@@ -1642,9 +1642,9 @@ pub const REGISTRY: &[SketchId] = &[
         takes_seed: true,
     },
     SketchId {
-        algorithm: "nitro",
-        variant: "nitro-count-sketch",
-        library: "lib",
+        algorithm: "nitrosketch",
+        variant: "nitrosketch-count-sketch",
+        library: "asap_sketchlib",
         description: "asap NitroBatch over Count Sketch FastPath, one batch per stream (i64)",
         capability: Capability::Frequency,
         comparator: Some("frequency"),
