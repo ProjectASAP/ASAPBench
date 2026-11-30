@@ -13,7 +13,7 @@
 # burst subnet is one group of share >= 5% with few distinct sources; the
 # study's 5%-coverage column here reads the top Zipf subnets instead.
 #
-#   approxbench sketchbench --variant hydra-hll --library lib \
+#   approxbench sketchbench --variant hydra-hyperloglog --library asap_sketchlib \
 #     --spec configs/datagen/hydra_flows.yaml --dtype i64 \
 #     --config "rows=3 cols=1024" --group-columns 0 \
 #     --operations query --metrics accuracy

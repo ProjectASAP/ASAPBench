@@ -25,7 +25,7 @@ fn sums_per_group(
 ) -> Result<SubpopVectorTruth, DataGenError> {
     let labels = group_labels(table, group_columns)?;
     let values: Vec<f64> = match table.column(value_column)? {
-        // The lib row inserts each value as a UnivMon count, which can't be
+        // The asap_sketchlib row inserts each value as a UnivMon count, which can't be
         // negative, so the truth refuses negatives too.
         ColumnData::Int64(v) if v.iter().any(|&x| x < 0) => {
             return Err(DataGenError::BadParam(
@@ -135,7 +135,7 @@ mod tests {
     }
 
     /// A group whose values sum to zero has no relative error: it is listed
-    /// Negative values are refused, as the lib row refuses them.
+    /// Negative values are refused, as the asap_sketchlib row refuses them.
     #[test]
     fn a_negative_value_is_refused() {
         use crate::accuracy::table_of;

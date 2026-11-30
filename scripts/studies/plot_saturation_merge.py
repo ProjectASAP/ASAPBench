@@ -11,6 +11,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from sketch_names import current  # noqa: E402
+
 rows = list(csv.DictReader(open(sys.argv[1])))
 out = sys.argv[2]
 os.makedirs(out, exist_ok=True)
@@ -23,14 +25,14 @@ plt.rcParams.update({
     "axes.grid": True, "grid.color": "#e8e7e3", "grid.linewidth": 0.6,
     "figure.facecolor": SURF, "axes.facecolor": SURF, "legend.frameon": False,
 })
-METRIC = {"cms-fastpath-vector2d": "are_top100", "countsketch-fastpath-vector2d": "are_top100",
-          "cms-heap-topk-fastpath-vector2d": "precision@k (higher is better)",
-          "hll": "relative error", "kll-percall": "mean rank error", "dd": "mean rank error"}
+METRIC = {"count-min-sketch-fastpath-vector2d": "are_top100", "count-sketch-fastpath-vector2d": "are_top100",
+          "count-min-sketch-heap-topk-fastpath-vector2d": "precision@k (higher is better)",
+          "hyperloglog": "relative error", "kll-percall": "mean rank error", "ddsketch": "mean rank error"}
 KLAB = {"1000": "1K", "100000": "100K", "10000000": "10M"}
 
 curves = {}
 for r in rows:
-    key = (r["sketch"], r["config"], r["dist"], r["param"], r["cardinality"])
+    key = (current(r["sketch"]), r["config"], r["dist"], r["param"], r["cardinality"])
     curves.setdefault(key, {}).setdefault(r["shards"], []).append(
         (int(r["n"]), float(r["seed_mean_error"]), float(r["seed_se"])))
 SHARDS = sorted({int(r["shards"]) for r in rows})

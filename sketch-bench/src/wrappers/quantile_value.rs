@@ -1,9 +1,9 @@
 //! What an ordered (quantile) sketch can ingest.
 //!
-//! Its own module because both `kll` and `dd` need it and neither owns it: the
+//! Its own module because both `kll` and `ddsketch` need it and neither owns it: the
 //! constraint is "a value this benchmark can put in rank order", which is a
 //! property of the item type, not of either algorithm. It lived under `kll`
-//! and `dd` borrowed it from there, which made one algorithm depend on the
+//! and `ddsketch` borrowed it from there, which made one algorithm depend on the
 //! other for a definition that belongs to neither.
 
 /// Widen to the type rank-error analysis is done in. Deliberately wider than

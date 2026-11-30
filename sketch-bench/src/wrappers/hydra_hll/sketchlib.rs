@@ -21,20 +21,25 @@ pub struct HydraHll {
 /// `label_columns`: the key columns every record carries.
 pub fn build_hydra_hll(config: &ParamSet, label_columns: usize) -> Result<HydraHll, BuildError> {
     let p: HydraHllParams = config.parse()?;
-    check_grid(p.rows, p.cols, "hydra-hll")?;
+    check_grid(p.rows, p.cols, "hydra-hyperloglog")?;
     // Named through the `Ertl` impl explicitly: `HyperLogLog` is a type
     // alias over the variant, so `new()` is ambiguous between the
     // estimators the alias can carry. The enum fixes this one.
     let cell = HydraCounter::Hll(HyperLogLog::<asap_sketchlib::Ertl>::new());
     Ok(HydraHll {
-        inner: new_hydra(p.rows, p.cols, label_columns, cell, "hydra-hll")?,
+        inner: new_hydra(p.rows, p.cols, label_columns, cell, "hydra-hyperloglog")?,
     })
 }
 
 impl HydraHll {
     #[inline]
     pub fn estimate_subpop_cardinality(&self, labels: &[Option<&str>]) -> f64 {
-        query(&self.inner, labels, &HydraQuery::Cardinality, "hydra-hll")
+        query(
+            &self.inner,
+            labels,
+            &HydraQuery::Cardinality,
+            "hydra-hyperloglog",
+        )
     }
 }
 
@@ -50,11 +55,16 @@ pub fn insert_hydra_hll<V: CardinalityValue>(
     let mut out = Vec::with_capacity(passes);
     for _ in 0..passes {
         // Built here, so calling the closure is the insert and nothing else.
-        let mut sketch = build_hydra_hll(params, label_columns(&items, "hydra-hll")?)?;
+        let mut sketch = build_hydra_hll(params, label_columns(&items, "hydra-hyperloglog")?)?;
         let items = items.clone();
         out.push(Box::new(move || {
             for v in items.iter() {
-                update(&mut sketch.inner, &v.0, &v.1.data_input(), "hydra-hll");
+                update(
+                    &mut sketch.inner,
+                    &v.0,
+                    &v.1.data_input(),
+                    "hydra-hyperloglog",
+                );
             }
             memory_hydra_hll(&sketch)
         }) as Pass);
@@ -71,7 +81,7 @@ pub fn insert_step_hydra_hll<V: CardinalityValue>(
     for _ in 0..passes {
         let sketch: Shared<_> = Rc::new(RefCell::new(build_hydra_hll(
             params,
-            label_columns(&items, "hydra-hll")?,
+            label_columns(&items, "hydra-hyperloglog")?,
         )?));
         let (driven, read) = (sketch.clone(), sketch);
         let stream = items.clone();
@@ -80,7 +90,12 @@ pub fn insert_step_hydra_hll<V: CardinalityValue>(
             step: Box::new(move |i| {
                 let sketch = &mut *driven.borrow_mut();
                 let v = &stream[i];
-                update(&mut sketch.inner, &v.0, &v.1.data_input(), "hydra-hll");
+                update(
+                    &mut sketch.inner,
+                    &v.0,
+                    &v.1.data_input(),
+                    "hydra-hyperloglog",
+                );
             }),
             footprint: Box::new(move || memory_hydra_hll(&read.borrow())),
         });
@@ -186,9 +201,14 @@ fn hydra_hll_shards<V: CardinalityValue>(
 ) -> Result<(HydraHll, Vec<HydraHll>), BuildError> {
     let mut parts: Vec<HydraHll> = Vec::new();
     for shard in partition(items, shards) {
-        let mut sketch = build_hydra_hll(params, label_columns(items, "hydra-hll")?)?;
+        let mut sketch = build_hydra_hll(params, label_columns(items, "hydra-hyperloglog")?)?;
         for v in shard {
-            update(&mut sketch.inner, &v.0, &v.1.data_input(), "hydra-hll");
+            update(
+                &mut sketch.inner,
+                &v.0,
+                &v.1.data_input(),
+                "hydra-hyperloglog",
+            );
         }
         parts.push(sketch);
     }

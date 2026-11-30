@@ -11,9 +11,11 @@ import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from sketch_names import current  # noqa: E402
 from study_saturation import n_saturation  # noqa: E402
 
 curve = pd.read_csv(sys.argv[1])
+curve["sketch"] = curve.sketch.map(current)
 outdir = sys.argv[2]
 
 INK, INK2, MUTED, SURF, LINE, BAND = "#0b0b0b", "#52514e", "#898781", "#fcfcfb", "#2a78d6", "#cde2fb"
@@ -26,22 +28,22 @@ plt.rcParams.update({
     "figure.facecolor": SURF, "axes.facecolor": SURF,
 })
 NAMES = {
-    "cms-fastpath-vector2d": "CMS (rows=3 cols=1024) · error = are_top100",
-    "countsketch-fastpath-vector2d": "CountSketch (rows=3 cols=1024) · error = are_top100",
-    "cms-heap-topk-fastpath-vector2d": "CMS-heap top-k (rows=3 cols=1024) · precision@k (higher is better)",
-    "hll": "HLL (lg_k=12) · relative error",
+    "count-min-sketch-fastpath-vector2d": "CMS (rows=3 cols=1024) · error = are_top100",
+    "count-sketch-fastpath-vector2d": "CountSketch (rows=3 cols=1024) · error = are_top100",
+    "count-min-sketch-heap-topk-fastpath-vector2d": "CMS-heap top-k (rows=3 cols=1024) · precision@k (higher is better)",
+    "hyperloglog": "HLL (lg_k=12) · relative error",
     "kll-percall": "KLL (k=200) · mean rank error",
-    "dd": "DDSketch (alpha=0.01) · mean rank error",
+    "ddsketch": "DDSketch (alpha=0.01) · mean rank error",
 }
 # The config each figure shows (the bounds below are for these); the curve
 # may hold the whole config grid.
 CONFIG = {
-    "cms-fastpath-vector2d": "rows=3 cols=1024",
-    "countsketch-fastpath-vector2d": "rows=3 cols=1024",
-    "cms-heap-topk-fastpath-vector2d": "rows=3 cols=1024",
-    "hll": "lg_k=12",
+    "count-min-sketch-fastpath-vector2d": "rows=3 cols=1024",
+    "count-sketch-fastpath-vector2d": "rows=3 cols=1024",
+    "count-min-sketch-heap-topk-fastpath-vector2d": "rows=3 cols=1024",
+    "hyperloglog": "lg_k=12",
     "kll-percall": "k=200",
-    "dd": "alpha=0.01",
+    "ddsketch": "alpha=0.01",
 }
 KLAB = {1000: "1K", 100000: "100K", 10000000: "10M"}
 BOUND = "#52514e"
@@ -65,29 +67,29 @@ def bound(sk, theta, k):
         p = zipf_p(theta, k)
         kk = min(TOPK, len(p) - 1)
         return float(np.sum(p[:kk] - p[kk] > EPS_CMS)) / kk
-    if sk.startswith("cms"):
+    if sk.startswith("count-min-sketch"):
         p = zipf_p(theta, k)[:100]
         return float(np.mean(EPS_CMS / p))
-    if sk.startswith("countsketch"):
+    if sk.startswith("count-sketch"):
         p = zipf_p(theta, k)
         l2 = math.sqrt(float(np.sum(p ** 2)))
         return float(np.mean(EPS_CS * l2 / p[:100]))
-    if sk == "hll":
+    if sk == "hyperloglog":
         return 2 * 1.04 / math.sqrt(M_HLL)
     if sk.startswith("kll"):
         return 2.296 / K_KLL ** 0.9723
-    if sk == "dd":
+    if sk == "ddsketch":
         return ALPHA_DD * theta / 2   # theta is the Pareto alpha here
     return None
 
 
 BOUND_TEXT = {
-    "cms-fastpath-vector2d": "bound: mean over top-100 of ε/p_i, ε=e/w (|f̂−f| ≤ εN)  →  N-independent; depends on θ, K",
-    "countsketch-fastpath-vector2d": "bound: mean over top-100 of ε‖p‖₂/p_i, ε=√(3/w) (|f̂−f| ≤ ε‖f‖₂)  →  N-independent; depends on θ, K",
-    "cms-heap-topk-fastpath-vector2d": "lower bound on precision@32: share of top-32 keys with p_i − p_33 > e/w (ignores heap eviction)  →  N-independent",
-    "hll": "bound: 2σ = 2·1.04/√m, m=4096 (3.25%)  →  independent of N; depends only on distinct count (smaller error below 2.5m distinct)",
+    "count-min-sketch-fastpath-vector2d": "bound: mean over top-100 of ε/p_i, ε=e/w (|f̂−f| ≤ εN)  →  N-independent; depends on θ, K",
+    "count-sketch-fastpath-vector2d": "bound: mean over top-100 of ε‖p‖₂/p_i, ε=√(3/w) (|f̂−f| ≤ ε‖f‖₂)  →  N-independent; depends on θ, K",
+    "count-min-sketch-heap-topk-fastpath-vector2d": "lower bound on precision@32: share of top-32 keys with p_i − p_33 > e/w (ignores heap eviction)  →  N-independent",
+    "hyperloglog": "bound: 2σ = 2·1.04/√m, m=4096 (3.25%)  →  independent of N; depends only on distinct count (smaller error below 2.5m distinct)",
     "kll-percall": "bound: normalized rank error ε ≈ 2.296/k^0.9723 = 1.33% (99% conf., single quantile)  →  N-independent; exact while N fits the sketch",
-    "dd": "bound: mean rank error ≤ α_dd·a/2 (from value error α_dd=0.01 and Pareto density)  →  N-independent; depends on Pareto a",
+    "ddsketch": "bound: mean rank error ≤ α_dd·a/2 (from value error α_dd=0.01 and Pareto density)  →  N-independent; depends on Pareto a",
 }
 
 for sk, name in NAMES.items():

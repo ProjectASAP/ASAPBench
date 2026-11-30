@@ -34,7 +34,7 @@ def rows(path):
 class MergeStudyPartsTest(unittest.TestCase):
     def test_concatenates_disjoint_parts(self):
         with tempfile.TemporaryDirectory() as d:
-            a = part(d, "a", ["topk,cms,rows=3,zipf,1.1,10000"])
+            a = part(d, "a", ["topk,count-min-sketch,rows=3,zipf,1.1,10000"])
             b = part(d, "b", ["quantile,kll,k=200,pareto,2.0,"], merge=True)
             out = os.path.join(d, "out")
             subprocess.run([sys.executable, SCRIPT, out, a, b], check=True, capture_output=True)
@@ -45,7 +45,7 @@ class MergeStudyPartsTest(unittest.TestCase):
 
     def test_a_point_in_two_parts_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
-            p = "topk,cms,rows=3,zipf,1.1,10000"
+            p = "topk,count-min-sketch,rows=3,zipf,1.1,10000"
             a, b = part(d, "a", [p]), part(d, "b", [p])
             result = subprocess.run([sys.executable, SCRIPT, os.path.join(d, "out"), a, b],
                                     capture_output=True)

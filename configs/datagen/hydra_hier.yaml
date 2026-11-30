@@ -3,7 +3,7 @@
 # column. As in `hydra_columns.yaml`, the last column is the value and the ones
 # before it are labels.
 #
-#   approxbench sketchbench --variant hydra-cms --library lib \
+#   approxbench sketchbench --variant hydra-count-min-sketch --library asap_sketchlib \
 #     --spec configs/datagen/hydra_hier.yaml --dtype i64 \
 #     --config "rows=3 cols=1024 cell_rows=3 cell_cols=1024" \
 #     --operations query --metrics accuracy

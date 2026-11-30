@@ -111,13 +111,13 @@ CURVE_HEADER = ["family", "sketch", "config", "dist", "param", "cardinality", "n
 
 class ReadCurveTest(unittest.TestCase):
     def test_recomputes_n_sat_and_matches_param_as_a_number(self):
-        point = ("cardinality", "hll", "lg_k=12", "cardinality", "relative_error", [],
+        point = ("cardinality", "hyperloglog", "lg_k=12", "cardinality", "relative_error", [],
                  "zipf", 1.0, 1000)
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "curve.csv")
             errors = [1.0, 0.5, 0.21, 0.2, 0.2, 0.19]
             write_csv(path, CURVE_HEADER,
-                      [["cardinality", "hll", "lg_k=12", "zipf", "1", 1000, n, e, 0]
+                      [["cardinality", "hyperloglog", "lg_k=12", "zipf", "1", 1000, n, e, 0]
                        for n, e in zip(NS, errors)])
             [(p, n_sat, final)] = read_curve(path, [point], NS, 0.10, 3)
         self.assertIs(p, point)
@@ -125,12 +125,12 @@ class ReadCurveTest(unittest.TestCase):
         self.assertEqual(final, 0.19)
 
     def test_other_sizes_exit(self):
-        point = ("cardinality", "hll", "lg_k=12", "cardinality", "relative_error", [],
+        point = ("cardinality", "hyperloglog", "lg_k=12", "cardinality", "relative_error", [],
                  "zipf", 1.0, 1000)
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "curve.csv")
             write_csv(path, CURVE_HEADER,
-                      [["cardinality", "hll", "lg_k=12", "zipf", 1.0, 1000, 10, 0.1, 0]])
+                      [["cardinality", "hyperloglog", "lg_k=12", "zipf", 1.0, 1000, 10, 0.1, 0]])
             with self.assertRaises(SystemExit):
                 read_curve(path, [point], NS, 0.10, 3)
 
@@ -151,7 +151,7 @@ FAKE_APPROXBENCH = textwrap.dedent("""\
     elif "accuracy" in a:
         r = {"bench": {"accuracy": {"relative_error": 0.01, "are_top100": 0.01,
                                     "precision_at_k": 0.9}}}
-    elif lib == "lib":
+    elif lib == "asap_sketchlib":
         r = {"memory_bytes": 1000, "insert_cpu_time_ms": cpu(1.0),
              "query_cpu_time_ms": cpu(0.5), "merge_cpu_time_ms": cpu(0.1)}
     elif ops == "prepare":
@@ -184,7 +184,7 @@ class AccuracyPhaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             points = os.path.join(d, "points.csv")
             write_csv(points, ["sketch", "config", "dist", "param", "cardinality"],
-                      [["hll", "lg_k=12", "zipf", "1", "1000"]])
+                      [["hyperloglog", "lg_k=12", "zipf", "1", "1000"]])
             self.assertEqual(self.run_study(d, points).returncode, 0)
             with open(os.path.join(d, "saturation.csv"), newline="") as f:
                 [summary] = list(csv.DictReader(f))
@@ -197,7 +197,7 @@ class AccuracyPhaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             points = os.path.join(d, "points.csv")
             write_csv(points, ["sketch", "config", "dist", "param", "cardinality"],
-                      [["hll", "lg_k=12", "zipf", "2.0", "1000"]])
+                      [["hyperloglog", "lg_k=12", "zipf", "2.0", "1000"]])
             self.assertNotEqual(self.run_study(d, points).returncode, 0)
 
 
@@ -236,12 +236,12 @@ class ResumeTest(unittest.TestCase):
             # theta 0 is complete (error 0.5, which the fake would not give);
             # theta 1 was cut off after two sizes.
             write_csv(curve, CURVE_HEADER,
-                      [["cardinality", "hll", "lg_k=12", "zipf", 0.0, 1000, n, 0.5, 0]
+                      [["cardinality", "hyperloglog", "lg_k=12", "zipf", 0.0, 1000, n, 0.5, 0]
                        for n in ns]
-                      + [["cardinality", "hll", "lg_k=12", "zipf", 1.0, 1000, n, 0.9, 0]
+                      + [["cardinality", "hyperloglog", "lg_k=12", "zipf", 1.0, 1000, n, 0.9, 0]
                          for n in ns[:2]]
                       # theta 2 is outside this resume's grid and must survive.
-                      + [["cardinality", "hll", "lg_k=12", "zipf", 2.0, 1000, n, 0.7, 0]
+                      + [["cardinality", "hyperloglog", "lg_k=12", "zipf", 2.0, 1000, n, 0.7, 0]
                          for n in ns])
             subprocess.run([
                 sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
@@ -266,7 +266,7 @@ class ResumeTest(unittest.TestCase):
     def test_a_point_without_its_merge_curve_is_rerun_without_duplicates(self):
         with tempfile.TemporaryDirectory() as d:
             ns = checkpoints(1e3, 1e6, 1)
-            row = ["cardinality", "hll", "lg_k=12", "zipf"]
+            row = ["cardinality", "hyperloglog", "lg_k=12", "zipf"]
             # Both curves are complete, but theta 1's merge rows were cut off
             # after one size and that size was written twice.
             write_csv(os.path.join(d, "saturation_curve.csv"), CURVE_HEADER,
@@ -297,11 +297,11 @@ class CostPhaseTest(unittest.TestCase):
             ns = checkpoints(1e3, 1e6, 1)
             configs = ["rows=3 cols=256", "rows=5 cols=256"]
             write_csv(os.path.join(d, "saturation_curve.csv"), CURVE_HEADER,
-                      [["frequency", "cms-fastpath-vector2d", c, "zipf", 1.0, 1000, n, 0.01, 0]
+                      [["frequency", "count-min-sketch-fastpath-vector2d", c, "zipf", 1.0, 1000, n, 0.01, 0]
                        for c in configs for n in ns])
             points = os.path.join(d, "points.csv")
             write_csv(points, ["sketch", "config", "dist", "param", "cardinality"],
-                      [["cms-fastpath-vector2d", c, "zipf", 1.0, 1000] for c in configs])
+                      [["count-min-sketch-fastpath-vector2d", c, "zipf", 1.0, 1000] for c in configs])
             subprocess.run([
                 sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
                 "--phase", "cost", "--families", "frequency", "--thetas", "1.0",
@@ -321,7 +321,7 @@ class CostPhaseTest(unittest.TestCase):
             binary = fake_binary(d)
             ns = checkpoints(1e3, 1e6, 1)
             write_csv(os.path.join(d, "saturation_curve.csv"), CURVE_HEADER,
-                      [["cardinality", "hll", "lg_k=12", "zipf", 1.0, 1000, n, 0.01, 0]
+                      [["cardinality", "hyperloglog", "lg_k=12", "zipf", 1.0, 1000, n, 0.01, 0]
                        for n in ns])
             subprocess.run([
                 sys.executable, SCRIPT, "--binary", binary, "--out", d, "--phase", "cost",
@@ -348,7 +348,7 @@ class CostPhaseTest(unittest.TestCase):
             binary = fake_binary(d)
             ns = checkpoints(1e3, 1e6, 1)
             write_csv(os.path.join(d, "saturation_curve.csv"), CURVE_HEADER,
-                      [["cardinality", "hll", "lg_k=12", "zipf", 1.0, 1000, n, 0.01, 0]
+                      [["cardinality", "hyperloglog", "lg_k=12", "zipf", 1.0, 1000, n, 0.01, 0]
                        for n in ns])
             args = [sys.executable, SCRIPT, "--binary", binary, "--out", d,
                     "--families", "cardinality", "--one-config", "--thetas", "1.0",
@@ -370,11 +370,11 @@ class CostPhaseTest(unittest.TestCase):
             ns = checkpoints(1e3, 1e6, 1)
             configs = ["rows=3 cols=256", "rows=5 cols=256"]
             write_csv(os.path.join(d, "saturation_curve.csv"), CURVE_HEADER,
-                      [["frequency", "cms-fastpath-vector2d", c, "zipf", 1.0, 1000, n, 0.01, 0]
+                      [["frequency", "count-min-sketch-fastpath-vector2d", c, "zipf", 1.0, 1000, n, 0.01, 0]
                        for c in configs for n in ns])
             points = os.path.join(d, "points.csv")
             write_csv(points, ["sketch", "config", "dist", "param", "cardinality"],
-                      [["cms-fastpath-vector2d", c, "zipf", 1.0, 1000] for c in configs])
+                      [["count-min-sketch-fastpath-vector2d", c, "zipf", 1.0, 1000] for c in configs])
             args = [sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
                     "--families", "frequency", "--thetas", "1.0", "--cardinalities",
                     "1000", "--n-max", "1e6", "--per-decade", "1", "--no-cost-shape", "--points-from", points]
@@ -412,8 +412,8 @@ class ResumeSummaryTest(unittest.TestCase):
                            capture_output=True)
             with open(os.path.join(d, "saturation.csv"), newline="") as f:
                 sketches = sorted(r["sketch"] for r in csv.DictReader(f))
-        self.assertEqual(sketches, ["cms-fastpath-vector2d", "countsketch-fastpath-vector2d",
-                                    "hll"])
+        self.assertEqual(sketches, ["count-min-sketch-fastpath-vector2d", "count-sketch-fastpath-vector2d",
+                                    "hyperloglog"])
 
 
 class TopkKTest(unittest.TestCase):
@@ -524,7 +524,7 @@ class OptimizerCostTest(unittest.TestCase):
 
     def test_one_cost_and_one_accuracy_pass_per_config_at_one_shape(self):
         with tempfile.TemporaryDirectory() as d:
-            # topk one config at 4 heaps, quantile (kll, dd) one config
+            # topk one config at 4 heaps, quantile (kll, ddsketch) one config
             # each, plus 5 exact.
             result, calls = self.run_phase(d, 11)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -541,7 +541,7 @@ class OptimizerCostTest(unittest.TestCase):
         self.assertEqual(value(bench[1], "--metrics"), "accuracy")
         self.assertEqual(value(bench[-1], "--library"), "exact")
         [reduce] = [c for c in calls if c[0] == "atomic-costs"]
-        self.assertIn("cms-heap-topk-fastpath-vector2d=precision_at_k", reduce)
+        self.assertIn("count-min-sketch-heap-topk-fastpath-vector2d=precision_at_k", reduce)
         self.assertIn("kll-percall=mean_rank_err", reduce)
         self.assertIn("exact-sum=relative_error", reduce)
         self.assertNotIn("--merge-accuracy", reduce)
@@ -570,7 +570,7 @@ class OptimizerCostTest(unittest.TestCase):
 
     def test_hydra_rows_on_the_eval_datasets_name_their_dataset(self):
         with tempfile.TemporaryDirectory() as d:
-            # hydra-hll and hydra-univmon-cardinality on http and flows,
+            # hydra-hyperloglog and hydra-univmon-cardinality on http and flows,
             # hydra-kll on http_latency, at the first W; plus 5 exact.
             result, calls = self.run_phase(d, 10, families="hydra")
             with open(os.path.join(d, "out", "rqe_atomic_costs.json")) as f:
@@ -591,7 +591,7 @@ class OptimizerCostTest(unittest.TestCase):
         at = {(r["sketch"], r["measured_at"]["schema_width"]): r["measured_at"]["dataset"]
               for r in rows if r["sketch"].startswith("hydra-")}
         self.assertEqual(at, {
-            ("hydra-hll", 4): "hydra_http", ("hydra-hll", 3): "hydra_flows",
+            ("hydra-hyperloglog", 4): "hydra_http", ("hydra-hyperloglog", 3): "hydra_flows",
             ("hydra-univmon-cardinality", 4): "hydra_http",
             ("hydra-univmon-cardinality", 3): "hydra_flows",
             ("hydra-kll", 4): "hydra_http_latency"})
@@ -707,7 +707,7 @@ FAKE_HYDRA_APPROXBENCH = textwrap.dedent("""\
     value = lambda flag: a[a.index(flag) + 1] if flag in a else None
     with open(os.environ["FAKE_LOG"], "a") as f:
         f.write(json.dumps(a[1:]) + "\\n")
-    if value("--variant") == "hydra-cms" and value("--group-columns") == "1":
+    if value("--variant") == "hydra-count-min-sketch" and value("--group-columns") == "1":
         sys.exit("boom")
     m = int(value("--merge-shards") or 1)
     worse = 0.1 if m > 1 else 0.0
@@ -741,7 +741,7 @@ class HydraPhaseTest(unittest.TestCase):
         result = subprocess.run([
             sys.executable, SCRIPT, "--binary", binary, "--out", os.path.join(d, out),
             "--phase", "hydra", "--datagen", datagen, "--hydra-sweeps", "generic",
-            "--hydra-datasets", "hydra_hier_d2", "--hydra-variants", "hydra-hll,hydra-cms",
+            "--hydra-datasets", "hydra_hier_d2", "--hydra-variants", "hydra-hyperloglog,hydra-count-min-sketch",
             "--hydra-ws", "1024", "--hydra-ns", "100", "--hydra-seeds", "1", "--jobs", "2",
             *extra,
         ], capture_output=True, env={**os.environ, "FAKE_LOG": log})
@@ -756,7 +756,7 @@ class HydraPhaseTest(unittest.TestCase):
     def test_one_row_per_run_with_coverage_columns(self):
         with tempfile.TemporaryDirectory() as d:
             result, rows, header, calls = self.run_phase(d)
-        # 2 variants x 3 groupings x shards {1, 4}; hydra-cms at {service}
+        # 2 variants x 3 groupings x shards {1, 4}; hydra-count-min-sketch at {service}
         # fails (2 runs), is reported, and the phase exits 1.
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"2 run(s) failed", result.stderr)
@@ -764,7 +764,7 @@ class HydraPhaseTest(unittest.TestCase):
         self.assertEqual(header, HYDRA_COLUMNS)
         self.assertEqual(len(rows), 10)
         row = {(r["variant"], r["group_columns"], r["merge_shards"]): r for r in rows}
-        query = row[("hydra-hll", "region,service", "1")]
+        query = row[("hydra-hyperloglog", "region,service", "1")]
         self.assertEqual(
             {k: query[k] for k in ("statistic", "config", "R", "W", "dataset", "schema_width",
                                    "records", "fanned_mass", "merge_split", "seed",
@@ -775,11 +775,11 @@ class HydraPhaseTest(unittest.TestCase):
              "groups_scored": "3"})
         # Shares 0.6, 0.3 (unscored), 0.06, 0.04.
         self.assertEqual((query["err_max_cov_0.01"], query["err_max_cov_0.05"]), ("0.9", "0.5"))
-        merged = row[("hydra-hll", "region,service", "4")]
+        merged = row[("hydra-hyperloglog", "region,service", "4")]
         self.assertEqual((merged["merge_split"], merged["err_max_cov_0.05"]),
                          ("interleaved", "0.6"))
         # Groupings are asked by column index, in schema order.
-        hll = [c for c in calls if c[c.index("--variant") + 1] == "hydra-hll"]
+        hll = [c for c in calls if c[c.index("--variant") + 1] == "hydra-hyperloglog"]
         self.assertEqual(sorted({c[c.index("--group-columns") + 1] for c in hll}),
                          ["0", "0,1", "1"])
         spec = hll[0][hll[0].index("--spec") + 1]
@@ -835,7 +835,7 @@ class HydraWidthTest(unittest.TestCase):
         for job in hydra_jobs(["eval"], specs):
             widths.setdefault(job[2], set()).add(job[4])
         self.assertEqual(max(widths["hydra-univmon-cardinality"]), 16384)
-        self.assertEqual(max(widths["hydra-hll"]), 65536)
+        self.assertEqual(max(widths["hydra-hyperloglog"]), 65536)
         self.assertEqual(max(widths["hydra-kll"]), 65536)
 
 
@@ -847,11 +847,11 @@ class FilterTest(unittest.TestCase):
         a = self.args("kll-percall", "k=25,k=100")
         self.assertEqual(filtered_configs(a, "kll-percall", ["k=25", "k=50", "k=100"]),
                          ["k=25", "k=100"])
-        self.assertIsNone(filtered_configs(a, "dd", ["alpha=0.1"]))
-        self.assertEqual(filtered_configs(self.args(), "dd", ["alpha=0.1"]), ["alpha=0.1"])
+        self.assertIsNone(filtered_configs(a, "ddsketch", ["alpha=0.1"]))
+        self.assertEqual(filtered_configs(self.args(), "ddsketch", ["alpha=0.1"]), ["alpha=0.1"])
 
     def test_a_misspelled_sketch_or_config_exits(self):
-        check_filters(self.args("kll-percall,hydra-hll", "k=25,alpha=0.1"))
+        check_filters(self.args("kll-percall,hydra-hyperloglog", "k=25,alpha=0.1"))
         with self.assertRaises(SystemExit):
             check_filters(self.args("kll"))
         with self.assertRaises(SystemExit):

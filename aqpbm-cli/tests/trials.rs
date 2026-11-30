@@ -28,7 +28,13 @@ const PARETO_F64: &[&str] = &[
 
 fn approxbench(variant: &str, config: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_approxbench"))
-        .args(["sketchbench", "--variant", variant, "--library", "lib"])
+        .args([
+            "sketchbench",
+            "--variant",
+            variant,
+            "--library",
+            "asap_sketchlib",
+        ])
         .args(["--config", config])
         .args(["--operations", "query", "--metrics", "accuracy"])
         .args(["--runs", "1", "--warmup-runs", "0"])
@@ -65,12 +71,12 @@ fn identity(record: &serde_json::Value) -> serde_json::Value {
 fn a_later_start_reproduces_the_same_trials() {
     let cms = "rows=3 cols=256";
     let all = records(
-        "cms-fastpath-vector2d",
+        "count-min-sketch-fastpath-vector2d",
         cms,
         &[ZIPF_I64, &["--trials", "64"]].concat(),
     );
     let tail = records(
-        "cms-fastpath-vector2d",
+        "count-min-sketch-fastpath-vector2d",
         cms,
         &[ZIPF_I64, &["--trial-start", "32", "--trials", "32"]].concat(),
     );
@@ -83,7 +89,7 @@ fn a_later_start_reproduces_the_same_trials() {
 #[test]
 fn relabel_keeps_the_stream_and_moves_the_collisions() {
     let trials = records(
-        "cms-fastpath-vector2d",
+        "count-min-sketch-fastpath-vector2d",
         "rows=3 cols=64",
         &[ZIPF_I64, &["--trials", "8", "--trial-mode", "relabel"]].concat(),
     );
@@ -136,14 +142,14 @@ fn reseed_varies_the_sketch_and_reruns_the_same() {
 #[test]
 fn reseed_on_a_row_without_a_seed_names_the_rows_with_one() {
     let out = approxbench(
-        "cms-fastpath-vector2d",
+        "count-min-sketch-fastpath-vector2d",
         "rows=3 cols=256",
         &[ZIPF_I64, &["--trials", "2", "--trial-mode", "reseed"]].concat(),
     );
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("kll-percall/lib") && err.contains("coco/lib"),
+        err.contains("kll-percall/asap_sketchlib") && err.contains("cocosketch/asap_sketchlib"),
         "{err}"
     );
 }
@@ -153,8 +159,12 @@ fn a_fresh_trial_reruns_from_its_own_descriptor() {
     let dir = std::env::temp_dir().join(format!("approxbench-trials-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (variant, config, dtype) in [
-        ("cms-fastpath-vector2d", "rows=3 cols=256", "i64"),
-        ("bloom", "rows=3 cols=2048", "string"),
+        (
+            "count-min-sketch-fastpath-vector2d",
+            "rows=3 cols=256",
+            "i64",
+        ),
+        ("bloom-filter", "rows=3 cols=2048", "string"),
     ] {
         let dataset = [&ZIPF_I64[..8], &["--dtype", dtype]].concat();
         let trials = records(

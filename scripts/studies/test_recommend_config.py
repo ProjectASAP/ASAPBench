@@ -23,7 +23,7 @@ SUMMARY_HEADER = [
     "worst_alpha_memory", "target_are_top100", "target_precision_at_k",
     "target_hll_rel_err", "target_rank_err", "tail_class",
 ]
-CMS = "cms-fastpath-vector2d"
+CMS = "count-min-sketch-fastpath-vector2d"
 SMALL, BIG = "rows=3 cols=256", "rows=3 cols=1024"
 
 
@@ -151,7 +151,7 @@ class RecommendTest(unittest.TestCase):
 class MergeCurveTest(unittest.TestCase):
     def test_top_k_uses_the_nearest_shard_count(self):
         d = tempfile.mkdtemp()
-        topk = "cms-heap-topk-fastpath-vector2d"
+        topk = "count-min-sketch-heap-topk-fastpath-vector2d"
         curves = os.path.join(d, "curve.csv")
         write_csv(curves, CURVE_COLUMNS, [
             ["topk", topk, SMALL, "zipf", 1.0, 1000, n, 0.99, 0] for n in (1000, 100000)])

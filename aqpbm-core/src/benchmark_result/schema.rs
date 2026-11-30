@@ -63,7 +63,7 @@ pub struct ExternalWorkload {
 pub struct Record {
     pub schema_version: u32,
     /// The algorithm this run measured, structural variant included
-    /// (`cms-fastpath-vector2d`, not `cms`).
+    /// (`count-min-sketch-fastpath-vector2d`, not `count-min-sketch`).
     pub sketch: String,
     /// The algorithm [`Self::sketch`] belongs to. Rows sharing it answer the same
     /// question from the same knobs, so this is what a cross-library comparison
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn record_roundtrips_through_json() {
-        let mut rec = Record::new("hll", "oxide", table(), Mode::Bench, 10);
+        let mut rec = Record::new("hyperloglog", "sketch_oxide", table(), Mode::Bench, 10);
         rec.bench = Some(BenchSection {
             metric: None,
             throughput_items_per_sec: Some(RunStats {
@@ -581,8 +581,8 @@ mod tests {
         });
         let s = rec.to_jsonl();
         let back: Record = serde_json::from_str(&s).unwrap();
-        assert_eq!(back.sketch, "hll");
-        assert_eq!(back.library, "oxide");
+        assert_eq!(back.sketch, "hyperloglog");
+        assert_eq!(back.library, "sketch_oxide");
         assert_eq!(back.mode, Mode::Bench);
         assert!(back.bench.is_some());
     }
@@ -603,7 +603,7 @@ mod tests {
             source_timestamp_unit: "frequency-derived".into(),
             timestamp_unit: "nanoseconds".into(),
         });
-        let rec = Record::new("hll", "oxide", workload, Mode::Bench, 1);
+        let rec = Record::new("hyperloglog", "sketch_oxide", workload, Mode::Bench, 1);
         let back: Record = serde_json::from_str(&rec.to_jsonl()).unwrap();
         let WorkloadDescription::External(workload) = back.input_dataset else {
             panic!("expected external workload");
@@ -625,8 +625,8 @@ mod tests {
         // existed must still deserialise, with language = Rust.
         let legacy = serde_json::json!({
             "schema_version": 2,
-            "sketch": "hll",
-            "impl": "oxide",
+            "sketch": "hyperloglog",
+            "impl": "sketch_oxide",
             "workload": {"synthetic": {"description": table()}},
             "mode": "bench",
             "runs": 1,

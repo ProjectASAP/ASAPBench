@@ -39,12 +39,12 @@ BIN = REPO / "target" / "release" / "approxbench"
 # Which accuracy metric to show per algorithm. Each algorithm is scored by its
 # own comparator, so there is no one column that means the same thing across them.
 ERROR_KEY = {
-    "hll": "relative_error",
+    "hyperloglog": "relative_error",
     "kll": "mean_rank_err",
-    "cms": "relative_error_mean",
-    "countsketch": "relative_error_mean",
-    "hydra-cms": "relative_error_mean",
-    "hydra-hll": "relative_error_mean",
+    "count-min-sketch": "relative_error_mean",
+    "count-sketch": "relative_error_mean",
+    "hydra-count-min-sketch": "relative_error_mean",
+    "hydra-hyperloglog": "relative_error_mean",
     "hydra-kll": "mean_rank_err",
 }
 
@@ -161,8 +161,8 @@ naming the first field the row needs.
 The record carries the point back in `sketch_config`, so a reader never has to
 guess what a number was measured at.
 """)
-    show("hll", "oxide", "lg_k=11", args)
-    result = run("hll", "oxide", "lg_k=11", args)
+    show("hyperloglog", "sketch_oxide", "lg_k=11", args)
+    result = run("hyperloglog", "sketch_oxide", "lg_k=11", args)
     if result.ok:
         print()
         print("    the record says, verbatim:")
@@ -171,7 +171,7 @@ guess what a number was measured at.
     print()
     print("    omitting it is refused, naming the field the row needs:")
     proc = subprocess.run(
-        [str(BIN), "sketchbench", "--variant", "hll", "--library", "oxide",
+        [str(BIN), "sketchbench", "--variant", "hyperloglog", "--library", "sketch_oxide",
          "--dataset", "uniform", "--size", "1000", "--cardinality", "100",
          "--dtype", "i64", "--runs", "1", "--warmup-runs", "0",
          "--operations", "insert", "--metrics", "throughput"],
@@ -189,15 +189,15 @@ exactly the defect this contract exists to prevent.
 """)
     print("  HyperLogLog: `lg_k` is the log2 register count.")
     for lg_k in (12, 14, 16):
-        show("hll", "lib", f"lg_k={lg_k}", args)
+        show("hyperloglog", "asap_sketchlib", f"lg_k={lg_k}", args)
     print()
     print("  KLL: `k` sizes the compactors.")
     for k in (8, 137, 4096):
-        show("kll-percall", "lib", f"k={k}", args)
+        show("kll-percall", "asap_sketchlib", f"k={k}", args)
     print()
     print("  Count-Min: `rows` x `cols` is the counter matrix.")
     for cols in (512, 2048, 8192):
-        show("cms", "oxide", f"rows=5 cols={cols}", args)
+        show("count-min-sketch", "sketch_oxide", f"rows=5 cols={cols}", args)
 
 
 def section_3(args) -> None:
@@ -209,16 +209,16 @@ measure is the caller's business.
 Read the footprints: they are what the requested dimensions predict, not what a
 convenient nearby shape would give.
 """)
-    show("cms", "oxide", "rows=11 cols=1024", args,
+    show("count-min-sketch", "sketch_oxide", "rows=11 cols=1024", args,
          note="11 x 1024 x 8 B = 90,112")
-    show("countsketch", "oxide", "rows=7 cols=4096", args,
+    show("count-sketch", "sketch_oxide", "rows=7 cols=4096", args,
          note="7 x 4096 x 8 B = 229,376")
-    show("kll-percall", "lib", "k=613", args)
-    show("hll", "oxide", "lg_k=17", args, note="2^17 = 131,072 registers")
+    show("kll-percall", "asap_sketchlib", "k=613", args)
+    show("hyperloglog", "sketch_oxide", "lg_k=17", args, note="2^17 = 131,072 registers")
     print()
     print("  The grouped rows take two nested shapes, and both are honoured.")
-    show("hydra-cms", "lib", "rows=7 cols=33 cell_rows=2 cell_cols=257", args)
-    show("hydra-kll", "lib", "rows=5 cols=37 cell_k=613", args)
+    show("hydra-count-min-sketch", "asap_sketchlib", "rows=7 cols=33 cell_rows=2 cell_cols=257", args)
+    show("hydra-kll", "asap_sketchlib", "rows=5 cols=37 cell_k=613", args)
 
 
 def section_4(args) -> None:
@@ -229,18 +229,18 @@ one measurement at several x-positions, or several measurements at one.
 
 A refusal names the bound, so the next invocation can be right.
 """)
-    show("hll", "lib", "lg_k=13", args)
-    show("kll-percall", "lib", "k=4", args)
-    show("kll-percall", "lib", "k=40000", args)
-    show("cms", "oxide", "rows=5 cols=3000", args)
-    show("countsketch", "oxide", "rows=2 cols=2048", args)
-    show("cms-fastpath-fixedmatrix", "lib", "rows=5 cols=4096", args)
-    show("hydra-kll", "lib", "rows=3 cols=64 cell_k=1", args)
+    show("hyperloglog", "asap_sketchlib", "lg_k=13", args)
+    show("kll-percall", "asap_sketchlib", "k=4", args)
+    show("kll-percall", "asap_sketchlib", "k=40000", args)
+    show("count-min-sketch", "sketch_oxide", "rows=5 cols=3000", args)
+    show("count-sketch", "sketch_oxide", "rows=2 cols=2048", args)
+    show("count-min-sketch-fastpath-fixedmatrix", "asap_sketchlib", "rows=5 cols=4096", args)
+    show("hydra-kll", "asap_sketchlib", "rows=3 cols=64 cell_k=1", args)
     print()
     print("  A misspelled key is refused the same way, on a sketch row and on")
     print("  the exact baseline it is scored against alike:")
-    show("cms", "oxide", "rows=5 colz=2048", args)
-    show("cms", "polars", "rows=5 colz=2048", args)
+    show("count-min-sketch", "sketch_oxide", "rows=5 colz=2048", args)
+    show("count-min-sketch", "polars", "rows=5 colz=2048", args)
 
 
 def section_5(args) -> None:
@@ -259,14 +259,14 @@ library made, and the footprint column reports it instead of hiding it. The
 """)
     config = "rows=5 cols=2048"
     for variant, impl in (
-        ("cms", "oxide"),
-        ("cms", "datasketches"),
-        ("cms", "polars"),
-        ("cms-fastpath-vector2d", "lib"),
-        ("cms-regularpath-vector2d", "lib"),
-        ("cms-fastpath-fixedmatrix", "lib"),
-        ("countsketch", "oxide"),
-        ("countsketch-fastpath-vector2d", "lib"),
+        ("count-min-sketch", "sketch_oxide"),
+        ("count-min-sketch", "datasketches"),
+        ("count-min-sketch", "polars"),
+        ("count-min-sketch-fastpath-vector2d", "asap_sketchlib"),
+        ("count-min-sketch-regularpath-vector2d", "asap_sketchlib"),
+        ("count-min-sketch-fastpath-fixedmatrix", "asap_sketchlib"),
+        ("count-sketch", "sketch_oxide"),
+        ("count-sketch-fastpath-vector2d", "asap_sketchlib"),
     ):
         show(variant, impl, config, args)
     print()

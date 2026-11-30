@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run_profiles.sh — CPU-accuracy and memory-accuracy profiles
 #
-# Runs the four sketch families (hll, kll, cms, countsketch) from
+# Runs the four sketch families (hyperloglog, kll, count-min-sketch, count-sketch) from
 # asap_sketchlib across two workloads (zipf, uniform), each at the three
 # configs in grid() below. Each config is run twice: insert throughput,
 # CPU and memory, then query accuracy (approxbench crosses operations with
@@ -11,7 +11,7 @@
 # Usage:
 #   scripts/sketch_runs/run_profiles.sh             # build + run everything
 #   scripts/sketch_runs/run_profiles.sh --no-build  # skip cargo build
-#   ALGORITHMS="hll kll" scripts/sketch_runs/run_profiles.sh  # subset of algorithms
+#   ALGORITHMS="hyperloglog kll" scripts/sketch_runs/run_profiles.sh  # subset of algorithms
 #
 # ── Key JSONL fields for analysis ──────────────────────────────
 # Identity:
@@ -47,7 +47,7 @@
 #                  .bench.accuracy.l1_err
 #
 # Notes:
-# - The heavy-hitter regime for cms/countsketch under zipf is read off
+# - The heavy-hitter regime for count-min-sketch/count-sketch under zipf is read off
 #   the are_top1/10/100/1000 prefixes, not selected up front: the
 #   `--accuracy-min-count` threshold this script used to pass was
 #   removed because its empty-result fallback silently substituted a
@@ -62,15 +62,15 @@ if [[ "${1:-}" == "--no-build" ]]; then
 fi
 
 BINARY=./target/release/approxbench
-ALGORITHMS_DEFAULT="hll kll cms countsketch"
+ALGORITHMS_DEFAULT="hyperloglog kll count-min-sketch count-sketch"
 
 # The variant and the three configs each algorithm is profiled at.
 grid() {
     case "$1" in
-        hll)         echo "hll|lg_k=12|lg_k=14|lg_k=16" ;;
-        kll)         echo "kll-percall|k=50|k=200|k=800" ;;
-        cms)         echo "cms-regularpath-vector2d|rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192" ;;
-        countsketch) echo "countsketch-regularpath-vector2d|rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192" ;;
+        hyperloglog)      echo "hyperloglog|lg_k=12|lg_k=14|lg_k=16" ;;
+        kll)              echo "kll-percall|k=50|k=200|k=800" ;;
+        count-min-sketch) echo "count-min-sketch-regularpath-vector2d|rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192" ;;
+        count-sketch)     echo "count-sketch-regularpath-vector2d|rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192" ;;
         *) echo "unknown algorithm: $1" >&2; exit 1 ;;
     esac
 }
@@ -118,14 +118,14 @@ bench() {
         echo ""
         echo "─── $algorithm / $label / $config ───────────────────────────────────"
         "$BINARY" sketchbench \
-            --variant  "$variant" --library lib --config "$config" \
+            --variant  "$variant" --library asap_sketchlib --config "$config" \
             --runs      "$RUNS" \
             --warmup-runs "$WARMUP" \
             --operations insert --metrics throughput,cpu,memory \
             --report    "$OUT_DIR/${algorithm}_${label}.jsonl" \
             "$@"
         "$BINARY" sketchbench \
-            --variant  "$variant" --library lib --config "$config" \
+            --variant  "$variant" --library asap_sketchlib --config "$config" \
             --operations query --metrics accuracy \
             --report    "$OUT_DIR/${algorithm}_${label}.jsonl" \
             "$@"
@@ -169,6 +169,6 @@ done
 echo ""
 printf "  %-40s  %d records\n" "all.jsonl (combined)" "$(wc -l < "$OUT_DIR/all.jsonl")"
 echo ""
-echo "  Quick peek (first hll/zipf record):"
-head -1 "$OUT_DIR/hll_zipf.jsonl" 2>/dev/null \
+echo "  Quick peek (first hyperloglog/zipf record):"
+head -1 "$OUT_DIR/hyperloglog_zipf.jsonl" 2>/dev/null \
     | python3 -m json.tool 2>/dev/null | head -40 || true

@@ -27,6 +27,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from sketch_names import current  # noqa: E402
 from study_saturation import SKETCHES, TOPK_K  # noqa: E402
 
 COMPARATOR = {variant: comparator for _, variant, _, comparator, _ in SKETCHES}
@@ -57,10 +58,11 @@ def bench_key(probe):
 
 
 def measure(binary, probe, n):
-    args = [binary, "sketchbench", "--variant", probe["sketch"], "--library", "lib",
-            "--config", config_string(probe["sketch"], probe["params"]),
+    sketch = current(probe["sketch"])
+    args = [binary, "sketchbench", "--variant", sketch, "--library", "asap_sketchlib",
+            "--config", config_string(sketch, probe["params"]),
             "--operations", "query", "--metrics", "accuracy",
-            "--comparator", COMPARATOR[probe["sketch"]], "--runs", "1", "--warmup-runs", "0",
+            "--comparator", COMPARATOR[sketch], "--runs", "1", "--warmup-runs", "0",
             "--size", str(int(n)), "--seed", "1"] + dataset_args(probe)
     started = time.monotonic()
     subprocess.run(args, check=True, capture_output=True, stdin=subprocess.DEVNULL)

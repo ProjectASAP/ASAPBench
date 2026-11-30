@@ -199,7 +199,7 @@ mod tests {
             },
             1000,
         );
-        let mut rec = Record::new("cms", "oxide", wd, Mode::Bench, 5);
+        let mut rec = Record::new("count-min-sketch", "sketch_oxide", wd, Mode::Bench, 5);
         rec.bench = Some(BenchSection {
             metric: Some("latency".into()),
             operation: Some("merge".into()),

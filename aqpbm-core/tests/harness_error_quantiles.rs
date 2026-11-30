@@ -53,7 +53,7 @@ fn worst_over_merge_counts_is_recorded() {
 #[test]
 fn failure_probabilities_below_three_over_trials_are_dropped() {
     let results = [MergeCountErrors {
-        key: json!({"sketch": "cms"}),
+        key: json!({"sketch": "count-min-sketch"}),
         merge_count: 1,
         trials: 3_000,
         error_at: vec![(0.0005, 0.05), (0.001, 0.03), (0.01, 0.01)],
@@ -76,7 +76,7 @@ fn accuracy_curve_is_monotone_and_the_worst_of_its_merge_counts() {
     let keys = [
         json!({"sketch": "kll", "k": 200}),
         json!({"sketch": "kll", "k": 547}),
-        json!({"sketch": "cms", "width": 2048, "depth": 5}),
+        json!({"sketch": "count-min-sketch", "width": 2048, "depth": 5}),
     ];
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(7);
     let mut results = Vec::new();

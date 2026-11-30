@@ -76,11 +76,11 @@ fn scored(
 #[test]
 fn any_label_subset_is_asked_where_it_was_inserted() {
     let rows = [
-        ("hydra-cms", "rows=3 cols=1024 cell_rows=3 cell_cols=256", "i64"),
-        ("hydra-cs", "rows=3 cols=1024 cell_rows=3 cell_cols=256", "i64"),
-        ("hydra-hll", "rows=3 cols=1024", "i64"),
+        ("hydra-count-min-sketch", "rows=3 cols=1024 cell_rows=3 cell_cols=256", "i64"),
+        ("hydra-count-sketch", "rows=3 cols=1024 cell_rows=3 cell_cols=256", "i64"),
+        ("hydra-hyperloglog", "rows=3 cols=1024", "i64"),
         ("hydra-kll", "rows=3 cols=1024 cell_k=4096", "f64"),
-        ("hydra-kll-cdf", "rows=3 cols=1024 cell_k=4096", "f64"),
+        ("hydra-kll-cumulative-distribution", "rows=3 cols=1024 cell_k=4096", "f64"),
         (
             "hydra-univmon-l1-norm",
             "rows=3 cols=1024 cell_heap_size=64 cell_sketch_row=3 cell_sketch_col=256 cell_layer_size=4",
@@ -94,7 +94,7 @@ fn any_label_subset_is_asked_where_it_was_inserted() {
     ];
     for (variant, config, dtype) in rows {
         for group_columns in ["1", "0,1"] {
-            for (library, tolerance) in [("polars", 0.0), ("lib", 0.01)] {
+            for (library, tolerance) in [("polars", 0.0), ("asap_sketchlib", 0.01)] {
                 let (acc, csv) = scored(variant, library, config, dtype, group_columns);
                 let at = format!("{variant}/{library} --group-columns {group_columns}: {acc}");
                 assert!(acc["err_max"].as_f64().expect(&at) <= tolerance, "{at}");
@@ -143,7 +143,13 @@ fn any_label_subset_is_asked_where_it_was_inserted() {
 fn a_group_column_past_the_labels_is_refused() {
     let spec = spec("i64");
     let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
-        .args(["sketchbench", "--variant", "hydra-cms", "--library", "lib"])
+        .args([
+            "sketchbench",
+            "--variant",
+            "hydra-count-min-sketch",
+            "--library",
+            "asap_sketchlib",
+        ])
         .args([
             "--spec",
             spec.to_str().expect("utf-8 path"),
@@ -167,7 +173,13 @@ fn per_group_out_without_accuracy_is_refused() {
     let spec = spec("i64");
     let csv = spec.with_extension("no-accuracy.csv");
     let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
-        .args(["sketchbench", "--variant", "hydra-cms", "--library", "lib"])
+        .args([
+            "sketchbench",
+            "--variant",
+            "hydra-count-min-sketch",
+            "--library",
+            "asap_sketchlib",
+        ])
         .args([
             "--spec",
             spec.to_str().expect("utf-8 path"),
@@ -190,7 +202,7 @@ fn per_group_out_without_accuracy_is_refused() {
 #[test]
 fn a_float_sum_is_refused_by_name() {
     let spec = spec("f64");
-    for library in ["lib", "polars"] {
+    for library in ["asap_sketchlib", "polars"] {
         let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
             .args(["sketchbench", "--variant", "hydra-univmon-sum"])
             .args(["--library", library, "--dtype", "f64"])

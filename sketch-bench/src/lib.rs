@@ -1,6 +1,6 @@
 //! `sketch-bench` — the sketches themselves: the wrapped implementations, their
 //! per-algorithm construction parameters, and the registry that resolves
-//! `("hll-hip", "lib")` to one. A bundle, not a framework. See `docs/sketch-bench.md`.
+//! `("hyperloglog-hip", "asap_sketchlib")` to one. A bundle, not a framework. See `docs/sketch-bench.md`.
 
 /// The per-algorithm construction parameter vocabularies.
 pub mod params;

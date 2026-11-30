@@ -9,16 +9,16 @@
 # value type, and a description that disagreed with the row would be coerced
 # rather than honoured.
 #
-#   approxbench sketchbench --variant hydra-cms --library lib \
+#   approxbench sketchbench --variant hydra-count-min-sketch --library asap_sketchlib \
 #     --spec configs/datagen/hydra_columns.yaml \
 #     --config "rows=3 cols=1024 cell_rows=3 cell_cols=1024" \
 #     --operations query --metrics accuracy
 #
-#   approxbench sketchbench --variant hydra-hll --library lib \
+#   approxbench sketchbench --variant hydra-hyperloglog --library asap_sketchlib \
 #     --spec configs/datagen/hydra_columns.yaml \
 #     --config "rows=3 cols=1024" --operations query --metrics accuracy
 #
-# Swap `--library lib` for `--library polars` to get the exact answer to the same
+# Swap `--library asap_sketchlib` for `--library polars` to get the exact answer to the same
 # question, through the same machinery. That row is what tells you how much of
 # a reported error is the sketch.
 #

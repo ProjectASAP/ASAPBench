@@ -6,15 +6,15 @@
 # constants.rs sweeps (CMS_DEPTHS x CMS_WIDTHS, HLL_PRECISIONS, KLL_KS), two
 # `sketchbench` invocations per grid point (cost, then accuracy — see `point`
 # below for why they can't be one), against the specific (algorithm, impl)
-# pair each ASAPQuery accumulator actually deploys — not just any "lib" row
+# pair each ASAPQuery accumulator actually deploys — not just any "asap_sketchlib" row
 # for the algorithm:
-#   - cms-fastpath-vector2d: asap_sketchlib's `CountMinSketch` is a type alias
+#   - count-min-sketch-fastpath-vector2d: asap_sketchlib's `CountMinSketch` is a type alias
 #     for `CountMin<Vector2D<f64>, FastPath>` (message_pack_format/portable/
 #     countminsketch.rs), which is what count_min_sketch_accumulator.rs wraps.
-#   - hll: hll_accumulator.rs builds `HllSketch::new(HllVariant::Regular, _)`,
-#     matching the "lib" row's `HyperLogLog<Classic>` (not `hll-hip`).
+#   - hyperloglog: hll_accumulator.rs builds `HllSketch::new(HllVariant::Regular, _)`,
+#     matching the "asap_sketchlib" row's `HyperLogLog<Classic>` (not `hyperloglog-hip`).
 #   - kll-percall: datasketches_kll_accumulator.rs calls `.quantile()` per
-#     query, matching "kll-percall" (not "kll-cdf", which builds a CDF in
+#     query, matching "kll-percall" (not "kll-cumulative-distribution", which builds a CDF in
 #     `prepare`).
 # Hydra (subpopulation) families and CMS-with-heap are out of scope: greedy's
 # cost functions don't consume per-param subpopulation costs yet (#525), and
@@ -95,7 +95,7 @@ point() {
         --dtype i64 --seed "$SEED" --report "$RAW_JSONL")
     "$BINARY" sketchbench \
         --variant "$algorithm" \
-        --library lib \
+        --library asap_sketchlib \
         --config "$config" \
         --operations insert,query,merge \
         --metrics throughput,cpu,memory \
@@ -105,7 +105,7 @@ point() {
         "${data[@]}"
     "$BINARY" sketchbench \
         --variant "$algorithm" \
-        --library lib \
+        --library asap_sketchlib \
         --config "$config" \
         --operations query \
         --metrics accuracy \
@@ -115,16 +115,16 @@ point() {
         "${data[@]}"
 }
 
-echo "==> cms-fastpath-vector2d (CMS_DEPTHS x CMS_WIDTHS)" >&2
+echo "==> count-min-sketch-fastpath-vector2d (CMS_DEPTHS x CMS_WIDTHS)" >&2
 for depth in "${CMS_DEPTHS[@]}"; do
     for width in "${CMS_WIDTHS[@]}"; do
-        point cms-fastpath-vector2d "rows=$depth cols=$width" frequency
+        point count-min-sketch-fastpath-vector2d "rows=$depth cols=$width" frequency
     done
 done
 
-echo "==> hll (HLL_PRECISIONS)" >&2
+echo "==> hyperloglog (HLL_PRECISIONS)" >&2
 for lg_k in "${HLL_PRECISIONS[@]}"; do
-    point hll "lg_k=$lg_k" cardinality
+    point hyperloglog "lg_k=$lg_k" cardinality
 done
 
 echo "==> kll-percall (KLL_KS)" >&2
@@ -140,8 +140,8 @@ echo "==> Reducing to atomic-cost table..." >&2
 # the variant (scripts/studies/study_saturation.py SKETCHES). A skipped row is a
 # failed measurement; fail rather than publish a short table.
 summary=$("$BINARY" atomic-costs "$GRID_JSONL" --output "$TABLE_JSON" \
-    --accuracy-metric cms-fastpath-vector2d=are_top100 \
-    --accuracy-metric hll=relative_error \
+    --accuracy-metric count-min-sketch-fastpath-vector2d=are_top100 \
+    --accuracy-metric hyperloglog=relative_error \
     --accuracy-metric kll-percall=mean_rank_err \
     2>&1 | tee /dev/stderr | tail -n 1)
 if [[ "$summary" != *", 0 skipped" ]]; then

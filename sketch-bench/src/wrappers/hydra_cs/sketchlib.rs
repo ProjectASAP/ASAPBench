@@ -20,10 +20,12 @@ pub struct HydraCs {
 /// `label_columns`: the key columns every record carries.
 pub fn build_hydra_cs(config: &ParamSet, label_columns: usize) -> Result<HydraCs, BuildError> {
     let p: HydraCsParams = config.parse()?;
-    check_grid(p.rows, p.cols, "hydra-cs")?;
+    check_grid(p.rows, p.cols, "hydra-count-sketch")?;
     for (name, v) in [("cell_rows", p.cell_rows), ("cell_cols", p.cell_cols)] {
         if v == 0 {
-            return Err(BuildError(format!("hydra-cs: {name} must be > 0")));
+            return Err(BuildError(format!(
+                "hydra-count-sketch: {name} must be > 0"
+            )));
         }
     }
     let cell = HydraCounter::CountSketch(CountSketch::<Vector2D<i32>, FastPath>::with_dimensions(
@@ -31,7 +33,7 @@ pub fn build_hydra_cs(config: &ParamSet, label_columns: usize) -> Result<HydraCs
         p.cell_cols,
     ));
     Ok(HydraCs {
-        inner: new_hydra(p.rows, p.cols, label_columns, cell, "hydra-cs")?,
+        inner: new_hydra(p.rows, p.cols, label_columns, cell, "hydra-count-sketch")?,
     })
 }
 
@@ -46,7 +48,7 @@ impl HydraCs {
             &self.inner,
             labels,
             &HydraQuery::Frequency(value.data_input()),
-            "hydra-cs",
+            "hydra-count-sketch",
         )
     }
 }
@@ -63,11 +65,16 @@ pub fn insert_hydra_cs<V: FrequencyValue>(
     let mut out = Vec::with_capacity(passes);
     for _ in 0..passes {
         // Built here, so calling the closure is the insert and nothing else.
-        let mut sketch = build_hydra_cs(params, label_columns(&items, "hydra-cs")?)?;
+        let mut sketch = build_hydra_cs(params, label_columns(&items, "hydra-count-sketch")?)?;
         let items = items.clone();
         out.push(Box::new(move || {
             for v in items.iter() {
-                update(&mut sketch.inner, &v.0, &v.1.data_input(), "hydra-cs");
+                update(
+                    &mut sketch.inner,
+                    &v.0,
+                    &v.1.data_input(),
+                    "hydra-count-sketch",
+                );
             }
             memory_hydra_cs(&sketch)
         }) as Pass);
@@ -84,7 +91,7 @@ pub fn insert_step_hydra_cs<V: FrequencyValue>(
     for _ in 0..passes {
         let sketch: Shared<_> = Rc::new(RefCell::new(build_hydra_cs(
             params,
-            label_columns(&items, "hydra-cs")?,
+            label_columns(&items, "hydra-count-sketch")?,
         )?));
         let (driven, read) = (sketch.clone(), sketch);
         let stream = items.clone();
@@ -93,7 +100,12 @@ pub fn insert_step_hydra_cs<V: FrequencyValue>(
             step: Box::new(move |i| {
                 let sketch = &mut *driven.borrow_mut();
                 let v = &stream[i];
-                update(&mut sketch.inner, &v.0, &v.1.data_input(), "hydra-cs");
+                update(
+                    &mut sketch.inner,
+                    &v.0,
+                    &v.1.data_input(),
+                    "hydra-count-sketch",
+                );
             }),
             footprint: Box::new(move || memory_hydra_cs(&read.borrow())),
         });
@@ -199,9 +211,14 @@ fn hydra_cs_shards<V: FrequencyValue>(
 ) -> Result<(HydraCs, Vec<HydraCs>), BuildError> {
     let mut parts: Vec<HydraCs> = Vec::new();
     for shard in partition(items, shards) {
-        let mut sketch = build_hydra_cs(params, label_columns(items, "hydra-cs")?)?;
+        let mut sketch = build_hydra_cs(params, label_columns(items, "hydra-count-sketch")?)?;
         for v in shard {
-            update(&mut sketch.inner, &v.0, &v.1.data_input(), "hydra-cs");
+            update(
+                &mut sketch.inner,
+                &v.0,
+                &v.1.data_input(),
+                "hydra-count-sketch",
+            );
         }
         parts.push(sketch);
     }

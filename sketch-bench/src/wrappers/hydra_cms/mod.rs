@@ -39,7 +39,7 @@ mod tests {
             &mut sketch.inner,
             &r.0,
             &asap_sketchlib::DataInput::I64(r.1),
-            "hydra-cms",
+            "hydra-count-min-sketch",
         );
     }
 
@@ -98,7 +98,9 @@ mod tests {
     /// The grid's key columns are fixed at construction: a record of another
     /// width is refused, naming the variant and both widths.
     #[test]
-    #[should_panic(expected = "hydra-cms: record \"a;x;z\" has 3 label(s), the grid 2")]
+    #[should_panic(
+        expected = "hydra-count-min-sketch: record \"a;x;z\" has 3 label(s), the grid 2"
+    )]
     fn a_record_of_another_width_is_refused() {
         fed(&mut built(), &record("a;x;z", 10));
     }
@@ -113,7 +115,7 @@ mod tests {
             panic!("mixed widths must not build");
         };
         assert!(
-            err.0.contains("hydra-cms")
+            err.0.contains("hydra-count-min-sketch")
                 && err.0.contains("3 label(s)")
                 && err.0.contains("first 2"),
             "{}",

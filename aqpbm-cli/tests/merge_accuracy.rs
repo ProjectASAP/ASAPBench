@@ -6,7 +6,7 @@ use std::process::Command;
 /// One `--flat` record measuring both the single sketch's and the merged
 /// sketch's accuracy over the same small fixed-seed stream.
 fn query_and_merge_accuracy(variant: &str, config: &str, dataset: &[&str]) -> serde_json::Value {
-    run_merge_accuracy(variant, "lib", &["--config", config], dataset)
+    run_merge_accuracy(variant, "asap_sketchlib", &["--config", config], dataset)
 }
 
 fn run_merge_accuracy(
@@ -40,7 +40,7 @@ fn run_merge_accuracy(
 #[test]
 fn merged_cms_scores_exactly_like_one_sketch() {
     let r = query_and_merge_accuracy(
-        "cms-fastpath-vector2d",
+        "count-min-sketch-fastpath-vector2d",
         "rows=3 cols=1024",
         &[
             "--dataset",

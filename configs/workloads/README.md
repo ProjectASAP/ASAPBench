@@ -11,7 +11,7 @@ For example:
 approxbench sketchbench \
   --workload-spec configs/workloads/google/task-usage-cpu.yaml \
   --data-root <data-dir> \
-  --variant cms --library oxide --config 'rows=5 cols=2048' --dtype f64 \
+  --variant count-min-sketch --library sketch_oxide --config 'rows=5 cols=2048' --dtype f64 \
   --metrics throughput --operations insert
 ```
 
@@ -28,7 +28,7 @@ python3 scripts/dataset_tools/run_external_sweep.py \
   --workload-spec configs/workloads/google/task-usage-cpu.yaml \
   --data-root <data-dir> \
   --start 1970-01-16T04:52:15Z --end 1970-01-16T05:52:15Z \
-  -- --variant hll --library oxide --config lg_k=12 --dtype f64 \
+  -- --variant hyperloglog --library sketch_oxide --config lg_k=12 --dtype f64 \
      --metrics throughput --operations insert
 ```
 

@@ -103,7 +103,7 @@ The requirement is passed as a `Requirement` struct (`request.rs`) that contains
 
 The operations and metrics to benchmark are passed next to it.
 Not all metrics and operations are supported by all sketch.
-For example, `prepare` as an operation exists for `kll-cdf` and the `polars` exact baselines but missing for most sketches.
+For example, `prepare` as an operation exists for `kll-cumulative-distribution` and the `polars` exact baselines but missing for most sketches.
 The `registry` describes available metrics, operations and capabilities of each sketch instance with `OperationMask`, `MetricsMask` and `Capability`.
 
 ## Output

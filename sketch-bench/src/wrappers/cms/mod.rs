@@ -73,7 +73,7 @@ mod tests {
         assert!(err.to_string().contains("2048"), "{err}");
     }
 
-    /// One `--config`, one counter budget, across the two oxide rows — the
+    /// One `--config`, one counter budget, across the two sketch_oxide rows — the
     /// property the ε inversions exist to hold. Without it a CMS-vs-CountSketch
     /// comparison at one config compares two different budgets.
     #[test]
@@ -102,17 +102,21 @@ mod tests {
             let cols = 1usize << lg;
             for rows in 3..=8usize {
                 let cms = build_cms_oxide(&ParamSet::of(&CmsParams { rows, cols }))
-                    .unwrap_or_else(|e| panic!("cms {rows}x{cols}: {e}"));
-                assert_eq!(memory_cms_oxide(&cms), rows * cols * 8, "cms {rows}x{cols}");
+                    .unwrap_or_else(|e| panic!("count-min-sketch {rows}x{cols}: {e}"));
+                assert_eq!(
+                    memory_cms_oxide(&cms),
+                    rows * cols * 8,
+                    "count-min-sketch {rows}x{cols}"
+                );
                 let cs = build_cs_oxide(&ParamSet::of(&crate::params::CountSketchParams {
                     rows,
                     cols,
                 }))
-                .unwrap_or_else(|e| panic!("countsketch {rows}x{cols}: {e}"));
+                .unwrap_or_else(|e| panic!("count-sketch {rows}x{cols}: {e}"));
                 assert_eq!(
                     memory_cs_oxide(&cs),
                     rows * cols * 8,
-                    "countsketch {rows}x{cols}"
+                    "count-sketch {rows}x{cols}"
                 );
             }
         }

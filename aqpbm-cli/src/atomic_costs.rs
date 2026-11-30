@@ -438,14 +438,14 @@ mod tests {
     fn full_record() -> MergedRecord {
         MergedRecord {
             schema_version: SCHEMA_VERSION,
-            sketch: "cms".into(),
-            library: "lib".into(),
+            sketch: "count-min-sketch".into(),
+            library: "asap_sketchlib".into(),
             language: Language::Rust,
             mode: Mode::Bench,
             runs: 5,
             source: Source::Cli,
             sketch_config: Some(
-                serde_json::json!({"algorithm": "cms", "params": {"rows": 3, "cols": 1024}}),
+                serde_json::json!({"algorithm": "count-min-sketch", "params": {"rows": 3, "cols": 1024}}),
             ),
             input_dataset: dataset().into(),
             trial: None,
@@ -575,7 +575,7 @@ mod tests {
     /// migrated.
     #[test]
     fn a_row_without_accuracy_metric_is_rejected() {
-        let json = r#"{"sketch":"cms","sketch_config":null,"mem_bytes_per_instance":1.0,"insert_cpu_secs":1.0,"merge_cpu_secs":1.0,"query_cpu_secs":1.0,"query_accuracy":{}}"#;
+        let json = r#"{"sketch":"count-min-sketch","sketch_config":null,"mem_bytes_per_instance":1.0,"insert_cpu_secs":1.0,"merge_cpu_secs":1.0,"query_cpu_secs":1.0,"query_accuracy":{}}"#;
         let err = serde_json::from_str::<AtomicCostEntry>(json).unwrap_err();
         assert!(err.to_string().contains("accuracy_metric"), "{err}");
     }
@@ -591,21 +591,21 @@ mod tests {
     /// A misspelled or newer field is an error, not silently dropped data.
     #[test]
     fn a_row_with_an_unknown_field_is_rejected() {
-        let json = r#"{"sketch":"cms","sketch_config":null,"mem_bytes_per_instance":1.0,"insert_cpu_secs":1.0,"merge_cpu_secs":1.0,"query_cpu_secs":1.0,"query_accuracy":{},"accuracy_metric":"x","merge_acuracy":{}}"#;
+        let json = r#"{"sketch":"count-min-sketch","sketch_config":null,"mem_bytes_per_instance":1.0,"insert_cpu_secs":1.0,"merge_cpu_secs":1.0,"query_cpu_secs":1.0,"query_accuracy":{},"accuracy_metric":"x","merge_acuracy":{}}"#;
         let err = serde_json::from_str::<AtomicCostEntry>(json).unwrap_err();
         assert!(err.to_string().contains("merge_acuracy"), "{err}");
     }
 
     #[test]
     fn measured_at_with_an_unknown_field_is_rejected() {
-        let json = r#"{"sketch":"cms","sketch_config":null,"mem_bytes_per_instance":1.0,"insert_cpu_secs":1.0,"merge_cpu_secs":1.0,"query_cpu_secs":1.0,"query_accuracy":{},"accuracy_metric":"x","measured_at":{"items_per_instance":1,"keys_per_instance":null,"value_rnage":null,"merge_operand_items":null,"distribution":null}}"#;
+        let json = r#"{"sketch":"count-min-sketch","sketch_config":null,"mem_bytes_per_instance":1.0,"insert_cpu_secs":1.0,"merge_cpu_secs":1.0,"query_cpu_secs":1.0,"query_accuracy":{},"accuracy_metric":"x","measured_at":{"items_per_instance":1,"keys_per_instance":null,"value_rnage":null,"merge_operand_items":null,"distribution":null}}"#;
         let err = serde_json::from_str::<AtomicCostEntry>(json).unwrap_err();
         assert!(err.to_string().contains("value_rnage"), "{err}");
     }
 
     #[test]
     fn a_distribution_with_an_unknown_field_is_rejected() {
-        let json = r#"{"sketch":"cms","sketch_config":null,"mem_bytes_per_instance":1.0,"insert_cpu_secs":1.0,"merge_cpu_secs":1.0,"query_cpu_secs":1.0,"query_accuracy":{},"accuracy_metric":"x","measured_at":{"items_per_instance":1,"keys_per_instance":null,"value_range":null,"merge_operand_items":null,"distribution":{"kind":"zipf","skewnes":1.1,"skewness":1.1,"population_size":10,"seed":1}}}"#;
+        let json = r#"{"sketch":"count-min-sketch","sketch_config":null,"mem_bytes_per_instance":1.0,"insert_cpu_secs":1.0,"merge_cpu_secs":1.0,"query_cpu_secs":1.0,"query_accuracy":{},"accuracy_metric":"x","measured_at":{"items_per_instance":1,"keys_per_instance":null,"value_range":null,"merge_operand_items":null,"distribution":{"kind":"zipf","skewnes":1.1,"skewness":1.1,"population_size":10,"seed":1}}}"#;
         let err = serde_json::from_str::<AtomicCostEntry>(json).unwrap_err();
         assert!(err.to_string().contains("skewnes"), "{err}");
     }
@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn reduces_a_full_record_to_per_op_seconds() {
         let entry = reduce_one(&full_record(), METRIC).expect("fully populated record");
-        assert_eq!(entry.sketch, "cms");
+        assert_eq!(entry.sketch, "count-min-sketch");
         assert_eq!(entry.mem_bytes_per_instance, 12_288.0);
 
         // insert: work = 1_000_000/sec * 1.0s = 1_000_000 items;
@@ -715,9 +715,9 @@ mod tests {
         bad.memory_bytes = None;
 
         let mut unnamed = full_record();
-        unnamed.sketch = "hll".into();
+        unnamed.sketch = "hyperloglog".into();
 
-        let metrics = BTreeMap::from([("cms".to_string(), METRIC.to_string())]);
+        let metrics = BTreeMap::from([("count-min-sketch".to_string(), METRIC.to_string())]);
         let (table, skipped) = reduce_all(&[good, bad, unnamed], &metrics);
         assert_eq!(table.len(), 1);
         assert_eq!(table[0].accuracy(), Some(0.01));
@@ -735,8 +735,8 @@ mod tests {
         // Pinned so a field rename here can't silently break ASAPQuery's
         // loader, which deserializes this exact shape.
         let entry = AtomicCostEntry {
-            sketch: "cms".into(),
-            sketch_config: serde_json::json!({"algorithm": "cms", "params": {"rows": 3, "cols": 1024}}),
+            sketch: "count-min-sketch".into(),
+            sketch_config: serde_json::json!({"algorithm": "count-min-sketch", "params": {"rows": 3, "cols": 1024}}),
             mem_bytes_per_instance: 12288.0,
             insert_cpu_secs: 5e-7,
             merge_cpu_secs: 1e-2,
@@ -756,7 +756,7 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         assert_eq!(
             json,
-            r#"{"sketch":"cms","sketch_config":{"algorithm":"cms","params":{"cols":1024,"rows":3}},"mem_bytes_per_instance":12288.0,"insert_cpu_secs":5e-7,"merge_cpu_secs":0.01,"query_cpu_secs":4e-6,"query_accuracy":{"relative_error_mean":0.01},"accuracy_metric":"relative_error_mean","measured_at":{"items_per_instance":1000000,"keys_per_instance":10000,"value_range":null,"merge_operand_items":null,"distribution":null}}"#
+            r#"{"sketch":"count-min-sketch","sketch_config":{"algorithm":"count-min-sketch","params":{"cols":1024,"rows":3}},"mem_bytes_per_instance":12288.0,"insert_cpu_secs":5e-7,"merge_cpu_secs":0.01,"query_cpu_secs":4e-6,"query_accuracy":{"relative_error_mean":0.01},"accuracy_metric":"relative_error_mean","measured_at":{"items_per_instance":1000000,"keys_per_instance":10000,"value_range":null,"merge_operand_items":null,"distribution":null}}"#
         );
         // A Hydra row also names its dataset and schema width; other rows
         // leave both out, and rows written before them still load.

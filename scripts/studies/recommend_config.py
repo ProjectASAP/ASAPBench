@@ -72,11 +72,11 @@ from study_saturation import MERGE_SHARDS, load_curves, point_key  # noqa: E402
 
 # family -> (sketch variant, target column, higher is better)
 FAMILIES = {
-    "cms": ("cms-fastpath-vector2d", "target_are_top100", False),
-    "countsketch": ("countsketch-fastpath-vector2d", "target_are_top100", False),
-    "topk": ("cms-heap-topk-fastpath-vector2d", "target_precision_at_k", True),
+    "cms": ("count-min-sketch-fastpath-vector2d", "target_are_top100", False),
+    "countsketch": ("count-sketch-fastpath-vector2d", "target_are_top100", False),
+    "topk": ("count-min-sketch-heap-topk-fastpath-vector2d", "target_precision_at_k", True),
     "kll": ("kll-percall", "target_rank_err", False),
-    "dd": ("dd", "target_relative_value_err", False),
+    "dd": ("ddsketch", "target_relative_value_err", False),
 }
 KIND_FAMILIES = {"keys": ["cms", "countsketch", "topk"], "values": ["kll", "dd"]}
 # Families whose merged error differs from one sketch over the union.

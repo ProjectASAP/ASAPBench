@@ -8,12 +8,110 @@ use serde::{Deserialize, Serialize};
 
 /// Is `variant` the algorithm `algorithm`, or one of its variants?
 /// A variant is the algorithm name, a `-`, then its own name — and that `-` is
-/// what keeps `countsketch` out of the `cms` algorithm, and `topk-cms` out too.
+/// what keeps `count-sketch` out of the `count-min-sketch` algorithm, and `topk-count-min-sketch` out too.
 pub fn in_algorithm(variant: &str, algorithm: &str) -> bool {
     variant == algorithm
         || variant
             .strip_prefix(algorithm)
             .is_some_and(|rest| rest.starts_with('-'))
+}
+
+pub const RENAMED_VARIANTS: &[(&str, &str)] = &[
+    ("cms", "count-min-sketch"),
+    ("cms-heap", "count-min-sketch-heap"),
+    ("count-min-space-saving", "count-min-sketch-space-saving"),
+    ("count-min-fold", "count-min-sketch-fold"),
+    ("count-min-hll", "count-min-sketch-hyperloglog"),
+    ("countsketch", "count-sketch"),
+    ("countsketch-heap", "count-sketch-heap"),
+    ("hll", "hyperloglog"),
+    ("dd", "ddsketch"),
+    ("hydra-cms", "hydra-count-min-sketch"),
+    ("hydra-cs", "hydra-count-sketch"),
+    ("hydra-hll", "hydra-hyperloglog"),
+    ("bloom", "bloom-filter"),
+    ("elastic", "elastic-sketch"),
+    ("coco", "cocosketch"),
+    ("nitro", "nitrosketch"),
+    (
+        "cms-fastpath-fixedmatrix",
+        "count-min-sketch-fastpath-fixedmatrix",
+    ),
+    (
+        "cms-fastpath-vector2d",
+        "count-min-sketch-fastpath-vector2d",
+    ),
+    (
+        "cms-regularpath-vector2d",
+        "count-min-sketch-regularpath-vector2d",
+    ),
+    (
+        "cms-fastpath-fixedmatrix-32k-parallel",
+        "count-min-sketch-fastpath-fixedmatrix-32k-parallel",
+    ),
+    (
+        "cms-heap-fastpath-vector2d",
+        "count-min-sketch-heap-fastpath-vector2d",
+    ),
+    (
+        "cms-heap-topk-fastpath-vector2d",
+        "count-min-sketch-heap-topk-fastpath-vector2d",
+    ),
+    (
+        "cms-heap-regularpath-vector2d",
+        "count-min-sketch-heap-regularpath-vector2d",
+    ),
+    (
+        "cms-heap-topk-regularpath-vector2d",
+        "count-min-sketch-heap-topk-regularpath-vector2d",
+    ),
+    (
+        "count-min-space-saving-topk",
+        "count-min-sketch-space-saving-topk",
+    ),
+    ("count-min-fold-topk", "count-min-sketch-fold-topk"),
+    (
+        "countsketch-fastpath-fixedmatrix",
+        "count-sketch-fastpath-fixedmatrix",
+    ),
+    (
+        "countsketch-fastpath-vector2d",
+        "count-sketch-fastpath-vector2d",
+    ),
+    (
+        "countsketch-regularpath-vector2d",
+        "count-sketch-regularpath-vector2d",
+    ),
+    (
+        "countsketch-fastpath-fixedmatrix-32k-parallel",
+        "count-sketch-fastpath-fixedmatrix-32k-parallel",
+    ),
+    (
+        "countsketch-heap-topk-fastpath-vector2d",
+        "count-sketch-heap-topk-fastpath-vector2d",
+    ),
+    ("hll-hip", "hyperloglog-hip"),
+    ("hll-fastpath-parallel", "hyperloglog-fastpath-parallel"),
+    ("hll-ertl", "hyperloglog-ertl"),
+    ("kll-cdf", "kll-cumulative-distribution"),
+    ("hydra-kll-cdf", "hydra-kll-cumulative-distribution"),
+    ("elastic-topk", "elastic-sketch-topk"),
+    ("nitro-count-min", "nitrosketch-count-min-sketch"),
+    ("nitro-count-sketch", "nitrosketch-count-sketch"),
+];
+
+pub fn current_variant_name(name: &str) -> &str {
+    RENAMED_VARIANTS
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |(_, new)| new)
+}
+
+fn deserialize_variant<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    Ok(current_variant_name(&name).to_string())
 }
 
 /// Construction parameters for one sketch algorithm. `deny_unknown_fields` on each
@@ -41,7 +139,7 @@ pub trait SketchParams: Serialize + DeserializeOwned + Clone + std::fmt::Debug {
 /// `sketch_config` field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParamSet {
-    #[serde(rename = "algorithm")]
+    #[serde(rename = "algorithm", deserialize_with = "deserialize_variant")]
     pub variant: String,
     pub params: serde_json::Value,
 }
@@ -236,17 +334,20 @@ mod param_set_tests {
     }
 
     /// The rule that decides whether an algorithm builds from a given
-    /// vocabulary. The `-` matters: without it `countsketch` would answer to
-    /// the `cms` vocabulary and a `cms` config would be accepted by a
+    /// vocabulary. The `-` matters: without it `count-sketch` would answer to
+    /// the `count-min-sketch` vocabulary and a `count-min-sketch` config would be accepted by a
     /// CountSketch row.
     #[test]
     fn an_algorithm_covers_its_variants_and_nothing_else() {
-        assert!(in_algorithm("cms", "cms"));
-        assert!(in_algorithm("cms-fastpath-vector2d", "cms"));
-        assert!(!in_algorithm("countsketch", "cms"));
-        assert!(!in_algorithm("topk-cms", "cms"));
-        assert!(!in_algorithm("cmsx", "cms"));
-        assert!(!in_algorithm("cm", "cms"));
+        assert!(in_algorithm("count-min-sketch", "count-min-sketch"));
+        assert!(in_algorithm(
+            "count-min-sketch-fastpath-vector2d",
+            "count-min-sketch"
+        ));
+        assert!(!in_algorithm("count-sketch", "count-min-sketch"));
+        assert!(!in_algorithm("topk-count-min-sketch", "count-min-sketch"));
+        assert!(!in_algorithm("count-min-sketchx", "count-min-sketch"));
+        assert!(!in_algorithm("count-min", "count-min-sketch"));
     }
 
     /// A variant keeps its own name in the record while parsing through the
@@ -384,8 +485,8 @@ pub struct HllParams {
 // 14 and not some smaller default: it is the one precision every row in the
 // algorithm can build at. `asap_sketchlib` puts the register count in a storage
 // type and ships three of them, so its rows exist at 12, 14 and 16 only, and a
-// canonical point outside that set would be one no `lib` row could take.
-sketch_params!(HllParams, "hll", HllParams { lg_k: 14 });
+// canonical point outside that set would be one no `asap_sketchlib` row could take.
+sketch_params!(HllParams, "hyperloglog", HllParams { lg_k: 14 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -401,7 +502,7 @@ sketch_params!(KllParams, "kll", KllParams { k: 100, seed: None });
 pub struct DdParams {
     pub alpha: f64,
 }
-sketch_params!(DdParams, "dd", DdParams { alpha: 0.01 });
+sketch_params!(DdParams, "ddsketch", DdParams { alpha: 0.01 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -409,14 +510,21 @@ pub struct CmsParams {
     pub rows: usize,
     pub cols: usize,
 }
-sketch_params!(
-    CmsParams,
-    "cms",
-    CmsParams {
-        rows: 3,
-        cols: 1024
+impl SketchParams for CmsParams {
+    const ALGORITHM: &'static str = "count-min-sketch";
+    fn owns(variant: &str) -> bool {
+        in_algorithm(variant, Self::ALGORITHM)
+            && !in_algorithm(variant, "count-min-sketch-space-saving")
+            && !in_algorithm(variant, "count-min-sketch-fold")
+            && !in_algorithm(variant, "count-min-sketch-hyperloglog")
     }
-);
+    fn canonical() -> Self {
+        CmsParams {
+            rows: 3,
+            cols: 1024,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -434,7 +542,7 @@ pub struct CmsHeapParams {
 }
 sketch_params!(
     CmsHeapParams,
-    "cms-heap",
+    "count-min-sketch-heap",
     CmsHeapParams {
         rows: 3,
         cols: 1024,
@@ -457,7 +565,7 @@ pub struct CsHeapParams {
 }
 sketch_params!(
     CsHeapParams,
-    "countsketch-heap",
+    "count-sketch-heap",
     CsHeapParams {
         rows: 3,
         cols: 1024,
@@ -473,10 +581,14 @@ pub struct CountSketchParams {
     pub cols: usize,
 }
 impl SketchParams for CountSketchParams {
-    const ALGORITHM: &'static str = "countsketch";
-    /// Not `countsketch-heap-*`: those take [`CsHeapParams`].
+    const ALGORITHM: &'static str = "count-sketch";
+    /// Not `count-sketch-heap-*`: those take [`CsHeapParams`].
     fn owns(variant: &str) -> bool {
-        in_algorithm(variant, Self::ALGORITHM) && !in_algorithm(variant, "countsketch-heap")
+        in_algorithm(variant, Self::ALGORITHM)
+            && !in_algorithm(variant, "count-sketch-heap")
+            && !in_algorithm(variant, "count-sketch-space-saving")
+            && !in_algorithm(variant, "count-sketch-fold")
+            && !in_algorithm(variant, "count-sketch-l2-norm")
     }
     fn canonical() -> Self {
         CountSketchParams {
@@ -503,7 +615,7 @@ pub struct HydraCmsParams {
 }
 sketch_params!(
     HydraCmsParams,
-    "hydra-cms",
+    "hydra-count-min-sketch",
     HydraCmsParams {
         rows: 3,
         cols: 128,
@@ -525,7 +637,7 @@ pub struct HydraCsParams {
 }
 sketch_params!(
     HydraCsParams,
-    "hydra-cs",
+    "hydra-count-sketch",
     HydraCsParams {
         rows: 3,
         cols: 128,
@@ -545,7 +657,7 @@ pub struct HydraHllParams {
 }
 sketch_params!(
     HydraHllParams,
-    "hydra-hll",
+    "hydra-hyperloglog",
     HydraHllParams { rows: 3, cols: 128 }
 );
 
@@ -641,7 +753,7 @@ pub struct BloomParams {
 }
 sketch_params!(
     BloomParams,
-    "bloom",
+    "bloom-filter",
     BloomParams {
         rows: 7,
         cols: 65536
@@ -675,7 +787,7 @@ pub struct CountMinSpaceSavingParams {
 }
 sketch_params!(
     CountMinSpaceSavingParams,
-    "count-min-space-saving",
+    "count-min-sketch-space-saving",
     CountMinSpaceSavingParams {
         rows: 3,
         cols: 1024,
@@ -716,7 +828,7 @@ pub struct CountMinFoldParams {
 }
 sketch_params!(
     CountMinFoldParams,
-    "count-min-fold",
+    "count-min-sketch-fold",
     CountMinFoldParams {
         rows: 3,
         full_cols: 4096,
@@ -759,7 +871,7 @@ pub struct ElasticParams {
 }
 sketch_params!(
     ElasticParams,
-    "elastic",
+    "elastic-sketch",
     ElasticParams {
         heavy_buckets: 1024,
         light_rows: 3,
@@ -778,7 +890,7 @@ pub struct CocoParams {
 }
 sketch_params!(
     CocoParams,
-    "coco",
+    "cocosketch",
     CocoParams {
         rows: 2,
         cols: 1024,
@@ -810,7 +922,7 @@ pub struct CountMinHllParams {
 }
 sketch_params!(
     CountMinHllParams,
-    "count-min-hll",
+    "count-min-sketch-hyperloglog",
     CountMinHllParams {
         rows: 3,
         cols: 128,
@@ -900,7 +1012,7 @@ pub struct NitroParams {
 }
 sketch_params!(
     NitroParams,
-    "nitro",
+    "nitrosketch",
     NitroParams {
         sample_rate: 0.1,
         rows: 3,
@@ -931,7 +1043,7 @@ mod tests {
         });
         assert_eq!(
             serde_json::to_string(&p).unwrap(),
-            r#"{"algorithm":"cms","params":{"cols":2048,"rows":5}}"#
+            r#"{"algorithm":"count-min-sketch","params":{"cols":2048,"rows":5}}"#
         );
     }
 
@@ -941,12 +1053,12 @@ mod tests {
         for (json, variant) in [
             (
                 r#"{"algorithm":"cms","params":{"rows":5,"cols":2048}}"#,
-                "cms",
+                "count-min-sketch",
             ),
-            (r#"{"algorithm":"hll","params":{"lg_k":14}}"#, "hll"),
+            (r#"{"algorithm":"hll","params":{"lg_k":14}}"#, "hyperloglog"),
             (
                 r#"{"algorithm":"countsketch","params":{"rows":3,"cols":4096}}"#,
-                "countsketch",
+                "count-sketch",
             ),
             (
                 r#"{"algorithm":"univmon","params":{"layers":8,"max_stream":256}}"#,
@@ -1014,43 +1126,43 @@ mod tests {
     /// algorithm's names would accept that algorithm's config and build at it.
     #[test]
     fn each_algorithm_owns_its_variants_and_no_neighbours() {
-        assert!(CmsParams::owns("cms"));
-        assert!(CmsParams::owns("cms-fastpath-vector2d"));
-        assert!(CmsParams::owns("cms-regularpath-vector2d"));
-        assert!(!CmsParams::owns("countsketch"));
+        assert!(CmsParams::owns("count-min-sketch"));
+        assert!(CmsParams::owns("count-min-sketch-fastpath-vector2d"));
+        assert!(CmsParams::owns("count-min-sketch-regularpath-vector2d"));
+        assert!(!CmsParams::owns("count-sketch"));
         assert!(!CmsParams::owns("topk-cms"));
-        assert!(!CmsParams::owns("hydra-cms"));
+        assert!(!CmsParams::owns("hydra-count-min-sketch"));
 
-        assert!(CountSketchParams::owns("countsketch-fastpath-vector2d"));
-        assert!(!CountSketchParams::owns("cms"));
+        assert!(CountSketchParams::owns("count-sketch-fastpath-vector2d"));
+        assert!(!CountSketchParams::owns("count-min-sketch"));
         assert!(UnivMonParams::owns("univmon-l2-norm"));
         assert!(!UnivMonParams::owns("univmon-two-tier-l2-norm"));
         assert!(!UnivMonParams::owns("univmon-q-quantile"));
         assert!(!CountSketchParams::owns(
-            "countsketch-heap-topk-fastpath-vector2d"
+            "count-sketch-heap-topk-fastpath-vector2d"
         ));
         assert!(CsHeapParams::owns(
-            "countsketch-heap-topk-fastpath-vector2d"
+            "count-sketch-heap-topk-fastpath-vector2d"
         ));
-        assert!(!CsHeapParams::owns("countsketch-fastpath-vector2d"));
+        assert!(!CsHeapParams::owns("count-sketch-fastpath-vector2d"));
 
-        assert!(HllParams::owns("hll"));
-        assert!(HllParams::owns("hll-hip"));
-        assert!(!HllParams::owns("hydra-hll"));
+        assert!(HllParams::owns("hyperloglog"));
+        assert!(HllParams::owns("hyperloglog-hip"));
+        assert!(!HllParams::owns("hydra-hyperloglog"));
 
         assert!(KllParams::owns("kll-percall"));
-        assert!(KllParams::owns("kll-cdf"));
+        assert!(KllParams::owns("kll-cumulative-distribution"));
         assert!(!KllParams::owns("hydra-kll"));
 
-        assert!(DdParams::owns("dd"));
+        assert!(DdParams::owns("ddsketch"));
         assert!(!DdParams::owns("kll"));
 
         // The three Hydra cell types take different knobs, so they are three
         // algorithms and none of them owns another's name.
-        assert!(HydraCmsParams::owns("hydra-cms"));
-        assert!(!HydraCmsParams::owns("hydra-hll"));
-        assert!(!HydraCmsParams::owns("hydra-cs"));
-        assert!(HydraCsParams::owns("hydra-cs"));
+        assert!(HydraCmsParams::owns("hydra-count-min-sketch"));
+        assert!(!HydraCmsParams::owns("hydra-hyperloglog"));
+        assert!(!HydraCmsParams::owns("hydra-count-sketch"));
+        assert!(HydraCsParams::owns("hydra-count-sketch"));
         assert!(HydraUnivmonParams::owns("hydra-univmon"));
         assert!(HydraUnivmonParams::owns("hydra-univmon-entropy"));
         assert!(!HydraUnivmonParams::owns("univmon"));
@@ -1061,6 +1173,6 @@ mod tests {
         assert!(UnivMonParams::owns("univmon-l1-norm"));
         assert!(UnivMonParams::owns("univmon-l2-norm"));
         assert!(UnivMonParams::owns("univmon-entropy"));
-        assert!(!UnivMonParams::owns("cms"));
+        assert!(!UnivMonParams::owns("count-min-sketch"));
     }
 }

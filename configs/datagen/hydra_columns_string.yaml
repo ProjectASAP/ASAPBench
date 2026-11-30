@@ -1,9 +1,9 @@
 # `hydra_columns.yaml` with a `string` value column, for the record-ingesting
-# rows that count rather than order: `hydra-cms`, `hydra-cs`, `hydra-hll` and
+# rows that count rather than order: `hydra-count-min-sketch`, `hydra-count-sketch`, `hydra-hyperloglog` and
 # the `hydra-univmon-*` rows. `hydra-kll` cannot read it — text carries no
 # order — and refuses the width by name.
 #
-#   approxbench sketchbench --variant hydra-hll --library lib \
+#   approxbench sketchbench --variant hydra-hyperloglog --library asap_sketchlib \
 #     --spec configs/datagen/hydra_columns_string.yaml --dtype string \
 #     --config "rows=3 cols=1024" \
 #     --operations query --metrics accuracy

@@ -8,7 +8,7 @@
 # Not modeled: #196 also makes one endpoint 10x slower; there is no injected
 # anomaly here.
 #
-#   approxbench sketchbench --variant hydra-kll --library lib \
+#   approxbench sketchbench --variant hydra-kll --library asap_sketchlib \
 #     --spec configs/datagen/hydra_http_latency.yaml --dtype f64 \
 #     --config "rows=3 cols=1024 cell_k=200" --group-columns 1 \
 #     --operations query --metrics accuracy

@@ -181,7 +181,7 @@ pub fn query_polars_subpop_quantile<T: QuantileValue + PolarsColumnItem + 'stati
     )
 }
 
-/// The `hydra-kll-cdf` baseline: the same sorted groups, asked at a value.
+/// The `hydra-kll-cumulative-distribution` baseline: the same sorted groups, asked at a value.
 pub fn query_polars_subpop_cdf<T: QuantileValue + PolarsColumnItem + 'static>(
     params: &ParamSet,
     items: Rc<Vec<(String, T)>>,

@@ -171,7 +171,7 @@ impl PolarsFrequencyItem for String {
 
 /// A value the `polars` baselines can build a column out of, at the width it
 /// was ingested at. Declared here, beside the only rows that build columns,
-/// rather than on the ordering trait the sketch rows share: `dd` has no
+/// rather than on the ordering trait the sketch rows share: `ddsketch` has no
 /// `polars` row, and bolting this onto `QuantileValue` would have made every
 /// DDSketch wrapper carry a column-building method it never calls.
 pub trait PolarsColumnItem: Clone {

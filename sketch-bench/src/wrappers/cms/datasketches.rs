@@ -57,7 +57,7 @@ pub fn build_cms_datasketches(config: &ParamSet) -> Result<CmsDatasketches, Buil
     // The ranges above make the casts lossless; this proves it against the
     // built sketch rather than against that reasoning, so a library that
     // starts rounding its dimensions turns into a refusal here instead of a
-    // silently different table. Same guard the oxide row uses.
+    // silently different table. Same guard the sketch_oxide row uses.
     let inner = ::datasketches::countmin::CountMinSketch::new(p.rows as u8, p.cols as u32);
     require_resolved_shape(
         "datasketches CMS",

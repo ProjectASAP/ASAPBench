@@ -39,7 +39,7 @@ mod tests {
             &mut sketch.inner,
             &r.0,
             &asap_sketchlib::DataInput::I64(r.1),
-            "hydra-cs",
+            "hydra-count-sketch",
         );
     }
 
