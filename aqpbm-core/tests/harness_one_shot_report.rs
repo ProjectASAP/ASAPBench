@@ -62,6 +62,8 @@ fn run(seconds: f64, value: f64, exact: Option<bool>) -> RunRecord {
         sampled_peak_memory_bytes: None,
         memory_samples_during_run: None,
         memory_peak_since_group_started_bytes: None,
+        run_peak_memory_bytes: None,
+        run_peak_memory_source: None,
         details: exact
             .map(|exact| BTreeMap::from([("answered_exactly".to_string(), exact.into())]))
             .unwrap_or_default(),
@@ -187,7 +189,7 @@ fn the_report_times_hot_runs_scores_against_the_truth_and_counts_misses() {
         .collect();
     assert_eq!(
         table[0],
-        "| workload | engine/configuration | query | status | first run wall s | hot median wall s | hot median engine s | speedup over duckdb/exact | max relative error | runs over target | truth runs agree | answered exactly | hot median harness CPU s | hot median sampled peak memory MiB |"
+        "| workload | engine/configuration | query | status | first run wall s | hot median wall s | hot median engine s | speedup over duckdb/exact | max relative error | runs over target | truth runs agree | answered exactly | hot median harness CPU s | hot median peak memory MiB |"
     );
     assert!(table[2..]
         .iter()
@@ -359,7 +361,7 @@ fn harness_cpu_and_peak_memory_are_reported_after_the_existing_columns() {
             .zip([(8.0, 400), (2.0, 100), (6.0, 300), (4.0, 200)])
     {
         run.harness_cpu_seconds = Some(cpu);
-        run.sampled_peak_memory_bytes = Some(memory);
+        run.run_peak_memory_bytes = Some(memory);
     }
     let mut measured = result("duckdb", "exact", runs, None);
     measured.cpu_and_memory_source = Some("the processes of each run".into());
@@ -380,12 +382,12 @@ fn harness_cpu_and_peak_memory_are_reported_after_the_existing_columns() {
         ),
         (Some(2.0), Some(4.0), Some(6.0))
     );
-    assert_eq!(row.first_run_sampled_peak_memory_bytes, Some(400.0));
+    assert_eq!(row.first_run_peak_memory_bytes, Some(400.0));
     assert_eq!(
         (
-            row.hot_min_sampled_peak_memory_bytes,
-            row.hot_median_sampled_peak_memory_bytes,
-            row.hot_max_sampled_peak_memory_bytes
+            row.hot_min_peak_memory_bytes,
+            row.hot_median_peak_memory_bytes,
+            row.hot_max_peak_memory_bytes
         ),
         (Some(100.0), Some(200.0), Some(300.0))
     );
@@ -407,24 +409,24 @@ fn harness_cpu_and_peak_memory_are_reported_after_the_existing_columns() {
         "the processes of each run"
     );
     assert_eq!(field(0, "hot_median_harness_cpu_seconds"), "4");
-    assert_eq!(field(0, "hot_max_sampled_peak_memory_bytes"), "300");
+    assert_eq!(field(0, "hot_max_peak_memory_bytes"), "300");
     for name in [
         "cpu_and_memory_source",
         "first_run_harness_cpu_seconds",
         "hot_min_harness_cpu_seconds",
         "hot_median_harness_cpu_seconds",
         "hot_max_harness_cpu_seconds",
-        "first_run_sampled_peak_memory_bytes",
-        "hot_min_sampled_peak_memory_bytes",
-        "hot_median_sampled_peak_memory_bytes",
-        "hot_max_sampled_peak_memory_bytes",
+        "first_run_peak_memory_bytes",
+        "hot_min_peak_memory_bytes",
+        "hot_median_peak_memory_bytes",
+        "hot_max_peak_memory_bytes",
         "memory_peak_since_group_started_bytes",
     ] {
         assert_eq!(field(1, name), "", "{name}");
     }
     assert_eq!(field(0, "memory_peak_since_group_started_bytes"), "");
     assert_eq!(field(2, "memory_peak_since_group_started_bytes"), "9000");
-    assert_eq!(field(2, "hot_median_sampled_peak_memory_bytes"), "");
+    assert_eq!(field(2, "hot_median_peak_memory_bytes"), "");
     assert_eq!(
         header[header.len() - 4..],
         [

@@ -554,12 +554,22 @@ fn process_memory_sampler(_pid: u32) -> Option<PeakMemorySampler> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeakMemorySource {
+    Wait4MaximumResidentSetSize,
+    LargestReading,
+    NoReadingDuringRun,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChildUsage {
     pub processes: u32,
     pub cpu_ns: u64,
     pub sampled_peak_memory_bytes: Option<u64>,
     pub memory_samples: u32,
+    pub peak_memory_bytes: Option<u64>,
+    pub peak_memory_source: Option<PeakMemorySource>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -576,6 +586,12 @@ impl ChildProcesses {
                 .sampled_peak_memory_bytes
                 .max(usage.sampled_peak_memory_bytes);
             total.memory_samples += usage.memory_samples;
+            if total.peak_memory_source.is_none()
+                || usage.peak_memory_bytes > total.peak_memory_bytes
+            {
+                total.peak_memory_bytes = usage.peak_memory_bytes;
+                total.peak_memory_source = usage.peak_memory_source;
+            }
         }
         Ok(output)
     }
@@ -622,6 +638,9 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
         }
     }
     let usage = unsafe { usage.assume_init() };
+    let sampled_peak_memory_bytes = memory.peak_bytes.filter(|_| memory.samples > 0);
+    let (peak_memory_bytes, peak_memory_source) =
+        child_peak_memory(usage.ru_maxrss, sampled_peak_memory_bytes);
     stdout_read?;
     let stderr = stderr?;
     let microseconds = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
@@ -634,10 +653,42 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
         Some(ChildUsage {
             processes: 1,
             cpu_ns: (microseconds(usage.ru_utime) + microseconds(usage.ru_stime)) * 1_000,
-            sampled_peak_memory_bytes: memory.peak_bytes,
+            sampled_peak_memory_bytes,
             memory_samples: memory.samples,
+            peak_memory_bytes,
+            peak_memory_source,
         }),
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn child_peak_memory(
+    maximum_resident_set_size_kilobytes: libc::c_long,
+    sampled_peak_bytes: Option<u64>,
+) -> (Option<u64>, Option<PeakMemorySource>) {
+    let maximum_resident_set_size_bytes = maximum_resident_set_size_kilobytes.max(0) as u64 * 1024;
+    let harness_peak_bytes =
+        proc_file_bytes(std::process::id(), Path::new("/proc/self/status"), "VmHWM:").ok();
+    let childs_own_peak_bytes = harness_peak_bytes
+        .filter(|&harness| maximum_resident_set_size_bytes > harness)
+        .map(|_| maximum_resident_set_size_bytes);
+    let (bytes, source) = match (childs_own_peak_bytes, sampled_peak_bytes) {
+        (Some(own), Some(sampled)) if sampled > own => {
+            (Some(sampled), PeakMemorySource::LargestReading)
+        }
+        (Some(own), _) => (Some(own), PeakMemorySource::Wait4MaximumResidentSetSize),
+        (None, Some(sampled)) => (Some(sampled), PeakMemorySource::LargestReading),
+        (None, None) => (None, PeakMemorySource::NoReadingDuringRun),
+    };
+    (bytes, Some(source))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn child_peak_memory(
+    _maximum_resident_set_size: libc::c_long,
+    _sampled_peak_bytes: Option<u64>,
+) -> (Option<u64>, Option<PeakMemorySource>) {
+    (None, None)
 }
 
 #[cfg(not(unix))]

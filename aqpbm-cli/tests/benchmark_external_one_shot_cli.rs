@@ -274,7 +274,7 @@ fn duckdb_loads_runs_and_reports_against_itself() {
         assert!(row["cpu_and_memory_source"].contains("wait4"), "{row:?}");
         for column in [
             "hot_median_harness_cpu_seconds",
-            "hot_median_sampled_peak_memory_bytes",
+            "hot_median_peak_memory_bytes",
         ] {
             assert!(
                 row[column].parse::<f64>().is_ok_and(|value| value > 0.0),
