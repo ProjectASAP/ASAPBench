@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::harness::cgroup::CgroupSource;
+use crate::harness::cgroup::{CgroupCpu, CgroupMemory, CgroupSource};
 use crate::harness::data::{workload_sample_chunks, DataError};
 use crate::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineError, EngineUnderTest, InstalledArm, MeasuredUsage,
@@ -208,9 +208,9 @@ pub fn run_arm(
         CpuAccounting::Cgroup(source) => Some(source),
         _ => None,
     };
-    let server_before = server_cgroup
+    let mut server_before = server_cgroup
         .as_ref()
-        .map(|source| Ok::<_, ProtocolError>((source.cpu()?.usage_ns, source.memory()?)))
+        .map(ServerBaseline::read)
         .transpose()?;
     let server_pids = match engine.cpu_accounting() {
         CpuAccounting::Processes(pids) => Some(pids),
@@ -242,12 +242,20 @@ pub fn run_arm(
             core,
             probe,
             &clock,
-            server_cgroup.as_ref(),
-            server_before.map(|(before_ns, _)| before_ns),
+            server_cgroup.as_ref().zip(server_before.as_mut()),
         )?
     } else {
         steps_on_every_install_at_once(
-            engine, workload, data_root, arm, schedule, protocol, core, probe, &clock,
+            engine,
+            workload,
+            data_root,
+            arm,
+            schedule,
+            protocol,
+            core,
+            probe,
+            &clock,
+            server_cgroup.as_ref().zip(server_before.as_mut()),
         )?
     };
 
@@ -277,19 +285,78 @@ pub fn run_arm(
         answers,
         footprint,
         ingested_samples,
-        server_memory_before: server_before.map(|(_, memory)| memory),
+        server_memory_before: server_before.map(|before| before.memory),
         server_memory_after: server_after.map(|(_, memory)| memory),
         server_process_memory_before: process_memory_before,
         server_process_memory_after: process_memory_after,
-        server_cpu_ns_whole_arm: server_before.zip(server_after).map(
-            |((before_ns, _), (after_ns, _))| {
+        server_cpu_ns_whole_arm: server_before
+            .zip(server_after)
+            .map(|(before, (after_ns, _))| {
                 server_cpu_ns_of_earlier_installs
-                    + after_ns.saturating_sub(server_cpu_ns_at_last_install.unwrap_or(before_ns))
-            },
-        ),
+                    + after_ns.saturating_sub(
+                        server_cpu_ns_at_last_install.unwrap_or(before.reading.cpu.usage_ns),
+                    )
+            }),
         cpu_source: clock.cpu_source(),
         installs_held: installs.len() as u32,
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GroupReading {
+    directory_inode: Option<u64>,
+    cpu: CgroupCpu,
+}
+
+impl GroupReading {
+    fn read(source: &CgroupSource) -> Result<GroupReading, ProtocolError> {
+        Ok(GroupReading {
+            directory_inode: source.directory_inode()?,
+            cpu: source.cpu()?,
+        })
+    }
+
+    fn group_recreated_since(&self, earlier: &GroupReading) -> bool {
+        self.directory_inode != earlier.directory_inode
+            || self.cpu.usage_ns < earlier.cpu.usage_ns
+            || self.cpu.nr_throttled < earlier.cpu.nr_throttled
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ServerBaseline {
+    reading: GroupReading,
+    memory: CgroupMemory,
+}
+
+impl ServerBaseline {
+    fn read(source: &CgroupSource) -> Result<ServerBaseline, ProtocolError> {
+        let reading = GroupReading::read(source)?;
+        Ok(ServerBaseline {
+            reading,
+            memory: source.memory()?,
+        })
+    }
+}
+
+fn take_baseline_again_if_recreated(
+    source: &CgroupSource,
+    before_install: &GroupReading,
+    clock: &EngineClock,
+    baseline: &mut ServerBaseline,
+) -> Result<(GroupReading, bool), ProtocolError> {
+    let after_install = GroupReading::read(source)?;
+    let recreated = after_install.group_recreated_since(before_install);
+    if recreated {
+        *baseline = ServerBaseline {
+            reading: after_install,
+            memory: source.memory()?,
+        };
+        if let EngineClock::Cgroup(clock) = clock {
+            clock.take_baseline_again()?;
+        }
+    }
+    Ok((after_install, recreated))
 }
 
 struct Steps {
@@ -313,11 +380,16 @@ fn steps_on_every_install_at_once(
     core: usize,
     probe: &mut dyn LoadProbe,
     clock: &EngineClock,
+    server: Option<(&CgroupSource, &mut ServerBaseline)>,
 ) -> Result<Steps, ArmRunError> {
     let runs = (protocol.warmup_runs + protocol.measured_runs) as usize;
     let mut installs: Vec<Box<dyn InstalledArm>> = (0..runs)
         .map(|_| engine.install(workload, arm))
         .collect::<Result<_, _>>()?;
+    if let Some((source, baseline)) = server {
+        let before_installs = baseline.reading;
+        take_baseline_again_if_recreated(source, &before_installs, clock, baseline)?;
+    }
 
     let mut ingest = Vec::new();
     let mut ingested_samples: u64 = 0;
@@ -386,19 +458,12 @@ fn steps_one_install_at_a_time(
     core: usize,
     probe: &mut dyn LoadProbe,
     clock: &EngineClock,
-    server_cgroup: Option<&CgroupSource>,
-    server_cpu_ns_before: Option<u64>,
+    mut server: Option<(&CgroupSource, &mut ServerBaseline)>,
 ) -> Result<Steps, ArmRunError> {
     let one_call = Protocol {
         warmup_runs: 0,
         measured_runs: 1,
         ..protocol.clone()
-    };
-    let server_cpu_ns = || {
-        server_cgroup
-            .map(|source| source.cpu().map(|cpu| cpu.usage_ns))
-            .transpose()
-            .map_err(ProtocolError::from)
     };
     let mut measured_ingest: Vec<Vec<JobRecord>> = Vec::new();
     let mut measured_evaluate: Vec<Vec<JobRecord>> = Vec::new();
@@ -406,19 +471,32 @@ fn steps_one_install_at_a_time(
     let mut answers = Vec::new();
     let mut ingested_samples = 0;
     let mut server_cpu_ns_of_earlier_installs = 0;
-    let mut server_cpu_ns_at_last_install = server_cpu_ns_before;
+    let mut server_cpu_ns_at_last_install = server
+        .as_ref()
+        .map(|(_, baseline)| baseline.reading.cpu.usage_ns);
+    let mut reading_before_install = server.as_ref().map(|(_, baseline)| baseline.reading);
     for run in 0..protocol.warmup_runs + protocol.measured_runs {
         if let Some(previous) = last.take() {
-            if let (Some(started_ns), Some(ended_ns)) =
-                (server_cpu_ns_at_last_install, server_cpu_ns()?)
+            reading_before_install = server
+                .as_ref()
+                .map(|(source, _)| GroupReading::read(source))
+                .transpose()?;
+            if let (Some(started_ns), Some(ended)) =
+                (server_cpu_ns_at_last_install, reading_before_install)
             {
-                server_cpu_ns_of_earlier_installs += ended_ns.saturating_sub(started_ns);
+                server_cpu_ns_of_earlier_installs += ended.cpu.usage_ns.saturating_sub(started_ns);
             }
             drop(previous);
         }
         let mut install = engine.install(workload, arm)?;
-        if run > 0 {
-            server_cpu_ns_at_last_install = server_cpu_ns()?;
+        if let (Some((source, baseline)), Some(before_install)) =
+            (server.as_mut(), reading_before_install.as_ref())
+        {
+            let (after_install, recreated) =
+                take_baseline_again_if_recreated(source, before_install, clock, baseline)?;
+            if run > 0 || recreated {
+                server_cpu_ns_at_last_install = Some(after_install.cpu.usage_ns);
+            }
         }
         answers.clear();
         ingested_samples = 0;

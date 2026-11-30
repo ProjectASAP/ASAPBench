@@ -175,12 +175,13 @@ impl CpuClock for ProcessesCpuClock {
 /// its own cgroup v2 group, read locally or over SSH on the server host. Process CPU is the group's `cpu.stat` `usage_usec` (µs resolution,
 /// every thread and child of the group); thread CPU is 0; wall time is the
 /// OS monotonic clock. A reading whose `nr_throttled` is above the one at
-/// creation is [`ProtocolError::CgroupThrottled`]: a CPU quota stopped the
-/// server, so the step's CPU is not the work's.
+/// creation, or at the last [`CgroupCpuClock::take_baseline_again`], is
+/// [`ProtocolError::CgroupThrottled`]: a CPU quota stopped the server, so
+/// the step's CPU is not the work's.
 #[derive(Debug)]
 pub struct CgroupCpuClock {
     source: CgroupSource,
-    nr_throttled_at_start: u64,
+    nr_throttled_at_start: Cell<u64>,
     last_process_cpu_ns: Cell<u64>,
     read_error: RefCell<Option<ProtocolError>>,
 }
@@ -191,17 +192,25 @@ impl CgroupCpuClock {
         let cpu = source.cpu()?;
         Ok(CgroupCpuClock {
             source,
-            nr_throttled_at_start: cpu.nr_throttled,
+            nr_throttled_at_start: Cell::new(cpu.nr_throttled),
             last_process_cpu_ns: Cell::new(cpu.usage_ns),
             read_error: RefCell::new(None),
         })
     }
 
+    pub fn take_baseline_again(&self) -> Result<(), ProtocolError> {
+        let cpu = self.source.cpu()?;
+        self.nr_throttled_at_start.set(cpu.nr_throttled);
+        self.last_process_cpu_ns.set(cpu.usage_ns);
+        Ok(())
+    }
+
     fn read_cpu_ns(&self) -> Result<u64, ProtocolError> {
         let cpu = self.source.cpu()?;
-        if cpu.nr_throttled > self.nr_throttled_at_start {
+        let nr_throttled_at_start = self.nr_throttled_at_start.get();
+        if cpu.nr_throttled > nr_throttled_at_start {
             return Err(ProtocolError::CgroupThrottled {
-                nr_throttled: cpu.nr_throttled - self.nr_throttled_at_start,
+                nr_throttled: cpu.nr_throttled - nr_throttled_at_start,
             });
         }
         Ok(cpu.usage_ns)
