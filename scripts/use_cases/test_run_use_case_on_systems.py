@@ -508,7 +508,7 @@ class FakeServer:
 
 
 def ran_result(ids):
-    job = {"median": {"wall_ns": 1_000_000}, "marks": []}
+    job = {"median": {"wall_ns": 1_000_000, "report": {"query_wall_ns": {i: 1_000_000 for i in ids}}}, "marks": []}
     return {"answers": [[1000, {i: [[{}, 1.0]] for i in ids}]], "evaluate": [job], "ingest": [job],
             "ingested_samples": 10, "cpu_source": "not measured"}
 
