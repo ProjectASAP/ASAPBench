@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -429,10 +430,16 @@ class BenchmarkExternalTest(unittest.TestCase):
 
 class BackendPinTest(unittest.TestCase):
     def build(self, root, commit):
-        os.makedirs(os.path.join(root, "target", "release"))
+        binaries = os.path.join(root, "target", "release")
+        os.makedirs(binaries)
+        record = f"commit {commit}\nrustc rustc 1.100.0\n"
+        for binary in ("control_plane", "data_plane"):
+            with open(os.path.join(binaries, binary), "wb") as f:
+                f.write(f"{binary} of {commit}".encode())
+            record += f"{binary}_sha256 {hashlib.sha256(f'{binary} of {commit}'.encode()).hexdigest()}\n"
         with open(os.path.join(root, "build.txt"), "w") as f:
-            f.write(f"commit {commit}\nrustc rustc 1.100.0\n")
-        return os.path.join(root, "target", "release")
+            f.write(record)
+        return binaries
 
     def test_the_pin_is_the_commit_the_backend_script_builds(self):
         with open(run_use_case_on_systems.BACKEND_PIN_SCRIPT) as f:
@@ -452,6 +459,24 @@ class BackendPinTest(unittest.TestCase):
                 run_use_case_on_systems.check_backend_pin(parser, args)
             run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
                 reference="victoriametrics", candidate="asapquery-backend", backend_dir=binaries))
+
+    def test_binaries_other_than_the_ones_build_txt_records_are_refused(self):
+        pinned = pinned_backend_commit()
+        with tempfile.TemporaryDirectory() as root:
+            binaries = self.build(os.path.join(root, "pinned"), pinned)
+            with open(os.path.join(binaries, "data_plane"), "ab") as f:
+                f.write(b" rebuilt from changed sources")
+            self.assertIsNone(backend_commit(binaries))
+            parser = run_use_case_on_systems.argparse.ArgumentParser()
+            for accepted in (None, pinned[:8]):
+                with self.assertRaises(SystemExit), mock.patch("sys.stderr") as stderr:
+                    run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
+                        reference="victoriametrics", candidate="asapquery-backend", backend_dir=binaries,
+                        accept_backend_commit=accepted))
+                self.assertIn("is not the data_plane", "".join(c.args[0] for c in stderr.write.call_args_list))
+            os.remove(os.path.join(binaries, "control_plane"))
+            self.assertEqual(run_use_case_on_systems.recorded_build(binaries), (pinned, ["control_plane",
+                                                                                         "data_plane"]))
 
     def test_another_commit_runs_when_accepted_and_the_output_records_it(self):
         pinned = pinned_backend_commit()
@@ -535,6 +560,22 @@ class VictoriaMetricsRefusalTest(unittest.TestCase):
                          [("q1", None, 1), ("q2", "unsupported function", 0), ("q3", None, 1)])
         self.assertEqual((summary["unsupported"], summary["failed"], summary["data writes"]),
                          ({"q2": "unsupported function"}, {}, 1))
+
+    def test_a_server_that_refuses_every_query_records_no_earlier_engine_run(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
+        with tempfile.TemporaryDirectory() as root:
+            earlier = os.path.join(root, "victoriametrics-run", "results", "victoriametrics")
+            os.makedirs(earlier)
+            with open(os.path.join(earlier, "engine-run-20261129T000000.000Z.json"), "w") as f:
+                json.dump({"harness_version": "earlier", "machine": {"cpu_model": "earlier"}}, f)
+            with mock.patch.object(run_use_case_on_systems, "start_victoriametrics", lambda args, workdir, name: (
+                        FakeServer(), ["--victoriametrics-url", "http://vm"], os.path.join(root, "d"))), \
+                    mock.patch.object(run_use_case_on_systems, "refused_queries",
+                                      lambda url, queries, at_ms: {"q1": "unsupported function"}):
+                document, _ = run_use_case_on_systems.run_unplanned(argparse.Namespace(speed=None, keep_data=True),
+                                                                    "victoriametrics", "spec.json", spec, root, None)
+        self.assertEqual((document["harness_version"], document["machine"]), (None, None))
+        self.assertEqual(document["queries"][0]["unsupported"], "unsupported function")
 
 
 def every(i, interval_ms):

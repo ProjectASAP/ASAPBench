@@ -1313,7 +1313,9 @@ def systems_dashboard(uid, use_case):
             '$merge([$v, {"run_id": $e.run_id, "system": $k, '
             '"write mode": $lookup($e.details, "write mode"), '
             '"unsupported": ( $u := $keys($v.unsupported); $exists($u) ? $join($u, ", ") : "" ), '
-            '"failed evaluations": ( $f := $lookup($v, "failed evaluations"); $count($keys($f)) > 0 ? $string($f) : "" ), '
+            '"failed evaluations": ( $f := $lookup($v, "failed evaluations"); '
+            '$t := $count($keys($f)) > 0 ? $string($f) : ""; $x := $lookup($v, "failed"); '
+            '$count($keys($x)) = 0 ? $t : ($t = "" ? "" : $t & "; ") & "failed: " & $string($x) ), '
             '"samples dropped": ( $d := $lookup($v, "samples dropped"); $count($keys($d)) > 0 ? $string($d) : "" )'
             '}]) })) }, []) )')
     b = Board()

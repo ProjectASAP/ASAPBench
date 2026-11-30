@@ -5,6 +5,10 @@
 # Environment:
 #   LISTEN_HOST     address the server listens on (required): a private (10/8, 172.16/12,
 #                   192.168/16) or loopback address; clients on its network connect without a password
+#                   (its interface's network, at most the private or loopback block it is in)
+#   TRUSTED_NETWORK the network whose clients connect without a password instead, e.g. 10.0.0.0/24
+#                   for a LISTEN_HOST on a /32 interface; it must lie inside 10/8, 172.16/12,
+#                   192.168/16 or 127/8
 #   IMAGE           the image, pinned by digest (default: PostgreSQL 17.12, TimescaleDB 2.32.1
 #                   and timescaledb_toolkit 1.29.0 below)
 #   DATABASE        the database created with both extensions (default: bench)
@@ -16,17 +20,45 @@ set -euo pipefail
 marker=.extbench-data-dir
 default_image=timescale/timescaledb-ha@sha256:3143e29f69e0e68c25071dca76307fa66b5a98c0cc5f33d1f5c1f9b0b4e085d4
 
-private_address() {
+private_block() {
   local a b c d
   IFS=. read -r a b c d <<<"$1" || return 1
   for octet in "$a" "$b" "$c" "$d"; do
-    [[ "$octet" =~ ^[0-9]+$ ]] && [ "$octet" -le 255 ] || return 1
+    [[ "$octet" =~ ^[0-9]+$ ]] && [ "$((10#$octet))" -le 255 ] || return 1
   done
-  [ "$a" = 10 ] && return 0
-  [ "$a" = 127 ] && return 0
-  [ "$a" = 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && return 0
-  [ "$a" = 192 ] && [ "$b" = 168 ] && return 0
+  a=$((10#$a)); b=$((10#$b))
+  [ "$a" = 10 ] && { echo 8; return 0; }
+  [ "$a" = 127 ] && { echo 8; return 0; }
+  [ "$a" = 172 ] && [ "$b" -ge 16 ] && [ "$b" -le 31 ] && { echo 12; return 0; }
+  [ "$a" = 192 ] && [ "$b" = 168 ] && { echo 16; return 0; }
   return 1
+}
+
+private_address() {
+  private_block "$1" >/dev/null
+}
+
+network_of() {
+  local a b c d address
+  IFS=. read -r a b c d <<<"$1"
+  address=$(( (10#$a << 24 | 10#$b << 16 | 10#$c << 8 | 10#$d) & (0xFFFFFFFF << (32 - $2)) ))
+  echo "$((address >> 24 & 255)).$((address >> 16 & 255)).$((address >> 8 & 255)).$((address & 255))/$2"
+}
+
+trusted_network() {
+  local host=$1 trusted=$2 prefix block address
+  prefix=$(ip -o -4 addr show | awk -v host="$host" '{split($4, cidr, "/"); if (cidr[1] == host) {print cidr[2]; exit}}')
+  [ -n "$prefix" ] || { echo "refused: LISTEN_HOST $host is not an address of this host" >&2; return 1; }
+  if [ -n "$trusted" ]; then
+    address=${trusted%/*}; prefix=${trusted#*/}
+    [[ "$trusted" == */* && "$prefix" =~ ^[0-9]+$ ]] && [ "$((10#$prefix))" -le 32 ] \
+      && block=$(private_block "$address") && [ "$((10#$prefix))" -ge "$block" ] \
+      || { echo "refused: TRUSTED_NETWORK $trusted is not a network inside 10/8, 172.16/12, 192.168/16 or 127/8" >&2; return 1; }
+    network_of "$address" "$((10#$prefix))"
+    return 0
+  fi
+  block=$(private_block "$host")
+  network_of "$host" "$(( prefix > block ? prefix : block ))"
 }
 
 action=${1:?up|down}; data_dir=$(realpath -m "${2:?data dir}")
@@ -54,11 +86,7 @@ if [ -n "${DATA_DIRECTORY:-}" ]; then
   esac
   mounts=(-v "$data_directory:$data_directory:ro")
 fi
-network=$(ip -o -4 addr show | awk -v host="$LISTEN_HOST" '{split($4, cidr, "/"); if (cidr[1] == host) {print cidr[2]; exit}}')
-[ -n "$network" ] || { echo "refused: LISTEN_HOST $LISTEN_HOST is not an address of this host" >&2; exit 1; }
-IFS=. read -r a b c d <<<"$LISTEN_HOST"
-address=$(( (a << 24 | b << 16 | c << 8 | d) & (0xFFFFFFFF << (32 - network)) ))
-network="$((address >> 24 & 255)).$((address >> 16 & 255)).$((address >> 8 & 255)).$((address & 255))/$network"
+network=$(trusted_network "$LISTEN_HOST" "${TRUSTED_NETWORK:-}") || exit 1
 
 if [ -e "$data_dir" ]; then
   [ -f "$data_dir/$marker" ] || { echo "refused: $data_dir exists and was not made by this script" >&2; exit 1; }

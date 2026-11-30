@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -34,6 +35,7 @@ SPEC_ARM = "noraw"
 REFERENCE_ARM = "noraw"
 BACKEND_ENV = "ASAPQUERY_BACKEND_DIR"
 BACKEND_PIN_SCRIPT = os.path.join(REPO, "scripts", "extbench-up-asapquery-backend.sh")
+BACKEND_BINARIES = ("control_plane", "data_plane")
 READY_SECONDS = 60
 
 
@@ -623,13 +625,40 @@ def backend_source(backend_dir):
     return built_from if os.path.isdir(os.path.join(built_from, ".git")) else build
 
 
+def backend_build_record(backend_dir):
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(backend_dir))), "build.txt")
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def recorded_build(backend_dir):
+    record = backend_build_record(backend_dir)
+    if not os.path.exists(record):
+        return None, []
+    with open(record) as f:
+        text = f.read()
+    found = re.search(r"^commit ([0-9a-f]{40})$", text, re.M)
+    if not found:
+        return None, []
+    unrecorded = []
+    for binary in BACKEND_BINARIES:
+        recorded = re.search(rf"^{binary}_sha256 ([0-9a-f]{{64}})$", text, re.M)
+        path = os.path.join(backend_dir, binary)
+        if not recorded or not os.path.isfile(path) or file_sha256(path) != recorded.group(1):
+            unrecorded.append(binary)
+    return found.group(1), unrecorded
+
+
 def backend_commit(backend_dir):
-    record = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(backend_dir))), "build.txt")
-    if os.path.exists(record):
-        with open(record) as f:
-            found = re.search(r"^commit ([0-9a-f]{40})$", f.read(), re.M)
-        if found:
-            return found.group(1)
+    recorded, unrecorded = recorded_build(backend_dir)
+    if recorded:
+        return None if unrecorded else recorded
     repo = backend_source(backend_dir)
     if not os.path.isdir(os.path.join(repo, ".git")):
         return None
@@ -658,6 +687,11 @@ def backend_rev(backend_dir):
 def check_backend_pin(parser, args):
     if BACKEND not in (NAMES[args.reference], NAMES[args.candidate]):
         return
+    unrecorded = recorded_build(args.backend_dir)[1]
+    if unrecorded:
+        parser.error(f"{os.path.join(args.backend_dir, unrecorded[0])} is not the {unrecorded[0]} "
+                     f"{backend_build_record(args.backend_dir)} records: build it again with "
+                     "scripts/extbench-up-asapquery-backend.sh build <dir> and pass --backend-dir <dir>/target/release")
     pinned, commit = pinned_backend_commit(), backend_commit(args.backend_dir)
     accepted = getattr(args, "accept_backend_commit", None)
     if commit is None:
@@ -730,6 +764,7 @@ def refused_queries(url, queries, at_ms):
 
 def victoriametrics_cells(args, engine, workdir, name, spec, queries, alone=False):
     path = os.path.join(workdir, f"{name}-run")
+    shutil.rmtree(path, ignore_errors=True)
     server, flags, data = start_victoriametrics(args, workdir, name)
     try:
         refused = {} if alone else refused_queries(flags[1], queries, spec.get("start_ms", 0))
