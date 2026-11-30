@@ -184,13 +184,33 @@ def run_directory(path, spec, queries, variant, name):
     shutil.rmtree(path, ignore_errors=True)
     for sub in ("workloads", "data", "plans", "results"):
         os.makedirs(os.path.join(path, sub))
-    name = workload_name(name)
-    with open(os.path.join(path, "workloads", f"{name}.json"), "w") as f:
-        json.dump({**spec, "name": name, "queries": list(queries), "each_query_from_own_window": True}, f)
     os.makedirs(os.path.join(path, "plans", variant))
     with open(os.path.join(path, "plans", variant, "variant.json"), "w") as f:
         json.dump({"substitutions_allowed": True, "plans": False}, f)
+    return added_workload(path, spec, queries, name)
+
+
+def added_workload(path, spec, queries, name):
+    name = workload_name(name)
+    with open(os.path.join(path, "workloads", f"{name}.json"), "w") as f:
+        json.dump({**spec, "name": name, "queries": list(queries), "each_query_from_own_window": True}, f)
     return name
+
+
+def workloads_directory(path, spec, groups, variant):
+    (first, queries), rest = groups[0], groups[1:]
+    names = [run_directory(path, spec, queries, variant, first)]
+    names += [added_workload(path, spec, members, name) for name, members in rest]
+    return [(name, members) for name, (_, members) in zip(names, groups)]
+
+
+def interval_groups(name, queries):
+    by_interval = {}
+    for q in queries:
+        by_interval.setdefault(q["evaluation_interval_ms"], []).append(q)
+    if len(by_interval) == 1:
+        return [(name, list(queries))]
+    return [(f"{name}-every-{interval}ms", members) for interval, members in by_interval.items()]
 
 
 def benchmark_external(args, engine, path, flags, server):
@@ -298,6 +318,20 @@ def asked_document(spec, system, queries, outcome, speed, record=None):
     return {"schema_version": 1, "use_case": use_case_label(spec), "system": system, "samples": stats["samples"],
             "run_seconds": None, "write": stats, "queries": out, "evaluation steps": evaluation_steps(result),
             **harness_fields(record)}
+
+
+def asked_cells(spec, system, cells, speed, record=None):
+    if not cells:
+        return asked_document(spec, system, [], (None, None), speed, record)
+    documents = [asked_document(spec, system, members, outcome, speed, record) for members, outcome in cells]
+    if len(documents) == 1:
+        return documents[0]
+    stats = write_stats([outcome[0] for _, outcome in cells])
+    stats["speed"] = speed
+    by_id = {q["id"]: q for document in documents for q in document["queries"]}
+    return {**documents[0], "samples": stats["samples"], "write": stats,
+            "queries": [by_id[q["id"]] for q in spec["queries"] if q["id"] in by_id],
+            "evaluation steps": [step for document in documents for step in document["evaluation steps"]]}
 
 
 def scored(args, spec_path, document, exact_path, out):
@@ -664,40 +698,42 @@ def refused_queries(url, queries, at_ms):
     return refused
 
 
-def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
-    engine = system
-    name = engine
+def victoriametrics_cells(args, engine, workdir, name, spec, queries):
     path = os.path.join(workdir, f"{name}-run")
     server, flags, data = start_victoriametrics(args, workdir, name)
     try:
-        refused = refused_queries(flags[1], spec["queries"], spec.get("start_ms", 0))
-        asked = [q for q in spec["queries"] if q["id"] not in refused]
+        refused = refused_queries(flags[1], queries, spec.get("start_ms", 0))
+        asked = [q for q in queries if q["id"] not in refused]
+        workloads = workloads_directory(path, spec, interval_groups(name, asked), "query-text") if asked else []
         if asked:
-            workload_ = run_directory(path, spec, asked, "query-text", name)
             benchmark_external(args, engine, path, flags, server)
         disk = directory_bytes(data)
     finally:
         server.stop()
-    outcome = cell_of(path, engine, workload_, "query-text") if asked else (None, None)
-    document = asked_document(spec, NAMES[system], asked, outcome, args.speed, engine_run_record(path, engine))
+    disk = max(disk, directory_bytes(data))
+    if not args.keep_data:
+        shutil.rmtree(data, ignore_errors=True)
+    cells = [(members, cell_of(path, engine, workload_, "query-text")) for workload_, members in workloads]
+    return refused, cells, disk, engine_run_record(path, engine)
+
+
+def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
+    engine = system
+    name = engine
+    refused, cells, disk, record = victoriametrics_cells(args, engine, workdir, name, spec, spec["queries"])
+    document = asked_cells(spec, NAMES[system], cells, args.speed, record)
     by_id = {q["id"]: q for q in document["queries"]}
     document["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, refused[q["id"]])
                            for q in spec["queries"]]
     document = scored_if_exact(args, spec_path, document, truth_path, os.path.join(workdir, f"{name}.json"))
-    summary = system_summary(document, [outcome[0]], max(disk, directory_bytes(data)))
-    if not args.keep_data:
-        shutil.rmtree(data, ignore_errors=True)
+    summary = system_summary(document, [outcome[0] for _, outcome in cells], disk)
     return document, summary
 
 
-def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path):
+def backend_cell(args, system, spec, planned, queries, name, workdir):
     path = os.path.join(workdir, f"{name}-run")
-    workload_ = run_directory(path, spec, members, name, name)
-    try:
-        server, flags, views = start_backend(args, workdir, name, spec, planned)
-    except RuntimeError as refused:
-        lines = str(refused).strip().splitlines()
-        return None, f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
+    workload_ = run_directory(path, spec, queries, name, name)
+    server, flags, views = start_backend(args, workdir, name, spec, planned)
     try:
         benchmark_external(args, system, path, flags, server)
         disk = directory_bytes(views)
@@ -705,10 +741,26 @@ def run_group(args, system, spec_path, spec, planned, members, name, workdir, ex
         server.stop()
     if not args.keep_data:
         shutil.rmtree(views, ignore_errors=True)
-    outcome = cell_of(path, system, workload_, name)
-    document = asked_document(spec, NAMES[system], members, outcome, args.speed, engine_run_record(path, system))
+    return cell_of(path, system, workload_, name), disk, engine_run_record(path, system)
+
+
+def data_plane_refusal(refused):
+    lines = str(refused).strip().splitlines()
+    return f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
+
+
+def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path):
+    cells, disk, record = [], 0, None
+    for part, queries in interval_groups(name, members):
+        try:
+            outcome, used, record = backend_cell(args, system, spec, planned, queries, part, workdir)
+        except RuntimeError as refused:
+            return None, data_plane_refusal(refused)
+        disk = max(disk, used)
+        cells.append((queries, outcome))
+    document = asked_cells(spec, NAMES[system], cells, args.speed, record)
     document = scored_if_exact(args, spec_path, document, exact_path, os.path.join(workdir, f"{name}.json"))
-    return document, system_summary(document, [outcome[0]], disk)
+    return document, system_summary(document, [outcome[0] for _, outcome in cells], disk)
 
 
 def merged_groups(spec, ran):

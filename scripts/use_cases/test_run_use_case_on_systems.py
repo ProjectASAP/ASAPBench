@@ -450,6 +450,76 @@ class VictoriaMetricsRefusalTest(unittest.TestCase):
                          ({"q2": "unsupported function"}, {}, 1))
 
 
+def every(i, interval_ms):
+    return {**text_query(i), "evaluation_interval_ms": interval_ms}
+
+
+def harness_cell(path, engine, workload_, variant):
+    with open(os.path.join(path, "workloads", f"{workload_}.json")) as f:
+        queries = json.load(f)["queries"]
+    intervals = sorted({q["evaluation_interval_ms"] for q in queries})
+    if len(intervals) > 1:
+        return None, {"failed": f"workload {workload_}: query runs every {intervals[1]} ms but the first query "
+                                f"every {intervals[0]} ms; one interval per workload"}
+    return ran_result([q["id"] for q in queries]), None
+
+
+class EvaluationIntervalsTest(unittest.TestCase):
+    def spec(self):
+        return {"name": "x", "start_ms": 0, "duration_ms": 120000, "metrics": [],
+                "queries": [every("q10", 10000), every("q60", 60000), every("r10", 10000)]}
+
+    def test_one_interval_is_one_workload_and_two_are_one_workload_each(self):
+        self.assertEqual(run_use_case_on_systems.interval_groups("vm", [every("a", 10000), every("b", 10000)]),
+                         [("vm", [every("a", 10000), every("b", 10000)])])
+        self.assertEqual([(name, [q["id"] for q in members])
+                          for name, members in run_use_case_on_systems.interval_groups("vm", self.spec()["queries"])],
+                         [("vm-every-10000ms", ["q10", "r10"]), ("vm-every-60000ms", ["q60"])])
+
+    def test_victoriametrics_answers_queries_of_two_intervals_from_one_server(self):
+        spec, started = self.spec(), []
+
+        def start(args, workdir, name):
+            started.append(name)
+            return FakeServer(), ["--victoriametrics-url", "http://vm"], os.path.join(workdir, "d")
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(run_use_case_on_systems, "start_victoriametrics", start), \
+                mock.patch.object(run_use_case_on_systems, "refused_queries", lambda url, queries, at_ms: {}), \
+                mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
+                mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
+            document, summary = run_use_case_on_systems.run_unplanned(
+                argparse.Namespace(speed=None, keep_data=True), "victoriametrics", "spec.json", spec, root, None)
+            self.assertEqual(sorted(os.listdir(os.path.join(root, "victoriametrics-run", "workloads"))),
+                             ["victoriametrics-every-10000ms.json", "victoriametrics-every-60000ms.json"])
+        self.assertEqual(started, ["victoriametrics"])
+        self.assertEqual([(q["id"], q["evaluations"], "failed" in q) for q in document["queries"]],
+                         [("q10", 1, False), ("q60", 1, False), ("r10", 1, False)])
+        self.assertEqual((summary["failed"], summary["data writes"]), ({}, 2))
+
+    def test_the_backend_runs_one_data_plane_per_interval_of_a_planning_group(self):
+        spec, started = self.spec(), []
+
+        def start(args, workdir, name, spec_, plan):
+            started.append(name)
+            return FakeServer(), [], os.path.join(workdir, "v")
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(run_use_case_on_systems, "plan_groups",
+                                  lambda binary, spec_, arm, workdir, calls=None: (
+                                      [("plan.json", {}, list(spec_["queries"]))], {})), \
+                mock.patch.object(run_use_case_on_systems, "start_backend", start), \
+                mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
+                mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
+            args = argparse.Namespace(backend_dir=root, speed=None, keep_data=True)
+            asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
+                args, "asapquery-backend", "spec.json", spec, "noraw", root, None)
+        self.assertEqual(started, ["noraw-every-10000ms", "noraw-every-60000ms"])
+        self.assertEqual([(q["id"], q["evaluations"], "failed" in q) for q in asked["queries"]],
+                         [("q10", 1, False), ("q60", 1, False), ("r10", 1, False)])
+        self.assertEqual((unsupported, summary["failed"], summary["data writes"]), ({}, {}, 2))
+
+
 class ReferenceBackendTest(unittest.TestCase):
     def systems(self, root, planned, unplannable):
         def plan_groups_(binary, spec, arm, workdir, calls=None):
