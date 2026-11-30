@@ -65,6 +65,7 @@ use aqpbm_core::harness::engine::{
 use serde_json::Value;
 
 use super::plan_file::{PlanFile, PlanOperator, RangeKind, SummaryFamily};
+use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use super::victoriametrics::{
     translate, MetricsQlQuery, StreamAggregation, VictoriaMetricsDeployment,
@@ -103,6 +104,8 @@ pub struct VictoriaMetricsEngine {
     /// ms (0 before any).
     newest_sample_wall_ms: Arc<AtomicI64>,
     runs_per_arm: u32,
+    installed_once: AtomicBool,
+    restart_command: Option<String>,
 }
 
 /// Installs so far in this process, for each install's config nonce.
@@ -124,6 +127,7 @@ const PREVIOUS_SAMPLE_LOOKBACK_MS: i64 = 600_000;
 /// The least time between installing an arm and its first data, so the
 /// data starts after the reloaded config's first tick.
 const START_MARGIN_MS: i64 = 2_000;
+const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl VictoriaMetricsEngine {
     /// Connects to the server and reads its version.
@@ -145,7 +149,25 @@ impl VictoriaMetricsEngine {
             arm_installed: Arc::new(AtomicBool::new(false)),
             newest_sample_wall_ms: Arc::new(AtomicI64::new(0)),
             runs_per_arm: 1,
+            installed_once: AtomicBool::new(false),
+            restart_command: None,
         })
+    }
+
+    fn restart_after_the_first_install(&self) -> Result<(), EngineError> {
+        if !self.installed_once.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(command) = self.restart_command.as_deref() else {
+            return Ok(());
+        };
+        restart_and_wait(
+            "VictoriaMetrics",
+            Some(command),
+            RESTART_READY_TIMEOUT,
+            || self.http.get("/metrics", &[]).is_ok(),
+        )
+        .inspect_err(|_| self.arm_installed.store(false, Ordering::SeqCst))
     }
 
     fn install_query_text(
@@ -164,6 +186,7 @@ impl VictoriaMetricsEngine {
                     .into(),
             ));
         }
+        self.restart_after_the_first_install()?;
         let mut installed = VictoriaMetricsQueryTextArm {
             http: self.http.clone(),
             arm_installed: Arc::clone(&self.arm_installed),
@@ -255,6 +278,7 @@ impl EngineUnderTest for VictoriaMetricsEngine {
                     .into(),
             ));
         }
+        self.restart_after_the_first_install()?;
         // From here on, dropping the arm unloads its config and frees the engine.
         let mut installed = VictoriaMetricsArm {
             http: self.http.clone(),
@@ -1123,6 +1147,11 @@ pub struct VictoriaMetricsOptions {
     pub speed: Option<f64>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,
+    #[arg(
+        long,
+        help = "A shell command that restarts the VictoriaMetrics server with its data deleted, e.g. `scripts/extbench-up-victoriametrics.sh restart /data/run-1/victoriametrics`, run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm without a plan file can run with warm-up and more than one measured run (engine `victoriametrics`)"
+    )]
+    pub victoriametrics_restart_command: Option<String>,
 }
 
 pub fn periodic_queries(
@@ -1134,6 +1163,13 @@ pub fn periodic_queries(
         anyhow::bail!("engine victoriametrics needs --victoriametrics-url");
     };
     let cgroup = options.cgroup.source();
+    if protocol.warmup_runs + protocol.measured_runs != 1
+        && options.victoriametrics_restart_command.is_none()
+    {
+        anyhow::bail!(
+            "engine victoriametrics deletes an earlier run's series but the server keeps their data until a background merge drops it: pass --warmup 0 --runs 1, or give --victoriametrics-restart-command"
+        );
+    }
     check_speed(options.speed)?;
     let mut engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url,
@@ -1143,5 +1179,6 @@ pub fn periodic_queries(
         speed: options.speed,
     })?;
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
+    engine.restart_command = options.victoriametrics_restart_command;
     Ok(Box::new(engine))
 }

@@ -210,9 +210,9 @@ fn the_clickhouse_engine_needs_its_server() {
 }
 
 /// X4: engine `victoriametrics` needs its server, cgroup directory and
-/// config file; it takes any warm-up and run count, since it runs one
-/// install at a time and an arm with a plan file is refused more than one
-/// run when it installs.
+/// config file; it takes any warm-up and run count with a restart command,
+/// since it runs one install at a time and an arm with a plan file is
+/// refused more than one run when it installs.
 #[test]
 fn the_victoriametrics_engine_needs_its_server() {
     let run = fixture("x4");
@@ -237,6 +237,15 @@ fn the_victoriametrics_engine_needs_its_server() {
         "--victoriametrics-stream-aggregation-config",
         "/data/victoriametrics/config/stream-aggregation.yaml",
     ]);
+    let out = approxbench(&with_server);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--warmup 0 --runs 1")
+            && stderr.contains("--victoriametrics-restart-command"),
+        "{stderr}"
+    );
+    with_server.extend(["--victoriametrics-restart-command", "true"]);
     let out = approxbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);

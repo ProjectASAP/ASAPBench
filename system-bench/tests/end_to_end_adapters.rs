@@ -316,18 +316,53 @@ fn repeated_runs_install_one_after_another_and_a_plan_file_runs_once() {
         ..query_text_arm()
     };
 
-    let matches = periodic_options::<VictoriaMetricsOptions>(&[
+    let without_restart = periodic_options::<VictoriaMetricsOptions>(&[
         "--victoriametrics-url",
         &url,
         "--server-cgroup-directory",
         group,
     ]);
-    let engine = victoriametrics_server::periodic_queries(&matches, &Protocol::default()).unwrap();
+    let refused = victoriametrics_server::periodic_queries(&without_restart, &Protocol::default())
+        .err()
+        .unwrap();
+    assert!(
+        refused
+            .to_string()
+            .contains("--victoriametrics-restart-command"),
+        "{refused}"
+    );
+    let one_run = Protocol {
+        warmup_runs: 0,
+        measured_runs: 1,
+        ..Protocol::default()
+    };
+    let engine = victoriametrics_server::periodic_queries(&without_restart, &one_run).unwrap();
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    let restarted = std::env::temp_dir().join(format!(
+        "system-bench-victoriametrics-restarted-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&restarted);
+    let restart_command = format!("touch '{}'", restarted.display());
+    let with_restart = periodic_options::<VictoriaMetricsOptions>(&[
+        "--victoriametrics-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+        "--victoriametrics-restart-command",
+        &restart_command,
+    ]);
+    let engine =
+        victoriametrics_server::periodic_queries(&with_restart, &Protocol::default()).unwrap();
     assert!(engine.holds_one_install_at_a_time());
     let refused = engine.install(&workload(), &with_plan).err().unwrap();
     assert!(refused.0.contains("--warmup 0 --runs 1"), "{}", refused.0);
     drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(!restarted.exists());
     drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(restarted.exists());
+    let _ = std::fs::remove_file(&restarted);
 
     let without_restart = periodic_options::<AsapqueryBackendOptions>(&[
         "--asapquery-backend-url",
