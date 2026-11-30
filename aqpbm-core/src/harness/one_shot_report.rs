@@ -639,8 +639,6 @@ impl OneShotReport {
             "first run wall s".into(),
             "hot median wall s".into(),
             "hot median engine s".into(),
-            "hot median harness CPU s".into(),
-            "hot median peak memory MiB".into(),
         ];
         header.extend(
             self.baselines
@@ -652,6 +650,8 @@ impl OneShotReport {
             "runs over target".into(),
             "truth runs agree".into(),
             "answered exactly".into(),
+            "hot median harness CPU s".into(),
+            "hot median peak memory MiB".into(),
         ]);
         text.push_str(&format!("| {} |\n", header.join(" | ")));
         text.push_str(&format!("|{}\n", " --- |".repeat(header.len())));
@@ -664,11 +664,6 @@ impl OneShotReport {
                 format_for_reading(row.first_run_wall_seconds),
                 format_for_reading(row.hot_median_wall_seconds),
                 format_for_reading(row.hot_median_engine_seconds),
-                format_for_reading(row.hot_median_harness_cpu_seconds),
-                format_for_reading(
-                    row.hot_median_peak_memory_bytes
-                        .map(|bytes| bytes / (1024.0 * 1024.0)),
-                ),
             ];
             cells.extend(
                 row.speedups
@@ -684,6 +679,11 @@ impl OneShotReport {
                 format_flag(row.truth_runs_agree),
                 row.runs_answered_exactly
                     .map_or_else(String::new, |exact| format!("{exact}/{}", row.runs)),
+                format_for_reading(row.hot_median_harness_cpu_seconds),
+                format_for_reading(
+                    row.hot_median_peak_memory_bytes
+                        .map(|bytes| bytes / (1024.0 * 1024.0)),
+                ),
             ]);
             text.push_str(&format!("| {} |\n", cells.join(" | ")));
         }

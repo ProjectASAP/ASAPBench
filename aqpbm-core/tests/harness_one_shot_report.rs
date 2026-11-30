@@ -178,6 +178,17 @@ fn the_report_times_hot_runs_scores_against_the_truth_and_counts_misses() {
     assert_eq!(csv.lines().count(), 3);
     assert!(csv.lines().next().unwrap().contains("engine_time_covers"));
     let markdown = report.summary_markdown();
+    let table: Vec<&str> = markdown
+        .lines()
+        .skip_while(|line| !line.starts_with("| workload |"))
+        .collect();
+    assert_eq!(
+        table[0],
+        "| workload | engine/configuration | query | status | first run wall s | hot median wall s | hot median engine s | speedup over duckdb/exact | max relative error | runs over target | truth runs agree | answered exactly | hot median harness CPU s | hot median peak memory MiB |"
+    );
+    assert!(table[2..]
+        .iter()
+        .all(|row| row.matches(" | ").count() == table[0].matches(" | ").count()));
     assert!(markdown.contains("1/4 (target 0.05)"));
     assert!(markdown.contains("- pilotdb/five-percent: the driver's timer"));
     assert!(!markdown.contains("- duckdb/exact"));
