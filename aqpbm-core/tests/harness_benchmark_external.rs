@@ -1096,6 +1096,7 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
     let run = fixture(&temp, "{}", "{}");
     let engine = FakeEngine {
         cpu_accounting: CpuAccounting::NotMeasured,
+        engine_reported_cpu_ns: Some(2_000_000),
         ..FakeEngine::default()
     };
     let clocks = MeasurementClocks::with_calling_thread(&engine.clock);
@@ -1146,5 +1147,5 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
         .unwrap()
         .split(',')
         .collect();
-    assert_eq!(&row[4..9], ["not measured", "", "", "", ""]);
+    assert_eq!(&row[4..9], ["not measured", "", "", "2", ""]);
 }

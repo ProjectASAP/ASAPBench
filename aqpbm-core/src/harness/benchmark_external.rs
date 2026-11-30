@@ -985,6 +985,8 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
         row.query_cpu_ms_per_evaluation_measured_runs = measured_runs(&result.evaluate);
         row.query_cpu_ms_per_evaluation_min = totals.iter().copied().min().map(per_evaluation);
         row.query_cpu_ms_per_evaluation_max = totals.iter().copied().max().map(per_evaluation);
+    }
+    if evaluations > 0 {
         row.engine_counter_cpu_ms_per_evaluation = result
             .evaluate
             .iter()
