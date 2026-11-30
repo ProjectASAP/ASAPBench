@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dataset_tools"))
@@ -216,8 +217,8 @@ def cell_of(path, engine, workload_name_, variant):
     if outcome == "Ran":
         return read_json(os.path.join(results, f"{workload_name_}__{variant}.json")), None
     if "NoPlan" in outcome:
-        return None, outcome["NoPlan"]["reason"]
-    return None, outcome["NotRun"]["error"]
+        return None, {"unsupported": outcome["NoPlan"]["reason"]}
+    return None, {"failed": outcome["NotRun"]["error"]}
 
 
 def threshold_of(query):
@@ -244,10 +245,18 @@ def answered_query(query, result):
             "failures": [], "not_finite_answers": not_finite, "costs": costs, "answers": answers}
 
 
-def unsupported_query(query, reason):
+def unanswered_query(query, why):
     return {"id": query["id"], "promql": cases.promql(query), "unit": query.get("unit", ""),
             "threshold": threshold_of(query), "evaluations": 0, "failed_evaluations": 0,
-            "failures": [], "not_finite_answers": 0, "costs": [], "unsupported": reason}
+            "failures": [why["failed"]] if "failed" in why else [], "not_finite_answers": 0, "costs": [], **why}
+
+
+def unsupported_query(query, reason):
+    return unanswered_query(query, {"unsupported": reason})
+
+
+def failed_queries(document):
+    return {q["id"]: q["failed"] for q in document["queries"] if "failed" in q}
 
 
 def write_stats(results):
@@ -269,8 +278,8 @@ def evaluation_steps(result):
 
 
 def asked_document(spec, system, queries, outcome, speed):
-    result, reason = outcome
-    out = [answered_query(q, result) if result else unsupported_query(q, reason) for q in queries]
+    result, why = outcome
+    out = [answered_query(q, result) if result else unanswered_query(q, why) for q in queries]
     stats = write_stats([result])
     stats["speed"] = speed
     return {"schema_version": 1, "use_case": use_case_label(spec), "system": system, "samples": stats["samples"],
@@ -338,6 +347,7 @@ def system_summary(asked, results, disk_bytes=None):
     out.update(harness_measurements(results))
     out.update(latency(asked))
     out["unsupported"] = {q["id"]: q["unsupported"] for q in asked["queries"] if "unsupported" in q}
+    out["failed"] = failed_queries(asked)
     out["failed evaluations"] = {q["id"]: q["failed_evaluations"] for q in asked["queries"]
                                  if q["failed_evaluations"] and "unsupported" not in q}
     return out
@@ -350,6 +360,9 @@ def merged_exact(reference, truth, name=VICTORIAMETRICS):
         if "unsupported" in q:
             queries.append({**truth_by_id[q["id"]], "costs": []})
             sources[q["id"]] = f"the in-process exact plan: {name} does not support the query"
+        elif "failed" in q:
+            queries.append(q)
+            sources[q["id"]] = f"none: {name} failed while running: {q['failed']}"
         else:
             queries.append(q)
             sources[q["id"]] = name
@@ -456,10 +469,15 @@ def query_costs(run_id, use_case, signal, query, arm):
 def write_arm(data, case, run_id, exact, approx, unsupported, details, spec, candidate=BACKEND):
     use_case = exact["use_case"]
     exact_by_id = {q["id"]: q for q in exact["queries"]}
-    rows, errors, relative, costs, planned = [], [], [], [], []
+    rows, errors, relative, costs, planned, failed = [], [], [], [], [], {}
     for q in approx["queries"]:
         signal = case["signal"](q["id"])
         if q["id"] in unsupported:
+            costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], "exact")
+            continue
+        if "failed" in q or "failed" in exact_by_id[q["id"]]:
+            failed[q["id"]] = q.get("failed") or exact_by_id[q["id"]]["failed"]
+            costs += query_costs(run_id, use_case, signal, q, "approx")
             costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], "exact")
             continue
         rows += in_process.query_rows(run_id, use_case, signal, exact_by_id[q["id"]], q)
@@ -475,10 +493,15 @@ def write_arm(data, case, run_id, exact, approx, unsupported, details, spec, can
         write_run(data, run_id, use_case, costs, details, case["split"])
         print(f"{run_id}: no query answered by {candidate}; only costs written", file=sys.stderr)
         return
-    if unsupported:
+    if unsupported or failed:
         partial = case.get("supported_rules")
-        if partial is None:
+        if partial is None and unsupported:
             raise RuntimeError(f"{run_id}: {use_case} has no rules without {sorted(unsupported)}")
+        if partial is None:
+            write_run(data, run_id, use_case, rows + costs, details, case["split"])
+            print(f"{run_id}: no decisions: {use_case} has no rules without the failed queries {failed}",
+                  file=sys.stderr)
+            return
         derived = partial(rows, planned)
     else:
         derived = case["derive"](rows, planned, bounds.PLAIN, None)
@@ -492,10 +515,11 @@ def write_arm(data, case, run_id, exact, approx, unsupported, details, spec, can
     for signal, by_arm in details.get("scenario", {}).items():
         if signal in details["fidelity"]:
             details["fidelity"][signal]["fidelity"] += in_process.caught_text(by_arm)
-    if "stage2" in case and not unsupported:
+    if "stage2" in case and not unsupported and not failed:
         details["stage2"] = case["stage2"](derived, errors)
     write_run(data, run_id, use_case, rows + derived + costs, details, case["split"])
-    print(f"{run_id}: {len(planned)} queries, {len(unsupported)} not supported by {candidate}", file=sys.stderr)
+    print(f"{run_id}: {len(planned)} queries, {len(unsupported)} not supported by {candidate}, {len(failed)} failed",
+          file=sys.stderr)
 
 
 def backend_source(backend_dir):
@@ -577,19 +601,47 @@ def start_backend(args, workdir, name, spec, plan):
     return server, ["--asapquery-backend-url", url], views
 
 
+def victoriametrics_text(query):
+    return next((t["text"] for t in query["texts"] if t["language"] == "MetricsQl"), cases.promql(query))
+
+
+def refused_queries(url, queries, at_ms):
+    refused = {}
+    for q in queries:
+        target = f"{url}/api/v1/query?" + urllib.parse.urlencode(
+            {"query": victoriametrics_text(q), "time": f"{at_ms / 1000:.3f}", "nocache": "1"})
+        try:
+            get(target, timeout=60)
+        except urllib.error.HTTPError as error:
+            if not 400 <= error.code < 500:
+                raise
+            body = error.read().decode(errors="replace")
+            try:
+                refused[q["id"]] = json.loads(body).get("error") or body
+            except ValueError:
+                refused[q["id"]] = body
+    return refused
+
+
 def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
     engine = system
     name = engine
     path = os.path.join(workdir, f"{name}-run")
-    workload_ = run_directory(path, spec, spec["queries"], "query-text", name)
     server, flags, data = start_victoriametrics(args, workdir, name)
     try:
-        benchmark_external(args, engine, path, flags, server)
+        refused = refused_queries(flags[1], spec["queries"], spec.get("start_ms", 0))
+        asked = [q for q in spec["queries"] if q["id"] not in refused]
+        if asked:
+            workload_ = run_directory(path, spec, asked, "query-text", name)
+            benchmark_external(args, engine, path, flags, server)
         disk = directory_bytes(data)
     finally:
         server.stop()
-    outcome = cell_of(path, engine, workload_, "query-text")
-    document = asked_document(spec, NAMES[system], spec["queries"], outcome, args.speed)
+    outcome = cell_of(path, engine, workload_, "query-text") if asked else (None, None)
+    document = asked_document(spec, NAMES[system], asked, outcome, args.speed)
+    by_id = {q["id"]: q for q in document["queries"]}
+    document["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, refused[q["id"]])
+                           for q in spec["queries"]]
     document = scored_if_exact(args, spec_path, document, truth_path, os.path.join(workdir, f"{name}.json"))
     summary = system_summary(document, [outcome[0]], max(disk, directory_bytes(data)))
     if not args.keep_data:
@@ -636,6 +688,7 @@ def merged_groups(spec, ran):
                "peak resident bytes": max(peaks) if peaks else None}
     summary.update(latency(asked))
     summary["failed evaluations"] = {k: v for s in summaries for k, v in s["failed evaluations"].items()}
+    summary["failed"] = failed_queries(asked)
     return asked, summary
 
 
@@ -711,15 +764,17 @@ def query_report(spec, reference, approx, unsupported, plans, names):
     for q in spec["queries"]:
         exact = exact_by_id[q["id"]]
         report_row = {"promql": cases.promql(q), reference_name: evaluation_counts(exact)}
-        if "unsupported" in exact:
-            report_row[reference_name]["unsupported"] = exact["unsupported"]
+        for why in ("unsupported", "failed"):
+            if why in exact:
+                report_row[reference_name][why] = exact[why]
         if q["id"] in unsupported or q["id"] not in approx_by_id:
             report_row[candidate_name] = {"supported": False, "reason": unsupported.get(q["id"], "not asked")}
         else:
             answered = approx_by_id[q["id"]]
             expected = returned_by_time(exact)
             report_row[candidate_name] = {
-                "supported": True, **evaluation_counts(answered), "plan": plan_text(plans, q),
+                "supported": True, **({"failed": answered["failed"]} if "failed" in answered else {}),
+                **evaluation_counts(answered), "plan": plan_text(plans, q),
                 "evaluations returning a different series count":
                     sum(expected.get(t) != n for t, n in returned_by_time(answered).items()),
                 f"answers against {reference_name}": agreement.get(q["id"])}
@@ -920,6 +975,10 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             "trial": trial,
             "plans": {q["id"]: plan_text(plans, q) for q in spec["queries"] if q["id"] not in unsupported},
             "unsupported": {q: f"not supported by {names[1]}: {reason}" for q, reason in unsupported.items()},
+            "failed": {**{q: f"{names[0]} failed while running: {reason}"
+                          for q, reason in failed_queries(reference).items()},
+                       **{q: f"{names[1]} failed while running: {reason}"
+                          for q, reason in failed_queries(approx).items()}},
             "exact_plans": {q: source for q, source in sources.items()},
             "promql": {q["id"]: cases.promql(q) for q in spec["queries"]},
             "planner_rev": planner_pin,

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 
 import argparse
+import io
 import json
 import os
 import tempfile
 import unittest
+import urllib.error
+import urllib.parse
 from unittest import mock
 
 import run_use_case
@@ -237,13 +240,49 @@ class BenchmarkExternalTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path:
             results = os.path.join(path, "results", "victoriametrics")
             os.makedirs(results)
-            for name, outcome in (("a", "Ran"), ("b", {"NotRun": {"error": "query b: unsupported"}})):
+            for name, outcome in (("a", "Ran"), ("b", {"NotRun": {"error": "the job failed: query b: 422"}}),
+                                  ("c", {"NoPlan": {"reason": "ExcludedByDeployment"}})):
                 with open(os.path.join(results, f"{name}__v.cell.json"), "w") as f:
                     json.dump({"engine": "victoriametrics", "workload": name, "variant": "v", "outcome": outcome}, f)
             with open(os.path.join(results, "a__v.json"), "w") as f:
                 json.dump({"answers": []}, f)
             self.assertEqual(cell_of(path, "victoriametrics", "a", "v"), ({"answers": []}, None))
-            self.assertEqual(cell_of(path, "victoriametrics", "b", "v"), (None, "query b: unsupported"))
+            self.assertEqual(cell_of(path, "victoriametrics", "b", "v"),
+                             (None, {"failed": "the job failed: query b: 422"}))
+            self.assertEqual(cell_of(path, "victoriametrics", "c", "v"), (None, {"unsupported": "ExcludedByDeployment"}))
+
+    def test_a_run_that_failed_is_a_failure_of_each_query_not_a_query_the_system_does_not_support(self):
+        spec = {"name": "uc", "queries": [QUERY, {**QUERY, "id": "p99"}]}
+        document = run_use_case_on_systems.asked_document(spec, "VictoriaMetrics", spec["queries"],
+                                                          (None, {"failed": "the job failed: query p99: 422"}), None)
+        self.assertEqual([("unsupported" in q, q["failed"], q["failures"]) for q in document["queries"]],
+                         [(False, "the job failed: query p99: 422", ["the job failed: query p99: 422"])] * 2)
+        self.assertEqual(run_use_case_on_systems.failed_queries(document),
+                         {"p95": "the job failed: query p99: 422", "p99": "the job failed: query p99: 422"})
+        truth = {"queries": [{"id": "p95", "answers": answers((1.0, 0.0))}, {"id": "p99", "answers": []}]}
+        exact, sources = merged_exact(document, truth)
+        self.assertEqual(exact["queries"], document["queries"])
+        self.assertIn("failed while running", sources["p95"])
+        report = run_use_case_on_systems.query_report(
+            spec, document, {"queries": [dict(document["queries"][0]), {"id": "p99", "costs": []}]}, {}, {},
+            ("VictoriaMetrics", "ASAPQuery-backend"))
+        self.assertEqual(report["p95"]["VictoriaMetrics"]["failed"], "the job failed: query p99: 422")
+        self.assertEqual(report["p95"]["ASAPQuery-backend"]["failed"], "the job failed: query p99: 422")
+
+    def test_a_failed_query_is_neither_scored_nor_dropped_from_the_run(self):
+        answer = {"time": 60000, "series": {}, "value": 1.0}
+        exact = {"use_case": "uc", "queries": [{"id": "a", "unit": "s", "answers": [answer], "costs": []},
+                                               {"id": "b", "unit": "s", "answers": [answer], "costs": []}]}
+        approx = {"queries": [{"id": "a", "answers": [answer], "costs": []},
+                              {"id": "b", "failed": "the job failed: query b: 422", "costs": []}]}
+        case = {"signal": lambda query: "s", "split": {},
+                "derive": lambda *a: self.fail("decisions derived without query b")}
+        with tempfile.TemporaryDirectory() as data, mock.patch("sys.stderr"):
+            run_use_case_on_systems.write_arm(data, case, "r", exact, approx, {}, {"failed": {"b": "x"}}, {})
+            with open(os.path.join(data, "runs", "index.json")) as f:
+                self.assertEqual(json.load(f)[0]["details"], {"failed": {"b": "x"}})
+            with open(os.path.join(data, "runs", "r", "query_result.json")) as f:
+                self.assertEqual({r["labels"]["query"] for r in json.load(f)}, {"a"})
 
     def test_an_arm_result_becomes_answers_and_per_evaluation_costs(self):
         result = {"answers": [[60000, {"p95": [[{"host": "a"}, 2.0], [{"host": "b"}, None]]}],
@@ -321,6 +360,50 @@ def text_query(i):
             "evaluation_interval_ms": 1000}
 
 
+class VictoriaMetricsRefusalTest(unittest.TestCase):
+    def test_a_query_victoriametrics_refuses_before_the_data_is_unsupported(self):
+        def get_(url, timeout=5):
+            if "entropy_over_time" in urllib.parse.unquote_plus(url):
+                raise urllib.error.HTTPError(url, 422, "Unprocessable Entity", {}, io.BytesIO(
+                    b'{"status":"error","errorType":"422","error":"unsupported function \\"entropy_over_time\\""}'))
+            if "broken" in url:
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+            return 200, '{"status":"success","data":{"resultType":"vector","result":[]}}'
+
+        entropy = {"id": "entropy", "texts": [{"language": "PromQl", "text": "entropy_over_time(b[1m])"}]}
+        with mock.patch.object(run_use_case_on_systems, "get", get_):
+            self.assertEqual(run_use_case_on_systems.refused_queries("http://vm", [text_query("q1"), entropy], 0),
+                             {"entropy": 'unsupported function "entropy_over_time"'})
+            with self.assertRaises(urllib.error.HTTPError):
+                run_use_case_on_systems.refused_queries("http://vm", [text_query("broken")], 0)
+
+    def test_the_server_runs_only_the_queries_it_accepts_and_lists_the_others_as_unsupported(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [],
+                "queries": [text_query("q1"), text_query("q2"), text_query("q3")]}
+        asked = []
+
+        def cell_of_(path, engine, workload_, variant):
+            with open(os.path.join(path, "workloads", f"{workload_}.json")) as f:
+                asked.extend(q["id"] for q in json.load(f)["queries"])
+            return ran_result(asked), None
+
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(run_use_case_on_systems, "start_victoriametrics", lambda args, workdir, name: (
+                    FakeServer(), ["--victoriametrics-url", "http://vm"], os.path.join(root, "d"))), \
+                mock.patch.object(run_use_case_on_systems, "refused_queries",
+                                  lambda url, queries, at_ms: {"q2": "unsupported function"}), \
+                mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
+                mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
+            args = argparse.Namespace(speed=None, keep_data=True)
+            document, summary = run_use_case_on_systems.run_unplanned(args, "victoriametrics", "spec.json", spec,
+                                                                      root, None)
+        self.assertEqual(asked, ["q1", "q3"])
+        self.assertEqual([(q["id"], q.get("unsupported"), q["evaluations"]) for q in document["queries"]],
+                         [("q1", None, 1), ("q2", "unsupported function", 0), ("q3", None, 1)])
+        self.assertEqual((summary["unsupported"], summary["failed"], summary["data writes"]),
+                         ({"q2": "unsupported function"}, {}, 1))
+
+
 class ReferenceBackendTest(unittest.TestCase):
     def systems(self, root, planned, unplannable):
         def plan_groups_(binary, spec, arm, workdir, calls=None):
@@ -341,7 +424,9 @@ class ReferenceBackendTest(unittest.TestCase):
             ("plan_groups", plan_groups_), ("cell_of", cell_of_), ("scored", scored_),
             ("benchmark_external", lambda *a, **k: None),
             ("start_backend", lambda args, workdir, name, spec, plan: (FakeServer(), [], os.path.join(root, "v"))),
-            ("start_victoriametrics", lambda args, workdir, name: (FakeServer(), [], os.path.join(root, "d"))),
+            ("start_victoriametrics", lambda args, workdir, name: (
+                FakeServer(), ["--victoriametrics-url", "http://127.0.0.1:1"], os.path.join(root, "d"))),
+            ("refused_queries", lambda url, queries, at_ms: {}),
             ("backend_rev", lambda backend_dir: ("8263b22b", None)))]
         for patch in patches:
             patch.start()
