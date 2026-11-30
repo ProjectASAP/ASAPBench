@@ -72,6 +72,13 @@ class HarnessMeasurementsTest(unittest.TestCase):
         self.assertEqual(out, {"cpu and memory": "not measured", "cpu seconds": None, "peak resident bytes": None,
                                "resident bytes at end": None, "harness thread pinned": False})
 
+    def test_a_kernel_without_memory_peak_has_no_peak(self):
+        memory = {"current_bytes": 100, "anon_bytes": 0, "file_bytes": 0, "lifetime_peak_bytes": None}
+        out = harness_measurements([arm_result("cgroup /g/cpu.stat", 1_000_000_000, memory),
+                                    arm_result("cgroup /g/cpu.stat", 1_000_000_000, memory)])
+        self.assertEqual((out["cpu seconds"], out["peak resident bytes"], out["resident bytes at end"]),
+                         (2.0, None, 100))
+
 
 def answers(*values):
     return [{"time": 1000 * i, "series": {}, "value": v, "exact_plan": {"relative_error": e}}

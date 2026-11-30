@@ -320,7 +320,7 @@ def harness_measurements(results):
     measured = bool(ran) and NOT_MEASURED not in sources
     cpu = [r.get("server_cpu_ns_whole_arm") for r in ran]
     after = [r.get("server_memory_after") for r in ran]
-    peaks = [m.get("lifetime_peak_bytes") for m in after if m]
+    peaks = [m["lifetime_peak_bytes"] for m in after if m and m.get("lifetime_peak_bytes") is not None]
     return {"cpu and memory": ", ".join(sources) if ran else None,
             "cpu seconds": sum(cpu) / 1e9 if measured and None not in cpu else None,
             "peak resident bytes": max(peaks) if measured and peaks else None,
