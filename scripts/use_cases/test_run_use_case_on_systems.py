@@ -8,10 +8,10 @@ from unittest import mock
 
 import run_use_case
 import run_use_case_on_systems
-from run_use_case_on_systems import (answered_query, backend_arms, cell_of, describe_backend_plan,
-                                     evaluation_counts, harness_measurements, latency, merged_exact, merged_groups,
-                                     plan_groups, run_directory, trial_name, truth_errors, workload,
-                                     workload_name)
+from run_use_case_on_systems import (answered_query, backend_arms, backend_commit, backend_rev, cell_of,
+                                     describe_backend_plan, evaluation_counts, harness_measurements, latency,
+                                     merged_exact, merged_groups, pinned_backend_commit, plan_groups, run_directory,
+                                     trial_name, truth_errors, workload, workload_name)
 
 SPEC = {
     "metrics": [
@@ -29,13 +29,13 @@ class WorkloadTest(unittest.TestCase):
     def test_sources_and_rate_follow_the_in_process_planner_workload(self):
         w = workload(SPEC, [QUERY], 0.05, 0.01)
         self.assertEqual(w["data_workload"]["sources"]["cpu"],
-                         {"series_count": 3, "sample_interval": 500, "values_non_negative": True})
+                         {"series_count": 3, "sample_interval": 500, "column_signs": {"value": "non_negative"}})
         self.assertEqual(w["data_workload"]["sources"]["requests"], {"series_count": 100, "sample_interval": 200})
         self.assertAlmostEqual(w["data_workload"]["arrival"]["ingesting"]["rows_per_second"], 6.0 + 500.0)
         query = w["query_workload"]["repeating_queries"][0]
         self.assertEqual(query["requirements"],
                          {"accuracy": {"max_error": 0.05, "failure_probability": 0.01, "accuracy_metric": "rank"}})
-        self.assertEqual(query["demand"], {"fixed_interval": 60000})
+        self.assertEqual(query["demand"], {"fixed_interval_at": {"interval": 60000, "evaluation_phase": 0}})
 
     def test_no_target_is_the_exact_requirement(self):
         self.assertEqual(workload(SPEC, [QUERY], None, 0.01)["query_workload"]["repeating_queries"][0]
@@ -111,18 +111,27 @@ class LatencyTest(unittest.TestCase):
         self.assertEqual(latency(document)["evaluations"], 1)
 
 
+def plan_node(node, payload, parameters=None, lifetime="None"):
+    return {"id": node, "payload": payload, "parameters": parameters, "lifetime": lifetime}
+
+
 class PlanTest(unittest.TestCase):
-    def test_sketches_and_stored_outputs_below_the_query_root(self):
-        kll = {"algorithm": "Kll", "params": {"k": 200}}
-        plan = {"dag": {"dag": {
-            "nodes": [{"id": 0, "payload": {}}, {"id": 1, "payload": {"Sketch": [kll, "x"]}},
-                      {"id": 2, "payload": {"Sketch": [{"algorithm": "Hll", "params": {"p": 12}}, "y"]}},
-                      {"id": 3, "payload": {}}],
-            "edges": [{"producer": 0, "consumer": 1}, {"producer": 1, "consumer": 3}, {"producer": 0, "consumer": 2}]}},
-            "queries": [{"query": "a", "root_node_id": 3}, {"query": "b", "root_node_id": 2}],
-            "stored_outputs": [{"node_id": 1}, {"node_id": 2}]}
-        self.assertEqual(describe_backend_plan(plan, "a"), 'Kll {"k":200} (1 stored outputs)')
-        self.assertEqual(describe_backend_plan(plan, "b"), 'Hll {"p":12} (1 stored outputs)')
+    def test_sketches_and_materialized_views_below_the_query_root(self):
+        kept = {"AcrossEvaluations": "Memory"}
+        plan = {"wire_version": 15, "query_texts": ["a", "b"], "dag": {
+            "nodes": [plan_node(0, {"NonASAP": {"Scan": {}}}, lifetime=kept),
+                      plan_node(1, {"ASAP": {"SummaryTumblingWindowChain": {}}}, {"Kll": {"k": 200}}, kept),
+                      plan_node(2, {"ASAP": {"SummaryMerge": {}}}, {"Kll": {"k": 200}}, {"OneEvaluation": "Memory"}),
+                      plan_node(3, {"ASAP": {"SummaryTumblingWindowChain": {}}}, {"Kmv": {"k": 4323}}, kept),
+                      plan_node(4, {"ASAP": {"FinalizeExactAccumulator": {}}})],
+            "edges": [{"producer": 0, "consumer": 1}, {"producer": 1, "consumer": 2}, {"producer": 0, "consumer": 3},
+                      {"producer": 0, "consumer": 4}],
+            "roots": [2, 3], "scalar_roots": []}}
+        self.assertEqual(describe_backend_plan(plan, "a"), 'Kll {"k":200} (1 materialized views)')
+        self.assertEqual(describe_backend_plan(plan, "b"), 'Kmv {"k":4323} (1 materialized views)')
+        plan["query_texts"].append("c")
+        plan["dag"]["roots"].append(4)
+        self.assertEqual(describe_backend_plan(plan, "c"), "exact (0 materialized views)")
 
 
 def planner(unplannable, conflicts):
@@ -235,6 +244,33 @@ class BenchmarkExternalTest(unittest.TestCase):
                          ("quantile_over_time(0.95, cpu[5m])", "s", 1.5, 2))
         self.assertEqual(workload_name("a/b__c"), "a-b_c")
         self.assertEqual(workload_name("top10_clients"), "top10_clients")
+
+
+class BackendPinTest(unittest.TestCase):
+    def build(self, root, commit):
+        os.makedirs(os.path.join(root, "target", "release"))
+        with open(os.path.join(root, "build.txt"), "w") as f:
+            f.write(f"commit {commit}\nrustc rustc 1.100.0\n")
+        return os.path.join(root, "target", "release")
+
+    def test_the_pin_is_the_commit_the_backend_script_builds(self):
+        with open(run_use_case_on_systems.BACKEND_PIN_SCRIPT) as f:
+            self.assertIn(f"commit={pinned_backend_commit()}\n", f.read())
+
+    def test_a_build_of_the_pinned_commit_runs_and_another_is_refused(self):
+        pinned = pinned_backend_commit()
+        with tempfile.TemporaryDirectory() as root:
+            binaries = self.build(os.path.join(root, "pinned"), pinned)
+            self.assertEqual(backend_commit(binaries), pinned)
+            self.assertEqual(backend_rev(binaries), (pinned[:8], None))
+            other = self.build(os.path.join(root, "other"), "0" * 40)
+            args = run_use_case_on_systems.argparse.Namespace(reference="victoriametrics",
+                                                              candidate="asapquery-backend", backend_dir=other)
+            parser = run_use_case_on_systems.argparse.ArgumentParser()
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                run_use_case_on_systems.check_backend_pin(parser, args)
+            run_use_case_on_systems.check_backend_pin(parser, run_use_case_on_systems.argparse.Namespace(
+                reference="victoriametrics", candidate="asapquery-backend", backend_dir=binaries))
 
 
 class TrialsTest(unittest.TestCase):

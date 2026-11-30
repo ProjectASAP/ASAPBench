@@ -32,6 +32,7 @@ NOT_MEASURED = "not measured"
 SPEC_ARM = "noraw"
 REFERENCE_ARM = "noraw"
 BACKEND_ENV = "ASAPQUERY_BACKEND_DIR"
+BACKEND_PIN_SCRIPT = os.path.join(REPO, "scripts", "extbench-up-asapquery-backend.sh")
 READY_SECONDS = 60
 
 
@@ -80,14 +81,14 @@ def workload(spec, queries, max_error, failure_probability):
         if "max_distinct_per_evaluation" in metric:
             source["max_distinct_per_evaluation"] = metric["max_distinct_per_evaluation"]
         if metric.get("non_negative"):
-            source["values_non_negative"] = True
+            source["column_signs"] = {"value": "non_negative"}
         sources[metric["name"]] = source
     return {
         "query_workload": {
             "language": "promql",
             "repeating_queries": [{
                 "query": cases.promql(q),
-                "demand": {"fixed_interval": q["evaluation_interval_ms"]},
+                "demand": {"fixed_interval_at": {"interval": q["evaluation_interval_ms"], "evaluation_phase": 0}},
                 "requirements": requirements(q, max_error, failure_probability),
                 "predictability": {"predictable": {"known_at": None}},
             } for q in queries],
@@ -340,20 +341,6 @@ def truth_errors(reference):
     return out
 
 
-def sketches(node, out):
-    if isinstance(node, dict):
-        if "Sketch" in node:
-            sketch = node["Sketch"]
-            sketch = sketch[0] if isinstance(sketch, list) and sketch else sketch
-            if sketch not in out:
-                out.append(sketch)
-        for value in node.values():
-            sketches(value, out)
-    elif isinstance(node, list):
-        for item in node:
-            sketches(item, out)
-
-
 def reachable(dag, root):
     producers = {}
     for edge in dag.get("edges", []):
@@ -367,16 +354,23 @@ def reachable(dag, root):
     return seen
 
 
+def is_materialized_view(node):
+    scan = "Scan" in node["payload"].get("NonASAP", {})
+    return isinstance(node.get("lifetime"), dict) and "AcrossEvaluations" in node["lifetime"] and not scan
+
+
 def describe_backend_plan(plan, promql):
-    dag = plan["dag"]["dag"]
-    root = next(q["root_node_id"] for q in plan["queries"] if q["query"] == promql)
-    nodes = reachable(dag, root)
+    dag = plan["dag"]
+    root = dag["roots"][plan["query_texts"].index(promql)]
+    nodes = [n for n in dag["nodes"] if n["id"] in reachable(dag, root)]
     found = []
-    sketches([n["payload"] for n in dag["nodes"] if n["id"] in nodes], found)
-    names = [f"{s.get('algorithm', '?')} {json.dumps(s.get('params'), separators=(',', ':'))}"
-             for s in found if isinstance(s, dict)]
-    stored = sum(o["node_id"] in nodes for o in plan.get("stored_outputs", []))
-    return f"{'; '.join(names) or 'exact'} ({stored} stored outputs)"
+    for node in nodes:
+        if isinstance(node.get("parameters"), dict) and node["parameters"] not in found:
+            found.append(node["parameters"])
+    names = [f"{sketch} {json.dumps(parameters, separators=(',', ':'))}"
+             for given in found for sketch, parameters in given.items()]
+    views = sum(map(is_materialized_view, nodes))
+    return f"{'; '.join(names) or 'exact'} ({views} materialized views)"
 
 
 def control_plane(binary, spec, queries, arm, workdir, name, calls=None):
@@ -479,16 +473,55 @@ def write_arm(data, case, run_id, exact, approx, unsupported, details, spec, can
     print(f"{run_id}: {len(planned)} queries, {len(unsupported)} not supported by {candidate}", file=sys.stderr)
 
 
+def backend_source(backend_dir):
+    build = os.path.dirname(os.path.dirname(os.path.abspath(backend_dir)))
+    built_from = os.path.join(build, "source")
+    return built_from if os.path.isdir(os.path.join(built_from, ".git")) else build
+
+
+def backend_commit(backend_dir):
+    record = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(backend_dir))), "build.txt")
+    if os.path.exists(record):
+        with open(record) as f:
+            found = re.search(r"^commit ([0-9a-f]{40})$", f.read(), re.M)
+        if found:
+            return found.group(1)
+    repo = backend_source(backend_dir)
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        return None
+    proc = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True)
+    return proc.stdout.strip() or None
+
+
+def pinned_backend_commit():
+    with open(BACKEND_PIN_SCRIPT) as f:
+        found = re.search(r"^commit=([0-9a-f]{40})$", f.read(), re.M)
+    return found.group(1) if found else None
+
+
 def backend_rev(backend_dir):
-    repo = os.path.dirname(os.path.dirname(os.path.abspath(backend_dir)))
-    proc = subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    repo = backend_source(backend_dir)
+    commit = backend_commit(backend_dir)
     pin = None
     manifest = os.path.join(repo, "Cargo.toml")
     if os.path.exists(manifest):
         with open(manifest) as f:
             found = re.search(r'asap-planner = \{[^}]*rev = "([0-9a-f]+)"', f.read())
             pin = found.group(1) if found else None
-    return (proc.stdout.strip() or None), pin
+    return (commit[:8] if commit else None), pin
+
+
+def check_backend_pin(parser, args):
+    if BACKEND not in (NAMES[args.reference], NAMES[args.candidate]):
+        return
+    pinned, commit = pinned_backend_commit(), backend_commit(args.backend_dir)
+    if commit is None:
+        print(f"cannot tell which commit the {BACKEND} in {args.backend_dir} is; this script writes the planner "
+              f"input of {pinned[:8]}, the commit scripts/extbench-up-asapquery-backend.sh builds", file=sys.stderr)
+    elif commit != pinned:
+        parser.error(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, but this script writes the planner input "
+                     f"of {pinned[:8]}: build it with scripts/extbench-up-asapquery-backend.sh build <dir> and pass "
+                     f"--backend-dir <dir>/target/release")
 
 
 def default_backend_dir():
@@ -510,10 +543,13 @@ def start_victoriametrics(args, workdir, name):
 def start_backend(args, workdir, name, spec, plan):
     port = free_port()
     url = f"http://127.0.0.1:{port}"
+    views = os.path.join(workdir, f"{name}-views")
+    shutil.rmtree(views, ignore_errors=True)
     server = Server(BACKEND, [os.path.join(args.backend_dir, "data_plane"), "--plan", plan, "--no-forward",
-                              "--stream-start-ms", str(spec["start_ms"]), "--listen", f"127.0.0.1:{port}"],
+                              "--stream-start-ms", str(spec["start_ms"]), "--listen", f"127.0.0.1:{port}",
+                              "--view-dir", views],
                     url + "/-/ready", os.path.join(workdir, f"{name}-data-plane.log"), args.own_cgroup)
-    return server, ["--asapquery-backend-url", url]
+    return server, ["--asapquery-backend-url", url], views
 
 
 def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
@@ -542,24 +578,27 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
 
 
 def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path):
-    outcomes = {}
+    outcomes, disk = {}, 0
     for q in members:
         query_name = f"{name}-{workload_name(q['id'])}"
         path = os.path.join(workdir, f"{query_name}-run")
         names = run_directory(path, spec, [q], name)
         try:
-            server, flags = start_backend(args, workdir, query_name, spec, planned)
+            server, flags, views = start_backend(args, workdir, query_name, spec, planned)
         except RuntimeError as refused:
             lines = str(refused).strip().splitlines()
             return None, f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
         try:
             benchmark_external(args, system, path, flags, server)
+            disk = max(disk, directory_bytes(views))
         finally:
             server.stop()
+        if not args.keep_data:
+            shutil.rmtree(views, ignore_errors=True)
         outcomes[q["id"]] = cell_of(path, system, names[q["id"]], name)
     document = asked_document(spec, NAMES[system], members, outcomes, args.speed)
     document = scored(args, spec_path, document, exact_path, os.path.join(workdir, f"{name}.json"))
-    return document, system_summary(document, [outcomes[q["id"]][0] for q in members], 0)
+    return document, system_summary(document, [outcomes[q["id"]][0] for q in members], disk)
 
 
 def merged_groups(spec, ran):
@@ -762,7 +801,9 @@ def main(argv=None):
     parser.add_argument("--planeval", default=os.path.join(REPO, "target", "release", "planeval"))
     parser.add_argument("--approxbench", default=os.path.join(REPO, "target", "release", "approxbench"))
     parser.add_argument("--backend-dir", default=default_backend_dir(),
-                        help=f"directory with {BACKEND}'s control_plane and data_plane binaries; default "
+                        help=f"directory with {BACKEND}'s control_plane and data_plane binaries, built from the "
+                             "commit scripts/extbench-up-asapquery-backend.sh pins (its build action writes them to "
+                             "<build-dir>/target/release); default "
                              f"${BACKEND_ENV}, else ../ASAPQuery-backend/target/release beside this repository")
     parser.add_argument("--victoriametrics", default=shutil.which("victoria-metrics") or "victoria-metrics")
     parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data", "phase3"))
@@ -779,7 +820,8 @@ def main(argv=None):
                         help="read the use case's recorded data from --data-root, as run_use_case.py does")
     parser.add_argument("--data-root", default=data_root.default(),
                         help=f"default ${data_root.ENV}, else datasets/ in the repository")
-    parser.add_argument("--keep-data", action="store_true", help=f"keep {VICTORIAMETRICS}'s data directory")
+    parser.add_argument("--keep-data", action="store_true",
+                        help=f"keep {VICTORIAMETRICS}'s data directory and {BACKEND}'s view directories")
     parser.add_argument("--trials", type=int, default=1,
                         help="runs of both systems; each starts both systems afresh and writes the data again, "
                              "and runs after the first are named -trialN, as run_use_case.py names them")
@@ -790,6 +832,7 @@ def main(argv=None):
         parser.error("give either a use case or --spec")
     if args.reference == args.candidate:
         parser.error("--reference and --candidate name the same system")
+    check_backend_pin(parser, args)
     args.own_cgroup = own_cgroup_available()
     if not args.own_cgroup:
         print("the servers run without a cgroup v2 group of their own (systemd-run --user is not available "
