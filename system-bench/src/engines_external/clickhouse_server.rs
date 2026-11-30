@@ -606,10 +606,26 @@ pub fn periodic_queries(
     matches: &clap::ArgMatches,
     _: &Protocol,
 ) -> anyhow::Result<Box<dyn EngineUnderTest>> {
-    if matches!(matches.try_get_raw("speed"), Ok(Some(_))) {
-        anyhow::bail!(
-            "--speed is for the victoriametrics and asapquery-backend engines only; engine clickhouse does not take it"
-        );
+    for (id, flag, engines) in [
+        (
+            "speed",
+            "--speed",
+            "the victoriametrics and asapquery-backend engines",
+        ),
+        (
+            "victoriametrics_restart_command",
+            "--victoriametrics-restart-command",
+            "engine victoriametrics",
+        ),
+        (
+            "asapquery_backend_restart_command",
+            "--asapquery-backend-restart-command",
+            "engine asapquery-backend",
+        ),
+    ] {
+        if matches!(matches.try_get_raw(id), Ok(Some(_))) {
+            anyhow::bail!("{flag} is for {engines} only; engine clickhouse does not take it");
+        }
     }
     let options = <ClickHouseServerOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
     let (Some(connection), Some(cgroup)) =

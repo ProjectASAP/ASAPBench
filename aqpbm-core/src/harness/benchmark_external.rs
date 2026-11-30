@@ -423,8 +423,8 @@ pub struct ReportRow {
     pub ingest_cpu_ns_per_sample: Option<f64>,
     /// Mean over evaluation times of the median evaluation CPU, in ms.
     pub query_cpu_ms_per_evaluation: Option<f64>,
-    /// The same for the engine's own per-query CPU counter; `None` when any
-    /// step lacks it.
+    /// The same for the engine's own per-query CPU counter (when the harness
+    /// measures no CPU, the counters' own median); `None` when any step lacks it.
     pub engine_counter_cpu_ms_per_evaluation: Option<f64>,
     /// A `cgroup` server's CPU over the whole arm, steps and the work between
     /// them, over every install, in ms.
@@ -1002,12 +1002,29 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
             median_run(&totals).map(|ns| ns / 1e6 / evaluations as f64);
     }
     if evaluations > 0 {
-        row.engine_counter_cpu_ms_per_evaluation = result
-            .evaluate
-            .iter()
-            .map(|job| job.median.report.engine_reported_cpu_ns)
-            .sum::<Option<u64>>()
-            .map(|ns| ns as f64 / 1e6 / evaluations as f64);
+        let counter_ns = if measured {
+            result
+                .evaluate
+                .iter()
+                .map(|job| job.median.report.engine_reported_cpu_ns)
+                .sum::<Option<u64>>()
+                .map(|ns| ns as f64)
+        } else {
+            result
+                .evaluate
+                .iter()
+                .map(|job| {
+                    let counters = job
+                        .samples
+                        .iter()
+                        .map(|cost| cost.report.engine_reported_cpu_ns.map(|ns| ns as f64))
+                        .collect::<Option<Vec<f64>>>()?;
+                    median_of(&counters)
+                })
+                .sum::<Option<f64>>()
+        };
+        row.engine_counter_cpu_ms_per_evaluation =
+            counter_ns.map(|ns| ns / 1e6 / evaluations as f64);
     }
     row.server_cpu_ms_whole_arm = result.server_cpu_ns_whole_arm.map(|ns| ns as f64 / 1e6);
     row.server_memory_before_bytes = result

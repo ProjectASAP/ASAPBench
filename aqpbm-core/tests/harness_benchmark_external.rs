@@ -756,6 +756,43 @@ fn the_median_whole_run_lies_between_the_cheapest_and_dearest_run() {
     assert!(line.ends_with(",3,12,12,3,4,4,12,4"), "{line}");
 }
 
+#[test]
+fn without_harness_cpu_the_engine_counter_is_the_median_of_its_own_values() {
+    let temp = TempDir::new("counter-median");
+    let run = RunDirectory::create_at(&temp.0.join("run")).unwrap();
+    let mut job = server_job(0, Some(1_000_000));
+    job.samples = [5_000_000, 1_000_000, 3_000_000]
+        .map(|counter_ns| {
+            let mut cost = job.median.clone();
+            cost.report.engine_reported_cpu_ns = Some(counter_ns);
+            cost
+        })
+        .to_vec();
+    job.median_run = 1;
+    let mut arm = result("a", "w1", "v1", truth_answers());
+    arm.cpu_source = "not measured".into();
+    arm.evaluate = vec![job];
+    put(&run, "a", "w1", "v1", CellOutcome::Ran, Some(arm));
+    let report = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "a".into(),
+            variant: "v1".into(),
+        },
+        Path::new("."),
+    )
+    .unwrap();
+    let row = &report.rows[0];
+    assert_eq!(
+        (
+            row.cpu_accounting,
+            row.query_cpu_ms_per_evaluation,
+            row.engine_counter_cpu_ms_per_evaluation
+        ),
+        (Some("not measured"), None, Some(3.0))
+    );
+}
+
 fn report_error(run: &RunDirectory, engine: &str, variant: &str) -> String {
     report(
         run,
