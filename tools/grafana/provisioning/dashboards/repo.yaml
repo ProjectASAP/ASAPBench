@@ -6,3 +6,4 @@ providers:
     allowUiUpdates: false
     options:
       path: $GRAFANA_DASHBOARDS_DIR
+      foldersFromFilesStructure: true

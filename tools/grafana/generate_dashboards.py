@@ -1480,6 +1480,136 @@ def phase_boards(phase, figure):
             yield "phase3-" + uid, json.loads(json.dumps(board).replace(DATA, PHASE3_DATA))
 
 
+RECORDS = "http://localhost:8000/leaderboard/records.json"
+ONE_SHOT_FOLDER = "One-shot queries"
+
+
+def one_shot_records(mode=None):
+    selector = 'benchmark="one-shot" and workload="${workload}"'
+    if mode:
+        selector += f' and mode="{mode}"'
+    return f"$[{selector}]"
+
+
+def one_shot_table(board, title, description, root, fields, x, y, w, h, units=None, links=None):
+    overrides = [{"matcher": {"id": "byName", "options": name},
+                  "properties": [{"id": "unit", "value": unit}]} for name, unit in (units or {}).items()]
+    board.panel({"type": "table", "title": title, "description": description,
+                 "targets": [iq("A", RECORDS, root, [col(k, k, t) for k, t in fields])],
+                 "transformations": order(*[k for k, _ in fields]),
+                 "fieldConfig": {"defaults": {"custom": {"cellOptions": {"type": "auto", "wrapText": True}}},
+                                 "overrides": overrides},
+                 "options": {"showHeader": True}}, x, y, w, h)
+
+
+def one_shot_dashboard():
+    b = Board()
+    b.row("Exact systems: who answers the same queries fastest", 0)
+    b.panel(key_panel(
+        "Every exact system answers every query of the workload on the same machine, timed by the ASAPBench "
+        "harness from handing over the query to getting the parsed answer back. **hot** is the fastest run "
+        "after the first. Answers are compared with the truth configuration on the queries whose truth gives "
+        "the same answer on every run."), 0, 1, 24, 2)
+    exact_fields = [("system", "string"), ("version", "string"), ("answered", "string"),
+                    ("matching the truth", "string"), ("geomean hot", "number"), ("total hot", "number"),
+                    ("largest relative error", "string"), ("data size", "number"), ("load", "number")]
+    exact_root = (one_shot_records("exact") + '.{"system": system, '
+                  '"version": $contains(version, " (") ? $substringBefore(version, " (") : version, '
+                  '"answered": $string(answered_count) & " of " & $string(query_count), '
+                  '"matching the truth": $string(matching_truth_count) & " of " & $string(compared_count), '
+                  '"geomean hot": geomean_hot_seconds, "total hot": total_hot_seconds, '
+                  '"largest relative error": $type(max_relative_error) = "number" ? '
+                  '$formatNumber(max_relative_error * 100, "0.###") & "%" : max_relative_error, '
+                  '"data size": data_size_bytes, "load": load_seconds}')
+    one_shot_table(b, "Exact systems", "One row per system; the configuration named exact.", exact_root,
+                   exact_fields, 0, 3, 24, 7,
+                   units={"geomean hot": "s", "total hot": "s", "data size": "bytes", "load": "s"})
+    b.panel({"type": "barchart", "title": "Geometric mean of hot query time, lower is faster",
+             "targets": [iq("A", RECORDS, one_shot_records("exact") +
+                            '.{"system": system, "geomean hot": geomean_hot_seconds}',
+                            [col("system", "system", "string"), col("geomean hot", "geomean hot", "number")])],
+             "fieldConfig": {"defaults": {"unit": "s", "color": {"mode": "fixed", "fixedColor": "blue"}},
+                             "overrides": []},
+             "options": {"orientation": "horizontal", "xField": "system", "showValue": "always",
+                         "legend": {"showLegend": False}}}, 0, 10, 24, 6)
+    b.row("Approximate configurations: how much faster than their exact baseline, and how wrong", 16)
+    b.panel(key_panel(
+        "Each approximate configuration is compared with its **baseline**: the same system answering exactly, "
+        "or DuckDB when the system has no exact configuration. Speedup is the geometric mean over the queries "
+        "both answered of baseline time / approximate time; above 1 is faster. Errors are against the truth."),
+        0, 17, 24, 2)
+    approx_fields = [("configuration", "string"), ("compared with", "string"), ("answered", "string"),
+                     ("speedup over baseline", "number"), ("median relative error", "number"),
+                     ("largest relative error", "string")]
+    approx_root = (one_shot_records("approximate") + '.{"configuration": system & "/" & configuration, '
+                   '"compared with": baseline, '
+                   '"answered": $string(answered_count) & " of " & $string(query_count), '
+                   '"speedup over baseline": speedup_over_baseline, '
+                   '"median relative error": $type(median_relative_error) = "number" ? median_relative_error : null, '
+                   '"largest relative error": $type(max_relative_error) = "number" ? '
+                   '$formatNumber(max_relative_error * 100, "0.###") & "%" : max_relative_error}')
+    one_shot_table(b, "Approximate configurations", "", approx_root, approx_fields, 0, 19, 12, 9,
+                   units={"speedup over baseline": "x", "median relative error": "percentunit"})
+    points = (one_shot_records("approximate") + '.( $c := system & "/" & configuration; '
+              'queries[status="ok" and speedup_over_baseline > 0 and $type(max_relative_error) = "number"]'
+              '.{"configuration": $c, "query": query, "speedup": speedup_over_baseline, '
+              '"relative error": max_relative_error > 0.000001 ? max_relative_error : 0.000001} )')
+    b.panel({"type": "xychart", "title": "Each query: speedup over baseline (x) and relative error (y)",
+             "description": "Relative errors below 1e-6 are drawn at 1e-6. Infinite errors are left out.",
+             "targets": [iq("A", RECORDS, points,
+                            [col("configuration", "configuration", "string"), col("query", "query", "string"),
+                             col("speedup", "speedup", "number"),
+                             col("relative error", "relative error", "number")])],
+             "transformations": [{"id": "partitionByValues", "options": {"fields": ["configuration"]}}],
+             "fieldConfig": {"defaults": {"unit": "none", "decimals": 6,
+                                          "custom": {"show": "points", "pointSize": {"fixed": 7},
+                                                     "scaleDistribution": {"type": "log", "log": 10}}},
+                             "overrides": []},
+             "options": {"mapping": "auto", "series": [], "legend": {"showLegend": True,
+                                                                     "displayMode": "list",
+                                                                     "placement": "bottom"}}},
+            12, 19, 12, 9)
+    b.row("Every query on every configuration", 28)
+    matrix = ('( $r := ' + one_shot_records() + '; $q := $distinct($r.queries.query); '
+              '$q.( $id := $; $merge([{"query": $id}, $r.{ (system & "/" & configuration): '
+              '( $x := queries[query=$id]; $x.status = "ok" ? $x.hot_min_seconds : null ) }]) ) )')
+    b.panel({"type": "table", "title": "Hot time per query; empty: failed or not run",
+             "description": "Colour: under 0.1 s green, under 1 s yellow, under 10 s orange, 10 s or more red.",
+             "targets": [iq("A", RECORDS, matrix, [])],
+             "transformations": [{"id": "organize", "options": {"indexByName": {"query": 0},
+                                                                "excludeByName": {}, "renameByName": {}}}],
+             "fieldConfig": {"defaults": {"unit": "s", "decimals": 3,
+                                          "custom": {"cellOptions": {"type": "color-background",
+                                                                     "mode": "basic"}},
+                                          "color": {"mode": "thresholds"},
+                                          "mappings": [{"type": "special", "options": {
+                                              "match": "null", "result": {"text": "–", "color": "transparent"}}}],
+                                          "thresholds": {"mode": "absolute", "steps": [
+                                              {"color": "green", "value": None},
+                                              {"color": "#EAB839", "value": 0.1},
+                                              {"color": "orange", "value": 1},
+                                              {"color": "red", "value": 10}]}},
+                             "overrides": [{"matcher": {"id": "byName", "options": "query"},
+                                            "properties": [{"id": "unit", "value": "string"},
+                                                           {"id": "custom.cellOptions",
+                                                            "value": {"type": "auto"}}]}]},
+             "options": {"showHeader": True}}, 0, 29, 24, 16)
+    failures = (one_shot_records() + '.( $c := system & "/" & configuration; '
+                'queries[status != "ok"].{"configuration": $c, "query": query, "status": status} )')
+    b.panel({"type": "table", "title": "Failed queries", "description": "Hover a status for the whole message.",
+             "targets": [iq("A", RECORDS, failures, [col(k, k, "string") for k in ("configuration", "query", "status")])],
+             "transformations": order("configuration", "query", "status"),
+             "fieldConfig": {"defaults": {"custom": {"cellOptions": {"type": "auto"}}},
+                             "overrides": [{"matcher": {"id": "byName", "options": "configuration"},
+                                            "properties": [{"id": "custom.width", "value": 220}]},
+                                           {"matcher": {"id": "byName", "options": "query"},
+                                            "properties": [{"id": "custom.width", "value": 80}]}]},
+             "options": {"showHeader": True, "cellHeight": "sm"}}, 0, 45, 24, 10)
+    workloads = variable("workload", RECORDS, '$[benchmark="one-shot"]', "workload")
+    return dashboard("one-shot-queries", "One-shot queries", b, [workloads], [],
+                     {"from": "now-1h", "to": "now"})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Write the Grafana dashboards of the five use cases.")
     parser.add_argument("--phase", type=int, choices=(2, 3), action="append",
@@ -1487,6 +1617,9 @@ def main():
     parser.add_argument("--no-figure", action="store_true",
                         help="leave out the scenario figure at the top of each dashboard")
     parser.add_argument("--out", default=OUT, help=f"directory to write into; default {OUT}")
+    parser.add_argument("--one-shot", action="store_true",
+                        help=f"also write the one-shot query dashboard into {ONE_SHOT_FOLDER}/, reading "
+                             "leaderboard/records.json")
     parser.add_argument("--real-data", action="store_true",
                         help="also show runs on real datasets and describe those datasets; by default the dashboards "
                              "show synthetic data only")
@@ -1503,6 +1636,12 @@ def main():
             with open(os.path.join(args.out, uid + ".json"), "w") as f:
                 json.dump(board, f, indent=2)
                 f.write("\n")
+    if args.one_shot:
+        folder = os.path.join(args.out, ONE_SHOT_FOLDER)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "one-shot-queries.json"), "w") as f:
+            json.dump(one_shot_dashboard(), f, indent=2)
+            f.write("\n")
 
 
 if __name__ == "__main__":
