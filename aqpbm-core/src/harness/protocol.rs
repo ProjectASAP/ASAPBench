@@ -413,6 +413,8 @@ pub fn processes_memory(proc_root: &Path, pids: &[u32]) -> Result<ProcessesMemor
 
 pub const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
 
+const READING_ABOVE_WAIT4_MARGIN_DIVISOR: u64 = 20;
+
 pub const SAMPLES_PROCESS_MEMORY: bool = cfg!(target_os = "linux");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -682,7 +684,7 @@ fn child_peak_memory(
         .filter(|&harness| maximum_resident_set_size_bytes > harness)
         .map(|_| maximum_resident_set_size_bytes);
     let (bytes, source) = match (childs_own_peak_bytes, sampled_peak_bytes) {
-        (Some(own), Some(sampled)) if sampled > own => {
+        (Some(own), Some(sampled)) if sampled > own + own / READING_ABOVE_WAIT4_MARGIN_DIVISOR => {
             (Some(sampled), PeakMemorySource::LargestReading)
         }
         (Some(own), _) => (Some(own), PeakMemorySource::Wait4MaximumResidentSetSize),
@@ -1603,4 +1605,34 @@ pub enum ProtocolError {
     /// The job's engine call failed.
     #[error("the job failed: {0}")]
     Job(#[from] EngineError),
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod child_peak_memory_tests {
+    use super::{child_peak_memory, PeakMemorySource};
+
+    const GIBIBYTE: u64 = 1 << 30;
+
+    fn kilobytes(bytes: u64) -> libc::c_long {
+        (bytes / 1024) as libc::c_long
+    }
+
+    #[test]
+    fn a_reading_a_little_above_wait4_is_counter_skew_and_wait4_stays_the_peak() {
+        assert_eq!(
+            child_peak_memory(kilobytes(GIBIBYTE), Some(GIBIBYTE + GIBIBYTE / 100)),
+            (
+                Some(GIBIBYTE),
+                Some(PeakMemorySource::Wait4MaximumResidentSetSize)
+            )
+        );
+    }
+
+    #[test]
+    fn a_reading_well_above_wait4_is_a_larger_peak_of_the_process_tree() {
+        assert_eq!(
+            child_peak_memory(kilobytes(GIBIBYTE), Some(2 * GIBIBYTE)),
+            (Some(2 * GIBIBYTE), Some(PeakMemorySource::LargestReading))
+        );
+    }
 }
