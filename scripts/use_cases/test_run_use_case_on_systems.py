@@ -53,6 +53,64 @@ class ArmsTest(unittest.TestCase):
         self.assertEqual(backend_arms(run_use_case.USE_CASES["2"]),
                          ["noraw-eps0.1", "noraw-eps0.05", "noraw-eps0.01", "noraw-eps0.005"])
 
+    def test_a_declared_arm_that_keeps_raw_samples_can_be_named(self):
+        class Planned(Exception):
+            pass
+
+        def planeval(*args, **kwargs):
+            raise Planned
+
+        with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
+                mock.patch.object(run_use_case_on_systems, "check_backend_pin", lambda parser, args: None), \
+                mock.patch.object(run_use_case_on_systems, "own_cgroup_available", lambda: True), \
+                mock.patch.object(run_use_case_on_systems.in_process, "run_binary", planeval):
+            with self.assertRaises(Planned):
+                run_use_case_on_systems.main(["2", "--arm", "raw-eps0.01", "--raw-out", root])
+            with self.assertRaises(SystemExit):
+                run_use_case_on_systems.main(["2", "--arm", "raw-eps0.5", "--raw-out", root])
+
+
+class RawStoreTest(unittest.TestCase):
+    def started(self, raw_store):
+        servers = []
+
+        class Recorded(FakeServer):
+            def __init__(self, name, cmd, ready_url, log, own_cgroup, slice_=None):
+                self.name, self.cmd, self.slice_ = name, cmd, slice_
+                self.companions, self.data_directories = [], []
+                self.cgroup_directory = f"/sys/fs/cgroup/{slice_ or 'app.slice'}/run-{len(servers)}.scope"
+                servers.append(self)
+
+        args = argparse.Namespace(own_cgroup=True, backend_dir="/b", victoriametrics="/vm/victoria-metrics-v1")
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(run_use_case_on_systems, "Server", Recorded), \
+                mock.patch.object(run_use_case_on_systems, "free_port", lambda: 9000):
+            server, flags, views = run_use_case_on_systems.start_backend(
+                args, root, "raw-eps0.01", {"start_ms": 0}, "plan.json", raw_store=raw_store)
+            return servers, server, flags, views, root
+
+    def test_without_raw_samples_the_data_plane_forwards_nothing(self):
+        servers, server, _, _, _ = self.started(False)
+        self.assertEqual([s.name for s in servers], ["ASAPQuery-backend"])
+        self.assertIn("--no-forward", server.cmd)
+        self.assertEqual((server.slice_, server.companions, server.data_directories), (None, [], []))
+
+    def test_with_raw_samples_a_victoriametrics_raw_store_shares_the_data_planes_cgroup(self):
+        servers, server, _, views, root = self.started(True)
+        store, data_plane = servers
+        self.assertEqual([s.name for s in servers], ["VictoriaMetrics", "ASAPQuery-backend"])
+        self.assertNotIn("--no-forward", data_plane.cmd)
+        self.assertEqual(data_plane.cmd[data_plane.cmd.index("--raw-store-url") + 1], "http://127.0.0.1:9000")
+        self.assertEqual(store.slice_, data_plane.slice_)
+        self.assertEqual(server.cgroup_directory, f"/sys/fs/cgroup/{data_plane.slice_}")
+        self.assertEqual(server.companions, [store])
+        self.assertEqual(server.data_directories, [os.path.join(root, "raw-eps0.01-raw-store-data")])
+
+    def test_the_arm_records_its_raw_store(self):
+        args = argparse.Namespace(candidate="asapquery-backend", victoriametrics="/vm/victoria-metrics-v1")
+        self.assertEqual(run_use_case_on_systems.arm_details(args, "raw-eps0.01")["raw_store"],
+                         "VictoriaMetrics victoria-metrics-v1")
+        self.assertIsNone(run_use_case_on_systems.arm_details(args, "noraw-eps0.01")["raw_store"])
+
 
 def arm_result(cpu_source, cpu_ns, memory, marks=()):
     job = {"marks": list(marks)}
@@ -321,7 +379,7 @@ class BenchmarkExternalTest(unittest.TestCase):
         reason = "the job failed: query q2: request timed out"
         started = []
 
-        def start(args, workdir, name, spec_, plan):
+        def start(args, workdir, name, spec_, plan, raw_store=False):
             started.append(name)
             return FakeServer(), [], os.path.join(workdir, "v")
 
@@ -628,7 +686,7 @@ class EvaluationIntervalsTest(unittest.TestCase):
     def test_the_backend_runs_one_data_plane_per_interval_of_a_planning_group(self):
         spec, started = self.spec(), []
 
-        def start(args, workdir, name, spec_, plan):
+        def start(args, workdir, name, spec_, plan, raw_store=False):
             started.append(name)
             return FakeServer(), [], os.path.join(workdir, "v")
 
@@ -667,7 +725,7 @@ class ReferenceBackendTest(unittest.TestCase):
         patches = [mock.patch.object(run_use_case_on_systems, name, value) for name, value in (
             ("plan_groups", plan_groups_), ("cell_of", cell_of_), ("scored", scored_),
             ("benchmark_external", lambda *a, **k: None),
-            ("start_backend", lambda args, workdir, name, spec, plan: (FakeServer(), [], os.path.join(root, "v"))),
+            ("start_backend", lambda args, workdir, name, spec, plan, raw_store=False: (FakeServer(), [], os.path.join(root, "v"))),
             ("start_victoriametrics", lambda args, workdir, name: (
                 FakeServer(), ["--victoriametrics-url", "http://127.0.0.1:1"], os.path.join(root, "d"))),
             ("refused_queries", lambda url, queries, at_ms: {}),
