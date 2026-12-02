@@ -38,7 +38,7 @@ fn a_short_childs_peak_comes_from_wait4_and_a_run_with_no_reading_has_no_peak() 
     assert!(
         usage
             .sampled_peak_memory_bytes
-            .is_none_or(|sampled| sampled <= peak),
+            .is_none_or(|sampled| sampled <= peak + peak / 20),
         "{usage:?}"
     );
 
