@@ -133,10 +133,12 @@ def own_cgroup_available():
 
 
 class Server:
-    def __init__(self, name, cmd, ready_url, log, own_cgroup):
+    def __init__(self, name, cmd, ready_url, log, own_cgroup, slice_=None):
         self.name, self.ready_url = name, ready_url
+        self.companions, self.data_directories = [], []
         if own_cgroup:
-            cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect"] + cmd
+            cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect"] + \
+                ([f"--slice={slice_}"] if slice_ else []) + cmd
         print("$ " + " ".join(cmd), file=sys.stderr)
         self.log = open(log, "w")
         self.started = time.monotonic()
@@ -171,6 +173,8 @@ class Server:
         self.proc.send_signal(signal.SIGTERM)
         self.proc.wait()
         self.log.close()
+        for companion in self.companions:
+            companion.stop()
 
 
 def use_case_label(spec):
@@ -717,26 +721,43 @@ def default_backend_dir():
                                                        "release")
 
 
-def start_victoriametrics(args, workdir, name):
+def start_victoriametrics(args, workdir, name, slice_=None):
     data = os.path.join(workdir, f"{name}-data")
     shutil.rmtree(data, ignore_errors=True)
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     server = Server(VICTORIAMETRICS, [args.victoriametrics, f"-storageDataPath={data}", "-retentionPeriod=100y",
                                       f"-httpListenAddr=127.0.0.1:{port}", "-loggerLevel=ERROR"],
-                    url + "/health", os.path.join(workdir, f"{name}.log"), args.own_cgroup)
+                    url + "/health", os.path.join(workdir, f"{name}.log"), args.own_cgroup, slice_)
     return server, ["--victoriametrics-url", url], data
 
 
-def start_backend(args, workdir, name, spec, plan):
+def start_backend(args, workdir, name, spec, plan, raw_store=False):
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     views = os.path.join(workdir, f"{name}-views")
     shutil.rmtree(views, ignore_errors=True)
-    server = Server(BACKEND, [os.path.join(args.backend_dir, "data_plane"), "--plan", plan, "--no-forward",
-                              "--stream-start-ms", str(spec["start_ms"]), "--listen", f"127.0.0.1:{port}",
-                              "--view-dir", views],
-                    url + "/-/ready", os.path.join(workdir, f"{name}-data-plane.log"), args.own_cgroup)
+    slice_ = f"asapbenchrawstore{port}.slice" if raw_store and args.own_cgroup else None
+    store = None
+    if raw_store:
+        store, store_flags, store_data = start_victoriametrics(args, workdir, f"{name}-raw-store", slice_)
+        forward = ["--raw-store-url", store_flags[1]]
+    else:
+        forward = ["--no-forward"]
+    try:
+        server = Server(BACKEND, [os.path.join(args.backend_dir, "data_plane"), "--plan", plan, *forward,
+                                  "--stream-start-ms", str(spec["start_ms"]), "--listen", f"127.0.0.1:{port}",
+                                  "--view-dir", views],
+                        url + "/-/ready", os.path.join(workdir, f"{name}-data-plane.log"), args.own_cgroup, slice_)
+    except RuntimeError:
+        if store:
+            store.stop()
+        raise
+    if store:
+        server.companions.append(store)
+        server.data_directories.append(store_data)
+        if server.cgroup_directory:
+            server.cgroup_directory = os.path.dirname(server.cgroup_directory)
     return server, ["--asapquery-backend-url", url], views
 
 
@@ -814,17 +835,20 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
     return document, summary
 
 
-def backend_cell(args, system, spec, planned, queries, name, workdir):
+def backend_cell(args, system, spec, planned, queries, name, workdir, raw_store=False):
     path = os.path.join(workdir, f"{name}-run")
     workload_ = run_directory(path, spec, queries, name, name)
-    server, flags, views = start_backend(args, workdir, name, spec, planned)
+    server, flags, views = start_backend(args, workdir, name, spec, planned, raw_store=raw_store)
+    directories = [views] + getattr(server, "data_directories", [])
     try:
         benchmark_external(args, system, path, flags, server)
-        disk = directory_bytes(views)
+        disk = sum(map(directory_bytes, directories))
     finally:
         server.stop()
+    disk = max(disk, sum(map(directory_bytes, directories)))
     if not args.keep_data:
-        shutil.rmtree(views, ignore_errors=True)
+        for directory in directories:
+            shutil.rmtree(directory, ignore_errors=True)
     return cell_of(path, system, workload_, name), disk, engine_run_record(path, system)
 
 
@@ -833,11 +857,11 @@ def data_plane_refusal(refused):
     return f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
 
 
-def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path):
+def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path, raw_store=False):
     cells, together, disk, record = [], [], 0, None
     for part, queries in interval_groups(name, members):
         try:
-            outcome, used, record = backend_cell(args, system, spec, planned, queries, part, workdir)
+            outcome, used, record = backend_cell(args, system, spec, planned, queries, part, workdir, raw_store)
         except RuntimeError as refused:
             return None, data_plane_refusal(refused)
         disk = max(disk, used)
@@ -848,7 +872,7 @@ def run_group(args, system, spec_path, spec, planned, members, name, workdir, ex
         for q in queries:
             try:
                 outcome, used, record = backend_cell(args, system, spec, planned, [q],
-                                                     f"{part}-query-{workload_name(q['id'])}", workdir)
+                                                     f"{part}-query-{workload_name(q['id'])}", workdir, raw_store)
             except RuntimeError as refused:
                 outcome, used = (None, {"failed": data_plane_refusal(refused)}), 0
             disk = max(disk, used)
@@ -899,7 +923,8 @@ def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     ran, installed = [], []
     for planned, plan, members in groups:
         name = arm if len(groups) == 1 else f"{arm}-{workload_name(members[0]['id'])}"
-        asked, summary = run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path)
+        asked, summary = run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path,
+                                   raw_retained(arm))
         if asked is None:
             for q in members:
                 unsupported[q["id"]] = summary
@@ -983,7 +1008,14 @@ def arm_details(args, arm):
         return {"max_error": None, "failure_probability": None, "raw_data_retained": True,
                 "ignore_guarantees": False}
     return {"max_error": in_process.max_error_of(arm), "failure_probability": 0.01,
-            "raw_data_retained": raw_retained(arm), "ignore_guarantees": "ignore" in arm.split("-")}
+            "raw_data_retained": raw_retained(arm), "ignore_guarantees": "ignore" in arm.split("-"),
+            "raw_store": raw_store_of(args, arm)}
+
+
+def raw_store_of(args, arm):
+    if args.candidate not in PLANNED or not raw_retained(arm):
+        return None
+    return f"{VICTORIAMETRICS} {os.path.basename(args.victoriametrics)}"
 
 
 def write_mode(args):
@@ -1025,8 +1057,6 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
     rev, planner_pin = backend_rev(args.backend_dir)
     names = (NAMES[args.reference], NAMES[args.candidate])
     for arm in candidate_arms(args):
-        if args.candidate in PLANNED and raw_retained(arm):
-            sys.exit(f"arm {arm} keeps raw samples, which needs a raw store this script does not fill")
         approx, candidate_summary, plans, unsupported = run_system(args, args.candidate, spec_path, spec, arm,
                                                                    workdir, exact_path)
         queries = query_report(spec, reference, approx, unsupported, plans, names)
@@ -1040,7 +1070,8 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             "queries": len(spec["queries"]),
             f"supported by {names[1]}": sum(r[names[1]]["supported"] for r in queries.values()),
             f"{names[1]} deployment": {"raw_data_retained": arm_details(args, arm)["raw_data_retained"],
-                                       "forwards queries": False, "raw store": None,
+                                       "forwards queries": raw_store_of(args, arm) is not None,
+                                       "raw store": raw_store_of(args, arm),
                                        "accuracy requirement": None if arm_details(args, arm)["max_error"] is None
                                        else {"max_error": in_process.max_error_of(arm),
                                              "failure_probability": 0.01}},
@@ -1126,8 +1157,8 @@ def main(argv=None):
     arms = candidate_arms(args, case)
     if args.candidate in PLANNED:
         for arm in arms:
-            if arm not in backend_arms(case):
-                parser.error(f"arm {arm} is not one of {backend_arms(case)}")
+            if arm not in case["arms"]:
+                parser.error(f"arm {arm} is not one of {case['arms']}")
     real = args.real is not None
     suffix = f"real-{args.real}" if args.real else "real"
     prefix = f"uc{args.use_case}-{suffix}" if real else f"uc{args.use_case}"
