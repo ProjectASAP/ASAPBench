@@ -159,6 +159,18 @@ def raw_bytes_read(cost):
     return cost["samples_read_at_query"] * SAMPLE_BYTES + cost.get("raw_label_bytes_read_at_query", 0)
 
 
+def measurement_of(document):
+    jobs = [c[kind] for q in document.get("queries", []) for c in q.get("costs", [])
+            for kind in ("refresh_job", "query_job") if c.get(kind)]
+    if not jobs:
+        return None
+    busy = [b for job in jobs for b in (job.get("busy_before"), job.get("busy_after")) if b is not None]
+    return {"cores": sorted({job["core"] for job in jobs if job.get("core") is not None}),
+            "query runs": max(job["runs"] for job in jobs),
+            "largest core busy fraction": max(busy) if busy else None,
+            "marks": sorted({mark for job in jobs for mark in job.get("marks", [])})}
+
+
 def mean(values):
     return sum(values) / len(values) if values else None
 
@@ -319,6 +331,7 @@ def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLA
         "harness_version": approx.get("harness_version"),
         "machine": approx.get("machine"),
         "process": {"exact": exact.get("process"), "approx": approx.get("process")},
+        "measurement": {"exact": measurement_of(exact), "approx": measurement_of(approx)},
         "dashboard": case["dashboard"],
         "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in exact["queries"]},
     }

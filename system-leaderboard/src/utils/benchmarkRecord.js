@@ -13,6 +13,7 @@ const ONE_SHOT_ONLY = [
   "geomean_hot_seconds",
   "load_seconds",
   "data_size_bytes",
+  "query_time",
 ];
 
 const PERIODIC_ONLY = [
@@ -20,6 +21,10 @@ const PERIODIC_ONLY = [
   "median_query_ms",
   "p99_query_ms",
   "cpu_seconds",
+  "query_cpu_seconds",
+  "ingest_cpu_seconds",
+  "ingest_cpu_seconds_one_instance",
+  "cpu_and_memory_comparable",
   "disk_bytes",
 ];
 

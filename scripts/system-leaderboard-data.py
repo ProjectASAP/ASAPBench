@@ -165,6 +165,11 @@ def one_shot(run_directory):
             "median_query_ms": None,
             "p99_query_ms": None,
             "cpu_seconds": None,
+            "query_cpu_seconds": None,
+            "ingest_cpu_seconds": None,
+            "ingest_cpu_seconds_one_instance": None,
+            "cpu_and_memory_comparable": None,
+            "query_time": group[0].get("query_time") or "harness_wall",
             "disk_bytes": None,
             "decision_agreement": {},
             "queries": queries,
@@ -182,6 +187,11 @@ def instance_totals(measured):
         "disk_bytes": sum(disks) if disks else None,
         "peak_memory_bytes": sum(peaks) if peaks else None,
     }
+
+
+def comparable(trials):
+    flags = [(d.get("cost comparison") or {}).get("cpu and memory comparable") for _, d, _, _ in trials]
+    return None if None in flags else all(flags)
 
 
 def names(value):
@@ -256,6 +266,13 @@ def periodic(index_path):
             "median_query_ms": median([m.get("median query ms") for _, _, m, _ in trials]),
             "p99_query_ms": median([m.get("p99 query ms") for _, _, m, _ in trials]),
             "cpu_seconds": median([m.get("cpu seconds") for _, _, m, _ in trials]),
+            "query_cpu_seconds": median([m.get("query cpu seconds") for _, _, m, _ in trials]),
+            "ingest_cpu_seconds": median([m.get("ingest cpu seconds") for _, _, m, _ in trials]),
+            "ingest_cpu_seconds_one_instance": median([m.get("largest instance ingest cpu seconds",
+                                                             m.get("ingest cpu seconds"))
+                                                       for _, _, m, _ in trials]),
+            "cpu_and_memory_comparable": comparable(trials),
+            "query_time": None,
             "disk_bytes": median([t["disk_bytes"] for t in totals]),
             "decision_agreement": {rule: median(values) for rule, values in agreement.items()},
             "queries": queries,
