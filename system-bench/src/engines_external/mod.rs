@@ -1,7 +1,7 @@
 //! Runs ASAPPlanner plan files on external engines.
 //!
 //! [`plan_file`] reads an ASAPPlanner plan file (`InstallablePlan`, wire
-//! version 15). [`clickhouse`] translates it into ClickHouse tables,
+//! version 16). [`clickhouse`] translates it into ClickHouse tables,
 //! materialized views and one SQL query per query root;
 //! [`victoriametrics`] into VictoriaMetrics stream aggregation and one
 //! MetricsQL query per query root, which [`victoriametrics_server`] runs on a

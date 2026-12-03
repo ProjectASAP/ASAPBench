@@ -6,8 +6,8 @@
 mod common;
 
 use common::{
-    fixture, fixture_value_public, least_common_multiple, payload_body, public_fixture,
-    run_clickhouse,
+    fixture, fixture_value, fixture_value_public, least_common_multiple, payload_body,
+    public_fixture, run_clickhouse,
 };
 use serde_json::json;
 use system_bench::engines_external::clickhouse::{
@@ -431,4 +431,81 @@ fn public_translations_run() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A time-range cover answers exactly as reading its narrowest level over
+/// the whole range: the same plan with the cover replaced by a `TimeRange`
+/// over that level. Two series, `v(s) = (s mod 1000) · m` with `m` 1 and 3
+/// (integers, so every merge order sums exactly; a counter reset every
+/// 1000 s), every second for 2 h, in one time-ordered insert. Evaluation
+/// times on the narrowest grid: before a full range (60 s), at and off the
+/// wider levels' grids (3,660 s is not a multiple of 300 s or 900 s), and
+/// after the data (no rows).
+#[test]
+#[ignore = "needs ClickHouse 26.8.39.19 (AQPBM_CLICKHOUSE_LOCAL)"]
+fn cover_answers_as_its_narrowest_level() {
+    let plans = [
+        // Sum over 300 s and 60 s levels.
+        fixture_value("sum_over_time_1h_cover"),
+        // Max over 900 s, 300 s and 60 s levels.
+        fixture_value_public("max__1h_1hz_60s", "clickhouse.equivalent-only"),
+        // Count over three levels, then count by.
+        fixture_value_public("count__1h_1hz_60s", "clickhouse.equivalent-only"),
+        // A counter read as rate, over 300 s and 60 s levels.
+        fixture_value("sum_rate_1h_counter_cover"),
+    ];
+    let times_ms = [
+        60_000, 3_600_000, 3_660_000, 4_200_000, 5_400_000, 6_540_000, 7_200_000, 9_000_000,
+    ];
+    for cover_plan in plans {
+        let narrowest_plan = narrowest_level_read(cover_plan.clone());
+        let cover = translate(&PlanFile::from_value(cover_plan).unwrap()).unwrap();
+        let narrowest = translate(&PlanFile::from_value(narrowest_plan).unwrap()).unwrap();
+        assert!(cover.stored_tables.len() > narrowest.stored_tables.len());
+        assert_eq!(cover.query_time_steps_ms, narrowest.query_time_steps_ms);
+        let setup: Vec<String> = cover
+            .sources
+            .iter()
+            .map(|source| {
+                insert(
+                    &source.table,
+                    "ts, value, `$promql_series_identity`",
+                    "SELECT fromUnixTimestamp64Milli(toInt64(number + 1) * 1000), \
+                     toFloat64(((number + 1) % 1000) * m), id \
+                     FROM numbers(7200) ARRAY JOIN [1, 3] AS m, ['s1', 's3'] AS id ORDER BY 1",
+                )
+            })
+            .collect();
+        for t in times_ms {
+            let answer = |deployment: &ClickHouseDeployment| {
+                run_clickhouse(&script(deployment, &setup, 0), t)
+                    .unwrap_or_else(|error| panic!("t = {t}: {error}"))
+            };
+            let (from_cover, from_narrowest) = (answer(&cover), answer(&narrowest));
+            let expected = parse(&from_narrowest);
+            let expected: Vec<(&str, f64)> =
+                expected.iter().map(|(l, v)| (l.as_str(), *v)).collect();
+            assert_close(&from_cover, &expected);
+            if (60_000..=7_200_000).contains(&t) {
+                assert!(!expected.is_empty(), "t = {t}: no rows");
+            }
+        }
+    }
+}
+
+/// `plan` with its one `TimeRangeCover` replaced by a range `TimeRange`
+/// over the cover's narrowest level, the plan's single-level read.
+fn narrowest_level_read(mut plan: serde_json::Value) -> serde_json::Value {
+    let nodes = plan["dag"]["nodes"].as_array_mut().unwrap();
+    let cover = nodes
+        .iter_mut()
+        .find(|node| node["payload"]["NonASAP"].get("TimeRangeCover").is_some())
+        .expect("a cover");
+    let body = cover["payload"]["NonASAP"]["TimeRangeCover"].clone();
+    cover["payload"] = json!({"NonASAP": {"TimeRange": {
+        "range": body["range"],
+        "kind": "range",
+        "child": body["levels"].as_array().unwrap().last().unwrap(),
+    }}});
+    plan
 }

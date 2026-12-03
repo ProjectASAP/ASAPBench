@@ -1,5 +1,5 @@
 {
-  "wire_version": 15,
+  "wire_version": 16,
   "dag": {
     "nodes": [
       {
@@ -110,8 +110,8 @@
               "child": 0,
               "summary_type": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "input": {
@@ -146,8 +146,8 @@
               "name": "state",
               "dtype": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "nullable": false
@@ -179,7 +179,7 @@
         },
         "retention_ms": 300000,
         "view_coverage": {
-          "definition_id": "20612b0ffb09e17fe557823adf55c269",
+          "definition_id": "c4b850c5f3f7c637276d7c6b650f3001",
           "selection": [
             {
               "columns": []
@@ -219,8 +219,8 @@
               "name": "state",
               "dtype": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "nullable": false
@@ -266,9 +266,7 @@
           "timing": "query_time",
           "primitive": "SummaryState"
         },
-        "lifetime": {
-          "OneEvaluation": "Memory"
-        },
+        "lifetime": "None",
         "output_schema": {
           "fields": [
             {
@@ -282,8 +280,8 @@
               "name": "state",
               "dtype": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "nullable": false
@@ -318,7 +316,8 @@
         "payload": {
           "ASAP": {
             "FinalizeExactAccumulator": {
-              "child": 3
+              "child": 3,
+              "counter_readout": "Rate"
             }
           }
         },
@@ -397,9 +396,7 @@
           "timing": "query_time",
           "primitive": "Raw"
         },
-        "lifetime": {
-          "OneEvaluation": "Memory"
-        },
+        "lifetime": "None",
         "output_schema": {
           "fields": [
             {
@@ -496,8 +493,8 @@
               "name": "state",
               "dtype": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "nullable": false
@@ -551,8 +548,8 @@
               "name": "state",
               "dtype": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "nullable": false
@@ -606,8 +603,8 @@
               "name": "state",
               "dtype": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "nullable": false

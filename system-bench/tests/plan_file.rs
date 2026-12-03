@@ -1,19 +1,19 @@
-//! Reading an ASAPPlanner `InstallablePlan` file (wire version 15).
+//! Reading an ASAPPlanner `InstallablePlan` file (wire version 16).
 
 mod common;
 
 use common::{fixture, fixture_value, payload_body, public_fixture};
 use serde_json::json;
 use system_bench::engines_external::plan_file::{
-    Lifetime, Measure, PlanFile, PlanOperator, Predicate, RangeKind, Reduction, Source,
-    SummaryFamily, Timing, SUPPORTED_PLAN_WIRE_VERSION,
+    CounterReadout, Lifetime, Measure, PlanFile, PlanOperator, Predicate, RangeKind, Reduction,
+    Source, SummaryFamily, Timing, SUPPORTED_PLAN_WIRE_VERSION,
 };
 use system_bench::engines_external::TranslationError;
 
 #[test]
-fn reads_a_wire_15_plan() {
+fn reads_a_wire_16_plan() {
     let plan = fixture("sum_over_time_1h_stored_sum");
-    assert_eq!(SUPPORTED_PLAN_WIRE_VERSION, 15);
+    assert_eq!(SUPPORTED_PLAN_WIRE_VERSION, 16);
     assert_eq!(plan.nodes.len(), 6);
     assert_eq!(plan.roots, vec![5]);
     assert_eq!(
@@ -88,10 +88,14 @@ fn reads_a_wire_15_plan() {
             group_by: None
         }
     );
-    assert_eq!(plan.nodes[3].lifetime, Lifetime::OneEvaluation);
+    // Not kept once its reader has run.
+    assert_eq!(plan.nodes[3].lifetime, Lifetime::None);
     assert_eq!(
         plan.nodes[4].operator,
-        PlanOperator::FinalizeExactAccumulator { child: 3 }
+        PlanOperator::FinalizeExactAccumulator {
+            child: 3,
+            counter_readout: None
+        }
     );
     assert_eq!(
         plan.nodes[5].operator,
@@ -112,6 +116,117 @@ fn reads_a_wire_15_plan() {
     );
     assert_eq!(plan.nodes[5].output_columns, vec!["job", "sum"]);
     assert_eq!(plan.nodes[5].label_columns, vec!["job"]);
+}
+
+#[test]
+fn reads_a_multi_level_chain_and_its_cover() {
+    // The same query planned with the planner's defaults: the 60 s chain
+    // gains a 300 s level, and the hour is read as a cover of both.
+    let plan = fixture("sum_over_time_1h_cover");
+    assert_eq!(plan.nodes.len(), 7);
+    assert_eq!(plan.roots, vec![6]);
+    let level = &plan.nodes[2];
+    assert_eq!(
+        level.operator,
+        PlanOperator::SummaryMergeWindows {
+            child: 1,
+            width_ms: 300_000
+        }
+    );
+    // Stored like the chain it merges, for the hour the cover reads.
+    assert_eq!(level.timing, Timing::IngestionTime);
+    assert_eq!(level.lifetime, Lifetime::AcrossEvaluations);
+    assert_eq!(level.retention_ms, Some(3_600_000));
+    assert_eq!(level.label_columns, plan.nodes[1].label_columns);
+    // Levels widest first; 3600 s × 1000 + 0 ns / 10⁶; wire `offset_ms`
+    // absent, so 0.
+    let cover = &plan.nodes[3];
+    assert_eq!(
+        cover.operator,
+        PlanOperator::TimeRangeCover {
+            levels: vec![2, 1],
+            range_ms: 3_600_000,
+            offset_ms: 0,
+        }
+    );
+    assert_eq!(cover.timing, Timing::QueryTime);
+    assert_eq!(cover.lifetime, Lifetime::None);
+    assert_eq!(
+        plan.nodes[4].operator,
+        PlanOperator::SummaryMerge {
+            children: vec![3],
+            group_by: None
+        }
+    );
+    assert_eq!(
+        plan.nodes[5].operator,
+        PlanOperator::FinalizeExactAccumulator {
+            child: 4,
+            counter_readout: None
+        }
+    );
+    // A cover reads each of its levels.
+    assert_eq!(plan.readers_of(1), vec![2, 3]);
+    assert_eq!(plan.readers_of(2), vec![3]);
+
+    // PromQL `[1h] offset 1h`: wire `offset_ms`.
+    let mut value = fixture_value("sum_over_time_1h_cover");
+    payload_body(&mut value, 3)["offset_ms"] = json!(3_600_000);
+    assert_eq!(
+        PlanFile::from_value(value).unwrap().nodes[3].operator,
+        PlanOperator::TimeRangeCover {
+            levels: vec![2, 1],
+            range_ms: 3_600_000,
+            offset_ms: 3_600_000,
+        }
+    );
+    // A level after the cover.
+    let mut value = fixture_value("sum_over_time_1h_cover");
+    payload_body(&mut value, 3)["levels"] = json!([4, 1]);
+    assert!(matches!(
+        PlanFile::from_value(value),
+        Err(TranslationError::MalformedPlan { .. })
+    ));
+}
+
+#[test]
+fn counter_readouts_decode() {
+    // `sum by (job) (rate(requests_total[5m]))`: one `Counter` state, read
+    // as `rate` by its finalize (wire `counter_readout`).
+    let plan = fixture("joint_5m");
+    assert_eq!(
+        plan.nodes[11].operator,
+        PlanOperator::SummaryAgg {
+            child: 10,
+            family: SummaryFamily::Exact("Counter".into()),
+            reduction: Reduction::PerEntity,
+            input: json!({"item": null, "weight": {"Column": "SampleValue"}}),
+            filter: None,
+        }
+    );
+    assert_eq!(
+        plan.nodes[12].operator,
+        PlanOperator::FinalizeExactAccumulator {
+            child: 11,
+            counter_readout: Some(CounterReadout::Rate)
+        }
+    );
+    let readout_of = |wire: serde_json::Value| {
+        let mut value = fixture_value("joint_5m");
+        payload_body(&mut value, 12)["counter_readout"] = wire;
+        PlanFile::from_value(value).map(|plan| plan.nodes[12].operator.clone())
+    };
+    assert_eq!(
+        readout_of(json!("Increase")),
+        Ok(PlanOperator::FinalizeExactAccumulator {
+            child: 11,
+            counter_readout: Some(CounterReadout::Increase)
+        })
+    );
+    assert!(matches!(
+        readout_of(json!("IRate")),
+        Err(TranslationError::MalformedPlan { .. })
+    ));
 }
 
 #[test]
@@ -232,13 +347,13 @@ fn refuses_another_wire_version() {
     // M1
     // The version is read first: the rest of the file is never parsed.
     let mut value = fixture_value("sum_over_time_1h_stored_sum");
-    value["wire_version"] = json!(16);
+    value["wire_version"] = json!(15);
     value["dag"] = json!(null);
     assert_eq!(
         PlanFile::from_value(value),
         Err(TranslationError::UnsupportedWireVersion {
-            found: Some(16),
-            supported: 15
+            found: Some(15),
+            supported: 16
         })
     );
     // M1'
@@ -248,7 +363,7 @@ fn refuses_another_wire_version() {
         PlanFile::from_value(value),
         Err(TranslationError::UnsupportedWireVersion {
             found: None,
-            supported: 15
+            supported: 16
         })
     );
 }

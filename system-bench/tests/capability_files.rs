@@ -1,6 +1,8 @@
 //! The committed deployment-capabilities files (ASAPPlanner #1374
-//! format, as merged into ASAPPlanner main at `bc725bda8`) are exactly the hand-computed values of the design. An edit to a
-//! file must also edit this test and the README row it comes from.
+//! format, with #1439's one `Counter` state for rate and increase, as read
+//! by ASAPPlanner `3ef265d`) are exactly the hand-computed values of the
+//! design. An edit to a file must also edit this test and the README row it
+//! comes from.
 
 use serde_json::{json, Value};
 
@@ -18,6 +20,12 @@ fn irate_exclusions() -> Value {
     ])
 }
 
+/// A time-range cover reads a different set of windows at each evaluation
+/// time, which one MetricsQL expression cannot select.
+fn cover_exclusion() -> Value {
+    json!({"operator": "TimeRangeCover"})
+}
+
 #[test]
 fn capability_files_match_the_design() {
     assert_eq!(
@@ -28,7 +36,7 @@ fn capability_files_match_the_design() {
             "raw_data_retained": true,
             "query_time_results_retained": false,
             "counter_semantics": {"reset_handling": true, "extrapolation": true},
-            "state_not_mergeable_across_windows": [{"exact": "Rate"}, {"exact": "Increase"}],
+            "state_not_mergeable_across_windows": [{"exact": "Counter"}],
             "excluded_candidates": irate_exclusions()
         })
     );
@@ -51,7 +59,7 @@ fn capability_files_match_the_design() {
             "query_time_results_retained": false,
             "counter_semantics": {"reset_handling": false, "extrapolation": false},
             "state_not_mergeable_across_windows": [],
-            "excluded_candidates": []
+            "excluded_candidates": [cover_exclusion()]
         })
     );
     assert_eq!(
@@ -63,8 +71,12 @@ fn capability_files_match_the_design() {
             "raw_data_retained": true,
             "query_time_results_retained": false,
             "counter_semantics": {"reset_handling": true, "extrapolation": true},
-            "state_not_mergeable_across_windows": [{"exact": "Rate"}, {"exact": "Increase"}],
-            "excluded_candidates": irate_exclusions()
+            "state_not_mergeable_across_windows": [{"exact": "Counter"}],
+            "excluded_candidates": [
+                {"summary_family": {"exact": "IRate"}},
+                {"operator": "Aggregate", "aggregate_measure": "i_rate"},
+                cover_exclusion()
+            ]
         })
     );
 }

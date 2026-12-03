@@ -354,7 +354,7 @@ pub fn previous_arm_gap_ms(plan: &PlanFile) -> i64 {
         PlanOperator::SummaryTumblingWindowChain { family, .. }
         | PlanOperator::SummaryAgg { family, .. } => matches!(
             family,
-            SummaryFamily::Exact(kind) if matches!(kind.as_str(), "Rate" | "Increase" | "IRate")
+            SummaryFamily::Exact(kind) if matches!(kind.as_str(), "Counter" | "IRate")
         ),
         _ => false,
     });
@@ -707,7 +707,9 @@ fn operator_kind(operator: &PlanOperator) -> String {
     match operator {
         PlanOperator::Scan { .. } => "Scan",
         PlanOperator::TimeRange { .. } => "TimeRange",
+        PlanOperator::TimeRangeCover { .. } => "TimeRangeCover",
         PlanOperator::SummaryTumblingWindowChain { .. } => "SummaryTumblingWindowChain",
+        PlanOperator::SummaryMergeWindows { .. } => "SummaryMergeWindows",
         PlanOperator::SummaryAgg { .. } => "SummaryAgg",
         PlanOperator::SummaryMerge { .. } => "SummaryMerge",
         PlanOperator::FinalizeExactAccumulator { .. } => "FinalizeExactAccumulator",
