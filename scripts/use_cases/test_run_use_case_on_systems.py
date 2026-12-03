@@ -14,7 +14,7 @@ from unittest import mock
 import run_use_case
 import run_use_case_on_systems
 from run_use_case_on_systems import (answered_query, backend_arms, backend_commit, backend_rev, cell_of,
-                                     describe_backend_plan, evaluation_counts, evaluation_steps,
+                                     cost_comparison, describe_backend_plan, evaluation_counts, evaluation_steps,
                                      harness_measurements, latency, merged_exact, merged_groups,
                                      pinned_backend_commit, plan_groups, run_directory, trial_name, truth_errors,
                                      workload, workload_name)
@@ -277,13 +277,34 @@ class MergedGroupsTest(unittest.TestCase):
         self.assertEqual(summary["instances"], 2)
         self.assertEqual(summary["data writes"], 2)
         self.assertEqual(summary["cpu seconds"], 3.0)
-        self.assertEqual(summary["peak resident bytes"], 30)
+        self.assertEqual(summary["peak resident bytes"], 40)
+        self.assertEqual(summary["largest instance peak resident bytes"], 30)
         self.assertEqual(summary["evaluations"], 3)
         self.assertEqual(summary["evaluation steps"], 2)
 
     def test_one_group_is_returned_unchanged(self):
         only = ({"queries": []}, {"cpu seconds": 1.0})
         self.assertIs(merged_groups(spec_of(), [only]), only)
+
+
+class CostComparisonTest(unittest.TestCase):
+    def test_latency_over_shared_queries_and_cpu_flagged_when_the_queries_differ(self):
+        def document(costs):
+            return {"queries": [{"id": i, "costs": [{"query_seconds": s} for s in seconds]} if seconds is not None
+                                else {"id": i, "unsupported": "no"} for i, seconds in costs.items()]}
+        reference = document({"a": [0.001, 0.003], "b": None})
+        candidate = document({"a": [0.002], "b": [0.5]})
+        summaries = ({}, {})
+        out = cost_comparison(("R", "C"), (reference, candidate), summaries)
+        self.assertEqual(out["queries both systems asked"], ["a"])
+        self.assertFalse(out["cpu and memory comparable"])
+        self.assertIn("R asked a and C asked a, b", out["cpu and memory"])
+        self.assertEqual(summaries[0]["queries asked"], ["a"])
+        self.assertEqual(summaries[1]["queries asked"], ["a", "b"])
+        self.assertAlmostEqual(summaries[1]["latency over the queries both systems asked"]["median query ms"], 2.0)
+        self.assertAlmostEqual(summaries[0]["latency over the queries both systems asked"]["mean query ms"], 2.0)
+        same = cost_comparison(("R", "C"), (candidate, candidate), ({}, {}))
+        self.assertTrue(same["cpu and memory comparable"])
 
 
 class EvaluationCountsTest(unittest.TestCase):

@@ -429,6 +429,32 @@ def system_summary(asked, results, disk_bytes=None):
     return out
 
 
+def queries_asked(document):
+    return sorted(q["id"] for q in document["queries"] if "unsupported" not in q) if document else []
+
+
+def latency_over(document, ids):
+    seconds = [c["query_seconds"] for q in document["queries"] if q["id"] in ids and "unsupported" not in q
+               for c in q.get("costs", []) if "query_seconds" in c]
+    return milliseconds("query", seconds) if seconds else {}
+
+
+def cost_comparison(names, documents, summaries):
+    asked = [queries_asked(document) for document in documents]
+    both = sorted(set(asked[0]) & set(asked[1]))
+    for document, summary, ids in zip(documents, summaries, asked):
+        summary["queries asked"] = ids
+        if document:
+            summary["latency over the queries both systems asked"] = latency_over(document, set(both))
+    comparable = asked[0] == asked[1]
+    return {"queries both systems asked": both,
+            "cpu and memory comparable": comparable,
+            "cpu and memory": "cover the same queries on both systems" if comparable else
+            f"not comparable: {names[0]} asked {', '.join(asked[0]) or 'no query'} and {names[1]} asked "
+            f"{', '.join(asked[1]) or 'no query'}; each system's CPU and memory are read over its whole run, so "
+            "they cover different queries"}
+
+
 def merged_exact(reference, truth, name=VICTORIAMETRICS):
     truth_by_id = {q["id"]: q for q in truth["queries"]}
     queries, sources = [], {}
@@ -900,7 +926,10 @@ def merged_groups(spec, ran):
     summary = {"instances": len(ran), "per instance": summaries,
                "data writes": sum(s.get("data writes") or 0 for s in summaries),
                "cpu seconds": None if None in cpu else sum(cpu),
-               "peak resident bytes": max(peaks) if peaks else None}
+               "peak resident bytes": sum(peaks) if len(peaks) == len(summaries) else None,
+               "largest instance peak resident bytes": max(peaks) if peaks else None,
+               "peak resident bytes are": "the sum of every instance's peak, as a deployment runs the instances "
+                                          "at the same time; the benchmark runs them one after another"}
     summary.update(latency(asked))
     summary["failed evaluations"] = {k: v for s in summaries for k, v in s["failed evaluations"].items()}
     summary["failed"] = failed_queries(asked)
@@ -1082,6 +1111,8 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             "backend_rev": rev,
             **backend_pin_fields(args),
             "systems": {names[0]: reference_summary, names[1]: candidate_summary},
+            "cost comparison": cost_comparison(names, (reference, approx),
+                                               (reference_summary, candidate_summary)),
             "per query": queries,
         }
         out = os.path.join(workdir, f"{arm}-summary.json")
@@ -1221,6 +1252,8 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in spec["queries"]},
             "write mode": write_mode(args),
             "systems": {names[0]: reference_summary, names[1]: candidate_summary},
+            "cost comparison": cost_comparison(names, (reference, approx),
+                                               (reference_summary, candidate_summary)),
             **truth_check_fields(reference, names[0]),
         }
         if "rules" in case:
