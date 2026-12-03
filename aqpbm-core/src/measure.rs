@@ -94,6 +94,7 @@ pub struct RunOutcome {
     /// The per-call distribution, for the passes that timed themselves per
     /// item. `None` for a pass timed as one region.
     pub latency_ns: Option<LatencySnapshot>,
+    pub heap_bytes_at_construction: Option<u64>,
 }
 
 /// Run each pass with the clock around it; return the measured runs' metrics.
@@ -141,10 +142,13 @@ pub fn measure(cfg: &MeasureConfig, passes: Measurement) -> Result<Vec<RunMetric
         let clock = WallClock::start();
         let report = pass();
         let elapsed_ns = clock.elapsed_ns();
-        let outcome = report();
 
         #[cfg(feature = "heap-track")]
         let heap_after = crate::metrics::heap_track::snapshot();
+
+        let outcome = report();
+        #[cfg(feature = "heap-track")]
+        let construction_heap_bytes = outcome.heap_bytes_at_construction;
 
         let core_busy_after = match cfg.core {
             Some(core) => Some(probe.core_busy_fraction(core)?),
@@ -191,7 +195,10 @@ pub fn measure(cfg: &MeasureConfig, passes: Measurement) -> Result<Vec<RunMetric
         #[cfg(feature = "heap-track")]
         {
             m.heap_bytes_net = Some((heap_after.in_use - heap_before.in_use).max(0) as u64);
-            m.heap_bytes_peak = Some((heap_after.peak - heap_before.in_use).max(0) as u64);
+            m.heap_bytes_peak = Some(
+                construction_heap_bytes.unwrap_or(0)
+                    + (heap_after.peak - heap_before.in_use).max(0) as u64,
+            );
         }
 
         out.push(m);
