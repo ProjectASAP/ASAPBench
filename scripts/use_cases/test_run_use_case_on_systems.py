@@ -112,26 +112,31 @@ class RawStoreTest(unittest.TestCase):
         self.assertIsNone(run_use_case_on_systems.arm_details(args, "noraw-eps0.01")["raw_store"])
 
 
-def arm_result(cpu_source, cpu_ns, memory, marks=()):
-    job = {"marks": list(marks)}
+def arm_result(cpu_source, cpu_ns, memory, marks=(), ingest_ns=(0,), evaluate_ns=(0,)):
+    def jobs(steps):
+        return [{"marks": list(marks), "median": {"process_cpu_ns": ns}} for ns in steps]
     return {"cpu_source": cpu_source, "server_cpu_ns_whole_arm": cpu_ns, "server_memory_after": memory,
-            "ingest": [job], "evaluate": [job]}
+            "ingest": jobs(ingest_ns), "evaluate": jobs(evaluate_ns)}
 
 
 class HarnessMeasurementsTest(unittest.TestCase):
     def test_a_cgroup_server_adds_up_its_cells(self):
         memory = {"current_bytes": 100, "anon_bytes": 0, "file_bytes": 0, "lifetime_peak_bytes": 300}
-        out = harness_measurements([arm_result("cgroup /g/cpu.stat", 2_000_000_000, memory),
+        out = harness_measurements([arm_result("cgroup /g/cpu.stat", 2_000_000_000, memory,
+                                               ingest_ns=(1_000_000_000, 500_000_000), evaluate_ns=(250_000_000,)),
                                     None,
                                     arm_result("cgroup /g/cpu.stat", 500_000_000,
-                                               {**memory, "current_bytes": 150, "lifetime_peak_bytes": 400})])
+                                               {**memory, "current_bytes": 150, "lifetime_peak_bytes": 400},
+                                               ingest_ns=(250_000_000,), evaluate_ns=(125_000_000,))])
         self.assertEqual(out, {"cpu and memory": "cgroup /g/cpu.stat", "cpu seconds": 2.5,
+                               "ingest cpu seconds": 1.75, "query cpu seconds": 0.375,
                                "peak resident bytes": 400, "resident bytes at end": 150,
                                "harness thread pinned": True})
 
     def test_a_server_without_a_group_is_not_measured(self):
         out = harness_measurements([arm_result("not measured", None, None, ["NotPinned", "IdleNotChecked"])])
-        self.assertEqual(out, {"cpu and memory": "not measured", "cpu seconds": None, "peak resident bytes": None,
+        self.assertEqual(out, {"cpu and memory": "not measured", "cpu seconds": None, "ingest cpu seconds": None,
+                               "query cpu seconds": None, "peak resident bytes": None,
                                "resident bytes at end": None, "harness thread pinned": False})
 
     def test_a_kernel_without_memory_peak_has_no_peak(self):
@@ -269,8 +274,8 @@ class MergedGroupsTest(unittest.TestCase):
                      "queries": [{"id": i, "costs": [{"query_seconds": 0.002}], "failed_evaluations": 0}
                                  for i in ids],
                      "evaluation steps": [{"time": 60000, "step seconds": 0.002, "queries": ids}]}
-            return asked, {"cpu seconds": cpu, "peak resident bytes": peak, "failed evaluations": {},
-                           "data writes": 1}
+            return asked, {"cpu seconds": cpu, "ingest cpu seconds": cpu * 0.75, "query cpu seconds": cpu * 0.25,
+                           "peak resident bytes": peak, "failed evaluations": {}, "data writes": 1}
         asked, summary = merged_groups(spec_of("a", "b", "c"), [ran(["c"], 1.0, 10), ran(["a", "b"], 2.0, 30)])
         self.assertEqual([q["id"] for q in asked["queries"]], ["a", "b", "c"])
         self.assertEqual([g["queries"] for g in asked["groups"]], [["c"], ["a", "b"]])
@@ -279,6 +284,10 @@ class MergedGroupsTest(unittest.TestCase):
         self.assertEqual(summary["cpu seconds"], 3.0)
         self.assertEqual(summary["peak resident bytes"], 40)
         self.assertEqual(summary["largest instance peak resident bytes"], 30)
+        self.assertEqual(summary["ingest cpu seconds"], 2.25)
+        self.assertEqual(summary["largest instance ingest cpu seconds"], 1.5)
+        self.assertEqual(summary["query cpu seconds"], 0.75)
+        self.assertIn("ingested 2 times", summary["ingest cpu seconds are"])
         self.assertEqual(summary["evaluations"], 3)
         self.assertEqual(summary["evaluation steps"], 2)
 

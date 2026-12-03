@@ -406,8 +406,11 @@ def harness_measurements(results):
     cpu = [r.get("server_cpu_ns_whole_arm") for r in ran]
     after = [r.get("server_memory_after") for r in ran]
     peaks = [m["lifetime_peak_bytes"] for m in after if m and m.get("lifetime_peak_bytes") is not None]
+    step_cpu = lambda kind: sum(job["median"]["process_cpu_ns"] for r in ran for job in r[kind]) / 1e9
     return {"cpu and memory": ", ".join(sources) if ran else None,
             "cpu seconds": sum(cpu) / 1e9 if measured and None not in cpu else None,
+            "ingest cpu seconds": step_cpu("ingest") if measured else None,
+            "query cpu seconds": step_cpu("evaluate") if measured else None,
             "peak resident bytes": max(peaks) if measured and peaks else None,
             "resident bytes at end": after[-1]["current_bytes"] if measured and after and after[-1] else None,
             "harness thread pinned": not any("NotPinned" in job["marks"] for r in ran
@@ -922,10 +925,24 @@ def merged_groups(spec, ran):
                          "run_seconds": a["run_seconds"]} for a, _ in ran]}
     summaries = [s for _, s in ran]
     cpu = [s["cpu seconds"] for s in summaries]
+
+    def total(key):
+        values = [s.get(key) for s in summaries]
+        return None if None in values else sum(values)
+
+    def largest(key):
+        values = [s.get(key) for s in summaries if s.get(key) is not None]
+        return max(values) if values else None
+
     peaks = [s["peak resident bytes"] for s in summaries if s["peak resident bytes"] is not None]
     summary = {"instances": len(ran), "per instance": summaries,
                "data writes": sum(s.get("data writes") or 0 for s in summaries),
                "cpu seconds": None if None in cpu else sum(cpu),
+               "ingest cpu seconds": total("ingest cpu seconds"),
+               "largest instance ingest cpu seconds": largest("ingest cpu seconds"),
+               "query cpu seconds": total("query cpu seconds"),
+               "ingest cpu seconds are": f"every instance ingests the whole data, so the data was ingested "
+                                         f"{len(ran)} times; the largest instance's is one ingest",
                "peak resident bytes": sum(peaks) if len(peaks) == len(summaries) else None,
                "largest instance peak resident bytes": max(peaks) if peaks else None,
                "peak resident bytes are": "the sum of every instance's peak, as a deployment runs the instances "
