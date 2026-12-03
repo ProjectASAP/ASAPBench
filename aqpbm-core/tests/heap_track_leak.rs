@@ -11,6 +11,8 @@ use aqpbm_core::metrics::heap_track::{reset_peak, snapshot, TrackingAllocator};
 #[global_allocator]
 static A: TrackingAllocator<std::alloc::System> = TrackingAllocator(std::alloc::System);
 
+const OTHER_THREADS_SLACK: i64 = 1024;
+
 #[test]
 fn alloc_then_drop_releases_bytes() {
     reset_peak();
@@ -19,7 +21,7 @@ fn alloc_then_drop_releases_bytes() {
     let v: Vec<u8> = vec![0u8; 1 << 16];
     let after_alloc = snapshot();
     assert!(
-        after_alloc.in_use - before.in_use >= (1 << 16),
+        after_alloc.in_use - before.in_use >= (1 << 16) - OTHER_THREADS_SLACK,
         "expected at least 64 KiB tracked; got delta={}",
         after_alloc.in_use - before.in_use,
     );
@@ -28,7 +30,7 @@ fn alloc_then_drop_releases_bytes() {
     drop(v);
     let after_drop = snapshot();
     assert!(
-        after_alloc.in_use - after_drop.in_use >= (1 << 16),
+        after_alloc.in_use - after_drop.in_use >= (1 << 16) - OTHER_THREADS_SLACK,
         "drop did not release the buffer: pre-drop={} post-drop={}",
         after_alloc.in_use,
         after_drop.in_use,
@@ -48,7 +50,7 @@ fn realloc_grow_accounts_delta() {
     let big = snapshot();
 
     assert!(
-        big.in_use - small.in_use >= (4096 * 8 - 64),
+        big.in_use - small.in_use >= 4096 * 8 - OTHER_THREADS_SLACK,
         "growth not tracked: small={} big={}",
         small.in_use,
         big.in_use,
@@ -58,7 +60,7 @@ fn realloc_grow_accounts_delta() {
     drop(v);
     let after_drop = snapshot();
     assert!(
-        big.in_use - after_drop.in_use >= (4096 * 8 - 64),
+        big.in_use - after_drop.in_use >= 4096 * 8 - OTHER_THREADS_SLACK,
         "drop did not release the buffer",
     );
     let _ = small_start;

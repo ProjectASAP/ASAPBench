@@ -57,6 +57,9 @@ pub fn flatten_record(records: &[Record]) -> Result<MergedRecord, String> {
         memory_bytes: None,
         heap_bytes_net: None,
         heap_bytes_peak: None,
+        core: None,
+        core_busy_max: None,
+        marks: Vec::new(),
         insert: InsertMetrics::default(),
         query: QueryMetrics::default(),
         merge: MergeMetrics::default(),
@@ -91,7 +94,26 @@ pub fn flatten_record(records: &[Record]) -> Result<MergedRecord, String> {
             merge_supported,
             trial,
             trial_mode,
+            core,
+            core_busy_before_max,
+            core_busy_after_max,
+            marks,
         } = bench;
+
+        if let Some(core) = core {
+            out.core.get_or_insert(*core);
+        }
+        for busy in [core_busy_before_max, core_busy_after_max]
+            .into_iter()
+            .flatten()
+        {
+            out.core_busy_max = Some(out.core_busy_max.map_or(*busy, |max| max.max(*busy)));
+        }
+        for mark in marks {
+            if !out.marks.contains(mark) {
+                out.marks.push(mark.clone());
+            }
+        }
 
         // A sketch has one size however many measurements took it, so the
         // first value wins and none is favoured. `heap_bytes_net` stays

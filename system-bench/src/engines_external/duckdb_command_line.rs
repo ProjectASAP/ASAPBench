@@ -4,9 +4,11 @@ use std::process::Command;
 
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
-    OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable,
+    OneShotCpuAccounting, OneShotQueryEngine, QueryRun, QueryTime, ResultTable,
 };
-use aqpbm_core::harness::protocol::ChildProcesses;
+use aqpbm_core::harness::protocol::SessionProcess;
+
+use super::kept_process::KeptProcess;
 
 pub const DIALECT: &str = "DuckDb";
 
@@ -21,7 +23,9 @@ pub struct DuckDbCommandLine {
 pub struct DuckDbEngine {
     command_line: DuckDbCommandLine,
     version: String,
-    children: ChildProcesses,
+    session: Option<KeptProcess>,
+    session_process: SessionProcess,
+    queries_sent: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,8 +80,61 @@ impl DuckDbEngine {
         Ok(DuckDbEngine {
             command_line,
             version,
-            children: ChildProcesses::default(),
+            session: None,
+            session_process: SessionProcess::default(),
+            queries_sent: 0,
         })
+    }
+
+    fn start_session(&mut self) -> Result<(), EngineError> {
+        self.end_session();
+        let mut command = Command::new(&self.command_line.program);
+        command
+            .args(["-readonly", "-bail", "-csv", "-nullvalue", "\\N"])
+            .arg(&self.command_line.database);
+        let mut session = KeptProcess::start("DuckDB", &mut command)?;
+        let mut setup = String::new();
+        if let Some(threads) = self.command_line.threads {
+            setup.push_str(&format!("SET threads = {threads};\n"));
+        }
+        setup.push_str(".timer on\n");
+        session.send(&setup)?;
+        self.session_process.set(Some(session.pid()));
+        self.session = Some(session);
+        Ok(())
+    }
+
+    fn end_session(&mut self) {
+        self.session_process.set(None);
+        drop(self.session.take());
+    }
+
+    fn session_query(&mut self, sql: &str) -> Result<String, EngineError> {
+        if self.session.is_none() {
+            self.start_session()?;
+        }
+        self.queries_sent += 1;
+        let marker = format!("approxbench-end-of-answer-{}", self.queries_sent);
+        let sql = sql.trim();
+        let terminator = if sql.ends_with(';') { "" } else { "\n;" };
+        let session = self.session.as_mut().expect("just started");
+        let reply = match session.send(&format!("{sql}{terminator}\n.print {marker}\n")) {
+            Ok(()) => session.lines_until(|line| line == marker),
+            Err(_) => Err(session.end()),
+        };
+        match reply {
+            Ok(mut lines) => {
+                lines.pop();
+                Ok(lines.into_iter().map(|line| line + "\n").collect())
+            }
+            Err(ended) => {
+                self.session_process.set(None);
+                self.session = None;
+                let error = EngineError(ended.describe("DuckDB"));
+                let _ = self.start_session();
+                Err(error)
+            }
+        }
     }
 
     fn run(&self, read_only: bool, statements: &[&str]) -> Result<String, EngineError> {
@@ -97,7 +154,7 @@ impl DuckDbEngine {
         for statement in statements {
             command.arg("-c").arg(statement);
         }
-        let output = self.children.output(&mut command).map_err(|error| {
+        let output = command.output().map_err(|error| {
             EngineError(format!("{}: {error}", self.command_line.program.display()))
         })?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -154,6 +211,10 @@ impl OneShotQueryEngine for DuckDbEngine {
         SqlDialect::new(DIALECT)
     }
 
+    fn query_time(&self) -> QueryTime {
+        QueryTime::EngineReported
+    }
+
     fn engine_time_covers(&self) -> Option<&'static str> {
         Some("the duckdb shell's .timer: running the statement and printing its result, without starting the shell or opening the database")
     }
@@ -182,6 +243,7 @@ impl OneShotQueryEngine for DuckDbEngine {
     }
 
     fn load_table(&mut self, statements: &[String]) -> Result<(), EngineError> {
+        self.end_session();
         let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
         self.run(false, &statements).map(|_| ())
     }
@@ -194,11 +256,18 @@ impl OneShotQueryEngine for DuckDbEngine {
     }
 
     fn restart(&mut self) -> Result<(), EngineError> {
-        Ok(())
+        self.start_session()
+    }
+
+    fn wait_until_idle(&mut self) -> Result<(), EngineError> {
+        match self.session {
+            Some(_) => Ok(()),
+            None => self.start_session(),
+        }
     }
 
     fn run_query(&mut self, sql: &str) -> Result<QueryRun, EngineError> {
-        let (text, timer) = split_timer_lines(&self.run(true, &[sql])?);
+        let (text, timer) = split_timer_lines(&self.session_query(sql)?);
         Ok(QueryRun {
             table: ResultTable::from_csv_with_header(&text)?,
             engine_reported_seconds: timer.map(|timer| timer.real_seconds),
@@ -208,7 +277,9 @@ impl OneShotQueryEngine for DuckDbEngine {
     }
 
     fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
-        Some(OneShotCpuAccounting::ChildProcesses(self.children.clone()))
+        Some(OneShotCpuAccounting::SessionProcess(
+            self.session_process.clone(),
+        ))
     }
 }
 

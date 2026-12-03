@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::harness::benchmark_external::{median_of, relative_error};
-use crate::harness::one_shot::{OneShotResult, QueryRecord, ResultTable, RunRecord};
+use crate::harness::one_shot::{
+    OneShotResult, QueryRecord, QueryTime, ResultTable, ResultValue, RunRecord,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ConfigurationName {
@@ -45,6 +47,28 @@ pub struct TableComparison {
     pub extra_groups: usize,
 }
 
+fn compare_values(left: &ResultValue, right: &ResultValue) -> std::cmp::Ordering {
+    match (left.as_number(), right.as_number()) {
+        (Some(left), Some(right)) => left.total_cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => left.key_text().cmp(&right.key_text()),
+    }
+}
+
+fn rows_in_value_order(table: &ResultTable) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..table.rows.len()).collect();
+    order.sort_by(|&left, &right| {
+        table.rows[left]
+            .iter()
+            .zip(&table.rows[right])
+            .map(|(left, right)| compare_values(left, right))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    order
+}
+
 pub fn compare_tables(
     answer: &ResultTable,
     truth: &ResultTable,
@@ -69,19 +93,22 @@ pub fn compare_tables(
         ));
     }
     let keyed = |table: &ResultTable| -> BTreeMap<Vec<String>, usize> {
+        if group_by_column_positions.is_empty() {
+            return rows_in_value_order(table)
+                .into_iter()
+                .enumerate()
+                .map(|(rank, index)| (vec![rank.to_string()], index))
+                .collect();
+        }
         table
             .rows
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                let key = if group_by_column_positions.is_empty() {
-                    vec![index.to_string()]
-                } else {
-                    group_by_column_positions
-                        .iter()
-                        .map(|position| row[*position].key_text())
-                        .collect()
-                };
+                let key = group_by_column_positions
+                    .iter()
+                    .map(|position| row[*position].key_text())
+                    .collect();
                 (key, index)
             })
             .collect()
@@ -141,6 +168,11 @@ pub struct OneShotReportRow {
     pub runs: usize,
     pub first_run_cold: bool,
     pub engine_time_covers: Option<String>,
+    pub query_time: QueryTime,
+    pub first_run_query_seconds: Option<f64>,
+    pub hot_min_query_seconds: Option<f64>,
+    pub hot_median_query_seconds: Option<f64>,
+    pub hot_max_query_seconds: Option<f64>,
     pub first_run_wall_seconds: Option<f64>,
     pub hot_min_wall_seconds: Option<f64>,
     pub hot_median_wall_seconds: Option<f64>,
@@ -199,6 +231,7 @@ struct FirstAndHot {
 }
 
 struct Timing {
+    query: FirstAndHot,
     wall: FirstAndHot,
     engine: FirstAndHot,
     engine_cpu: FirstAndHot,
@@ -232,8 +265,16 @@ fn first_and_hot(query: &QueryRecord, value: impl Fn(&RunRecord) -> Option<f64>)
     }
 }
 
-fn timing_of(query: &QueryRecord) -> Timing {
+fn query_time_of(result: &OneShotResult) -> QueryTime {
+    result.query_time.unwrap_or(QueryTime::HarnessWall)
+}
+
+fn timing_of(query: &QueryRecord, query_time: QueryTime) -> Timing {
     Timing {
+        query: first_and_hot(query, |run| match query_time {
+            QueryTime::HarnessWall => Some(run.wall_seconds),
+            QueryTime::EngineReported => run.engine_reported_seconds,
+        }),
         wall: first_and_hot(query, |run| Some(run.wall_seconds)),
         engine: first_and_hot(query, |run| run.engine_reported_seconds),
         engine_cpu: first_and_hot(query, |run| run.engine_reported_cpu_seconds),
@@ -285,8 +326,9 @@ pub fn one_shot_report(
                 data_size_bytes: table.data_size_bytes,
             });
         }
+        let query_time = query_time_of(result);
         for query in &result.queries {
-            let timing = timing_of(query);
+            let timing = timing_of(query, query_time);
             let failed = query.runs.iter().find_map(|run| run.error.clone());
             let status = match (&query.skipped, failed) {
                 (Some(reason), _) => format!("skipped: {reason}"),
@@ -296,10 +338,19 @@ pub fn one_shot_report(
             let speedups = baselines
                 .iter()
                 .map(|baseline| {
-                    let speedup = find(baseline, &result.workload)
+                    let other_result = find(baseline, &result.workload);
+                    let speedup = other_result
                         .and_then(|other| other.queries.iter().find(|other| other.id == query.id))
-                        .and_then(|other| timing_of(other).wall.hot_median)
-                        .zip(timing.wall.hot_median)
+                        .zip(other_result)
+                        .and_then(|(other, other_result)| {
+                            timing_of(other, query_time_of(other_result))
+                                .query
+                                .hot_median
+                        })
+                        .zip(timing.query.hot_median)
+                        .filter(|(baseline_seconds, seconds)| {
+                            *baseline_seconds > 0.0 && *seconds > 0.0
+                        })
                         .map(|(baseline_seconds, seconds)| baseline_seconds / seconds);
                     (baseline.clone(), speedup)
                 })
@@ -312,6 +363,11 @@ pub fn one_shot_report(
                 runs: query.runs.len(),
                 first_run_cold: result.cold_first_run,
                 engine_time_covers: result.engine_time_covers.clone(),
+                query_time,
+                first_run_query_seconds: timing.query.first,
+                hot_min_query_seconds: timing.query.hot_min,
+                hot_median_query_seconds: timing.query.hot_median,
+                hot_max_query_seconds: timing.query.hot_max,
                 first_run_wall_seconds: timing.wall.first,
                 hot_min_wall_seconds: timing.wall.hot_min,
                 hot_median_wall_seconds: timing.wall.hot_median,
@@ -359,8 +415,11 @@ pub fn one_shot_report(
                 let truth_table = truth_query
                     .and_then(|other| other.runs.iter().find_map(|run| run.result.as_ref()));
                 if let (Some(truth_query), Some(truth_table)) = (truth_query, truth_table) {
-                    row.truth_runs_agree = Some(runs_agree(truth_query, truth_table));
-                    accuracy(&mut row, query, truth_table, result);
+                    let agree = runs_agree(truth_query, truth_table);
+                    row.truth_runs_agree = Some(agree);
+                    if agree {
+                        accuracy(&mut row, query, truth_table, result);
+                    }
                 }
             }
             rows.push(row);
@@ -433,6 +492,13 @@ fn accuracy(
     row.max_missing_groups = Some(missing);
     row.max_extra_groups = Some(extra);
     row.differing_text_cells = Some(text_cells);
+}
+
+fn query_time_name(query_time: QueryTime) -> &'static str {
+    match query_time {
+        QueryTime::HarnessWall => "harness_wall",
+        QueryTime::EngineReported => "engine_reported",
+    }
 }
 
 fn format_number(value: Option<f64>) -> String {
@@ -516,6 +582,11 @@ impl OneShotReport {
                 "hot_max_engine_seconds",
                 "hot_min_engine_cpu_seconds",
                 "hot_max_engine_cpu_seconds",
+                "query_time",
+                "first_run_query_seconds",
+                "hot_min_query_seconds",
+                "hot_median_query_seconds",
+                "hot_max_query_seconds",
             ]
             .map(str::to_string),
         );
@@ -569,6 +640,11 @@ impl OneShotReport {
                     format_number(row.hot_max_engine_seconds),
                     format_number(row.hot_min_engine_cpu_seconds),
                     format_number(row.hot_max_engine_cpu_seconds),
+                    query_time_name(row.query_time).into(),
+                    format_number(row.first_run_query_seconds),
+                    format_number(row.hot_min_query_seconds),
+                    format_number(row.hot_median_query_seconds),
+                    format_number(row.hot_max_query_seconds),
                 ]);
                 fields
             })
@@ -608,11 +684,24 @@ impl OneShotReport {
     pub fn summary_markdown(&self) -> String {
         let mut text = String::new();
         if let Some(truth) = &self.truth {
-            text.push_str(&format!("Accuracy against {truth}.\n\n"));
+            text.push_str(&format!("Accuracy against {truth}. The rows of a query without group columns are matched in value order, not by position; a query whose truth runs disagree with each other gets no accuracy, as the query does not fix its answer.\n\n"));
         }
         text.push_str(
-            "Wall time is measured by the harness around each run, from handing the query to the adapter to getting the parsed answer back, so it includes starting a process or connecting when the adapter does that for each run; speedups divide hot median wall times.\n\n",
+            "Wall time is measured by the harness around each run, from handing the query to the adapter to getting the parsed answer back, so it includes starting a process or connecting when the adapter does that for each run. Query time is what speedups divide, hot median by hot median; it leaves out starting a process, as ClickBench does.\n\n",
         );
+        let query_times: BTreeMap<String, QueryTime> = self
+            .rows
+            .iter()
+            .filter(|row| row.query_time != QueryTime::HarnessWall)
+            .map(|row| (row.configuration.to_string(), row.query_time))
+            .collect();
+        if !query_times.is_empty() {
+            text.push_str("Query time is the harness's wall time, except:\n\n");
+            for (configuration, query_time) in query_times {
+                text.push_str(&format!("- {configuration}: {}\n", query_time.describe()));
+            }
+            text.push('\n');
+        }
         let covers: BTreeMap<String, &str> = self
             .rows
             .iter()
@@ -655,6 +744,7 @@ impl OneShotReport {
             "first run wall s".into(),
             "hot median wall s".into(),
             "hot median engine s".into(),
+            "hot median query s".into(),
         ];
         header.extend(
             self.baselines
@@ -680,6 +770,7 @@ impl OneShotReport {
                 format_for_reading(row.first_run_wall_seconds),
                 format_for_reading(row.hot_median_wall_seconds),
                 format_for_reading(row.hot_median_engine_seconds),
+                format_for_reading(row.hot_median_query_seconds),
             ];
             cells.extend(
                 row.speedups

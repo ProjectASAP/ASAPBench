@@ -23,6 +23,7 @@ from approx_rows import row, write_run
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAMPLE_BYTES = 16
+ANSWERS_ONLY = ["--runs", "1", "--warmup-runs", "0"]
 
 
 def arm_flags(arm):
@@ -150,8 +151,24 @@ def query_costs(run_id, use_case, signal, exact_query, approx_query):
             rows.append(row(c["time"], "low_level", run_id, {**labels, "arm": arm}, "query_latency",
                             c["query_seconds"], "s"))
             rows.append(row(c["time"], "low_level", run_id, {**labels, "arm": arm}, "query_memory",
-                            c["state_bytes"] + c["samples_read_at_query"] * SAMPLE_BYTES, "bytes"))
+                            c["state_bytes"] + raw_bytes_read(c), "bytes"))
     return rows
+
+
+def raw_bytes_read(cost):
+    return cost["samples_read_at_query"] * SAMPLE_BYTES + cost.get("raw_label_bytes_read_at_query", 0)
+
+
+def measurement_of(document):
+    jobs = [c[kind] for q in document.get("queries", []) for c in q.get("costs", [])
+            for kind in ("refresh_job", "query_job") if c.get(kind)]
+    if not jobs:
+        return None
+    busy = [b for job in jobs for b in (job.get("busy_before"), job.get("busy_after")) if b is not None]
+    return {"cores": sorted({job["core"] for job in jobs if job.get("core") is not None}),
+            "query runs": max(job["runs"] for job in jobs),
+            "largest core busy fraction": max(busy) if busy else None,
+            "marks": sorted({mark for job in jobs for mark in job.get("marks", [])})}
 
 
 def mean(values):
@@ -164,12 +181,14 @@ def costs_of(query):
     return {
         "mean query ms": mean([c["query_seconds"] * 1e3 for c in costs]),
         "mean compile ms": mean([c["compile_seconds"] * 1e3 for c in costs]),
+        "mean raw batch ms": mean([c.get("raw_batch_seconds", 0.0) * 1e3 for c in costs]),
         "planning ms": query.get("plan", {}).get("planning_ms"),
         "insert samples per second": sum(c["samples_ingested"] for c in costs) / refresh if refresh else None,
         "peak state bytes": max((c["state_bytes"] for c in costs), default=None),
         "mean samples read at query": mean([c["samples_read_at_query"] for c in costs]),
         "peak raw sample bytes read at query": max((c["samples_read_at_query"] * SAMPLE_BYTES for c in costs),
                                                    default=None),
+        "peak raw bytes read at query, labels included": max((raw_bytes_read(c) for c in costs), default=None),
     }
 
 
@@ -312,6 +331,7 @@ def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLA
         "harness_version": approx.get("harness_version"),
         "machine": approx.get("machine"),
         "process": {"exact": exact.get("process"), "approx": approx.get("process")},
+        "measurement": {"exact": measurement_of(exact), "approx": measurement_of(approx)},
         "dashboard": case["dashboard"],
         "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in exact["queries"]},
     }
@@ -361,6 +381,15 @@ def main(argv=None):
                         help="repeatable; how a rule treats an answer whose error bound leaves its check open: "
                              "plain ignores the bound, bound takes no action, rerun asks the exact plan; "
                              "default every policy the use case supports")
+    parser.add_argument("--core", type=int,
+                        help="pin each evaluation to this core and check the core is idle around it; "
+                             "default not pinned and not checked")
+    parser.add_argument("--runs", type=int, default=5,
+                        help="measured runs of each evaluation's query, odd; the median is kept")
+    parser.add_argument("--warmup-runs", type=int, default=1,
+                        help="runs of each evaluation's query before the measured ones")
+    parser.add_argument("--max-core-busy", type=float, default=0.10,
+                        help="a core busier than this fraction before an evaluation refuses it")
     args = parser.parse_args(argv)
     case = USE_CASES[args.use_case]
     real = args.real is not None
@@ -383,6 +412,10 @@ def main(argv=None):
             if table:
                 data_root.existing(os.path.join(args.data_root, table["dataset"]), args.data_root)
     extra = case.get("planeval_flags", []) + (["--data-root", args.data_root] if real else [])
+    extra += ["--runs", str(args.runs), "--warmup-runs", str(args.warmup_runs),
+              "--max-core-busy", str(args.max_core_busy)]
+    if args.core is not None:
+        extra += ["--core", str(args.core)]
     exact = run_binary(args.binary, spec, exact_out, extra)
     for q in exact["queries"]:
         if "unsupported" in q:

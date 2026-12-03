@@ -66,6 +66,11 @@ def machine_text(machine):
     return f"{machine.get('cpu_model')}, {machine.get('logical_cores')} logical cores{memory}, {machine.get('os')}"
 
 
+def query_seconds(row, which):
+    query = row.get(f"{which}_query_seconds")
+    return number(query) if query is not None else number(row[f"{which}_wall_seconds"])
+
+
 def one_shot_baseline(system, configuration, configurations):
     if configuration == "exact":
         return None
@@ -93,7 +98,7 @@ def one_shot(run_directory):
     with open(tables, newline="") as file:
         for row in csv.DictReader(file):
             loads.setdefault((row["engine"], row["configuration"]), []).append(row)
-    hot = {key: {r["query"]: number(r["hot_min_wall_seconds"]) for r in group if r["status"] == "ok"}
+    hot = {key: {r["query"]: query_seconds(r, "hot_min") for r in group if r["status"] == "ok"}
            for key, group in rows.items()}
     for (system, configuration), group in rows.items():
         result = results.get((system, configuration), {})
@@ -104,14 +109,14 @@ def one_shot(run_directory):
         for r in group:
             answered = r["status"] == "ok"
             reference = hot.get(baseline_key, {}).get(r["query"]) if baseline_key else None
-            own = number(r["hot_min_wall_seconds"]) if answered else None
+            own = query_seconds(r, "hot_min") if answered else None
             queries.append({
                 "query": r["query"],
                 "text": texts.get(r["query"]),
                 "status": r["status"],
-                "first_run_seconds": number(r["first_run_wall_seconds"]),
+                "first_run_seconds": query_seconds(r, "first_run"),
                 "hot_min_seconds": own,
-                "hot_median_seconds": number(r["hot_median_wall_seconds"]),
+                "hot_median_seconds": query_seconds(r, "hot_median"),
                 "hot_min_engine_seconds": number(r["hot_min_engine_seconds"]),
                 "speedup_over_baseline": reference / own if reference and own else None,
                 "max_relative_error": number(r["max_relative_error"]),
@@ -160,6 +165,11 @@ def one_shot(run_directory):
             "median_query_ms": None,
             "p99_query_ms": None,
             "cpu_seconds": None,
+            "query_cpu_seconds": None,
+            "ingest_cpu_seconds": None,
+            "ingest_cpu_seconds_one_instance": None,
+            "cpu_and_memory_comparable": None,
+            "query_time": group[0].get("query_time") or "harness_wall",
             "disk_bytes": None,
             "decision_agreement": {},
             "queries": queries,
@@ -177,6 +187,11 @@ def instance_totals(measured):
         "disk_bytes": sum(disks) if disks else None,
         "peak_memory_bytes": sum(peaks) if peaks else None,
     }
+
+
+def comparable(trials):
+    flags = [(d.get("cost comparison") or {}).get("cpu and memory comparable") for _, d, _, _ in trials]
+    return None if None in flags else all(flags)
 
 
 def names(value):
@@ -251,6 +266,13 @@ def periodic(index_path):
             "median_query_ms": median([m.get("median query ms") for _, _, m, _ in trials]),
             "p99_query_ms": median([m.get("p99 query ms") for _, _, m, _ in trials]),
             "cpu_seconds": median([m.get("cpu seconds") for _, _, m, _ in trials]),
+            "query_cpu_seconds": median([m.get("query cpu seconds") for _, _, m, _ in trials]),
+            "ingest_cpu_seconds": median([m.get("ingest cpu seconds") for _, _, m, _ in trials]),
+            "ingest_cpu_seconds_one_instance": median([m.get("largest instance ingest cpu seconds",
+                                                             m.get("ingest cpu seconds"))
+                                                       for _, _, m, _ in trials]),
+            "cpu_and_memory_comparable": comparable(trials),
+            "query_time": None,
             "disk_bytes": median([t["disk_bytes"] for t in totals]),
             "decision_agreement": {rule: median(values) for rule, values in agreement.items()},
             "queries": queries,

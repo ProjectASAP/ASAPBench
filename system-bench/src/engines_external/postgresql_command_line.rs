@@ -7,7 +7,7 @@ use std::time::Duration;
 use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
-    OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable,
+    OneShotCpuAccounting, OneShotQueryEngine, QueryRun, QueryTime, ResultTable,
 };
 
 use super::restart_command::restart_and_wait;
@@ -202,6 +202,10 @@ impl OneShotQueryEngine for PostgreSqlEngine {
 
     fn dialect(&self) -> SqlDialect {
         SqlDialect::new(DIALECT)
+    }
+
+    fn query_time(&self) -> QueryTime {
+        QueryTime::EngineReported
     }
 
     fn engine_time_covers(&self) -> Option<&'static str> {

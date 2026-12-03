@@ -5,7 +5,7 @@ import unittest
 from approx_rows import row
 from cases.uc4_canary_release import stage2 as uc4_stage2
 from rollout import rollout_errors
-from run_use_case import rank_errors, relative_errors, stage1
+from run_use_case import measurement_of, rank_errors, relative_errors, stage1
 
 
 def query(id_, answers, costs=(), planning_ms=None):
@@ -90,3 +90,15 @@ class RolloutErrorsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MeasurementOfTest(unittest.TestCase):
+    def test_the_jobs_of_every_evaluation_are_summed_up(self):
+        job = {"core": 7, "runs": 5, "busy_before": 0.01, "busy_after": 0.08, "marks": []}
+        single = {"core": 7, "runs": 1, "busy_before": 0.02, "busy_after": 0.03, "marks": ["BusyAfter 0.300"]}
+        document = {"queries": [{"costs": [{"refresh_job": single, "query_job": job}]},
+                                {"costs": [{"query_job": job}]}]}
+        self.assertEqual(measurement_of(document),
+                         {"cores": [7], "query runs": 5, "largest core busy fraction": 0.08,
+                          "marks": ["BusyAfter 0.300"]})
+        self.assertIsNone(measurement_of({"queries": [{"costs": [{}]}]}))

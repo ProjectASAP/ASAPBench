@@ -11,7 +11,7 @@ name = "approxbench"
 path = "src/main.rs"
 
 [features]
-default = ["heap-jemalloc"]
+default = ["heap-jemalloc", "heap-track"]
 # When on, approxbench links jemalloc as its global allocator and
 # sketch-bench samples `tikv-jemalloc-ctl::stats::allocated` into
 # `bench.heap_allocated_kb`. Turn off with `--no-default-features`

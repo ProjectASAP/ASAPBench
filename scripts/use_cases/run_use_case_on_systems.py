@@ -406,8 +406,11 @@ def harness_measurements(results):
     cpu = [r.get("server_cpu_ns_whole_arm") for r in ran]
     after = [r.get("server_memory_after") for r in ran]
     peaks = [m["lifetime_peak_bytes"] for m in after if m and m.get("lifetime_peak_bytes") is not None]
+    step_cpu = lambda kind: sum(job["median"]["process_cpu_ns"] for r in ran for job in r[kind]) / 1e9
     return {"cpu and memory": ", ".join(sources) if ran else None,
             "cpu seconds": sum(cpu) / 1e9 if measured and None not in cpu else None,
+            "ingest cpu seconds": step_cpu("ingest") if measured else None,
+            "query cpu seconds": step_cpu("evaluate") if measured else None,
             "peak resident bytes": max(peaks) if measured and peaks else None,
             "resident bytes at end": after[-1]["current_bytes"] if measured and after and after[-1] else None,
             "harness thread pinned": not any("NotPinned" in job["marks"] for r in ran
@@ -427,6 +430,32 @@ def system_summary(asked, results, disk_bytes=None):
     out["failed evaluations"] = {q["id"]: q["failed_evaluations"] for q in asked["queries"]
                                  if q["failed_evaluations"] and "unsupported" not in q}
     return out
+
+
+def queries_asked(document):
+    return sorted(q["id"] for q in document["queries"] if "unsupported" not in q) if document else []
+
+
+def latency_over(document, ids):
+    seconds = [c["query_seconds"] for q in document["queries"] if q["id"] in ids and "unsupported" not in q
+               for c in q.get("costs", []) if "query_seconds" in c]
+    return milliseconds("query", seconds) if seconds else {}
+
+
+def cost_comparison(names, documents, summaries):
+    asked = [queries_asked(document) for document in documents]
+    both = sorted(set(asked[0]) & set(asked[1]))
+    for document, summary, ids in zip(documents, summaries, asked):
+        summary["queries asked"] = ids
+        if document:
+            summary["latency over the queries both systems asked"] = latency_over(document, set(both))
+    comparable = asked[0] == asked[1]
+    return {"queries both systems asked": both,
+            "cpu and memory comparable": comparable,
+            "cpu and memory": "cover the same queries on both systems" if comparable else
+            f"not comparable: {names[0]} asked {', '.join(asked[0]) or 'no query'} and {names[1]} asked "
+            f"{', '.join(asked[1]) or 'no query'}; each system's CPU and memory are read over its whole run, so "
+            "they cover different queries"}
 
 
 def merged_exact(reference, truth, name=VICTORIAMETRICS):
@@ -896,11 +925,28 @@ def merged_groups(spec, ran):
                          "run_seconds": a["run_seconds"]} for a, _ in ran]}
     summaries = [s for _, s in ran]
     cpu = [s["cpu seconds"] for s in summaries]
+
+    def total(key):
+        values = [s.get(key) for s in summaries]
+        return None if None in values else sum(values)
+
+    def largest(key):
+        values = [s.get(key) for s in summaries if s.get(key) is not None]
+        return max(values) if values else None
+
     peaks = [s["peak resident bytes"] for s in summaries if s["peak resident bytes"] is not None]
     summary = {"instances": len(ran), "per instance": summaries,
                "data writes": sum(s.get("data writes") or 0 for s in summaries),
                "cpu seconds": None if None in cpu else sum(cpu),
-               "peak resident bytes": max(peaks) if peaks else None}
+               "ingest cpu seconds": total("ingest cpu seconds"),
+               "largest instance ingest cpu seconds": largest("ingest cpu seconds"),
+               "query cpu seconds": total("query cpu seconds"),
+               "ingest cpu seconds are": f"every instance ingests the whole data, so the data was ingested "
+                                         f"{len(ran)} times; the largest instance's is one ingest",
+               "peak resident bytes": sum(peaks) if len(peaks) == len(summaries) else None,
+               "largest instance peak resident bytes": max(peaks) if peaks else None,
+               "peak resident bytes are": "the sum of every instance's peak, as a deployment runs the instances "
+                                          "at the same time; the benchmark runs them one after another"}
     summary.update(latency(asked))
     summary["failed evaluations"] = {k: v for s in summaries for k, v in s["failed evaluations"].items()}
     summary["failed"] = failed_queries(asked)
@@ -1082,6 +1128,8 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             "backend_rev": rev,
             **backend_pin_fields(args),
             "systems": {names[0]: reference_summary, names[1]: candidate_summary},
+            "cost comparison": cost_comparison(names, (reference, approx),
+                                               (reference_summary, candidate_summary)),
             "per query": queries,
         }
         out = os.path.join(workdir, f"{arm}-summary.json")
@@ -1180,7 +1228,8 @@ def main(argv=None):
 
     truth_path = os.path.join(workdir, "truth.json")
     truth = in_process.run_binary(args.planeval, spec_path, truth_path,
-                                  case.get("planeval_flags", []) + ["--data-root", args.data_root])
+                                  case.get("planeval_flags", []) + ["--data-root", args.data_root]
+                                  + in_process.ANSWERS_ONLY)
     for trial in range(1, args.trials + 1):
         trial_workdir = workdir if trial == 1 else os.path.join(args.raw_out, trial_name(run_prefix, trial))
         os.makedirs(trial_workdir, exist_ok=True)
@@ -1221,6 +1270,8 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in spec["queries"]},
             "write mode": write_mode(args),
             "systems": {names[0]: reference_summary, names[1]: candidate_summary},
+            "cost comparison": cost_comparison(names, (reference, approx),
+                                               (reference_summary, candidate_summary)),
             **truth_check_fields(reference, names[0]),
         }
         if "rules" in case:

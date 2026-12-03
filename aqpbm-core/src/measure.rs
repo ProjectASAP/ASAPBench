@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
+use crate::harness::protocol::{
+    pin_current_thread, LoadProbe, OsLoadProbe, ProtocolError, PINS_THREADS,
+};
 use crate::metrics::latency::{LatencyRecorder, LatencySnapshot};
 use crate::metrics::memory::{JemallocAllocated, Rss};
 use crate::metrics::time::{CpuTimeSampler, WallClock};
@@ -24,7 +27,11 @@ pub struct MeasureConfig {
     pub warmup_runs: usize,
     /// Which recorders to arm. An empty mask still runs the body.
     pub metrics: MetricsMask,
+    pub core: Option<usize>,
+    pub max_core_busy_fraction: f64,
 }
+
+pub const DEFAULT_MAX_CORE_BUSY_FRACTION: f64 = 0.10;
 
 /// One run of a measurement, primed: whatever it needed built is already built,
 /// so calling it *is* the work being timed. `FnOnce` because a filled sketch is
@@ -87,6 +94,7 @@ pub struct RunOutcome {
     /// The per-call distribution, for the passes that timed themselves per
     /// item. `None` for a pass timed as one region.
     pub latency_ns: Option<LatencySnapshot>,
+    pub heap_bytes_at_construction: Option<u64>,
 }
 
 /// Run each pass with the clock around it; return the measured runs' metrics.
@@ -94,10 +102,32 @@ pub struct RunOutcome {
 /// The first `warmup_runs` passes are run and discarded, so the setup they
 /// paid for — a sketch built, a stream fed — is paid on those too, which is
 /// the point of them.
-pub fn measure(cfg: &MeasureConfig, passes: Measurement) -> Vec<RunMetrics> {
+pub fn measure(cfg: &MeasureConfig, passes: Measurement) -> Result<Vec<RunMetrics>, ProtocolError> {
     warmup_cpu_once();
+    let mut probe = OsLoadProbe::default();
+    if let Some(core) = cfg.core {
+        pin_current_thread(core)?;
+    }
+    let mut busy_after_last: Option<f64> = None;
     let mut out = Vec::with_capacity(cfg.runs);
     for (i, pass) in passes.into_iter().enumerate() {
+        let core_busy_before = match cfg.core {
+            Some(core) => Some(match busy_after_last.take() {
+                Some(busy) => busy,
+                None => probe.core_busy_fraction(core)?,
+            }),
+            None => None,
+        };
+        if let (Some(core), Some(busy)) = (cfg.core, core_busy_before) {
+            if busy > cfg.max_core_busy_fraction {
+                return Err(ProtocolError::CoreBusy {
+                    core,
+                    busy_fraction: busy,
+                    loadavg: probe.loadavg(),
+                    limit: cfg.max_core_busy_fraction,
+                });
+            }
+        }
         let mut cpu = cfg
             .metrics
             .contains(MetricsMask::CPU)
@@ -112,10 +142,19 @@ pub fn measure(cfg: &MeasureConfig, passes: Measurement) -> Vec<RunMetrics> {
         let clock = WallClock::start();
         let report = pass();
         let elapsed_ns = clock.elapsed_ns();
-        let outcome = report();
 
         #[cfg(feature = "heap-track")]
         let heap_after = crate::metrics::heap_track::snapshot();
+
+        let outcome = report();
+        #[cfg(feature = "heap-track")]
+        let construction_heap_bytes = outcome.heap_bytes_at_construction;
+
+        let core_busy_after = match cfg.core {
+            Some(core) => Some(probe.core_busy_fraction(core)?),
+            None => None,
+        };
+        busy_after_last = core_busy_after;
 
         if i < cfg.warmup_runs {
             continue;
@@ -147,17 +186,38 @@ pub fn measure(cfg: &MeasureConfig, passes: Measurement) -> Vec<RunMetrics> {
             heap_bytes_peak: None,
             latency_ns: outcome.latency_ns,
             scores: (!outcome.scores.is_empty()).then_some(outcome.scores),
+            core: cfg.core,
+            core_busy_before,
+            core_busy_after,
+            marks: run_marks(cfg, core_busy_after),
         };
 
         #[cfg(feature = "heap-track")]
         {
             m.heap_bytes_net = Some((heap_after.in_use - heap_before.in_use).max(0) as u64);
-            m.heap_bytes_peak = Some((heap_after.peak - heap_before.in_use).max(0) as u64);
+            m.heap_bytes_peak = Some(
+                construction_heap_bytes.unwrap_or(0)
+                    + (heap_after.peak - heap_before.in_use).max(0) as u64,
+            );
         }
 
         out.push(m);
     }
-    out
+    Ok(out)
+}
+
+fn run_marks(cfg: &MeasureConfig, core_busy_after: Option<f64>) -> Vec<String> {
+    let mut marks = Vec::new();
+    if cfg.core.is_none() || !PINS_THREADS {
+        marks.push("NotPinned".to_string());
+    }
+    if cfg.core.is_none() {
+        marks.push("IdleNotChecked".to_string());
+    }
+    if let Some(busy) = core_busy_after.filter(|busy| *busy > cfg.max_core_busy_fraction) {
+        marks.push(format!("BusyAfter {busy:.3}"));
+    }
+    marks
 }
 
 /// Ramp the CPU **once per process**, before the first measured region: two

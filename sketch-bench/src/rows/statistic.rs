@@ -459,43 +459,55 @@ where
     for &(operation, metric) in want {
         let n = passes(req, metric);
         let body = match (operation, metric) {
-            (Operation::Insert, Metric::Latency) => {
-                stepped(insert_step(&req.params, items.clone(), n).map_err(cannot_build)?)
-            }
+            (Operation::Insert, Metric::Latency) => stepped(
+                one_at_a_time(n, |k| insert_step(&req.params, items.clone(), k))
+                    .map_err(cannot_build)?,
+            ),
             (Operation::Insert, _) => timed(
-                insert(&req.params, items.clone(), n).map_err(cannot_build)?,
+                one_at_a_time(n, |k| insert(&req.params, items.clone(), k))
+                    .map_err(cannot_build)?,
                 items.len() as u64,
             ),
             (Operation::Query, _) => answered(
-                query(&req.params, items.clone(), probes.clone(), n).map_err(cannot_build)?,
+                one_at_a_time(n, |k| query(&req.params, items.clone(), probes.clone(), k))
+                    .map_err(cannot_build)?,
                 score.clone(),
                 metric,
             ),
             // Scored exactly as the query is: same probes, same comparator, and
             // the truth is still the whole stream, split across the shards.
             (Operation::Merge, Metric::Accuracy) => answered(
-                merge.expect(SUPPORTED).2(
-                    &req.params,
-                    merged.clone(),
-                    probes.clone(),
-                    shards(req),
-                    n,
-                )
+                one_at_a_time(n, |k| {
+                    merge.expect(SUPPORTED).2(
+                        &req.params,
+                        merged.clone(),
+                        probes.clone(),
+                        shards(req),
+                        k,
+                    )
+                })
                 .map_err(cannot_build)?,
                 score.clone(),
                 metric,
             ),
             (Operation::Merge, Metric::Latency) => stepped(
-                merge.expect(SUPPORTED).1(&req.params, merged.clone(), shards(req), n)
-                    .map_err(cannot_build)?,
+                one_at_a_time(n, |k| {
+                    merge.expect(SUPPORTED).1(&req.params, merged.clone(), shards(req), k)
+                })
+                .map_err(cannot_build)?,
             ),
             (Operation::Merge, _) => timed(
-                merge.expect(SUPPORTED).0(&req.params, merged.clone(), shards(req), n)
-                    .map_err(cannot_build)?,
+                one_at_a_time(n, |k| {
+                    merge.expect(SUPPORTED).0(&req.params, merged.clone(), shards(req), k)
+                })
+                .map_err(cannot_build)?,
                 (shards(req) - 1) as u64,
             ),
             (Operation::Prepare, _) => timed(
-                prepare.expect(SUPPORTED)(&req.params, items.clone(), n).map_err(cannot_build)?,
+                one_at_a_time(n, |k| {
+                    prepare.expect(SUPPORTED)(&req.params, items.clone(), k)
+                })
+                .map_err(cannot_build)?,
                 items.len() as u64,
             ),
         };
@@ -575,8 +587,10 @@ pub(super) fn timed_row<T: ColumnItem>(
         let body =
             match operation {
                 Operation::Insert => timed(
-                    insert(&req.params, workers, items.clone(), passes(req, metric))
-                        .map_err(cannot_build)?,
+                    one_at_a_time(passes(req, metric), |k| {
+                        insert(&req.params, workers, items.clone(), k)
+                    })
+                    .map_err(cannot_build)?,
                     items.len() as u64,
                 ),
                 _ => return Err(RunError::Sketch(

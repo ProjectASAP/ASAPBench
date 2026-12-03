@@ -16,6 +16,8 @@ fn cfg(runs: usize, warmup_runs: usize, metrics: MetricsMask) -> MeasureConfig {
         runs,
         warmup_runs,
         metrics,
+        core: None,
+        max_core_busy_fraction: aqpbm_core::DEFAULT_MAX_CORE_BUSY_FRACTION,
     }
 }
 
@@ -48,7 +50,8 @@ fn warmups_run_but_do_not_appear() {
         passes(5, 7, move || {
             counted.fetch_add(1, Ordering::Relaxed);
         }),
-    );
+    )
+    .unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 5, "3 measured + 2 warm-up");
     assert_eq!(runs.len(), 3, "only the measured ones are returned");
     assert!(runs.iter().all(|r| r.work == 7));
@@ -73,7 +76,7 @@ fn only_the_call_is_timed() {
         }) as _
     });
 
-    let runs = measure(&cfg(1, 0, MetricsMask::THROUGHPUT), vec![pass]);
+    let runs = measure(&cfg(1, 0, MetricsMask::THROUGHPUT), vec![pass]).unwrap();
     let elapsed = runs[0].elapsed_ns;
     assert!(
         elapsed < 1_000_000,
@@ -90,7 +93,8 @@ fn the_whole_call_is_the_region() {
             std::thread::sleep(std::time::Duration::from_millis(5));
             std::thread::sleep(std::time::Duration::from_millis(5));
         }),
-    );
+    )
+    .unwrap();
     assert!(runs[0].elapsed_ns >= 9_000_000, "{}", runs[0].elapsed_ns);
 }
 
@@ -112,7 +116,7 @@ fn the_pass_reports_its_own_footprint() {
             }) as Pass
         })
         .collect();
-    let runs = measure(&cfg(2, 0, MetricsMask::MEMORY), measurement);
+    let runs = measure(&cfg(2, 0, MetricsMask::MEMORY), measurement).unwrap();
     assert!(runs.iter().all(|r| r.memory_bytes == Some(8192)));
 }
 
@@ -134,7 +138,7 @@ fn per_call_timing_is_the_passs_choice() {
             }) as _
         })
     };
-    let with = measure(&cfg(1, 0, MetricsMask::LATENCY), vec![each]);
+    let with = measure(&cfg(1, 0, MetricsMask::LATENCY), vec![each]).unwrap();
     assert!(with[0].latency_ns.is_some(), "recorded per call");
 
     let without = measure(
@@ -144,7 +148,8 @@ fn per_call_timing_is_the_passs_choice() {
                 std::hint::black_box(*v + 1);
             }
         }),
-    );
+    )
+    .unwrap();
     assert!(without[0].latency_ns.is_none(), "one region → no histogram");
 }
 
@@ -162,10 +167,10 @@ fn scores_pass_through_and_absent_stays_absent() {
             }
         }) as _
     });
-    let scored = measure(&cfg(1, 0, MetricsMask::ACCURACY), vec![scored]);
+    let scored = measure(&cfg(1, 0, MetricsMask::ACCURACY), vec![scored]).unwrap();
     assert_eq!(scored[0].scores.as_ref().unwrap()["are_all"], 0.25);
 
-    let plain = measure(&cfg(1, 0, MetricsMask::THROUGHPUT), passes(1, 1, || {}));
+    let plain = measure(&cfg(1, 0, MetricsMask::THROUGHPUT), passes(1, 1, || {})).unwrap();
     assert!(plain[0].scores.is_none());
 }
 
@@ -181,6 +186,38 @@ fn zero_runs_yields_nothing() {
             counted.fetch_add(1, Ordering::Relaxed);
         }),
     );
-    assert!(runs.is_empty());
+    assert!(runs.unwrap().is_empty());
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_run_on_a_given_core_records_its_load_and_a_run_without_one_says_so() {
+    let unpinned = measure(&cfg(2, 1, MetricsMask::THROUGHPUT), passes(3, 1, || {})).unwrap();
+    for run in &unpinned {
+        assert_eq!(run.core, None);
+        assert_eq!(run.core_busy_before, None);
+        assert_eq!(run.marks, vec!["NotPinned", "IdleNotChecked"]);
+    }
+    if !aqpbm_core::harness::protocol::PINS_THREADS {
+        return;
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let allowed = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .unwrap();
+    let core = aqpbm_core::harness::protocol::parse_cpu_list(allowed.trim()).unwrap()[0];
+    let pinned = MeasureConfig {
+        core: Some(core),
+        max_core_busy_fraction: 1.0,
+        ..cfg(2, 1, MetricsMask::THROUGHPUT)
+    };
+    let runs = measure(&pinned, passes(3, 1, || {})).unwrap();
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        assert_eq!(run.core, Some(core));
+        assert!(run.core_busy_before.is_some() && run.core_busy_after.is_some());
+        assert!(run.marks.is_empty(), "{:?}", run.marks);
+    }
+    assert_eq!(runs[0].core_busy_after, runs[1].core_busy_before);
 }

@@ -95,11 +95,15 @@ fn a_real_pilotdb_answers_over_a_large_table_and_cleans_up() {
         .unwrap();
     assert_eq!(dates.table.rows.len(), 7);
     assert_eq!(dates.table.rows[0][0].key_text(), "2013-07-15");
+    let error = engine.run_query("SELECT * FROM missing").unwrap_err();
+    assert!(error.0.contains("missing"), "{error}");
+    let after_error = engine.run_query("SELECT COUNT(*) FROM big").unwrap();
+    assert_eq!(after_error.table.rows.len(), 1);
+    drop(engine);
     let leftovers: Vec<_> = std::fs::read_dir(&directory.0)
         .unwrap()
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("pilotdb-"))
         .collect();
     assert!(leftovers.is_empty());
-    assert!(engine.run_query("SELECT * FROM missing").is_err());
 }

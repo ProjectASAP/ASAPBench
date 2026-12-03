@@ -229,6 +229,10 @@ mod tests {
             merge_supported: Some(true),
             trial: None,
             trial_mode: None,
+            core: Some(3),
+            core_busy_before_max: Some(0.01),
+            core_busy_after_max: Some(0.02),
+            marks: Vec::new(),
         });
         rec
     }

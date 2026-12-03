@@ -16,7 +16,8 @@ use aqpbm_core::harness::one_shot::{
     OneShotSetup, QueryRun, ResultTable, ResultValue,
 };
 use aqpbm_core::harness::protocol::{
-    ChildProcesses, PeakMemorySampler, PeakMemorySource, SampledPeak, SAMPLES_PROCESS_MEMORY,
+    ChildProcesses, PeakMemorySampler, PeakMemorySource, SampledPeak, SessionProcess,
+    SAMPLES_PROCESS_MEMORY,
 };
 use aqpbm_core::harness::run_directory::RunDirectory;
 
@@ -585,6 +586,138 @@ fn a_result_records_the_harness_version_and_machine_and_one_without_them_reads()
     assert_eq!(read[0], result);
     assert_eq!(read[1].configuration, "old");
     assert_eq!((&read[1].harness_version, &read[1].machine), (&None, &None));
+}
+
+struct KeptShellEngine {
+    shell: Option<(
+        std::process::Child,
+        std::process::ChildStdin,
+        std::io::BufReader<std::process::ChildStdout>,
+    )>,
+    session: SessionProcess,
+    runs: usize,
+    start_again_in_run: usize,
+}
+
+impl KeptShellEngine {
+    fn start(&mut self) {
+        if let Some((mut child, _, _)) = self.shell.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "while read q; do i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo $i; done",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        self.session.set(Some(child.id()));
+        self.shell = Some((child, stdin, stdout));
+    }
+}
+
+impl Drop for KeptShellEngine {
+    fn drop(&mut self) {
+        if let Some((mut child, stdin, _)) = self.shell.take() {
+            drop(stdin);
+            let _ = child.wait();
+        }
+    }
+}
+
+impl OneShotQueryEngine for KeptShellEngine {
+    fn description(&self) -> EngineDescription {
+        EngineDescription {
+            id: "kept".into(),
+            version: "1".into(),
+            version_dirty: false,
+            build_profile: "test".into(),
+        }
+    }
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::new("DuckDb")
+    }
+    fn engine_time_covers(&self) -> Option<&'static str> {
+        None
+    }
+    fn table_rows(&mut self, _table: &str) -> Result<Option<u64>, EngineError> {
+        Ok(Some(10))
+    }
+    fn restart(&mut self) -> Result<(), EngineError> {
+        self.start();
+        Ok(())
+    }
+    fn wait_until_idle(&mut self) -> Result<(), EngineError> {
+        self.start();
+        Ok(())
+    }
+    fn run_query(&mut self, _sql: &str) -> Result<QueryRun, EngineError> {
+        use std::io::{BufRead, Write};
+        self.runs += 1;
+        if self.runs == self.start_again_in_run {
+            self.start();
+        }
+        let (_, stdin, stdout) = self.shell.as_mut().unwrap();
+        stdin.write_all(b"q\n").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        Ok(QueryRun {
+            table: ResultTable::from_csv_with_header(&format!("n\n{line}"))?,
+            engine_reported_seconds: None,
+            engine_reported_cpu_seconds: None,
+            details: BTreeMap::new(),
+        })
+    }
+    fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
+        Some(OneShotCpuAccounting::SessionProcess(self.session.clone()))
+    }
+}
+
+#[test]
+fn the_harness_reads_a_kept_process_around_each_run_and_skips_a_run_it_started_in() {
+    let directory = TempDirectory::new("kept");
+    let drop_caches = directory.0.join("drop_caches");
+    let schedule = schedule(3, false);
+    let mut engine = KeptShellEngine {
+        shell: None,
+        session: SessionProcess::default(),
+        runs: 0,
+        start_again_in_run: 2,
+    };
+    let result = run_one_shot_queries(
+        &mut engine,
+        &workload(),
+        &setup(&schedule, None, &drop_caches),
+        &mut |_| {},
+    )
+    .unwrap();
+    let source = result.cpu_and_memory_source.as_deref().unwrap();
+    assert!(source.contains("keeps between runs"), "{source}");
+    let runs: Vec<_> = result
+        .queries
+        .iter()
+        .flat_map(|query| &query.runs)
+        .collect();
+    assert!(runs.len() >= 3);
+    for (index, run) in runs.iter().enumerate() {
+        assert_eq!(
+            run.result.as_ref().unwrap().rows,
+            vec![vec![ResultValue::Integer(20000)]]
+        );
+        let measured = SAMPLES_PROCESS_MEMORY && index != 1;
+        assert_eq!(
+            run.harness_cpu_seconds.is_some_and(|cpu| cpu > 0.0),
+            measured,
+            "{index} {run:?}"
+        );
+        assert_eq!(run.run_peak_memory_source.is_some(), measured, "{run:?}");
+    }
 }
 
 struct ChildProcessEngine {

@@ -6,10 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::duckdb_command_line::DuckDbDatabaseOptions;
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
-    ErrorTarget, OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable, ResultValue,
+    ErrorTarget, OneShotCpuAccounting, OneShotQueryEngine, QueryRun, QueryTime, ResultTable,
+    ResultValue,
 };
-use aqpbm_core::harness::protocol::ChildProcesses;
+use aqpbm_core::harness::protocol::SessionProcess;
 use serde::Deserialize;
+
+use super::kept_process::KeptProcess;
 
 const DRIVER: &str = include_str!("pilotdb_duckdb.py");
 
@@ -31,8 +34,12 @@ pub struct PilotDbOnDuckDb {
 pub struct PilotDbEngine {
     setup: PilotDbOnDuckDb,
     version: String,
-    children: ChildProcesses,
+    session: Option<(KeptProcess, ScratchDirectory)>,
+    session_process: SessionProcess,
 }
+
+const ANSWER: &str = "approxbench-answer ";
+const FAILURE: &str = "approxbench-error ";
 
 #[derive(Debug, Deserialize)]
 pub struct DriverAnswer {
@@ -111,11 +118,12 @@ impl PilotDbEngine {
         Ok(PilotDbEngine {
             setup,
             version,
-            children: ChildProcesses::default(),
+            session: None,
+            session_process: SessionProcess::default(),
         })
     }
 
-    fn driver(&self, arguments: &[&str]) -> Result<String, EngineError> {
+    fn scratch_directory(&self) -> Result<ScratchDirectory, EngineError> {
         let scratch = ScratchDirectory(self.setup.scratch_directory.join(format!(
             "pilotdb-{}-{}",
             std::process::id(),
@@ -123,15 +131,97 @@ impl PilotDbEngine {
         )));
         std::fs::create_dir_all(&scratch.0)
             .map_err(|error| EngineError(format!("{}: {error}", scratch.0.display())))?;
-        let output = self
-            .children
-            .output(
-                Command::new(&self.setup.python)
-                    .arg("-c")
-                    .arg(DRIVER)
-                    .args(arguments)
-                    .current_dir(&scratch.0),
-            )
+        Ok(scratch)
+    }
+
+    fn start_session(&mut self) -> Result<(), EngineError> {
+        self.end_session();
+        let scratch = self.scratch_directory()?;
+        let relative_error = self.setup.relative_error.to_string();
+        let failure_probability = self.setup.failure_probability.to_string();
+        let threads = self
+            .setup
+            .threads
+            .map_or_else(String::new, |threads| threads.to_string());
+        let process = KeptProcess::start(
+            "PilotDB",
+            Command::new(&self.setup.python)
+                .arg("-c")
+                .arg(DRIVER)
+                .args([
+                    "serve",
+                    self.database(),
+                    &relative_error,
+                    &failure_probability,
+                    &threads,
+                ])
+                .arg(&scratch.0)
+                .current_dir(&scratch.0),
+        )?;
+        self.session_process.set(Some(process.pid()));
+        self.session = Some((process, scratch));
+        Ok(())
+    }
+
+    fn end_session(&mut self) {
+        self.session_process.set(None);
+        drop(self.session.take());
+    }
+
+    fn session_query(&mut self, sql: &str) -> Result<QueryRun, EngineError> {
+        if self.session.is_none() {
+            self.start_session()?;
+        }
+        let request = serde_json::json!({ "sql": sql }).to_string();
+        let (process, _) = self.session.as_mut().expect("just started");
+        let reply = match process.send(&format!("{request}\n")) {
+            Ok(()) => {
+                process.lines_until(|line| line.starts_with(ANSWER) || line.starts_with(FAILURE))
+            }
+            Err(_) => Err(process.end()),
+        };
+        match reply {
+            Ok(lines) => {
+                let last = lines.last().expect("the reply line");
+                match last.strip_prefix(ANSWER) {
+                    Some(answer) => parse_driver_answer(answer),
+                    None => {
+                        let failure = &last[FAILURE.len()..];
+                        let text = serde_json::from_str::<String>(failure)
+                            .unwrap_or_else(|_| failure.to_string());
+                        let tail: Vec<&str> = text.lines().rev().take(5).collect();
+                        Err(EngineError(format!(
+                            "PilotDB failed: {}",
+                            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+                        )))
+                    }
+                }
+            }
+            Err(ended) => {
+                self.session_process.set(None);
+                self.session = None;
+                let tail: Vec<&str> = ended.stderr.lines().rev().take(5).collect();
+                let error = EngineError(format!(
+                    "PilotDB exited with {}: {}",
+                    ended
+                        .status
+                        .map_or_else(|| "an unknown status".to_string(), |s| s.to_string()),
+                    tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+                ));
+                let _ = self.start_session();
+                Err(error)
+            }
+        }
+    }
+
+    fn driver(&self, arguments: &[&str]) -> Result<String, EngineError> {
+        let scratch = self.scratch_directory()?;
+        let output = Command::new(&self.setup.python)
+            .arg("-c")
+            .arg(DRIVER)
+            .args(arguments)
+            .current_dir(&scratch.0)
+            .output()
             .map_err(|error| EngineError(format!("{}: {error}", self.setup.python.display())))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -173,6 +263,10 @@ impl OneShotQueryEngine for PilotDbEngine {
         SqlDialect::new(super::duckdb_command_line::DIALECT)
     }
 
+    fn query_time(&self) -> QueryTime {
+        QueryTime::EngineReported
+    }
+
     fn engine_time_covers(&self) -> Option<&'static str> {
         Some("execute_aqp in the driver: connecting to DuckDB, rewriting the query, the pilot query when there is one and the final query, without starting Python, importing PilotDB or reading the tables' columns and row counts")
     }
@@ -194,6 +288,7 @@ impl OneShotQueryEngine for PilotDbEngine {
     }
 
     fn table_rows(&mut self, table: &str) -> Result<Option<u64>, EngineError> {
+        self.end_session();
         if !Path::new(&self.setup.database).exists() {
             return Ok(None);
         }
@@ -208,29 +303,24 @@ impl OneShotQueryEngine for PilotDbEngine {
     }
 
     fn restart(&mut self) -> Result<(), EngineError> {
-        Ok(())
+        self.start_session()
+    }
+
+    fn wait_until_idle(&mut self) -> Result<(), EngineError> {
+        match self.session {
+            Some(_) => Ok(()),
+            None => self.start_session(),
+        }
     }
 
     fn run_query(&mut self, sql: &str) -> Result<QueryRun, EngineError> {
-        let relative_error = self.setup.relative_error.to_string();
-        let failure_probability = self.setup.failure_probability.to_string();
-        let threads = self
-            .setup
-            .threads
-            .map_or_else(String::new, |threads| threads.to_string());
-        let line = self.driver(&[
-            "answer",
-            self.database(),
-            sql,
-            &relative_error,
-            &failure_probability,
-            &threads,
-        ])?;
-        parse_driver_answer(&line)
+        self.session_query(sql)
     }
 
     fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
-        Some(OneShotCpuAccounting::ChildProcesses(self.children.clone()))
+        Some(OneShotCpuAccounting::SessionProcess(
+            self.session_process.clone(),
+        ))
     }
 }
 

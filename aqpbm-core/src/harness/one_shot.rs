@@ -8,7 +8,8 @@ use crate::harness::cgroup::CgroupSource;
 use crate::harness::engine::{EngineDescription, EngineError, SqlDialect, WorkloadSpec};
 use crate::harness::machine::MachineDescription;
 use crate::harness::protocol::{
-    CgroupCpuClock, ChildProcesses, CpuClock, PeakMemorySampler, PeakMemorySource, ProtocolError,
+    process_memory_sampler, processes_cpu_ns, reset_peak_resident_bytes, CgroupCpuClock,
+    ChildProcesses, CpuClock, PeakMemorySampler, PeakMemorySource, ProtocolError, SessionProcess,
     MEMORY_SAMPLE_INTERVAL, SAMPLES_PROCESS_MEMORY,
 };
 
@@ -156,16 +157,40 @@ pub struct QueryRun {
     pub details: BTreeMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryTime {
+    HarnessWall,
+    EngineReported,
+}
+
+impl QueryTime {
+    pub fn describe(self) -> &'static str {
+        match self {
+            QueryTime::HarnessWall => {
+                "the harness's wall time around the run, as the adapter keeps its connection between runs"
+            }
+            QueryTime::EngineReported => {
+                "the time the engine reports, as ClickBench reports it, which leaves out starting the process the adapter starts for each run"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum OneShotCpuAccounting {
     Cgroup(CgroupSource),
     ChildProcesses(ChildProcesses),
+    SessionProcess(SessionProcess),
 }
 
 pub trait OneShotQueryEngine {
     fn description(&self) -> EngineDescription;
     fn dialect(&self) -> SqlDialect;
     fn engine_time_covers(&self) -> Option<&'static str>;
+    fn query_time(&self) -> QueryTime {
+        QueryTime::HarnessWall
+    }
     fn configuration(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
@@ -223,6 +248,8 @@ pub struct OneShotResult {
     pub cold_first_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_time_covers: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_time: Option<QueryTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_and_memory_source: Option<String>,
     pub tables: Vec<TableRecord>,
@@ -345,11 +372,13 @@ enum CpuAndMemory {
         clock: Box<CgroupCpuClock>,
     },
     ChildProcesses(ChildProcesses),
+    SessionProcess(SessionProcess),
 }
 
 struct RunStart {
     cpu_ns: u64,
     memory: Option<PeakMemorySampler>,
+    session_pid: Option<u32>,
 }
 
 #[derive(Default)]
@@ -375,6 +404,7 @@ impl CpuAndMemory {
             OneShotCpuAccounting::ChildProcesses(children) => {
                 CpuAndMemory::ChildProcesses(children)
             }
+            OneShotCpuAccounting::SessionProcess(session) => CpuAndMemory::SessionProcess(session),
         })
     }
 
@@ -404,6 +434,10 @@ impl CpuAndMemory {
                 "the processes the adapter started for each run: their user and system CPU from wait4; the run's peak memory is the larger of wait4's maximum resident set size of the process and the descendants it waited for, taken only when above the harness's own VmHWM read after wait4 (below that it can be the harness's memory, which the process shared until exec), and the largest VmHWM from /proc/<pid>/status, summed over each process and its descendants, read {every} while it runs, taken only when at least one such reading got a value; empty when neither is taken; run_peak_memory_source names which"
             ),
             CpuAndMemory::ChildProcesses(_) => "the processes the adapter started for each run: their user and system CPU from wait4; memory not measured, as VmHWM is read from /proc/<pid>/status, which only Linux has".into(),
+            CpuAndMemory::SessionProcess(_) if SAMPLES_PROCESS_MEMORY => format!(
+                "the engine's process, which the adapter keeps between runs and starts again only to restart the engine: its CPU from /proc/<pid>/task/*/schedstat around each run; the run's peak memory is the largest VmHWM from /proc/<pid>/status, summed over the process and its descendants, after resetting it through /proc/<pid>/clear_refs right before the run, read {every} while it runs; empty for a run in which the process started or exited"
+            ),
+            CpuAndMemory::SessionProcess(_) => "the engine's process, which the adapter keeps between runs: CPU and memory not measured, as they are read from /proc, which only Linux has".into(),
         }
     }
 
@@ -423,6 +457,7 @@ impl CpuAndMemory {
                 RunStart {
                     cpu_ns: clock.process_cpu_ns(),
                     memory,
+                    session_pid: None,
                 }
             }
             CpuAndMemory::ChildProcesses(children) => {
@@ -430,6 +465,30 @@ impl CpuAndMemory {
                 RunStart {
                     cpu_ns: 0,
                     memory: None,
+                    session_pid: None,
+                }
+            }
+            CpuAndMemory::SessionProcess(session) => {
+                let proc_root = Path::new("/proc");
+                let started = session
+                    .pid()
+                    .filter(|_| SAMPLES_PROCESS_MEMORY)
+                    .and_then(|pid| {
+                        let cpu_ns = processes_cpu_ns(proc_root, &[pid]).ok()?;
+                        reset_peak_resident_bytes(proc_root, pid).ok()?;
+                        Some((pid, cpu_ns))
+                    });
+                match started {
+                    Some((pid, cpu_ns)) => RunStart {
+                        cpu_ns,
+                        memory: process_memory_sampler(pid),
+                        session_pid: Some(pid),
+                    },
+                    None => RunStart {
+                        cpu_ns: 0,
+                        memory: None,
+                        session_pid: None,
+                    },
                 }
             }
         }
@@ -476,6 +535,27 @@ impl CpuAndMemory {
                         run_peak_memory_bytes: usage.peak_memory_bytes,
                         run_peak_memory_source: usage.peak_memory_source,
                     },
+                })
+            }
+            CpuAndMemory::SessionProcess(session) => {
+                let memory = start.memory.map(PeakMemorySampler::finish);
+                let Some(pid) = start.session_pid.filter(|pid| session.pid() == Some(*pid)) else {
+                    return Ok(RunUsage::default());
+                };
+                let Ok(cpu_ns) = processes_cpu_ns(Path::new("/proc"), &[pid]) else {
+                    return Ok(RunUsage::default());
+                };
+                let memory = memory.unwrap_or_default();
+                Ok(RunUsage {
+                    cpu_seconds: Some(cpu_ns.saturating_sub(start.cpu_ns) as f64 / 1e9),
+                    sampled_peak_memory_bytes: memory.peak_bytes,
+                    memory_samples_during_run: Some(memory.samples),
+                    memory_peak_since_group_started_bytes: None,
+                    run_peak_memory_bytes: memory.peak_bytes,
+                    run_peak_memory_source: Some(match memory.peak_bytes {
+                        Some(_) => PeakMemorySource::LargestReading,
+                        None => PeakMemorySource::NoReadingDuringRun,
+                    }),
                 })
             }
         }
@@ -721,6 +801,7 @@ pub fn run_one_shot_queries(
         query_variant: schedule.query_variant.clone(),
         cold_first_run: schedule.cold_first_run,
         engine_time_covers: engine.engine_time_covers().map(str::to_string),
+        query_time: Some(engine.query_time()),
         cpu_and_memory_source: cpu_and_memory.as_ref().map(CpuAndMemory::source),
         tables,
         queries,

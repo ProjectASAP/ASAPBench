@@ -420,8 +420,16 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
                 // Exactly this measurement's recorders, plus whatever rides along.
                 // Arming the rest would build a histogram nothing writes to.
                 metrics: metric.bit() | secondary,
+                core: args.core.filter(|_| args.workers <= 1),
+                max_core_busy_fraction: args.max_core_busy,
             };
-            let runs = aqpbm_core::measure(&cfg, body);
+            let mut runs = aqpbm_core::measure(&cfg, body)?;
+            if args.workers > 1 {
+                for run in &mut runs {
+                    run.heap_bytes_net = None;
+                    run.heap_bytes_peak = None;
+                }
+            }
             let mut report = BenchReport::from_runs(
                 variant.as_str(),
                 library.as_str(),

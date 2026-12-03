@@ -61,6 +61,20 @@ impl BenchReport {
         bench.heap_bytes_net = mem.heap_bytes_net;
         bench.heap_bytes_peak = mem.heap_bytes_peak;
         bench.memory_bytes = fold::memory_bytes(&runs);
+        bench.core = runs.iter().find_map(|r| r.core);
+        bench.core_busy_before_max = runs
+            .iter()
+            .filter_map(|r| r.core_busy_before)
+            .max_by(f64::total_cmp);
+        bench.core_busy_after_max = runs
+            .iter()
+            .filter_map(|r| r.core_busy_after)
+            .max_by(f64::total_cmp);
+        for mark in runs.iter().flat_map(|r| &r.marks) {
+            if !bench.marks.contains(mark) {
+                bench.marks.push(mark.clone());
+            }
+        }
 
         Self {
             sketch: sketch.into(),

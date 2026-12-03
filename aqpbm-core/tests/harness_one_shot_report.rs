@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aqpbm_core::harness::engine::EngineDescription;
 use aqpbm_core::harness::one_shot::{
-    ErrorTarget, OneShotResult, QueryRecord, ResultTable, ResultValue, RunRecord, TableRecord,
+    ErrorTarget, OneShotResult, QueryRecord, QueryTime, ResultTable, ResultValue, RunRecord,
+    TableRecord,
 };
 use aqpbm_core::harness::one_shot_report::{compare_tables, one_shot_report, ConfigurationName};
 
@@ -41,7 +42,7 @@ fn missing_and_extra_groups_are_counted() {
 }
 
 #[test]
-fn without_group_columns_rows_are_matched_by_position() {
+fn without_group_columns_rows_are_matched_in_value_order() {
     let truth = table(vec![vec![n(10.0), t("x"), n(4.0)]]);
     let answer = table(vec![vec![n(9.0), t("y"), n(4.0)]]);
     let comparison = compare_tables(&answer, &truth, &[]).unwrap();
@@ -49,6 +50,19 @@ fn without_group_columns_rows_are_matched_by_position() {
     assert_eq!(comparison.differing_text_cells, 1);
     assert!(compare_tables(&table(vec![vec![n(1.0)]]), &truth, &[]).is_err());
     assert!(compare_tables(&answer, &truth, &[5]).is_err());
+    let tied = table(vec![
+        vec![t("b"), n(2.0)],
+        vec![t("a"), n(1.0)],
+        vec![t("c"), n(3.0)],
+    ]);
+    let reordered = table(vec![
+        vec![t("a"), n(1.0)],
+        vec![t("c"), n(3.0)],
+        vec![t("b"), n(2.0)],
+    ]);
+    let comparison = compare_tables(&reordered, &tied, &[]).unwrap();
+    assert_eq!(comparison.max_relative_error, Some(0.0));
+    assert_eq!(comparison.differing_text_cells, 0);
 }
 
 fn run(seconds: f64, value: f64, exact: Option<bool>) -> RunRecord {
@@ -94,6 +108,7 @@ fn result(
         query_variant: None,
         cold_first_run: true,
         engine_time_covers: None,
+        query_time: None,
         cpu_and_memory_source: None,
         tables: vec![TableRecord {
             name: "hits".into(),
@@ -189,7 +204,7 @@ fn the_report_times_hot_runs_scores_against_the_truth_and_counts_misses() {
         .collect();
     assert_eq!(
         table[0],
-        "| workload | engine/configuration | query | status | first run wall s | hot median wall s | hot median engine s | speedup over duckdb/exact | max relative error | runs over target | truth runs agree | answered exactly | hot median harness CPU s | hot median peak memory MiB |"
+        "| workload | engine/configuration | query | status | first run wall s | hot median wall s | hot median engine s | hot median query s | speedup over duckdb/exact | max relative error | runs over target | truth runs agree | answered exactly | hot median harness CPU s | hot median peak memory MiB |"
     );
     assert!(table[2..]
         .iter()
@@ -251,7 +266,7 @@ fn empty_results_compare_whatever_their_header() {
 }
 
 #[test]
-fn a_truth_whose_runs_differ_is_flagged_and_one_run_gives_no_speedup() {
+fn a_truth_whose_runs_differ_is_flagged_scores_nothing_and_one_run_gives_no_speedup() {
     let mut differing = run(2.0, 100.0, None);
     differing.result = Some(table(vec![vec![n(99.0)]]));
     let results = vec![
@@ -267,6 +282,8 @@ fn a_truth_whose_runs_differ_is_flagged_and_one_run_gives_no_speedup() {
     let report = one_shot_report(&results, Some(&truth), std::slice::from_ref(&truth)).unwrap();
     assert_eq!(report.rows[0].truth_runs_agree, Some(false));
     assert_eq!(report.rows[1].truth_runs_agree, Some(false));
+    assert_eq!(report.rows[1].max_relative_error, None);
+    assert_eq!(report.rows[1].differing_text_cells, None);
     assert_eq!(report.rows[1].hot_median_wall_seconds, None);
     assert_eq!(report.rows[1].speedups[0].1, None);
     assert!(report
@@ -319,6 +336,63 @@ fn speedups_divide_wall_times_whatever_each_engine_reports() {
     assert_eq!(druid.hot_median_engine_seconds, None);
     assert_eq!(druid.hot_median_wall_seconds, Some(2.0));
     assert_eq!(druid.speedups[0].1, Some(3.0 / 2.0));
+}
+
+#[test]
+fn speedups_divide_each_configurations_query_time() {
+    let mut duckdb = result(
+        "duckdb",
+        "exact",
+        vec![run(4.0, 100.0, None), run(2.0, 100.0, None)],
+        None,
+    );
+    duckdb.query_time = Some(QueryTime::EngineReported);
+    let mut druid_run = run(9.0, 100.0, None);
+    druid_run.engine_reported_seconds = None;
+    druid_run.wall_seconds = 1.0;
+    let druid = result(
+        "druid",
+        "exact",
+        vec![run(4.0, 100.0, None), druid_run],
+        None,
+    );
+    let baseline = ConfigurationName::parse("duckdb/exact").unwrap();
+    let report = one_shot_report(&[duckdb, druid], None, std::slice::from_ref(&baseline)).unwrap();
+    assert_eq!(report.rows[0].query_time, QueryTime::EngineReported);
+    assert_eq!(report.rows[0].hot_median_query_seconds, Some(2.0));
+    assert_eq!(report.rows[0].hot_median_wall_seconds, Some(3.0));
+    assert_eq!(report.rows[1].query_time, QueryTime::HarnessWall);
+    assert_eq!(report.rows[1].hot_median_query_seconds, Some(1.0));
+    assert_eq!(report.rows[1].speedups[0].1, Some(2.0));
+    let csv = report.summary_csv();
+    let header: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
+    let column = |name: &str| header.iter().position(|field| *field == name).unwrap();
+    let duckdb_row: Vec<&str> = csv.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(duckdb_row[column("query_time")], "engine_reported");
+    assert_eq!(duckdb_row[column("hot_median_query_seconds")], "2");
+    assert!(report
+        .summary_markdown()
+        .contains("- duckdb/exact: the time the engine reports"));
+    let mut below_the_timer = report_input_with_zero();
+    below_the_timer[0].query_time = Some(QueryTime::EngineReported);
+    let report = one_shot_report(&below_the_timer, None, std::slice::from_ref(&baseline)).unwrap();
+    assert_eq!(report.rows[0].hot_median_query_seconds, Some(0.0));
+    assert_eq!(report.rows[0].speedups[0].1, None);
+    assert_eq!(report.rows[1].speedups[0].1, None);
+}
+
+fn report_input_with_zero() -> Vec<OneShotResult> {
+    let mut zero = run(0.0, 100.0, None);
+    zero.wall_seconds = 0.1;
+    vec![
+        result("duckdb", "exact", vec![run(4.0, 100.0, None), zero], None),
+        result(
+            "druid",
+            "exact",
+            vec![run(4.0, 100.0, None), run(1.0, 100.0, None)],
+            None,
+        ),
+    ]
 }
 
 const SUMMARY_COLUMNS_BEFORE_HARNESS_CPU: [&str; 24] = [
@@ -428,12 +502,17 @@ fn harness_cpu_and_peak_memory_are_reported_after_the_existing_columns() {
     assert_eq!(field(2, "memory_peak_since_group_started_bytes"), "9000");
     assert_eq!(field(2, "hot_median_peak_memory_bytes"), "");
     assert_eq!(
-        header[header.len() - 4..],
+        header[header.len() - 9..],
         [
             "hot_max_wall_seconds",
             "hot_max_engine_seconds",
             "hot_min_engine_cpu_seconds",
-            "hot_max_engine_cpu_seconds"
+            "hot_max_engine_cpu_seconds",
+            "query_time",
+            "first_run_query_seconds",
+            "hot_min_query_seconds",
+            "hot_median_query_seconds",
+            "hot_max_query_seconds"
         ]
     );
     assert_eq!(field(0, "hot_max_wall_seconds"), "4");

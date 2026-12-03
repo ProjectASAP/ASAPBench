@@ -116,6 +116,7 @@ run_one() {
 end=\$((SECONDS+${WARMUP_SECONDS}))
 while [ \$SECONDS -lt \$end ]; do :; done
 exec '${BIN_PATH}' sketchbench \
+  --core '${PIN_CORE}' \
   --variant '${variant}' \
   --library '${impl}' \
   --operations insert \
