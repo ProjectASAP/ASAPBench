@@ -321,7 +321,13 @@ class EvaluationCountsTest(unittest.TestCase):
         query = {"evaluations": 3, "failed_evaluations": 1,
                  "costs": [{"series_returned": 0}, {"series_returned": 2}, {"series_returned": None}]}
         self.assertEqual(evaluation_counts(query),
-                         {"evaluations": 3, "failed evaluations": 1, "empty evaluations": 1})
+                         {"evaluations": 3, "failed evaluations": 1, "empty evaluations": 1,
+                          "median query ms": None})
+
+    def test_median_query_time_of_the_evaluations_that_were_timed(self):
+        query = {"costs": [{"query_seconds": 0.001}, {"query_seconds": 0.003}, {"query_seconds": 0.002},
+                           {"series_returned": 1}]}
+        self.assertAlmostEqual(evaluation_counts(query)["median query ms"], 2.0)
 
 
 class BenchmarkExternalTest(unittest.TestCase):

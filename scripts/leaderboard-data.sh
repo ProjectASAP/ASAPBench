@@ -7,7 +7,7 @@ Pack saved benchmark results into one archive, and show an archive as the system
 or as Grafana dashboards, without running any system again.
 
   scripts/leaderboard-data.sh pack <archive.tar.xz> [--one-shot <run-directory>]...
-                                   [--use-cases <runs-directory>]
+                                   [--use-cases <runs-directory>] [--spec <summary.json>]...
   scripts/leaderboard-data.sh web     <archive.tar.xz | data-directory> [<port>]
   scripts/leaderboard-data.sh grafana <archive.tar.xz | data-directory>
 
@@ -15,17 +15,22 @@ pack      --one-shot   a run directory of scripts/one-shot-workload.sh after one
                        its reports, results/ and workloads/ are kept, a DuckDB database is not
           --use-cases  the runs/ directory scripts/use_cases/run_use_case_on_systems.py writes
                        under its --data, holding index.json
-web       unpacks the archive under target/leaderboard-data/, writes
-          system-leaderboard/public/data/all.jsonl from it and starts the leaderboard
-          [port 5173]; needs python3 and node 20.19 or later
+          --spec       an <arm>-summary.json of run_use_case_on_systems.py --spec, kept with
+                       the leaderboard.json of its directory
+web       unpacks the archive under target/leaderboard-data/, writes all.jsonl, catalog.json
+          and sources.json into system-leaderboard/public/data/ from it and starts the
+          leaderboard [port 5173]; needs python3 and node 20.19 or later. Results that must
+          not be published are opened in the page itself (Open local results), not packed.
 grafana   unpacks the archive under target/leaderboard-data/, writes leaderboard/records.json
           in it and starts tools/grafana/run.sh on it: the five use cases on systems and the
           one-shot query dashboards
 
 An archive holds one directory:
   manifest.json                  when, from which ASAPBench commit, on which machine
-  one-shot/<run>/                one-shot-summary.csv, one-shot-tables.csv, results/, workloads/
+  one-shot/<run>/                one-shot-summary.csv, one-shot-tables.csv, results/, workloads/,
+                                 leaderboard.json
   phase3/runs/                   index.json and one directory per use-case run
+  spec/<directory>/              <arm>-summary.json files and leaderboard.json
 EOF
 }
 
@@ -64,15 +69,16 @@ case $action in
     [ $# -ge 1 ] || { usage >&2; exit 2; }
     archive=$(realpath -m "$1"); shift
     case $archive in *.tar.xz) ;; *) echo "the archive name ends in .tar.xz" >&2; exit 2 ;; esac
-    one_shot=(); use_cases=""
+    one_shot=(); use_cases=""; spec=()
     while [ $# -gt 0 ]; do
       case $1 in
         --one-shot) one_shot+=("$(realpath "$2")"); shift 2 ;;
         --use-cases) use_cases=$(realpath "$2"); shift 2 ;;
+        --spec) spec+=("$(realpath "$2")"); shift 2 ;;
         *) usage >&2; exit 2 ;;
       esac
     done
-    [ ${#one_shot[@]} -gt 0 ] || [ -n "$use_cases" ] || { echo "nothing to pack" >&2; exit 2; }
+    [ ${#one_shot[@]} -gt 0 ] || [ -n "$use_cases" ] || [ ${#spec[@]} -gt 0 ] || { echo "nothing to pack" >&2; exit 2; }
     name=$(basename "$archive" .tar.xz)
     staging=$(mktemp -d)
     trap 'rm -rf "$staging"' EXIT
@@ -81,7 +87,7 @@ case $action in
       [ -f "$run/one-shot-summary.csv" ] || { echo "$run has no one-shot-summary.csv; run one-shot-report first" >&2; exit 1; }
       target=$staging/$name/one-shot/$(basename "$run")
       mkdir -p "$target"
-      for item in one-shot-summary.csv one-shot-summary.md one-shot-tables.csv results workloads; do
+      for item in one-shot-summary.csv one-shot-summary.md one-shot-tables.csv results workloads leaderboard.json; do
         [ -e "$run/$item" ] && cp -a "$run/$item" "$target/"
       done
     done
@@ -90,6 +96,15 @@ case $action in
       mkdir -p "$staging/$name/phase3"
       cp -a "$use_cases" "$staging/$name/phase3/runs"
     fi
+    for summary in ${spec[@]+"${spec[@]}"}; do
+      case $summary in *-summary.json) ;; *) echo "$summary is not an <arm>-summary.json" >&2; exit 1 ;; esac
+      [ -f "$summary" ] || { echo "no $summary" >&2; exit 1; }
+      source_directory=$(dirname "$summary")
+      target=$staging/$name/spec/$(basename "$source_directory")
+      mkdir -p "$target"
+      cp -a "$summary" "$target/"
+      [ -f "$source_directory/leaderboard.json" ] && cp -a "$source_directory/leaderboard.json" "$target/"
+    done
     python3 - "$staging/$name" "$repo" <<'PY'
 import datetime, glob, json, os, subprocess, sys
 root, repo = sys.argv[1:]
@@ -106,6 +121,7 @@ manifest = {
     "machines": [json.loads(m) for m in sorted(machines)],
     "one_shot_runs": sorted(os.listdir(os.path.join(root, "one-shot"))) if os.path.isdir(os.path.join(root, "one-shot")) else [],
     "use_case_runs": os.path.isdir(os.path.join(root, "phase3", "runs")),
+    "spec_directories": sorted(os.listdir(os.path.join(root, "spec"))) if os.path.isdir(os.path.join(root, "spec")) else [],
 }
 with open(os.path.join(root, "manifest.json"), "w") as file:
     json.dump(manifest, file, indent=2)
@@ -117,8 +133,15 @@ PY
   web)
     [ $# -ge 1 ] || { usage >&2; exit 2; }
     data=$(data_directory "$1"); port=${2:-5173}
-    python3 "$repo/scripts/system-leaderboard-data.py" --data "$data" \
-      --output "$repo/system-leaderboard/public/data/all.jsonl"
+    public=$repo/system-leaderboard/public/data
+    python3 "$repo/scripts/system-leaderboard-data.py" --data "$data" --output "$public/all.jsonl"
+    python3 - "$public/sources.json" "$(basename "$data")" <<'PY'
+import json, sys
+path, name = sys.argv[1:]
+with open(path, "w") as file:
+    json.dump({"title": "System Leaderboard",
+               "sources": [{"name": name, "records": "all.jsonl", "catalog": "catalog.json"}]}, file, indent=1)
+PY
     command -v npm >/dev/null || { echo "needs node 20.19 or later and npm" >&2; exit 1; }
     cd "$repo/system-leaderboard"
     [ -d node_modules ] || npm ci --no-audit --no-fund

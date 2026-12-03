@@ -1,0 +1,53 @@
+{
+  "catalog_version": 1,
+  "benchmarks": {
+    "one-shot": {
+      "name": "One-shot SQL",
+      "description": "Each query runs on its own over a loaded table; hot runs are timed and answers are compared with the truth configuration."
+    },
+    "periodic": {
+      "name": "Periodic PromQL",
+      "description": "Samples are written as time series and every query is evaluated again at each step of its interval, as dashboards and alerts do."
+    }
+  },
+  "systems": {
+    "clickhouse": { "name": "ClickHouse", "description": "ClickHouse server, queried over HTTP." },
+    "duckdb": { "name": "DuckDB", "description": "DuckDB command line on a database file." },
+    "postgresql": { "name": "PostgreSQL", "description": "PostgreSQL, queried with psql." },
+    "druid": { "name": "Apache Druid", "description": "Apache Druid, queried with Druid SQL over HTTP." },
+    "pilotdb": {
+      "name": "PilotDB",
+      "description": "PilotDB on DuckDB: sampling-based approximate query processing with an error guarantee set before the query runs."
+    },
+    "VictoriaMetrics": {
+      "name": "VictoriaMetrics",
+      "description": "VictoriaMetrics single node: stores every raw sample and answers each query at query time."
+    },
+    "ASAPQuery-backend": {
+      "name": "ASAPQuery-backend",
+      "description": "ASAPQuery's control plane plans the queries with ASAPPlanner; its data plane keeps what the plan needs (summaries, materialized views, raw samples when allowed) and answers from it."
+    }
+  },
+  "configurations": {
+    "*/exact": { "name": "Exact", "description": "Every query as written; exact answers." },
+    "druid/exact": {
+      "name": "Exact",
+      "description": "useApproximateCountDistinct and useApproximateTopN off: COUNT(DISTINCT) and TopN answered exactly."
+    },
+    "druid/defaults": {
+      "name": "Druid defaults",
+      "description": "Druid's default query context, which answers COUNT(DISTINCT) approximately (useApproximateCountDistinct) and uses approximate TopN (useApproximateTopN)."
+    },
+    "pilotdb/*": {
+      "name": "PilotDB, relative error {relative_error}",
+      "description": "Target relative error {relative_error} with failure probability {failure_probability}; only the queries PilotDB's paper runs."
+    }
+  },
+  "workloads": {
+    "ddos_syn_flood": { "name": "DDoS SYN flood", "description": "Use case 1: SYN flood alerts from distinct source IPs and their entropy over short windows." },
+    "k8s_autoscaling": { "name": "Kubernetes autoscaling", "description": "Use case 2: scale-out, scale-in and resize decisions from CPU and memory percentiles of containers." },
+    "video_experience": { "name": "Video experience", "description": "Use case 3: video quality alerts from buffering, bitrate and start time." },
+    "canary_release": { "name": "Canary release", "description": "Use case 4: promote or roll back a canary from its latency percentiles." },
+    "top_clients": { "name": "Top clients", "description": "Use case 5: rate limiting of the top clients by request count." }
+  }
+}

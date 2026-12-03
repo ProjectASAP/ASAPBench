@@ -23,3 +23,21 @@
 .results-table tr:hover {
   background-color: #f1f1f1;
 }
+
+.table-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: center;
+  margin: 12px 0;
+}
+
+.column-chooser {
+  margin: 8px 0;
+}
+
+.column-chooser label {
+  display: inline-block;
+  margin: 4px 14px 4px 0;
+  font-size: 0.9em;
+}

@@ -1,17 +1,18 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "SystemRecord",
-  "description": "One line of all.jsonl as scripts/system-leaderboard-data.py writes it: one system in one configuration on one workload, with its per-query results under queries.",
-  "x-schema-version": 2,
+  "description": "One line of a records file (all.jsonl) as scripts/system-leaderboard-data.py writes it: one system in one configuration on one workload, with its per-query results under queries. Display names live in the catalog file, not here.",
+  "x-schema-version": 3,
   "type": "object",
   "properties": {
-    "schema_version": { "const": 2 },
-    "benchmark": { "enum": ["one-shot", "periodic"] },
+    "schema_version": { "enum": [2, 3] },
+    "benchmark": { "type": "string", "minLength": 1 },
     "workload": { "type": "string", "minLength": 1 },
     "system": { "type": "string", "minLength": 1 },
     "configuration": { "type": "string", "minLength": 1 },
     "mode": { "enum": ["exact", "approximate"] },
     "baseline": { "type": ["string", "null"] },
+    "error_reference": { "type": ["string", "null"] },
     "version": { "type": ["string", "null"] },
     "build_profile": { "type": ["string", "null"] },
     "options": { "type": "object" },
@@ -29,6 +30,7 @@
     "load_seconds": { "$ref": "#/$defs/Measurement" },
     "data_size_bytes": { "$ref": "#/$defs/Measurement" },
     "peak_memory_bytes": { "$ref": "#/$defs/Measurement" },
+    "largest_instance_peak_memory_bytes": { "$ref": "#/$defs/Measurement" },
     "ingest_samples_per_second": { "$ref": "#/$defs/Measurement" },
     "median_query_ms": { "$ref": "#/$defs/Measurement" },
     "p99_query_ms": { "$ref": "#/$defs/Measurement" },
@@ -53,6 +55,13 @@
     "queries": {
       "type": "array",
       "items": { "$ref": "#/$defs/Query" }
+    },
+    "source": { "type": "string" },
+    "pending": {
+      "type": "array",
+      "items": {
+        "enum": ["time", "cpu", "memory", "accuracy", "decision"]
+      }
     }
   },
   "required": [
@@ -123,7 +132,9 @@
         "extra_groups": { "type": ["integer", "null"], "minimum": 0 },
         "differing_text_cells": { "type": ["integer", "null"], "minimum": 0 },
         "truth_stable": { "type": "boolean" },
-        "peak_memory_bytes": { "$ref": "#/$defs/Measurement" }
+        "peak_memory_bytes": { "$ref": "#/$defs/Measurement" },
+        "cpu_seconds": { "$ref": "#/$defs/Measurement" },
+        "median_query_ms": { "$ref": "#/$defs/Measurement" }
       },
       "required": ["query", "text", "status", "max_relative_error"]
     }

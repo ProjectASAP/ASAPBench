@@ -4,6 +4,12 @@ import schema from "./schema.json" with { type: "json" };
 
 export const SCHEMA_VERSION = schema["x-schema-version"];
 
+export const READABLE_SCHEMA_VERSIONS = Object.freeze(
+  schema.properties.schema_version.enum,
+);
+
+export const KNOWN_BENCHMARKS = Object.freeze(["one-shot", "periodic"]);
+
 export const RECORD_KEYS = Object.freeze(Object.keys(schema.properties));
 
 const KNOWN_KEYS = new Set(RECORD_KEYS);
@@ -137,13 +143,13 @@ export function validateRecord(raw, line) {
     ];
   }
 
-  if (raw.schema_version !== SCHEMA_VERSION) {
+  if (!READABLE_SCHEMA_VERSIONS.includes(raw.schema_version)) {
     return [
       problem(
         line,
         "schema_version",
         "error",
-        `expected ${SCHEMA_VERSION}, got ${JSON.stringify(raw.schema_version)} — ` +
+        `expected one of ${READABLE_SCHEMA_VERSIONS.join(", ")}, got ${JSON.stringify(raw.schema_version)} — ` +
           `this file was written by a different version of system-leaderboard-data.py, not damaged`,
       ),
     ];
@@ -274,6 +280,17 @@ export function validateRecord(raw, line) {
     );
   }
 
+  if (!KNOWN_BENCHMARKS.includes(benchmark)) {
+    problems.push(
+      problem(
+        line,
+        "benchmark",
+        "warning",
+        `benchmark ${JSON.stringify(benchmark)} is shown in the tables only, without its own charts`,
+      ),
+    );
+  }
+
   const otherFields =
     benchmark === "one-shot"
       ? PERIODIC_ONLY
@@ -305,7 +322,7 @@ export class SchemaViolation extends Error {
       .join("\n");
     const more = errors.length > 5 ? `\n  …and ${errors.length - 5} more` : "";
     super(
-      `all.jsonl failed validation with ${errors.length} error(s):\n${shown}${more}`,
+      `the records failed validation with ${errors.length} error(s):\n${shown}${more}`,
     );
     this.name = "SchemaViolation";
     this.problems = problems;
@@ -315,7 +332,6 @@ export class SchemaViolation extends Error {
 export function parseBenchmarkJsonl(text) {
   const records = [];
   const problems = [];
-  const lineOf = new Map();
 
   const lines = text.split(/\r?\n/);
 
@@ -338,27 +354,8 @@ export function parseBenchmarkJsonl(text) {
     problems.push(...found);
     if (!found.some((p) => p.severity === "error")) {
       records.push(parsed);
-      lineOf.set(parsed, line);
     }
   });
-
-  const exact = new Set(
-    records
-      .filter((r) => r.mode === "exact")
-      .map((r) => `${r.workload}::${r.system}/${r.configuration}`),
-  );
-  for (const r of records) {
-    if (r.baseline != null && !exact.has(`${r.workload}::${r.baseline}`)) {
-      problems.push(
-        problem(
-          lineOf.get(r),
-          "baseline",
-          "warning",
-          `no exact record ${r.baseline} on ${r.workload} in this file`,
-        ),
-      );
-    }
-  }
 
   if (records.length === 0 && problems.length === 0) {
     problems.push(
@@ -367,4 +364,25 @@ export function parseBenchmarkJsonl(text) {
   }
 
   return { records, problems };
+}
+
+export function baselineProblems(records) {
+  const exact = new Set(
+    records
+      .filter((r) => r.mode === "exact")
+      .map((r) => `${r.workload}::${r.system}/${r.configuration}`),
+  );
+  return records
+    .filter(
+      (r) => r.baseline != null && !exact.has(`${r.workload}::${r.baseline}`),
+    )
+    .map((r) => ({
+      ...problem(
+        null,
+        "baseline",
+        "warning",
+        `no exact record ${r.baseline} on ${r.workload} in the loaded results`,
+      ),
+      source: r.source,
+    }));
 }

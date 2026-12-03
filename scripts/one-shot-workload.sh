@@ -98,6 +98,8 @@ Environment (defaults in brackets):
   RUNS                         runs per query of every configuration but PilotDB's [3, as
                                ClickBench]
   PILOTDB_RUNS                 runs per query of PilotDB [20, as PilotDB's accuracy experiments]
+  LEADERBOARD_TEXTS            space-separated catalog files of names and descriptions for the
+                               run's leaderboard.json, over scripts/leaderboard-catalog.json [none]
   THREADS                      DuckDB threads and ClickHouse max_threads [engine default]
   ENGINE_CPUS                  a taskset CPU list for approxbench and the DuckDB, psql and PilotDB
                                processes it starts; pin the servers to the same CPUs
@@ -331,6 +333,15 @@ chown_run_and_databases() {
   fi
 }
 
+write_leaderboard_catalog() {
+  local texts=() file
+  for file in ${LEADERBOARD_TEXTS:-}; do
+    texts+=(--texts "$file")
+  done
+  python3 "$(dirname "$0")/leaderboard_catalog.py" one-shot "$run" ${1:+--truth "$1"} \
+    ${texts[@]+"${texts[@]}"} >/dev/null
+}
+
 one_shot() {
   local result=$run/results/$1/${name}__$2.one-shot.json
   if [ -f "$result" ]; then
@@ -435,8 +446,13 @@ PY
         "${words[@]:4}" || status=$?
     fi
   done
+  truth=""
+  for ((i = 0; i + 1 < ${#report[@]}; i++)); do
+    [ "${report[i]}" = --truth ] && truth=${report[i + 1]}
+  done
   chown_run_and_databases ${databases[@]+"${databases[@]}"}
   [ "$status" -eq 0 ] || exit "$status"
+  write_leaderboard_catalog "$truth"
   "$approxbench" benchmark-external one-shot-report --run-directory "$run" ${report[@]+"${report[@]}"}
   exit 0
 fi
@@ -528,6 +544,7 @@ if [ "$status" -eq 0 ] && [ -n "$pilotdb_python" ]; then
 fi
 chown_run_and_databases "$database"
 [ "$status" -eq 0 ] || exit "$status"
+write_leaderboard_catalog duckdb/exact
 
 "$approxbench" benchmark-external one-shot-report --run-directory "$run" \
   --truth duckdb/exact "${baselines[@]}"
