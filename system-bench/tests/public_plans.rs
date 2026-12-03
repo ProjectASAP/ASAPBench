@@ -81,7 +81,8 @@ fn public_plans_translate() {
 /// with `--nocapture` for one line per plan): the ClickHouse and
 /// VictoriaMetrics capability variants with their engine's translator,
 /// `asap.exact` with ClickHouse's (the exact plans ClickHouse also runs).
-/// An equivalent-only plan must have no substitution. A variant's
+/// A plan of a variant whose `variant.json` allows no substitution must
+/// have none (the harness refuses such a cell). A variant's
 /// `<w>.no-plan.json` (the planner selected no plan) is listed, not failed.
 #[test]
 #[ignore = "needs a run directory (AQPBM_RUN_DIR)"]
@@ -99,6 +100,11 @@ fn run_directory_plans_translate() {
         if !clickhouse && !variant.starts_with("victoriametrics.") {
             continue;
         }
+        let substitutions_allowed = std::fs::read_to_string(dir.join("variant.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|record| record["substitutions_allowed"].as_bool())
+            .unwrap_or(!variant.ends_with(".equivalent-only"));
         let mut files: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -142,7 +148,8 @@ fn run_directory_plans_translate() {
                          {} substitutions)",
                         substitutions.len()
                     );
-                    if variant.ends_with(".equivalent-only") && !substitutions.is_empty() {
+                    if !substitutions_allowed && !substitutions.is_empty() {
+                        println!("{workload} {variant}: substitutions not allowed");
                         failures.push(format!("{workload} {variant}: {substitutions:?}"));
                     }
                 }
