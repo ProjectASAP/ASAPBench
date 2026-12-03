@@ -78,6 +78,7 @@ DataFusion's `approx_percentile_cont` (t-digest) is the only approximate functio
 
 - CPU and memory: the container's cgroup (`--server-cgroup-directory`, `--server-ssh-host`).
 - Query wall time per request is recorded; InfluxDB reports no CPU per query.
+- An ingest step's wall time is mostly the wait for the write-ahead log flush (1 s by default): a write is acknowledged after the flush. A downsampled arm waits twice per chunk, for its raw rows and for the plugin's rows. This is idle time, not CPU.
 - Stored bytes: the database's Parquet files (`system.parquet_files`). The server writes Parquet only when it snapshots its write-ahead log (by default every 600 flushes, about 10 minutes of wall-clock writing). A replay of the suites is shorter than that, so the rows stay in the write-ahead log files and in memory, and the stored bytes are 0. The server's memory (cgroup) is the number to compare; the run commands also record the size of the data directory after each run.
 
 ## Commands
