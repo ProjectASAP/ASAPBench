@@ -66,6 +66,11 @@ def machine_text(machine):
     return f"{machine.get('cpu_model')}, {machine.get('logical_cores')} logical cores{memory}, {machine.get('os')}"
 
 
+def query_seconds(row, which):
+    query = row.get(f"{which}_query_seconds")
+    return number(query) if query is not None else number(row[f"{which}_wall_seconds"])
+
+
 def one_shot_baseline(system, configuration, configurations):
     if configuration == "exact":
         return None
@@ -93,7 +98,7 @@ def one_shot(run_directory):
     with open(tables, newline="") as file:
         for row in csv.DictReader(file):
             loads.setdefault((row["engine"], row["configuration"]), []).append(row)
-    hot = {key: {r["query"]: number(r["hot_min_wall_seconds"]) for r in group if r["status"] == "ok"}
+    hot = {key: {r["query"]: query_seconds(r, "hot_min") for r in group if r["status"] == "ok"}
            for key, group in rows.items()}
     for (system, configuration), group in rows.items():
         result = results.get((system, configuration), {})
@@ -104,14 +109,14 @@ def one_shot(run_directory):
         for r in group:
             answered = r["status"] == "ok"
             reference = hot.get(baseline_key, {}).get(r["query"]) if baseline_key else None
-            own = number(r["hot_min_wall_seconds"]) if answered else None
+            own = query_seconds(r, "hot_min") if answered else None
             queries.append({
                 "query": r["query"],
                 "text": texts.get(r["query"]),
                 "status": r["status"],
-                "first_run_seconds": number(r["first_run_wall_seconds"]),
+                "first_run_seconds": query_seconds(r, "first_run"),
                 "hot_min_seconds": own,
-                "hot_median_seconds": number(r["hot_median_wall_seconds"]),
+                "hot_median_seconds": query_seconds(r, "hot_median"),
                 "hot_min_engine_seconds": number(r["hot_min_engine_seconds"]),
                 "speedup_over_baseline": reference / own if reference and own else None,
                 "max_relative_error": number(r["max_relative_error"]),

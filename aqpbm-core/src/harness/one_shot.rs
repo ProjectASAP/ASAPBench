@@ -156,6 +156,26 @@ pub struct QueryRun {
     pub details: BTreeMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryTime {
+    HarnessWall,
+    EngineReported,
+}
+
+impl QueryTime {
+    pub fn describe(self) -> &'static str {
+        match self {
+            QueryTime::HarnessWall => {
+                "the harness's wall time around the run, as the adapter keeps its connection between runs"
+            }
+            QueryTime::EngineReported => {
+                "the time the engine reports, as ClickBench reports it, which leaves out starting the process the adapter starts for each run"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum OneShotCpuAccounting {
     Cgroup(CgroupSource),
@@ -166,6 +186,9 @@ pub trait OneShotQueryEngine {
     fn description(&self) -> EngineDescription;
     fn dialect(&self) -> SqlDialect;
     fn engine_time_covers(&self) -> Option<&'static str>;
+    fn query_time(&self) -> QueryTime {
+        QueryTime::HarnessWall
+    }
     fn configuration(&self) -> serde_json::Value {
         serde_json::Value::Null
     }
@@ -223,6 +246,8 @@ pub struct OneShotResult {
     pub cold_first_run: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_time_covers: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_time: Option<QueryTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_and_memory_source: Option<String>,
     pub tables: Vec<TableRecord>,
@@ -721,6 +746,7 @@ pub fn run_one_shot_queries(
         query_variant: schedule.query_variant.clone(),
         cold_first_run: schedule.cold_first_run,
         engine_time_covers: engine.engine_time_covers().map(str::to_string),
+        query_time: Some(engine.query_time()),
         cpu_and_memory_source: cpu_and_memory.as_ref().map(CpuAndMemory::source),
         tables,
         queries,

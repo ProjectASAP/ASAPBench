@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::duckdb_command_line::DuckDbDatabaseOptions;
 use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
-    ErrorTarget, OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable, ResultValue,
+    ErrorTarget, OneShotCpuAccounting, OneShotQueryEngine, QueryRun, QueryTime, ResultTable,
+    ResultValue,
 };
 use aqpbm_core::harness::protocol::ChildProcesses;
 use serde::Deserialize;
@@ -171,6 +172,10 @@ impl OneShotQueryEngine for PilotDbEngine {
 
     fn dialect(&self) -> SqlDialect {
         SqlDialect::new(super::duckdb_command_line::DIALECT)
+    }
+
+    fn query_time(&self) -> QueryTime {
+        QueryTime::EngineReported
     }
 
     fn engine_time_covers(&self) -> Option<&'static str> {
