@@ -11,6 +11,11 @@
 //! answers with hand-computed ones: (a) rows to 1e-9 relative, (b) rows by
 //! the stated difference. The cases run in real time (about a minute each)
 //! and share the server: run with `--test-threads 1`.
+//!
+//! H1 runs the hand-written variant (`scripts/victoriametrics-hand-written.py`)
+//! and also needs a vmalert running in the server's container
+//! (`AQPBM_VICTORIAMETRICS_VMALERT_URL`, `AQPBM_VICTORIAMETRICS_VMALERT_RULES_FILE`;
+//! `VMALERT_PORT` of `scripts/extbench-up-victoriametrics.sh`).
 
 mod common;
 
@@ -28,7 +33,7 @@ use aqpbm_core::harness::engine::{
 use common::{fixture_value_public, payload_body};
 use serde_json::{json, Value};
 use system_bench::engines_external::victoriametrics_server::{
-    VictoriaMetricsEngine, VictoriaMetricsServer,
+    VictoriaMetricsEngine, VictoriaMetricsServer, VmalertServer,
 };
 
 const EQUIVALENT_ONLY: &str = "victoriametrics.equivalent-only";
@@ -825,4 +830,260 @@ fn a_late_chunk_fails_the_step() {
     std::thread::sleep(Duration::from_secs(16));
     let error = installed.ingest(&all[0]).expect_err("a late chunk fails");
     assert!(error.0.contains("pacing"), "{error}");
+}
+
+/// The hand-written file `scripts/victoriametrics-hand-written.py` writes
+/// for `workload`.
+fn hand_written_file(workload: &WorkloadSpec) -> Value {
+    let dir = std::env::temp_dir().join(format!(
+        "victoriametrics-hand-written-{}-{}",
+        std::process::id(),
+        RUN.with(|run| run.clone())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("workloads")).unwrap();
+    std::fs::write(
+        dir.join(format!("workloads/{}.json", workload.name)),
+        serde_json::to_string(workload).unwrap(),
+    )
+    .unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../scripts/victoriametrics-hand-written.py");
+    let out = std::process::Command::new("python3")
+        .arg(&script)
+        .arg(&dir)
+        .output()
+        .expect("python3 runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(dir.join(format!(
+        "plans/victoriametrics.hand-written/{}.plan.json",
+        workload.name
+    )))
+    .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// H1: the hand-written variant of every showcase query shape (stream
+/// aggregation by job for sum and count, per-series stream max, recording
+/// rules for quantiles, an average of quantiles and a summed rate, the same
+/// quantile twice as two rules) answers as the hand-computed answers of the
+/// cases above, at every evaluation, through 30 s after the data ends. Also
+/// prints how often an unshifted read of a stream output is wrong.
+#[test]
+#[ignore = "needs a VictoriaMetrics v1.154.1 server with vmalert (AQPBM_VICTORIAMETRICS_URL, AQPBM_SERVER_CGROUP_DIRECTORY, AQPBM_VICTORIAMETRICS_STREAM_AGGREGATION_CONFIG, AQPBM_VICTORIAMETRICS_VMALERT_URL, AQPBM_VICTORIAMETRICS_VMALERT_RULES_FILE)"]
+fn hand_written_rules_equal_the_hand_computed_answers() {
+    let run = RUN.with(|run| run.clone());
+    let latency = format!("latency{{conformance_run=\"{run}\"}}");
+    let requests = format!("requests_total{{conformance_run=\"{run}\"}}");
+    let texts = [
+        format!("sum by (job) (sum_over_time({latency}[1m]))"),
+        format!("sum by (job) (count_over_time({latency}[1m]))"),
+        format!("max_over_time({latency}[1m])"),
+        format!("quantile_over_time(0.99, {latency}[1m])"),
+        format!("quantile_over_time(0.5, {latency}[1m])"),
+        format!("avg by (job) (quantile_over_time(0.9, {latency}[1m]))"),
+        format!("sum by (job) (rate({requests}[1m]))"),
+        format!("quantile_over_time(0.5, {latency}[1m])"),
+        "unshifted read".to_string(),
+        format!("sum_over_time({latency}[1m])"),
+    ];
+    let workload = WorkloadSpec::periodic(
+        "hand_written".into(),
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| WorkloadQuery {
+                id: format!("q{i}"),
+                texts: vec![QueryText {
+                    language: QueryLanguage::PromQl,
+                    text: text.clone(),
+                    dialect: None,
+                }],
+                window_ms: 60_000,
+                evaluation_interval_ms: 10_000,
+                truth: None,
+                threshold: None,
+                unit: None,
+                accuracy_metric: None,
+            })
+            .collect(),
+        vec![],
+    );
+    let mut file = hand_written_file(&workload);
+    let spec = &mut file["victoriametrics_hand_written"];
+    // The generator makes the last text (no PromQL) a rule; read q0's stream
+    // output without the shift instead.
+    let rules = spec["recording_rules"].as_array_mut().unwrap();
+    let unshifted_rule = rules.iter().position(|r| r["query"] == "q8").unwrap();
+    rules.remove(unshifted_rule);
+    let shifted = spec["queries"][0]["expr"].as_str().unwrap().to_string();
+    spec["queries"][8]["expr"] = json!(shifted.split(" offset").next().unwrap().to_string() + ")");
+    spec["queries"][8]["precompute"] = json!("stream aggregation");
+    spec["queries"][8]["time_step_ms"] = json!(10_000);
+    let kinds: Vec<&str> = spec["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| q["precompute"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds[9], "stream aggregation");
+    assert_eq!(
+        &kinds[..8],
+        [
+            "stream aggregation",
+            "stream aggregation",
+            "stream aggregation",
+            "recording rule",
+            "recording rule",
+            "recording rule",
+            "recording rule",
+            "recording rule",
+        ]
+    );
+    assert_ne!(spec["queries"][4]["expr"], spec["queries"][7]["expr"]);
+    println!(
+        "H1 hand-written file:\n{}",
+        serde_json::to_string_pretty(&file).unwrap()
+    );
+
+    let engine = engine().with_vmalert(VmalertServer {
+        url: std::env::var("AQPBM_VICTORIAMETRICS_VMALERT_URL")
+            .expect("AQPBM_VICTORIAMETRICS_VMALERT_URL"),
+        rules_file: std::env::var("AQPBM_VICTORIAMETRICS_VMALERT_RULES_FILE")
+            .expect("AQPBM_VICTORIAMETRICS_VMALERT_RULES_FILE")
+            .into(),
+    });
+    let mut installed = engine
+        .install(&workload, &arm("hand-written", &file))
+        .unwrap();
+    println!("{}", installed.plan_summary().text);
+    let data = latency_data();
+    let counters = counter_data();
+    let mut samples = data.samples();
+    samples.extend(counters.samples());
+    let answers = run_until(installed.as_mut(), samples, 110_000);
+    assert_eq!(answers.len(), 6);
+    let per_series = |t: i64, f: &dyn Fn(&[f64]) -> f64| -> BTreeMap<SeriesLabels, f64> {
+        data.windows(t, 60_000)
+            .into_iter()
+            .map(|(labels, values)| ((**labels).clone(), f(&values)))
+            .collect()
+    };
+    let grouped = |t: i64, f: &dyn Fn(&[f64]) -> f64, outer: &dyn Fn(&[f64]) -> f64| {
+        let mut groups: BTreeMap<SeriesLabels, Vec<f64>> = BTreeMap::new();
+        for (labels, values) in data.windows(t, 60_000) {
+            groups
+                .entry(group_key(labels, &["job"]))
+                .or_default()
+                .push(f(&values));
+        }
+        groups
+            .into_iter()
+            .map(|(k, v)| (k, outer(&v)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let sum = |v: &[f64]| v.iter().sum::<f64>();
+    let max = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut unshifted_wrong = 0;
+    let mut zero_for_empty_group = Vec::new();
+    let mut zero_for_empty_series = Vec::new();
+    for (t, got) in &answers {
+        let t = *t;
+        // q0: a job whose series all stopped might answer 0 while its
+        // sum_samples output is not stale (why the translator pairs it with
+        // count_samples), where the truth has none: allowed, and printed.
+        let mut q0 = got.clone();
+        let expected_q0 = grouped(t, &sum, &sum);
+        if let Some(series) = q0.0.get_mut("q0") {
+            series.retain(|labels, value| {
+                let extra = !expected_q0.contains_key(labels);
+                if extra {
+                    assert_eq!(
+                        *value, 0.0,
+                        "q0 at {t}: an extra group {labels:?} that is not 0"
+                    );
+                    zero_for_empty_group.push((t, labels.clone()));
+                }
+                !extra
+            });
+        }
+        assert_answers(t, &q0, 0, &expected_q0);
+        assert_answers(t, got, 1, &grouped(t, &|v| v.len() as f64, &sum));
+        assert_answers(t, got, 2, &per_series(t, &max));
+        assert_answers(t, got, 3, &per_series(t, &|v| quantile(0.99, v)));
+        assert_answers(t, got, 4, &per_series(t, &|v| quantile(0.5, v)));
+        assert_answers(
+            t,
+            got,
+            5,
+            &grouped(t, &|v| quantile(0.9, v), &|v| sum(v) / v.len() as f64),
+        );
+        assert_answers(t, got, 7, &per_series(t, &|v| quantile(0.5, v)));
+        // q9, per-series sum_samples: the same allowance as q0.
+        let mut q9 = got.clone();
+        let expected_q9 = per_series(t, &sum);
+        let expected_q9_keys: Vec<SeriesLabels> = expected_q9
+            .keys()
+            .map(|l| {
+                let mut l = l.clone();
+                l.remove("__name__");
+                l
+            })
+            .collect();
+        if let Some(series) = q9.0.get_mut("q9") {
+            series.retain(|labels, value| {
+                let extra = !expected_q9_keys.contains(labels);
+                if extra {
+                    assert_eq!(
+                        *value, 0.0,
+                        "q9 at {t}: an extra series {labels:?} that is not 0"
+                    );
+                    zero_for_empty_series.push((t, labels["instance"].clone()));
+                }
+                !extra
+            });
+        }
+        assert_answers(t, &q9, 9, &expected_q9);
+        if t <= 80_000 {
+            let mut by_job: BTreeMap<SeriesLabels, f64> = BTreeMap::new();
+            for (labels, points) in &counters.0 {
+                if let Some((_, rate)) = vm_increase_rate(points, t, 60_000) {
+                    *by_job.entry(group_key(labels, &["job"])).or_default() += rate;
+                }
+            }
+            assert_answers(t, got, 6, &by_job);
+        }
+        let unshifted = got.0.get("q8").cloned().unwrap_or_default();
+        let wrong = unshifted.len() != expected_q0.len()
+            || expected_q0.iter().any(|(labels, want)| {
+                unshifted
+                    .get(labels)
+                    .is_none_or(|have| (have - want).abs() > 1e-9 * want.abs().max(1.0))
+            });
+        if wrong {
+            unshifted_wrong += 1;
+        }
+    }
+    println!(
+        "H1 hand-written: {} evaluations x 9 queries equal (rate through 80 s); q0's group with no \
+         sample answered 0 at {:?}; q9's series with no sample answered 0 at \
+         {zero_for_empty_series:?}; the unshifted stream read was wrong at {unshifted_wrong} of {} \
+         evaluations",
+        answers.len(),
+        zero_for_empty_group
+            .iter()
+            .map(|(t, labels)| format!("{t} ms {labels:?}"))
+            .collect::<Vec<_>>(),
+        answers.len()
+    );
+}
+
+/// Feeds `samples` in real time in 10 s chunks through `end_ms` and evaluates
+/// after each chunk from 60 s on.
+fn run_until(arm: &mut dyn InstalledArm, samples: Vec<Sample>, end_ms: i64) -> Vec<(i64, Answers)> {
+    run(arm, &chunks(samples, 10_000, end_ms), 60_000, 10_000)
 }

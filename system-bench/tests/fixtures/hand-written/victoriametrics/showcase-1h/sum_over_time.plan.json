@@ -1,0 +1,29 @@
+{
+ "victoriametrics_hand_written": {
+  "stream_aggregations": [
+   {
+    "query": "q1",
+    "metric": "latency",
+    "selector": "latency",
+    "interval_ms": 60000,
+    "by": [
+     "job"
+    ],
+    "outputs": [
+     "sum_samples"
+    ]
+   }
+  ],
+  "recording_rules": [],
+  "queries": [
+   {
+    "id": "q1",
+    "query_text": "sum by (job) (sum_over_time(latency[1h]))",
+    "precompute": "stream aggregation",
+    "expr": "sum_over_time(latency:60s_by_job_sum_samples[3600s] offset -29500ms)",
+    "time_step_ms": 60000,
+    "difference": null
+   }
+  ]
+ }
+}

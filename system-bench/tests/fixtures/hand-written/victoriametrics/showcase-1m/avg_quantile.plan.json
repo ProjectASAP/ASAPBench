@@ -1,0 +1,26 @@
+{
+ "victoriametrics_hand_written": {
+  "stream_aggregations": [],
+  "recording_rules": [
+   {
+    "query": "q1",
+    "group": "avg_quantile-q1",
+    "interval_ms": 10000,
+    "record": "job:latency:avg_quantile_over_time_0_9_1m_q1",
+    "expr": "avg by (job) (quantile_over_time(0.9, latency[1m]))",
+    "reads_counters": false,
+    "longest_range_ms": 60000
+   }
+  ],
+  "queries": [
+   {
+    "id": "q1",
+    "query_text": "avg by (job) (quantile_over_time(0.9, latency[1m]))",
+    "precompute": "recording rule",
+    "expr": "last_over_time(job:latency:avg_quantile_over_time_0_9_1m_q1[10s])",
+    "time_step_ms": 10000,
+    "difference": null
+   }
+  ]
+ }
+}

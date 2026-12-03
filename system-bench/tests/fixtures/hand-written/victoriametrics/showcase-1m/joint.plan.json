@@ -1,0 +1,96 @@
+{
+ "victoriametrics_hand_written": {
+  "stream_aggregations": [
+   {
+    "query": "q4",
+    "metric": "latency",
+    "selector": "latency",
+    "interval_ms": 10000,
+    "by": null,
+    "outputs": [
+     "max"
+    ]
+   }
+  ],
+  "recording_rules": [
+   {
+    "query": "q1",
+    "group": "joint-q1",
+    "interval_ms": 10000,
+    "record": "series:latency:quantile_over_time_0_99_1m_q1",
+    "expr": "quantile_over_time(0.99, latency[1m])",
+    "reads_counters": false,
+    "longest_range_ms": 60000
+   },
+   {
+    "query": "q2",
+    "group": "joint-q2",
+    "interval_ms": 10000,
+    "record": "series:latency:quantile_over_time_0_5_1m_q2",
+    "expr": "quantile_over_time(0.5, latency[1m])",
+    "reads_counters": false,
+    "longest_range_ms": 60000
+   },
+   {
+    "query": "q3",
+    "group": "joint-q3",
+    "interval_ms": 10000,
+    "record": "job:latency:avg_quantile_over_time_0_9_1m_q3",
+    "expr": "avg by (job) (quantile_over_time(0.9, latency[1m]))",
+    "reads_counters": false,
+    "longest_range_ms": 60000
+   },
+   {
+    "query": "q5",
+    "group": "joint-q5",
+    "interval_ms": 10000,
+    "record": "job:requests_total:sum_rate_1m_q5",
+    "expr": "sum by (job) (rate(requests_total[1m]))",
+    "reads_counters": true,
+    "longest_range_ms": 60000
+   }
+  ],
+  "queries": [
+   {
+    "id": "q1",
+    "query_text": "quantile_over_time(0.99, latency[1m])",
+    "precompute": "recording rule",
+    "expr": "last_over_time(series:latency:quantile_over_time_0_99_1m_q1[10s])",
+    "time_step_ms": 10000,
+    "difference": null
+   },
+   {
+    "id": "q2",
+    "query_text": "quantile_over_time(0.5, latency[1m])",
+    "precompute": "recording rule",
+    "expr": "last_over_time(series:latency:quantile_over_time_0_5_1m_q2[10s])",
+    "time_step_ms": 10000,
+    "difference": null
+   },
+   {
+    "id": "q3",
+    "query_text": "avg by (job) (quantile_over_time(0.9, latency[1m]))",
+    "precompute": "recording rule",
+    "expr": "last_over_time(job:latency:avg_quantile_over_time_0_9_1m_q3[10s])",
+    "time_step_ms": 10000,
+    "difference": null
+   },
+   {
+    "id": "q4",
+    "query_text": "max_over_time(latency[1m])",
+    "precompute": "stream aggregation",
+    "expr": "max_over_time(latency:10s_max[60s] offset -4500ms)",
+    "time_step_ms": 10000,
+    "difference": null
+   },
+   {
+    "id": "q5",
+    "query_text": "sum by (job) (rate(requests_total[1m]))",
+    "precompute": "recording rule",
+    "expr": "last_over_time(job:requests_total:sum_rate_1m_q5[10s])",
+    "time_step_ms": 10000,
+    "difference": null
+   }
+  ]
+ }
+}

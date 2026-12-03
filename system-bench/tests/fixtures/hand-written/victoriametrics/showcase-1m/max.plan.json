@@ -1,0 +1,27 @@
+{
+ "victoriametrics_hand_written": {
+  "stream_aggregations": [
+   {
+    "query": "q1",
+    "metric": "latency",
+    "selector": "latency",
+    "interval_ms": 10000,
+    "by": null,
+    "outputs": [
+     "max"
+    ]
+   }
+  ],
+  "recording_rules": [],
+  "queries": [
+   {
+    "id": "q1",
+    "query_text": "max_over_time(latency[1m])",
+    "precompute": "stream aggregation",
+    "expr": "max_over_time(latency:10s_max[60s] offset -4500ms)",
+    "time_step_ms": 10000,
+    "difference": null
+   }
+  ]
+ }
+}
