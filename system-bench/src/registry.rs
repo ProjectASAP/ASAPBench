@@ -17,6 +17,7 @@ use crate::engines_external::druid_sql::{self, DruidOptions};
 use crate::engines_external::duckdb_command_line::{self, DuckDbOptions};
 use crate::engines_external::pilotdb::{self, PilotDbOptions};
 use crate::engines_external::postgresql_command_line::{self, PostgreSqlOptions};
+use crate::engines_external::questdb_server::{self, QuestDbOptions};
 use crate::engines_external::victoriametrics_server::{self, VictoriaMetricsOptions};
 
 pub struct System {
@@ -121,6 +122,15 @@ pub const SYSTEMS: &[System] = &[
             options: PostgreSqlOptions::augment_args,
             build: postgresql_command_line::one_shot_queries,
         }),
+    },
+    System {
+        name: "questdb",
+        periodic_queries: Some(PeriodicQueries {
+            options: QuestDbOptions::augment_args,
+            build: questdb_server::periodic_queries,
+        }),
+        write_throughput: None,
+        one_shot_queries: None,
     },
     System {
         name: "druid",
@@ -248,6 +258,7 @@ fn fake_engine(matches: &ArgMatches, _: &Protocol) -> Result<Box<dyn EngineUnder
     let given = |id: &str| matches!(matches.try_get_raw(id), Ok(Some(_)));
     if [
         "clickhouse_url",
+        "questdb_url",
         "asapquery_backend_url",
         "victoriametrics_url",
         "victoriametrics_stream_aggregation_config",
