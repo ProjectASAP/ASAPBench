@@ -8,10 +8,7 @@
   },
   "state_not_mergeable_across_windows": [
     {
-      "exact": "Rate"
-    },
-    {
-      "exact": "Increase"
+      "exact": "Counter"
     }
   ],
   "excluded_candidates": [

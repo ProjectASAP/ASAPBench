@@ -585,6 +585,21 @@ fn goldens_run_on_clickhouse() {
         run("sum_over_time_1h_stored_sum.sql", latency_three, 3_600_000),
         "a\t5400\nb\t7200"
     );
+    // sum_over_time_1h_cover, the same data: at 1 h the 12 windows of 300 s;
+    // at 3,660 s, (60 s, 3,660 s] is 4 windows of 60 s, 11 of 300 s and 1 of
+    // 60 s, and holds samples 61..3600: a = 3540 · 1.5 = 5310, b = 7080; at
+    // 60 s, before a whole hour, one 60 s window: a = 90, b = 120.
+    for (t, answer) in [
+        (3_600_000, "a\t5400\nb\t7200"),
+        (3_660_000, "a\t5310\nb\t7080"),
+        (60_000, "a\t90\nb\t120"),
+    ] {
+        assert_eq!(
+            run("sum_over_time_1h_cover.sql", latency_three, t),
+            answer,
+            "t = {t}"
+        );
+    }
     // rate_5m_stored and rate_5m_query_time: three counters, each in its own job; at t = 600 s the window is
     // (300 s, 600 s]; Prometheus extrapolatedRate (v3.15.1) by hand:
     // x: v(s) = s for s <= 450, then s - 450 (a reset at 451 s). Samples 301..600
@@ -689,4 +704,144 @@ fn run(golden_name: &str, insert: &str, t: i64) -> String {
     }
     common::run_clickhouse(&script, t)
         .unwrap_or_else(|error| panic!("clickhouse local failed on {golden_name}: {error}"))
+}
+
+#[test]
+fn cover_worked_example() {
+    // `sum by (job) (sum_over_time(latency[1h]))` with the planner's
+    // defaults: a 60 s chain, a 300 s level over it, and a cover of both.
+    let deployment = translated("sum_over_time_1h_cover");
+    assert_eq!(
+        normalized(&deployment.script()),
+        normalized(&golden("sum_over_time_1h_cover.sql"))
+    );
+    assert_eq!(deployment.stored_tables, vec!["v1", "v2"]);
+    // The narrowest level's grid.
+    assert_eq!(deployment.query_time_steps_ms, vec![60_000]);
+    // Each level keeps the hour.
+    let kept = |table: &str| TableRetention {
+        table: table.into(),
+        row_time_sql: "toDateTime(intDiv(window_end_ms, 1000))".into(),
+        retention_ms: 3_600_000,
+    };
+    assert_eq!(deployment.table_retention, vec![kept("v1"), kept("v2")]);
+    assert!(deployment.substitutions.is_empty());
+    assert!(deployment.sharing_lost.is_empty());
+}
+
+#[test]
+fn a_counter_cover_reads_its_levels_as_segments() {
+    // `sum by (job) (rate(requests_total[1h]))`, with substitutes: a 60 s
+    // counter chain and a 300 s level, each a stored `deltaSumTimestamp`.
+    let deployment = translated("sum_rate_1h_counter_cover");
+    assert_eq!(deployment.stored_tables, vec!["v1", "v2"]);
+    let query = normalized(&deployment.queries[0]);
+    assert!(
+        query.contains("FROM ( SELECT * FROM v2 WHERE window_end_ms > {t:Int64} - 3600000 + positiveModulo(3600000 - {t:Int64}, 300000)"),
+        "{query}"
+    );
+    assert!(
+        query.contains("UNION ALL SELECT * FROM v1 WHERE"),
+        "{query}"
+    );
+    // The rate readout: the extrapolated increase per second of the hour.
+    assert!(query.contains("/ sampled / 3600 AS value"), "{query}");
+    let rule = |node| Substitution {
+        node,
+        rule: "clickhouse.stored_rate.delta_sum_timestamp".into(),
+        guarantee_difference: "a counter reset adds 0 for the step across it, where PromQL \
+                               adds the first value after the reset"
+            .into(),
+    };
+    assert_eq!(deployment.substitutions, vec![rule(1), rule(2)]);
+}
+
+#[test]
+fn a_counter_finalize_reads_rate_or_increase() {
+    // One counter chain (node 1) that two finalizes read: node 6 as rate,
+    // node 4 as increase. Roots [7, 5].
+    let deployment = translated("rate_and_increase_5m_stored");
+    assert_eq!(deployment.stored_tables, vec!["v1"]);
+    assert_eq!(deployment.materialized_views.len(), 1);
+    let rate = normalized(&deployment.queries[0]);
+    let increase = normalized(&deployment.queries[1]);
+    assert!(rate.contains("/ sampled / 300 AS value"), "{rate}");
+    assert!(increase.contains("/ sampled AS value"), "{increase}");
+    assert_eq!(
+        rate.replace("/ sampled / 300 AS value", "/ sampled AS value"),
+        increase
+    );
+
+    // The query-time state, read as increase.
+    let mut value = fixture_value("rate_5m_query_time");
+    payload_body(&mut value, 3)["counter_readout"] = json!("Increase");
+    let deployment = translate(&PlanFile::from_value(value).unwrap()).unwrap();
+    let query = normalized(&deployment.queries[0]);
+    assert!(query.contains("/ sampled AS value"), "{query}");
+    assert!(!query.contains("/ 300 AS value"), "{query}");
+}
+
+#[test]
+fn counter_readouts_must_fit_the_state() {
+    // A counter finalize without a readout, stored and at query time.
+    let mut value = fixture_value("rate_5m_stored");
+    payload_body(&mut value, 4)
+        .as_object_mut()
+        .unwrap()
+        .remove("counter_readout");
+    assert_eq!(
+        refusal(value),
+        shape(4, "a counter finalize without a readout")
+    );
+    let mut value = fixture_value("rate_5m_query_time");
+    payload_body(&mut value, 3)
+        .as_object_mut()
+        .unwrap()
+        .remove("counter_readout");
+    assert_eq!(
+        refusal(value),
+        shape(3, "a counter finalize without a readout")
+    );
+    // A readout of a Sum state.
+    let mut value = fixture_value("sum_over_time_1h_stored_sum");
+    payload_body(&mut value, 4)["counter_readout"] = json!("Rate");
+    assert_eq!(
+        refusal(value),
+        shape(4, "a counter readout of a state that is not a counter")
+    );
+}
+
+#[test]
+fn cover_refusals() {
+    // PromQL `offset`: the cover would read windows an offset earlier.
+    let mut value = fixture_value("sum_over_time_1h_cover");
+    payload_body(&mut value, 3)["offset_ms"] = json!(300_000);
+    assert_eq!(
+        refusal(value),
+        shape(3, "a time-range cover under an offset")
+    );
+    // A range that is not whole windows of the narrowest level.
+    let mut value = fixture_value("sum_over_time_1h_cover");
+    payload_body(&mut value, 3)["range"] = json!({"secs": 3630, "nanos": 0});
+    assert_eq!(
+        refusal(value),
+        shape(3, "a range that is not a whole number of windows")
+    );
+    // Levels not widest first.
+    let mut value = fixture_value("sum_over_time_1h_cover");
+    payload_body(&mut value, 3)["levels"] = json!([1, 2]);
+    assert_eq!(
+        refusal(value),
+        shape(
+            3,
+            "cover levels not widest first, each a multiple of the next"
+        )
+    );
+    // A level whose width is not a multiple of the narrower chain's.
+    let mut value = fixture_value("sum_over_time_1h_cover");
+    payload_body(&mut value, 2)["tumbling_window_width_ms"] = json!(90_000);
+    assert_eq!(
+        refusal(value),
+        shape(2, "merged windows not a multiple of the narrower chain's")
+    );
 }

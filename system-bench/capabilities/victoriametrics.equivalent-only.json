@@ -7,5 +7,9 @@
     "extrapolation": false
   },
   "state_not_mergeable_across_windows": [],
-  "excluded_candidates": []
+  "excluded_candidates": [
+    {
+      "operator": "TimeRangeCover"
+    }
+  ]
 }

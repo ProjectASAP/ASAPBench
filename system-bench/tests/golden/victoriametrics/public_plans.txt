@@ -1,15 +1,50 @@
+== avg_quantile__1h_1hz_60s.victoriametrics.equivalent-only
+[]
+avg by (job) (quantile_over_time(0.9, latency[3600s])) | step 1 | per series None
+== avg_quantile__1h_1hz_60s.victoriametrics.with-substitutes
+[]
+avg by (job) (quantile_over_time(0.9, latency[3600s])) | step 1 | per series None
 == avg_quantile__1m_1hz_10s.victoriametrics.equivalent-only
 []
 avg by (job) (quantile_over_time(0.9, latency[60s])) | step 1 | per series None
 == avg_quantile__1m_1hz_10s.victoriametrics.with-substitutes
 []
 avg by (job) (quantile_over_time(0.9, latency[60s])) | step 1 | per series None
+== count__1h_1hz_60s.victoriametrics.equivalent-only
+- match: 'latency'
+  interval: 60s
+  outputs: [count_samples]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+sum by (job) (sum_over_time(latency:60s_count_samples[3600s] offset -29500ms)) | step 60000 | per series None
+== count__1h_1hz_60s.victoriametrics.with-substitutes
+- match: 'latency'
+  interval: 60s
+  outputs: [count_samples]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+sum by (job) (sum_over_time(latency:60s_count_samples[3600s] offset -29500ms)) | step 60000 | per series None
+== count__1m_1hz_10s.victoriametrics.equivalent-only.no-window-chains
+[]
+sum by (job) (count_over_time(latency[60s])) | step 1 | per series None
 == count__1m_1hz_10s.victoriametrics.equivalent-only
-[]
-sum by (job) (count_over_time(latency[60s])) | step 1 | per series None
+- match: 'latency'
+  interval: 10s
+  outputs: [count_samples]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+sum by (job) (sum_over_time(latency:10s_count_samples[60s] offset -4500ms)) | step 10000 | per series None
 == count__1m_1hz_10s.victoriametrics.with-substitutes
-[]
-sum by (job) (count_over_time(latency[60s])) | step 1 | per series None
+- match: 'latency'
+  interval: 10s
+  outputs: [count_samples]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+sum by (job) (sum_over_time(latency:10s_count_samples[60s] offset -4500ms)) | step 10000 | per series None
 == count_distinct__5m__10hz__60s.victoriametrics.with-substitutes
 - match: 'latency'
   interval: 60s
@@ -18,9 +53,30 @@ sum by (job) (count_over_time(latency[60s])) | step 1 | per series None
   ignore_first_intervals: 0
   flush_on_shutdown: false
 count(count by (instance) (sum_over_time(latency:60s_count_samples[300s] offset -29500ms))) | step 60000 | per series None
-== count_distinct__5m__1hz__300s.victoriametrics.equivalent-only
+== count_distinct__5m__1hz__300s.victoriametrics.equivalent-only.no-window-chains
 []
 count(count by (instance) (count_over_time(latency[300s]))) | step 1 | per series None
+== count_distinct__5m__1hz__300s.victoriametrics.equivalent-only
+- match: 'latency'
+  interval: 300s
+  outputs: [count_samples]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+count(count by (instance) (sum_over_time(latency:300s_count_samples[300s] offset -149500ms))) | step 300000 | per series None
+== joint__1h_1hz_60s.victoriametrics.with-substitutes
+- match: 'latency'
+  interval: 60s
+  outputs: [max]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+quantile_over_time(0.99, latency[3600s]) | step 1 | per series Some("latency")
+quantile_over_time(0.5, latency[3600s]) | step 1 | per series Some("latency")
+avg by (job) (quantile_over_time(0.9, latency[3600s])) | step 1 | per series None
+max_over_time(latency:60s_max[3600s] offset -29500ms) | step 60000 | per series Some("latency")
+sum by (job) (rate(requests_total[3600s])) | step 1 | per series None
+substitution victoriametrics.rate_increase.no_extrapolation at node 10
 == joint__1m_1hz_10s.victoriametrics.with-substitutes
 []
 quantile_over_time(0.99, latency[60s]) | step 1 | per series Some("latency")
@@ -29,6 +85,22 @@ avg by (job) (quantile_over_time(0.9, latency[60s])) | step 1 | per series None
 max_over_time(latency[60s]) | step 1 | per series Some("latency")
 sum by (job) (rate(requests_total[60s])) | step 1 | per series None
 substitution victoriametrics.rate_increase.no_extrapolation at node 11
+== max__1h_1hz_60s.victoriametrics.equivalent-only
+- match: 'latency'
+  interval: 60s
+  outputs: [max]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+max_over_time(latency:60s_max[3600s] offset -29500ms) | step 60000 | per series Some("latency")
+== max__1h_1hz_60s.victoriametrics.with-substitutes
+- match: 'latency'
+  interval: 60s
+  outputs: [max]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+max_over_time(latency:60s_max[3600s] offset -29500ms) | step 60000 | per series Some("latency")
 == max__1m_1hz_10s.victoriametrics.equivalent-only
 []
 max_over_time(latency[60s]) | step 1 | per series Some("latency")
@@ -131,12 +203,24 @@ topk by (region, service) (8, increase(data_total[600s])) | step 1 | per series 
 topk by (region, service) (4, rate(data_total[1200s])) | step 1 | per series Some("data_total")
 substitution victoriametrics.rate_increase.no_extrapolation at node 2
 substitution victoriametrics.rate_increase.no_extrapolation at node 17
+== quantile__1h_1hz_60s.victoriametrics.equivalent-only
+[]
+quantile_over_time(0.99, latency[3600s]) | step 1 | per series Some("latency")
+== quantile__1h_1hz_60s.victoriametrics.with-substitutes
+[]
+quantile_over_time(0.99, latency[3600s]) | step 1 | per series Some("latency")
 == quantile__1m_1hz_10s.victoriametrics.equivalent-only
 []
 quantile_over_time(0.99, latency[60s]) | step 1 | per series Some("latency")
 == quantile__1m_1hz_10s.victoriametrics.with-substitutes
 []
 quantile_over_time(0.99, latency[60s]) | step 1 | per series Some("latency")
+== quantile_rank__1h_1hz_60s.victoriametrics.equivalent-only
+[]
+quantile_over_time(0.99, latency[3600s]) | step 1 | per series Some("latency")
+== quantile_rank__1h_1hz_60s.victoriametrics.with-substitutes
+[]
+quantile_over_time(0.99, latency[3600s]) | step 1 | per series Some("latency")
 == quantile_rank__1m_1hz_10s.victoriametrics.equivalent-only
 []
 quantile_over_time(0.99, latency[60s]) | step 1 | per series Some("latency")
@@ -205,8 +289,13 @@ substitution victoriametrics.division.nan_dropped at node 89
 substitution victoriametrics.rate_increase.no_extrapolation at node 91
 substitution victoriametrics.division.nan_dropped at node 98
 == series_1000__max_label_filter__5m__10hz__300s.victoriametrics.with-substitutes
-[]
-max_over_time(latency{job="j3"}[300s]) | step 1 | per series Some("latency")
+- match: 'latency{job="j3"}'
+  interval: 300s
+  outputs: [max]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+max_over_time(latency:300s_max[300s] offset -149500ms) | step 300000 | per series Some("latency")
 == series_1000__max_label_filter__5m__1hz__60s.victoriametrics.with-substitutes
 - match: 'latency{job="j3"}'
   interval: 60s
@@ -215,6 +304,22 @@ max_over_time(latency{job="j3"}[300s]) | step 1 | per series Some("latency")
   ignore_first_intervals: 0
   flush_on_shutdown: false
 max_over_time(latency:60s_max[300s] offset -29500ms) | step 60000 | per series Some("latency")
+== sum_over_time__1h_1hz_60s.victoriametrics.equivalent-only
+- match: 'latency'
+  interval: 60s
+  outputs: [sum_samples, count_samples]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+sum by (job) (sum_over_time(latency:60s_sum_samples[3600s] offset -29500ms) and count_over_time(latency:60s_count_samples[3600s] offset -29500ms)) | step 60000 | per series None
+== sum_over_time__1h_1hz_60s.victoriametrics.with-substitutes
+- match: 'latency'
+  interval: 60s
+  outputs: [sum_samples, count_samples]
+  enable_windows: true
+  ignore_first_intervals: 0
+  flush_on_shutdown: false
+sum by (job) (sum_over_time(latency:60s_sum_samples[3600s] offset -29500ms) and count_over_time(latency:60s_count_samples[3600s] offset -29500ms)) | step 60000 | per series None
 == sum_over_time__1h__1hz__60s.victoriametrics.equivalent-only
 - match: 'latency'
   interval: 60s
@@ -229,6 +334,10 @@ sum by (job) (sum_over_time(latency[60s])) | step 1 | per series None
 == sum_over_time__1m_1hz_10s.victoriametrics.with-substitutes
 []
 sum by (job) (sum_over_time(latency[60s])) | step 1 | per series None
+== sum_rate__1h_1hz_60s.victoriametrics.with-substitutes
+[]
+sum by (job) (rate(requests_total[3600s])) | step 1 | per series None
+substitution victoriametrics.rate_increase.no_extrapolation at node 2
 == sum_rate__1m_1hz_10s.victoriametrics.with-substitutes
 []
 sum by (job) (rate(requests_total[60s])) | step 1 | per series None

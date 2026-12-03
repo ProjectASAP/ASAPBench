@@ -38,11 +38,12 @@ fn public_plans() -> Vec<(String, String)> {
 #[test]
 fn public_plans_translate() {
     let plans = public_plans();
-    // ClickHouse: 18 equivalent-only plans and 11 with substitutes;
-    // VictoriaMetrics: 8 equivalent-only and 17 with substitutes.
+    // ClickHouse: 26 equivalent-only plans and 19 with substitutes;
+    // VictoriaMetrics: 14 equivalent-only, 25 with substitutes and two
+    // planned with window chains excluded (a test capability file).
     let count = |engine: &str| plans.iter().filter(|(_, v)| v.starts_with(engine)).count();
-    assert_eq!(count("clickhouse."), 29, "{plans:?}");
-    assert_eq!(count("victoriametrics."), 25, "{plans:?}");
+    assert_eq!(count("clickhouse."), 45, "{plans:?}");
+    assert_eq!(count("victoriametrics."), 41, "{plans:?}");
     // VictoriaMetrics stores a stream output at its flush time in whole
     // seconds, so 1 s windows cannot be told apart; the capability file
     // cannot say so (the planner has no window-width restriction), so these

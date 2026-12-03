@@ -1,5 +1,5 @@
 {
-  "wire_version": 15,
+  "wire_version": 16,
   "dag": {
     "nodes": [
       {
@@ -171,8 +171,8 @@
               "child": 1,
               "summary_type": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "input": {
@@ -190,9 +190,7 @@
           "timing": "query_time",
           "primitive": "SummaryState"
         },
-        "lifetime": {
-          "OneEvaluation": "Memory"
-        },
+        "lifetime": "None",
         "output_schema": {
           "fields": [
             {
@@ -206,8 +204,8 @@
               "name": "state",
               "dtype": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "nullable": false
@@ -242,7 +240,8 @@
         "payload": {
           "ASAP": {
             "FinalizeExactAccumulator": {
-              "child": 2
+              "child": 2,
+              "counter_readout": "Rate"
             }
           }
         },
@@ -321,9 +320,7 @@
           "timing": "query_time",
           "primitive": "Raw"
         },
-        "lifetime": {
-          "OneEvaluation": "Memory"
-        },
+        "lifetime": "None",
         "output_schema": {
           "fields": [
             {
@@ -471,8 +468,8 @@
               "name": "state",
               "dtype": {
                 "ExactAggregate": [
-                  "Rate",
-                  "Rate"
+                  "Counter",
+                  "Counter"
                 ]
               },
               "nullable": false

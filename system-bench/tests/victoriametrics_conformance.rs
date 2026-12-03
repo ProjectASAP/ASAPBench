@@ -634,7 +634,11 @@ fn query_time_rows_equal_the_hand_computed_answers() {
         fixture_value_public("sum_over_time__1m_1hz_10s", EQUIVALENT_ONLY),
         quantile_1m,
         fixture_value_public("avg_quantile__1m_1hz_10s", EQUIVALENT_ONLY),
-        fixture_value_public("count__1m_1hz_10s", EQUIVALENT_ONLY),
+        // The query-time count (the planner now keeps a chain for it).
+        fixture_value_public(
+            "count__1m_1hz_10s",
+            "victoriametrics.equivalent-only.no-window-chains",
+        ),
         q4b,
         avg,
         instant,
@@ -646,8 +650,7 @@ fn query_time_rows_equal_the_hand_computed_answers() {
     // A rate per series and an increase per series of the same counters.
     let q2 = fixture_value_public("sum_rate__1m_1hz_10s", WITH_SUBSTITUTES);
     let mut increase = q2.clone();
-    payload_body(&mut increase, 2)["summary_type"] =
-        json!({"ExactAggregate": ["Increase", "Increase"]});
+    payload_body(&mut increase, 3)["counter_readout"] = json!("Increase");
     increase["dag"]["roots"] = json!([3]);
     let mut rate = q2;
     rate["dag"]["roots"] = json!([3]);

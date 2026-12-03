@@ -1,5 +1,5 @@
 {
-  "wire_version": 15,
+  "wire_version": 16,
   "dag": {
     "nodes": [
       {
@@ -266,9 +266,7 @@
           "timing": "query_time",
           "primitive": "SummaryState"
         },
-        "lifetime": {
-          "OneEvaluation": "Memory"
-        },
+        "lifetime": "None",
         "output_schema": {
           "fields": [
             {
@@ -397,9 +395,7 @@
           "timing": "query_time",
           "primitive": "Raw"
         },
-        "lifetime": {
-          "OneEvaluation": "Memory"
-        },
+        "lifetime": "None",
         "output_schema": {
           "fields": [
             {
