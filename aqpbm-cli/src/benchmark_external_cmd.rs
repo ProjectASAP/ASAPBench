@@ -63,7 +63,7 @@ pub struct RunArgs {
     #[arg(long)]
     pub run_directory: PathBuf,
     /// The engine: `fake` (the harness's own fake engine), `clickhouse`,
-    /// `victoriametrics` or `asapquery-backend`.
+    /// `victoriametrics`, `asapquery-backend` or `postgresql` (TimescaleDB).
     #[arg(long)]
     pub engine: String,
     /// Only these variants (repeatable); every variant under plans/ by default.

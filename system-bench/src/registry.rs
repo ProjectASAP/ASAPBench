@@ -17,6 +17,7 @@ use crate::engines_external::druid_sql::{self, DruidOptions};
 use crate::engines_external::duckdb_command_line::{self, DuckDbOptions};
 use crate::engines_external::pilotdb::{self, PilotDbOptions};
 use crate::engines_external::postgresql_command_line::{self, PostgreSqlOptions};
+use crate::engines_external::timescaledb_server::{self, TimescaleDbOptions};
 use crate::engines_external::victoriametrics_server::{self, VictoriaMetricsOptions};
 
 pub struct System {
@@ -114,7 +115,10 @@ pub const SYSTEMS: &[System] = &[
     },
     System {
         name: "postgresql",
-        periodic_queries: None,
+        periodic_queries: Some(PeriodicQueries {
+            options: TimescaleDbOptions::augment_args,
+            build: timescaledb_server::periodic_queries,
+        }),
         write_throughput: None,
         one_shot_queries: Some(OneShotQueries {
             dialect: postgresql_command_line::DIALECT,

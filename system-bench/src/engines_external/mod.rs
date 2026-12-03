@@ -27,6 +27,7 @@ pub mod plan_file;
 pub mod postgresql_command_line;
 mod restart_command;
 pub mod server_cgroup;
+pub mod timescaledb_server;
 pub mod victoriametrics;
 pub mod victoriametrics_server;
 

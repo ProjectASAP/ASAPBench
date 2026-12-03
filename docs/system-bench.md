@@ -16,7 +16,7 @@ Not every system supports every measurement:
 |---|---|---|---|
 | `duckdb` | | yes | |
 | `clickhouse` | yes | yes | |
-| `postgresql` (with TimescaleDB) | | yes | |
+| `postgresql` (with TimescaleDB) | yes | yes | |
 | `druid` | | yes | |
 | `pilotdb` (over DuckDB) | | yes | |
 | `victoriametrics` | yes | | |
@@ -39,6 +39,7 @@ What to run comes from a run directory: the workloads, and the plans if a system
 `scripts/plan-suite.sh` prepares a run directory from a suite.
 `scripts/one-shot-workload.sh` and `scripts/one-shot-clickbench.sh` prepare one and run every system for one-shot queries.
 `scripts/write-throughput-asapquery-precompute-engine.sh` measures the write throughput of an ASAPQuery precompute engine.
+`scripts/timescaledb-variants.sh` adds the TimescaleDB variants to a run directory: `postgresql` runs each query's PromQL text over a hypertable, over continuous aggregates, or with the Toolkit's quantile sketches, as its adapter's module docs say.
 
 ## Output
 
