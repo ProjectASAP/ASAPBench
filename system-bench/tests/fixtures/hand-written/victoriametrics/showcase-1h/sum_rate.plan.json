@@ -1,0 +1,26 @@
+{
+ "victoriametrics_hand_written": {
+  "stream_aggregations": [],
+  "recording_rules": [
+   {
+    "query": "q1",
+    "group": "sum_rate-q1",
+    "interval_ms": 60000,
+    "record": "job:requests_total:sum_rate_1h_q1",
+    "expr": "sum by (job) (rate(requests_total[1h]))",
+    "reads_counters": true,
+    "longest_range_ms": 3600000
+   }
+  ],
+  "queries": [
+   {
+    "id": "q1",
+    "query_text": "sum by (job) (rate(requests_total[1h]))",
+    "precompute": "recording rule",
+    "expr": "last_over_time(job:requests_total:sum_rate_1h_q1[60s])",
+    "time_step_ms": 60000,
+    "difference": null
+   }
+  ]
+ }
+}

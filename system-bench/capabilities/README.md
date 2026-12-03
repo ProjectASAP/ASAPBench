@@ -63,3 +63,24 @@ One rule cannot be written in a capability file: VictoriaMetrics stores a stream
 | Raw samples retained | a | the raw series (`-streamAggr.keepInput`) | — | `app/vminsert/common/streamaggr.go` |
 
 In `victoriametrics.equivalent-only.json`, both counter semantics are `false`. The planner therefore excludes every Rate / Increase / IRate state and every `rate` / `increase` / `irate` / `resets` / `delta` measure.
+
+### Hand-written variant
+
+`victoriametrics.hand-written` is the baseline for the planner's plan on the same engine: what an experienced user writes by hand for each query, one stream aggregation or one vmalert recording rule per query (nothing shared between queries), with the dashboard query reading the recorded series. `scripts/victoriametrics-hand-written.py <run-directory>` writes it (and `victoriametrics.native`, the query texts asked as written, when missing); both run only when `--variant` names them. With pane `p = gcd(window, evaluation interval)` and `h = (p − 1 s) / 2`:
+
+| Query | Hand-written | Dashboard query |
+|---|---|---|
+| `F_over_time(m[W])`, F in sum, count, min, max | stream aggregation of `m` every `p`, output `sum_samples` / `count_samples` / `min` / `max`, every label kept | `G_over_time(<output>[W] offset -h)` |
+| `sum by (L) (sum_over_time…)`, `sum by (L) (count_over_time…)`, `max by (L) (max_over_time…)`, `min by (L) (min_over_time…)` | the same with `by: [L]` | the same |
+| another aggregation of those | the per-series stream aggregation | the aggregation over the read |
+| anything else (`quantile_over_time`, `rate`, `increase`, aggregations of them) | a vmalert group per query, `interval` = the evaluation interval, `eval_alignment: true`, `eval_delay: 0s`, one recording rule with the query as its expression | the latest evaluation: `last_over_time(<record>[<interval>])` |
+
+The adapter loads the rules into a vmalert that runs in the server's container (`VMALERT_PORT` of `scripts/extbench-up-victoriametrics.sh`), so its CPU and memory are measured with the server's, and it waits, as ingest work, until each rule's evaluation at the chunk end is written before the queries run. Where the answers can differ from the queries over raw samples:
+
+- the read shift: stream outputs are stamped at their flush time, in `[end − 1 s, end + lag]`, so a read without `offset -h` can count one window too many or too few (the conformance test prints how often);
+- `sum_samples` alone: the translator pairs it with `count_samples` in case an empty window is written as 0 while the output is not stale; on v1.154.1 the conformance test sees no such 0 (grouped or per series, after the series stop), so the hand-written read has no companion. A file's `difference` per query is reported as the cell's substitution; the generator writes none today;
+- vmalert's defaults: with `-rule.evalDelay=30s` the record at `t` holds the window ending 30 s earlier (rounded down to the interval), and a dashboard that reads before the group ran for `t` gets the previous interval's record. The variant sets `eval_delay: 0s` (the server's `-search.latencyOffset` is 0) and waits for the evaluation;
+- the look-back: a bare selector of the recorded series answers from the last 5 minutes (an instant query's default look-back), so series that another arm or a removed rule recorded keep answering (seen in the conformance test: an earlier run's series); the dashboard query reads only the latest evaluation;
+- counters: a rule computes VictoriaMetrics' `rate` / `increase`, as the native query does (the rows above).
+
+Conformance: `hand_written_rules_equal_the_hand_computed_answers` in `tests/victoriametrics_conformance.rs`.

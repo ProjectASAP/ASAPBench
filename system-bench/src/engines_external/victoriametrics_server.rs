@@ -70,6 +70,9 @@ use super::server_cgroup::ServerCgroupOptions;
 use super::victoriametrics::{
     translate, MetricsQlQuery, StreamAggregation, VictoriaMetricsDeployment,
 };
+use super::victoriametrics_hand_written::{
+    is_hand_written, last_evaluation, loaded_rules, HandWritten, LoadedRule, VmalertMetrics,
+};
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
     ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
@@ -106,6 +109,19 @@ pub struct VictoriaMetricsEngine {
     runs_per_arm: u32,
     installed_once: AtomicBool,
     restart_command: Option<String>,
+    vmalert: Option<VmalertServer>,
+}
+
+/// A vmalert that evaluates the recording rules of hand-written arms against
+/// the server and writes their results back to it (run in the server's
+/// container, so its CPU and memory are in the server's cgroup).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VmalertServer {
+    /// Its HTTP interface, e.g. `http://10.0.0.1:8880`.
+    pub url: String,
+    /// Its `-rule` file on the server host, replaced for each arm with
+    /// recording rules through the server's cgroup source.
+    pub rules_file: PathBuf,
 }
 
 /// Installs so far in this process, for each install's config nonce.
@@ -151,7 +167,14 @@ impl VictoriaMetricsEngine {
             runs_per_arm: 1,
             installed_once: AtomicBool::new(false),
             restart_command: None,
+            vmalert: None,
         })
+    }
+
+    /// The vmalert that runs hand-written arms' recording rules.
+    pub fn with_vmalert(mut self, vmalert: VmalertServer) -> VictoriaMetricsEngine {
+        self.vmalert = Some(vmalert);
+        self
     }
 
     fn restart_after_the_first_install(&self) -> Result<(), EngineError> {
@@ -260,13 +283,25 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         };
         let text = std::fs::read_to_string(path)
             .map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
-        let plan = PlanFile::from_json(&text)
-            .map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
-        let query_ids = query_ids_of(&plan, workload)?;
-        let deployment =
-            translate(&plan).map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
+        let setup = if is_hand_written(&text) {
+            hand_written_setup(&text, workload)
+        } else {
+            plan_setup(&text, workload)
+        }
+        .map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
         let interval_ms = evaluation_interval_ms(workload)?;
-        check_time_steps(workload, &deployment.queries, interval_ms)?;
+        check_time_steps(workload, &setup.time_steps_ms, interval_ms)?;
+        let vmalert = match (&setup.rules, &self.vmalert) {
+            (Some(_), None) => {
+                return Err(EngineError(
+                    "an arm with recording rules loads them into vmalert: it needs \
+                     --victoriametrics-vmalert-url and --victoriametrics-vmalert-rules-file"
+                        .into(),
+                ))
+            }
+            (Some(_), Some(vmalert)) => Some(vmalert.clone()),
+            (None, _) => None,
+        };
         if self
             .arm_installed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -288,25 +323,14 @@ impl EngineUnderTest for VictoriaMetricsEngine {
             newest_sample_wall_ms: Arc::clone(&self.newest_sample_wall_ms),
             aggregation_name: String::new(),
             flush_counts: (0, BTreeMap::new()),
-            queries: query_ids
-                .into_iter()
-                .zip(&deployment.queries)
-                .zip(&plan.roots)
-                .map(|((id, query), &root)| RootQuery {
-                    asked_from_ms: workload
-                        .query(&id)
-                        .and_then(|query| workload.asked_from_ms(query)),
-                    id,
-                    expr: query.expr.clone(),
-                    metric_name: answer_metric_name(&plan, root, query),
-                })
-                .collect(),
-            aggregations: deployment.stream_aggregations.clone(),
+            queries: setup.queries,
+            lead_ms: lead_ms(&setup.aggregations),
+            aggregations: setup.aggregations,
             offset_ms: 0,
-            lead_ms: lead_ms(&deployment.stream_aggregations),
             too_old_at_install: 0,
             data_bytes_at_install: 0,
-            summary: plan_summary(&plan, &deployment),
+            summary: setup.summary,
+            rules: None,
         };
         // Each install names its aggregators, so its config always differs
         // from the last one (a reload with unchanged bytes keeps the old
@@ -316,22 +340,39 @@ impl EngineUnderTest for VictoriaMetricsEngine {
             std::process::id(),
             INSTALLS.fetch_add(1, Ordering::Relaxed)
         );
-        let config = deployment.stream_aggregation_config_named(&installed.aggregation_name);
-        installed.load_config(&config, deployment.stream_aggregations.len())?;
+        let config = VictoriaMetricsDeployment {
+            stream_aggregations: installed.aggregations.clone(),
+            queries: Vec::new(),
+            substitutions: Vec::new(),
+            sharing_lost: Vec::new(),
+        }
+        .stream_aggregation_config_named(&installed.aggregation_name);
+        installed.load_config(&config, installed.aggregations.len())?;
+        if let (Some(spec), Some(vmalert)) = (&setup.rules, vmalert) {
+            installed.rules = Some(InstalledRules::load(
+                vmalert,
+                installed.cgroup.clone(),
+                spec,
+                &installed.aggregation_name,
+            )?);
+        }
         installed.http.force_flush()?;
         let metrics = installed.metrics()?;
         installed.too_old_at_install = metrics.too_old_samples;
         installed.data_bytes_at_install = metrics.data_size_bytes;
         let flushes_at_install = metrics.flushes_by_position;
-        let step_ms = deployment
-            .stream_aggregations
+        let step_ms = installed
+            .aggregations
             .iter()
-            .fold(least_common_multiple(1000, interval_ms), |step, a| {
-                least_common_multiple(step, a.interval_ms)
-            });
+            .map(|a| a.interval_ms)
+            .chain(setup.time_steps_ms.iter().copied())
+            .fold(
+                least_common_multiple(1000, interval_ms),
+                least_common_multiple,
+            );
         let data_start = data_start_ms(workload);
         let earliest_start = now_ms()
-            .max(self.newest_sample_wall_ms.load(Ordering::SeqCst) + previous_arm_gap_ms(&plan));
+            .max(self.newest_sample_wall_ms.load(Ordering::SeqCst) + setup.previous_arm_gap_ms);
         installed.offset_ms = wall_offset_ms(earliest_start, data_start, step_ms);
         // Flushes are counted for the ticks after the data start; earlier
         // ones (empty windows) only add to the counts.
@@ -341,6 +382,102 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         sleep_until_wall_ms(data_start + installed.offset_ms - installed.lead_ms);
         Ok(Box::new(installed))
     }
+}
+
+/// What an arm with a plan file installs: from an ASAPPlanner plan or a
+/// hand-written file.
+struct ArmSetup {
+    aggregations: Vec<StreamAggregation>,
+    queries: Vec<RootQuery>,
+    /// Per workload query: the evaluation time must be a multiple of it.
+    time_steps_ms: Vec<u64>,
+    summary: PlanSummary,
+    previous_arm_gap_ms: i64,
+    /// The recording rules to load into vmalert, if any.
+    rules: Option<HandWritten>,
+}
+
+/// An ASAPPlanner plan file, translated by [`translate`].
+fn plan_setup(text: &str, workload: &WorkloadSpec) -> Result<ArmSetup, String> {
+    let plan = PlanFile::from_json(text).map_err(|error| error.to_string())?;
+    let query_ids = query_ids_of(&plan, workload).map_err(|error| error.0)?;
+    let deployment = translate(&plan).map_err(|error| error.to_string())?;
+    let queries = query_ids
+        .into_iter()
+        .zip(&deployment.queries)
+        .zip(&plan.roots)
+        .map(|((id, query), &root)| RootQuery {
+            asked_from_ms: workload
+                .query(&id)
+                .and_then(|query| workload.asked_from_ms(query)),
+            id,
+            expr: query.expr.clone(),
+            metric_name: answer_metric_name(&plan, root, query),
+        })
+        .collect();
+    let summary = plan_summary(&plan, &deployment);
+    Ok(ArmSetup {
+        aggregations: deployment.stream_aggregations.clone(),
+        queries,
+        time_steps_ms: deployment.queries.iter().map(|q| q.time_step_ms).collect(),
+        summary,
+        previous_arm_gap_ms: previous_arm_gap_ms(&plan),
+        rules: None,
+    })
+}
+
+/// A hand-written file: its stream aggregations, its recording rules (loaded
+/// into vmalert) and its dashboard queries, which read the recorded series
+/// (so no answer keeps `__name__`).
+fn hand_written_setup(text: &str, workload: &WorkloadSpec) -> Result<ArmSetup, String> {
+    let spec = HandWritten::from_json(text)?;
+    spec.check_workload(workload)?;
+    let queries = spec
+        .queries
+        .iter()
+        .map(|query| RootQuery {
+            id: query.id.clone(),
+            expr: query.expr.clone(),
+            metric_name: None,
+            asked_from_ms: workload
+                .query(&query.id)
+                .and_then(|asked| workload.asked_from_ms(asked)),
+        })
+        .collect();
+    let queries_text: Vec<&str> = spec.queries.iter().map(|q| q.expr.as_str()).collect();
+    let summary = PlanSummary {
+        text: format!(
+            "# -streamAggr.config\n{}# vmalert rules\n{}# queries\n{}\n",
+            spec.stream_aggregation_config(None),
+            spec.rules_yaml(None),
+            queries_text.join("\n")
+        ),
+        node_kinds: Vec::new(),
+        stored_outputs: spec.recorded_series(),
+        substitutions: spec
+            .queries
+            .iter()
+            .filter_map(|q| {
+                let difference = q.difference.as_ref()?;
+                Some(format!(
+                    "victoriametrics.hand_written ({}) at query {}: {difference}",
+                    q.precompute, q.id
+                ))
+            })
+            .collect(),
+        sharing_lost: Vec::new(),
+    };
+    let previous_arm_gap_ms = spec
+        .longest_counter_range_ms()
+        .map_or(0, |range_ms| PREVIOUS_SAMPLE_LOOKBACK_MS + range_ms as i64);
+    Ok(ArmSetup {
+        aggregations: spec.stream_aggregations(),
+        queries,
+        time_steps_ms: spec.queries.iter().map(|q| q.time_step_ms).collect(),
+        summary,
+        previous_arm_gap_ms,
+        rules: (!spec.recording_rules.is_empty()).then_some(spec),
+    })
 }
 
 /// How long after the previous arm's newest sample this arm's data must
@@ -388,20 +525,21 @@ fn evaluation_interval_ms(workload: &WorkloadSpec) -> Result<u64, EngineError> {
     Ok(first)
 }
 
-/// A query that reads stream outputs answers right only at a window end, so
-/// its step must divide the evaluation interval (the data start is moved to
-/// a window end by the wall offset).
+/// A query that reads stream outputs (or recorded series) answers right only
+/// at a window end (or a rule's evaluation time), so its step must divide the
+/// evaluation interval (the data start is moved to a step boundary by the
+/// wall offset).
 fn check_time_steps(
     workload: &WorkloadSpec,
-    queries: &[MetricsQlQuery],
+    time_steps_ms: &[u64],
     interval_ms: u64,
 ) -> Result<(), EngineError> {
-    for (query, plan_query) in workload.queries.iter().zip(queries) {
-        if !interval_ms.is_multiple_of(plan_query.time_step_ms) {
+    for (query, &step_ms) in workload.queries.iter().zip(time_steps_ms) {
+        if !interval_ms.is_multiple_of(step_ms) {
             return Err(EngineError(format!(
-                "query {} reads stream outputs of {} ms windows, which do not divide its \
+                "query {} reads stream outputs of {step_ms} ms windows, which do not divide its \
                  evaluation interval ({interval_ms} ms)",
-                query.id, plan_query.time_step_ms
+                query.id
             )));
         }
     }
@@ -768,6 +906,8 @@ struct VictoriaMetricsArm {
     /// The server's data size after the config loaded.
     data_bytes_at_install: u64,
     summary: PlanSummary,
+    /// A hand-written arm's recording rules, loaded into vmalert.
+    rules: Option<InstalledRules>,
 }
 
 impl VictoriaMetricsArm {
@@ -881,8 +1021,11 @@ impl VictoriaMetricsArm {
 
 impl Drop for VictoriaMetricsArm {
     fn drop(&mut self) {
-        // Best effort: stop the aggregators, so the next arm's server does
-        // no work for this one.
+        // Best effort: stop the rules and the aggregators, so the next arm's
+        // server does no work for this one.
+        if let Some(rules) = &self.rules {
+            let _ = rules.unload();
+        }
         let _ = self.load_config("[]\n", 0);
         self.arm_installed.store(false, Ordering::SeqCst);
     }
@@ -921,11 +1064,31 @@ impl InstalledArm for VictoriaMetricsArm {
                     .fetch_max(wall_end, Ordering::SeqCst);
             }
         }
+        let tick = chunk.end_ms + self.offset_ms;
+        if self.rules.is_some() {
+            // vmalert evaluates its rules at the tick plus its start phase
+            // (0.1 s to 1.1 s), over what is searchable then: the chunk must
+            // be searchable before the tick.
+            self.http.force_flush()?;
+            let now = now_ms();
+            if now >= tick {
+                return Err(EngineError(format!(
+                    "pacing: the chunk ending at data time {} ms was searchable {} ms after its \
+                     end, when vmalert may already have evaluated its rules",
+                    chunk.end_ms,
+                    now - tick
+                )));
+            }
+        }
         // The chunk's windows end at its end: wait for it, then for their
         // flushes (the flush is ingest work).
-        let tick = chunk.end_ms + self.offset_ms;
         sleep_until_wall_ms(tick);
         self.wait_for_flushes(tick)?;
+        if let Some(rules) = &self.rules {
+            // The rules evaluated at the tick and written back are ingest
+            // work too.
+            rules.wait_for_evaluations(tick)?;
+        }
         // Make the new rows and stream outputs searchable.
         self.http.force_flush()?;
         Ok(StepReport::default())
@@ -981,6 +1144,172 @@ impl InstalledArm for VictoriaMetricsArm {
                 .saturating_sub(self.data_bytes_at_install),
             peak_bytes: None,
         })
+    }
+}
+
+/// A hand-written arm's recording rules as vmalert runs them.
+struct InstalledRules {
+    http: VictoriaMetricsConnection,
+    cgroup: CgroupSource,
+    rules_file: PathBuf,
+    rules: Vec<LoadedRule>,
+    /// vmalert's counters after the rules loaded.
+    at_install: VmalertMetrics,
+}
+
+/// How far after an interval boundary the rules are reloaded: with
+/// `-group.maxStartDelay=1s`, each group then runs 0.1 s to 1.1 s after each
+/// of its ticks.
+const RULES_RELOAD_AFTER_TICK_MS: i64 = 100;
+
+impl InstalledRules {
+    /// Writes `spec`'s rules (groups named `<name>-<group>`) as vmalert's rule
+    /// file, reloads it just after a tick of the rules' interval, and waits
+    /// until vmalert runs every rule.
+    fn load(
+        vmalert: VmalertServer,
+        cgroup: CgroupSource,
+        spec: &HandWritten,
+        name: &str,
+    ) -> Result<InstalledRules, EngineError> {
+        let http = VictoriaMetricsConnection::new(&vmalert.url, Duration::from_secs(60));
+        let mut installed = InstalledRules {
+            http,
+            cgroup,
+            rules_file: vmalert.rules_file,
+            rules: Vec::new(),
+            at_install: VmalertMetrics::default(),
+        };
+        let groups: Vec<(String, String, u64)> = spec
+            .recording_rules
+            .iter()
+            .map(|rule| {
+                (
+                    spec.group_name(rule, Some(name)),
+                    rule.record.clone(),
+                    rule.interval_ms,
+                )
+            })
+            .collect();
+        let interval_ms = groups.iter().fold(1000, |step, &(_, _, interval)| {
+            least_common_multiple(step, interval)
+        }) as i64;
+        let tick = now_ms().div_euclid(interval_ms) * interval_ms + interval_ms;
+        installed.reload(
+            &spec.rules_yaml(Some(name)),
+            Some(tick + RULES_RELOAD_AFTER_TICK_MS),
+        )?;
+        let deadline = Instant::now() + RELOAD_TIMEOUT;
+        loop {
+            if let Some(rules) = loaded_rules(&installed.http.get("/api/v1/rules", &[])?, &groups)
+                .map_err(EngineError)?
+            {
+                installed.rules = rules;
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err(EngineError(
+                    "vmalert did not load the recording rules".into(),
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        installed.at_install = installed.metrics()?;
+        Ok(installed)
+    }
+
+    fn metrics(&self) -> Result<VmalertMetrics, EngineError> {
+        Ok(VmalertMetrics::parse(&self.http.get("/metrics", &[])?))
+    }
+
+    /// Replaces the rule file with `rules` and reloads it at wall time
+    /// `at_ms` (or now); a refused file is an error.
+    fn reload(&self, rules: &str, at_ms: Option<i64>) -> Result<(), EngineError> {
+        let before = self.metrics()?;
+        self.cgroup
+            .replace_file_on_server_host(&self.rules_file, rules)
+            .map_err(|error| EngineError(format!("writing the vmalert rules: {error}")))?;
+        if let Some(at_ms) = at_ms {
+            sleep_until_wall_ms(at_ms);
+        }
+        self.http.post("/-/reload")?;
+        let deadline = Instant::now() + RELOAD_TIMEOUT;
+        loop {
+            let metrics = self.metrics()?;
+            if metrics.reload_errors > before.reload_errors {
+                return Err(EngineError(
+                    "vmalert refused the recording rules (see its log)".into(),
+                ));
+            }
+            if metrics.reloads > before.reloads {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(EngineError("vmalert did not reload its rules".into()));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn unload(&self) -> Result<(), EngineError> {
+        self.reload("groups: []\n", None)
+    }
+
+    /// Waits until every rule due at wall time `tick` has evaluated at `tick`
+    /// without an error and vmalert has written every row it made, failing
+    /// if that takes past the rule's next tick.
+    fn wait_for_evaluations(&self, tick: i64) -> Result<(), EngineError> {
+        for rule in &self.rules {
+            let interval = rule.interval_ms as i64;
+            if tick.rem_euclid(interval) != 0 {
+                continue;
+            }
+            loop {
+                let answer = self.http.get(
+                    "/api/v1/rule",
+                    &[("group_id", &rule.group_id), ("rule_id", &rule.rule_id)],
+                )?;
+                match last_evaluation(&answer).map_err(EngineError)? {
+                    Some((at, Some(error))) if at >= tick => {
+                        return Err(EngineError(format!(
+                            "vmalert rule {} at wall time {tick} ms: {error}",
+                            rule.record
+                        )))
+                    }
+                    Some((at, None)) if at >= tick => break,
+                    _ => {}
+                }
+                if now_ms() > tick + interval {
+                    return Err(EngineError(format!(
+                        "vmalert did not evaluate rule {} at wall time {tick} ms within its \
+                         interval",
+                        rule.record
+                    )));
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
+        loop {
+            let metrics = self.metrics()?;
+            if metrics.rows_dropped > self.at_install.rows_dropped
+                || metrics.write_errors > self.at_install.write_errors
+            {
+                return Err(EngineError(format!(
+                    "vmalert dropped {} rows ({} write errors) since the install",
+                    metrics.rows_dropped - self.at_install.rows_dropped,
+                    metrics.write_errors - self.at_install.write_errors
+                )));
+            }
+            if metrics.rows_sent + metrics.rows_dropped >= metrics.rows_queued {
+                return Ok(());
+            }
+            if now_ms() > tick + 60_000 {
+                return Err(EngineError(
+                    "vmalert did not write its rows to the server within 60 s".into(),
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
     }
 }
 
@@ -1167,6 +1496,16 @@ pub struct VictoriaMetricsOptions {
         help = "A shell command that restarts the VictoriaMetrics server with its data deleted, e.g. `scripts/extbench-up-victoriametrics.sh restart /data/run-1/victoriametrics`, run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm without a plan file can run with warm-up and more than one measured run (engine `victoriametrics`)"
     )]
     pub victoriametrics_restart_command: Option<String>,
+    /// A vmalert's HTTP interface, e.g. `http://10.0.0.1:8880`, that runs the
+    /// recording rules of hand-written arms against the server (engine
+    /// `victoriametrics`; `scripts/extbench-up-victoriametrics.sh` starts one
+    /// with `VMALERT_PORT`).
+    #[arg(long)]
+    pub victoriametrics_vmalert_url: Option<String>,
+    /// That vmalert's `-rule` file on the server host, replaced for each arm
+    /// with recording rules (engine `victoriametrics`).
+    #[arg(long)]
+    pub victoriametrics_vmalert_rules_file: Option<PathBuf>,
 }
 
 pub fn periodic_queries(
@@ -1195,5 +1534,17 @@ pub fn periodic_queries(
     })?;
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
     engine.restart_command = options.victoriametrics_restart_command;
+    match (
+        options.victoriametrics_vmalert_url,
+        options.victoriametrics_vmalert_rules_file,
+    ) {
+        (Some(url), Some(rules_file)) => {
+            engine = engine.with_vmalert(VmalertServer { url, rules_file });
+        }
+        (None, None) => {}
+        _ => anyhow::bail!(
+            "--victoriametrics-vmalert-url and --victoriametrics-vmalert-rules-file go together"
+        ),
+    }
     Ok(Box::new(engine))
 }

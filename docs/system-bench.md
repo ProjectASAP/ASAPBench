@@ -78,6 +78,7 @@ DuckDB and PilotDB are installed by `scripts/install-*.sh`.
 `plan_file.rs` reads an ASAPPlanner plan file.
 `clickhouse.rs` and `victoriametrics.rs` translate it into what that system can run.
 A plan step the translator has no rule for is refused, so the translator is also the check of what the system can run.
+A hand-written baseline is a plan file as well: `scripts/victoriametrics-hand-written.py` writes `plans/victoriametrics.hand-written/` (one stream aggregation or vmalert recording rule per query, see [capabilities](../system-bench/capabilities/README.md#hand-written-variant)), which the VictoriaMetrics adapter installs as written.
 What each system can run is written down for the planner in [capabilities](../system-bench/capabilities/README.md).
 
 ### planeval
