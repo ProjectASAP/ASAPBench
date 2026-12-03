@@ -47,6 +47,7 @@ pub struct Cost {
     pub samples_ingested: usize,
     pub query_seconds: f64,
     pub compile_seconds: f64,
+    pub raw_batch_seconds: f64,
     pub samples_read_at_query: usize,
     pub raw_label_bytes_read_at_query: usize,
     pub state_bytes: usize,
@@ -202,6 +203,17 @@ fn time_series_store(dag: &PhysicalASAPDAG, slices: &[Slice]) -> Result<InMemory
     Ok(store)
 }
 
+struct Untimed {
+    compile_seconds: f64,
+    raw_batch_seconds: f64,
+}
+
+impl Untimed {
+    fn seconds(&self) -> f64 {
+        self.compile_seconds + self.raw_batch_seconds
+    }
+}
+
 fn execute(
     dag: &PhysicalASAPDAG,
     views: BTreeMap<u64, Batch>,
@@ -209,7 +221,7 @@ fn execute(
     ids: &[u64],
     scope: Scope,
     max_bytes: usize,
-) -> Result<(Vec<Vec<Batch>>, f64)> {
+) -> Result<(Vec<Vec<Batch>>, Untimed)> {
     let read: Vec<MaterializedView> = if views.is_empty() {
         Vec::new()
     } else {
@@ -224,7 +236,9 @@ fn execute(
     let compile_started = Instant::now();
     let compiled = compile(dag, &read, ids).map_err(|e| anyhow!("compiling: {e}"))?;
     let compile_seconds = compile_started.elapsed().as_secs_f64();
+    let raw_batch_started = Instant::now();
     let mut store = time_series_store(dag, slices)?;
+    let raw_batch_seconds = raw_batch_started.elapsed().as_secs_f64();
     for (id, batch) in views {
         store = store
             .with_materialized_view(id as _, vec![batch])
@@ -255,7 +269,13 @@ fn execute(
         }
         Ok::<_, anyhow::Error>(all)
     })?;
-    Ok((outputs, compile_seconds))
+    Ok((
+        outputs,
+        Untimed {
+            compile_seconds,
+            raw_batch_seconds,
+        },
+    ))
 }
 
 fn series_labels(schema: &Schema, row: &[Value]) -> Result<BTreeMap<String, String>> {
@@ -343,6 +363,7 @@ impl Driver {
         let mut views_refreshed = 0;
         let mut samples_ingested = 0;
         let mut refresh_compile_seconds = 0.0;
+        let mut refresh_raw_batch_seconds = 0.0;
         let refresh_started = Instant::now();
         let mut built: BTreeMap<u64, (Batch, (i64, i64))> = BTreeMap::new();
         for view in &self.views {
@@ -386,7 +407,7 @@ impl Driver {
                 };
                 let slices = self.scanned(between(series, span.0, span.1));
                 samples_ingested += samples(&slices);
-                let (mut outputs, compile_seconds) = execute(
+                let (mut outputs, untimed) = execute(
                     dag,
                     sources,
                     &slices,
@@ -394,7 +415,8 @@ impl Driver {
                     scope,
                     self.max_bytes,
                 )?;
-                refresh_compile_seconds += compile_seconds;
+                refresh_compile_seconds += untimed.compile_seconds;
+                refresh_raw_batch_seconds += untimed.raw_batch_seconds;
                 let batches = outputs.remove(0);
                 let schema = batches
                     .first()
@@ -415,7 +437,9 @@ impl Driver {
             stored.retention_ms = stored.retention_ms.max(view.retention_ms);
             built.insert(view.node_id as u64, (stored.state.clone(), span));
         }
-        let refresh_seconds = refresh_started.elapsed().as_secs_f64() - refresh_compile_seconds;
+        let refresh_seconds = refresh_started.elapsed().as_secs_f64()
+            - refresh_compile_seconds
+            - refresh_raw_batch_seconds;
         let mut inputs = BTreeMap::new();
         let mut pending = Self::roots(&self.plan);
         let mut seen = BTreeSet::new();
@@ -443,7 +467,7 @@ impl Driver {
             evaluation_time_ms: evaluation_ms,
         };
         let query_started = Instant::now();
-        let (mut outputs, compile_seconds) = execute(
+        let (mut outputs, untimed) = execute(
             dag,
             inputs,
             &raw,
@@ -452,14 +476,15 @@ impl Driver {
             self.max_bytes,
         )?;
         let answers_now = answers(&outputs.remove(0))?;
-        let query_seconds = query_started.elapsed().as_secs_f64() - compile_seconds;
+        let query_seconds = query_started.elapsed().as_secs_f64() - untimed.seconds();
         self.store
             .retain(|_, state| state.start_ms >= evaluation_ms - state.retention_ms as i64);
         let cost = Cost {
             refresh_seconds,
             samples_ingested,
             query_seconds,
-            compile_seconds: refresh_compile_seconds + compile_seconds,
+            compile_seconds: refresh_compile_seconds + untimed.compile_seconds,
+            raw_batch_seconds: refresh_raw_batch_seconds + untimed.raw_batch_seconds,
             samples_read_at_query: samples(&raw),
             raw_label_bytes_read_at_query: label_bytes(&raw),
             state_bytes: state_bytes(self.store.values().map(|s| &s.state)),

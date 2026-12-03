@@ -168,6 +168,7 @@ def costs_of(query):
     return {
         "mean query ms": mean([c["query_seconds"] * 1e3 for c in costs]),
         "mean compile ms": mean([c["compile_seconds"] * 1e3 for c in costs]),
+        "mean raw batch ms": mean([c.get("raw_batch_seconds", 0.0) * 1e3 for c in costs]),
         "planning ms": query.get("plan", {}).get("planning_ms"),
         "insert samples per second": sum(c["samples_ingested"] for c in costs) / refresh if refresh else None,
         "peak state bytes": max((c["state_bytes"] for c in costs), default=None),
