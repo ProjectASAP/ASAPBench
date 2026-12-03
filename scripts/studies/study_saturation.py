@@ -32,6 +32,9 @@ The grid also holds every config at the optimizer-cost shape unless
 row and column, so the grid stays a full cross) and a = 2 joins --alphas.
 --phase hydra measures Hydra's per-group error on the eval's datasets and a
 generic hierarchy (HYDRA_SWEEPS) into hydra_saturation.csv; see `hydra`.
+--phase hll-tail measures the per-value tail error of the HLL state the
+ASAPPlanner executor keeps (hll-tail-study) into the planner's measured
+accuracy table; see `hll_tail`.
 --resume keeps the complete curves of an interrupted accuracy run;
 --cost-rows 3 times only the rows=3 Vector2D configs.
 
@@ -50,6 +53,8 @@ Writes, under --out:
   rqe_atomic_costs.json (+ _raw, _grid .jsonl)       --phase optimizer-cost only
   hydra_saturation.csv (+ hydra_accuracy.jsonl)      --phase hydra only: one row
       per run, HYDRA_COLUMNS
+  hll_tail.jsonl, hll_tail.csv, hll_tail_ranges.csv,
+  hll_measured_accuracy.json                         --phase hll-tail only
 """
 
 import argparse
@@ -831,6 +836,255 @@ def hydra(args):
     return 0
 
 
+# --phase hll-tail: the per-value tail error of the HLL state the ASAPPlanner
+# executor keeps, for its measured accuracy table. A point is (lg_k, distinct
+# count n, panes m); hll-tail-study runs HLL_TAIL_TRIALS trials of each (see
+# its main.rs: n distinct items, half of them also in a second pane, one
+# state per pane merged in pane order) and reports the error not exceeded in
+# more than floor(δ · trials) trials. Panes 6, 60, 360: a 1 min, 10 min and
+# 1 h window of 10 s panes.
+HLL_TAIL_BINARY = "./hll-tail-study/target/release/hll-tail-study"
+HLL_TAIL_LG_KS = tuple(range(12, 19))
+# Counts up to 1e6: the worst error sits where the estimator switches from
+# linear counting to the harmonic mean, near 2.5 · 2^lg_k (655,360 at
+# lg_k 18), so a smaller top count misses it for the large precisions.
+HLL_TAIL_N_MAX = 1e6
+HLL_TAIL_PANES = (1, 6, 60, 360)
+HLL_TAIL_TRIALS = 2000
+HLL_TAIL_DELTAS = (0.005, 0.01, 0.02, 0.05, 0.1)
+# Count ranges the summary names the least passing lg_k for: [lo, hi).
+HLL_TAIL_RANGES = ((1, 10), (10, 100), (100, 1_000), (1_000, 10_000), (10_000, 100_001),
+                   (100_001, 1_000_001))
+HLL_TAIL_TABLE = "hll_measured_accuracy.json"
+
+
+def hll_tail_errors(record):
+    """{δ: error} of one hll-tail-study record."""
+    return dict(zip(record["deltas"], record["errors_at"]))
+
+
+def hll_tail_worst(records, deltas):
+    """{lg_k: (trials, {δ: (error, n, panes)})}: per precision and δ, the
+    largest error over every count and pane count measured, with where it
+    was found. trials is the fewest any point ran."""
+    worst = {}
+    for record in records:
+        entry = worst.setdefault(record["lg_k"], [record["trials"], {}])
+        entry[0] = min(entry[0], record["trials"])
+        at = entry[1]
+        errors = hll_tail_errors(record)
+        for delta in deltas:
+            error = errors[delta]
+            if delta not in at or error > at[delta][0]:
+                at[delta] = (error, record["n"], record["panes"])
+    return {lg_k: (trials, at) for lg_k, (trials, at) in worst.items()}
+
+
+def measured_accuracy_table(worst, deltas):
+    """The planner's MeasuredSketchAccuracy JSON (ASAPPlanner
+    crates/accuracy/src/measured.rs): one entry per precision, HLL read for
+    its distinct count, relative error, at every δ the trials can record
+    (δ ≥ 3 / trials); each error is the worst over the counts and pane counts
+    measured. Errors are made non-increasing in δ (a larger δ never records
+    a larger error, which a max over points already gives)."""
+    entries = []
+    for lg_k in sorted(worst):
+        trials, at = worst[lg_k]
+        points, floor = [], math.inf
+        for delta in sorted(deltas):
+            if delta < 3 / trials:
+                continue
+            floor = min(floor, at[delta][0])
+            points.append({"failure_probability": delta, "error": floor})
+        entries.append({"sketch": {"Hll": {"precision": lg_k}}, "statistic": "Cardinality",
+                        "accuracy_metric": "relative", "trials": trials, "error_at": points})
+    return {"entries": entries}
+
+
+def hll_tail_ranges(records, delta, target, ranges=HLL_TAIL_RANGES):
+    """Per count range [lo, hi): (lo, hi, {lg_k: worst error at δ over the
+    range's counts and every pane count}, least lg_k whose worst error is at
+    most target, or None)."""
+    rows = []
+    for lo, hi in ranges:
+        per_lg_k = {}
+        for record in records:
+            if lo <= record["n"] < hi:
+                error = hll_tail_errors(record)[delta]
+                per_lg_k[record["lg_k"]] = max(per_lg_k.get(record["lg_k"], 0.0), error)
+        passing = [lg_k for lg_k, error in per_lg_k.items() if error <= target]
+        rows.append((lo, hi, per_lg_k, min(passing) if passing else None))
+    return rows
+
+
+def read_hll_tail(path):
+    """hll-tail-study's records in `path`, one per (lg_k, n, panes) (a point
+    rerun after an interruption is the same deterministic record), sorted; a
+    line cut off mid-write is skipped."""
+    records = {}
+    with open(path) as f:
+        for line in f:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            records.setdefault((record["lg_k"], record["n"], record["panes"]), record)
+    return [records[key] for key in sorted(records)]
+
+
+def hll_tail(args):
+    """--phase hll-tail: run hll-tail-study over the grid into
+    --out/hll_tail.jsonl, then write hll_tail.csv (one row per point),
+    hll_tail_ranges.csv (least passing lg_k per count range at
+    --hll-target, --hll-target-delta) and hll_measured_accuracy.json."""
+    os.makedirs(args.out, exist_ok=True)
+    deltas = [float(d) for d in args.hll_deltas.split(",")]
+    counts = checkpoints(1, args.hll_n_max, args.hll_per_decade)
+    raw = os.path.join(args.out, "hll_tail.jsonl")
+    command = [args.hll_binary, "--lg-ks", args.hll_lg_ks, "--counts", ",".join(map(str, counts)),
+               "--panes", args.hll_panes, "--trials", str(args.hll_trials), "--deltas",
+               ",".join(map(str, deltas)), "--seed", str(args.hll_seed), "--threads",
+               str(args.hll_threads)]
+    if not args.hll_reduce_only:
+        print(" ".join(command), file=sys.stderr)
+        with open(raw, "w") as f:
+            subprocess.run(command, check=True, stdout=f, stdin=subprocess.DEVNULL)
+    records = read_hll_tail(raw)
+    with open(os.path.join(args.out, "hll_tail.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["lg_k", "n", "panes", "trials", "state", "max_error", "mean_error"]
+                   + [f"error_at_{d}" for d in deltas])
+        for r in records:
+            errors = hll_tail_errors(r)
+            w.writerow([r["lg_k"], r["n"], r["panes"], r["trials"], r["state"], r["max_error"],
+                        r["mean_error"]] + [errors[d] for d in deltas])
+    lg_ks = sorted({r["lg_k"] for r in records})
+    with open(os.path.join(args.out, "hll_tail_ranges.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["n_from", "n_below", "delta", "target"] + [f"lg_k_{k}" for k in lg_ks]
+                   + ["least_passing_lg_k"])
+        for lo, hi, per_lg_k, least in hll_tail_ranges(records, args.hll_target_delta,
+                                                       args.hll_target):
+            w.writerow([lo, hi, args.hll_target_delta, args.hll_target]
+                       + [per_lg_k.get(k, "") for k in lg_ks] + ["" if least is None else least])
+    worst = hll_tail_worst(records, deltas)
+    with open(os.path.join(args.out, HLL_TAIL_TABLE), "w") as f:
+        json.dump(measured_accuracy_table(worst, deltas), f, indent=2)
+        f.write("\n")
+    for lg_k in sorted(worst):
+        trials, at = worst[lg_k]
+        print(f"lg_k {lg_k}: " + ", ".join(
+            f"δ {d}: {at[d][0]:.4f} (n {at[d][1]}, panes {at[d][2]})" for d in deltas),
+            file=sys.stderr)
+
+
+# --phase univmon-tail: the same per-value tail error for the UnivMon shapes
+# ASAPPlanner lists (its parameter_lists UNIVMON_PARAMETERS: L2 shapes
+# 1 x 5 x cols x 1, distinct shapes heap x 1 x 1 x 19, each L2 cols x each
+# distinct heap at 5 rows and 19 layers, and 256 x 5 x 1024 x 16), read for
+# the distinct count (relative error) and the frequency entropy (absolute,
+# bits); see univmon-tail.rs. The total (estimate_l1) is the exact row
+# count and is not measured. A shape whose state exceeds --um-max-state-mb
+# (UNIVMON_STATE_BYTES) is left out and reported.
+UNIVMON_L2_COLUMNS = (624, 2_367, 14_349, 56_817, 226_130, 1_409_067, 5_630_630)
+UNIVMON_DISTINCT_HEAP_SIZES = (13_500, 54_000, 337_500, 1_350_000)
+UNIVMON_TAIL_BINARY = "./hll-tail-study/target/release/univmon-tail"
+UNIVMON_TAIL_PANES = (1, 6)
+UNIVMON_TAIL_TRIALS = 200
+UNIVMON_TAIL_DELTAS = (0.02, 0.05, 0.1)
+UNIVMON_TAIL_TABLE = "univmon_measured_accuracy.json"
+
+
+def univmon_shapes():
+    """The planner's UnivMon list, as (heap_size, rows, cols, layers)."""
+    return ([(1, 5, cols, 1) for cols in UNIVMON_L2_COLUMNS]
+            + [(heap, 1, 1, 19) for heap in UNIVMON_DISTINCT_HEAP_SIZES]
+            + [(heap, 5, cols, 19) for cols in UNIVMON_L2_COLUMNS
+               for heap in UNIVMON_DISTINCT_HEAP_SIZES]
+            + [(256, 5, 1024, 16)])
+
+
+def univmon_state_bytes(shape):
+    """A UnivMon state's bytes, roughly: per layer an i64 Count Sketch
+    (rows x cols) and a full heap (about 24 bytes a slot)."""
+    heap, rows, cols, layers = shape
+    return layers * (8 * rows * cols + 24 * heap)
+
+
+def univmon_tail_worst(records, deltas):
+    """{(shape, statistic, metric): (trials, {δ: (error, n, panes, dist)})}:
+    the largest error over every count, pane count and distribution."""
+    worst = {}
+    for r in records:
+        shape = tuple(r["shape"][k] for k in ("heap_size", "sketch_rows", "sketch_cols", "layers"))
+        entry = worst.setdefault((shape, r["statistic"], r["accuracy_metric"]), [r["trials"], {}])
+        entry[0] = min(entry[0], r["trials"])
+        errors = hll_tail_errors(r)
+        for delta in deltas:
+            if delta not in entry[1] or errors[delta] > entry[1][delta][0]:
+                entry[1][delta] = (errors[delta], r["n"], r["panes"], r["distribution"])
+    return {key: (trials, at) for key, (trials, at) in worst.items()}
+
+
+def univmon_measured_accuracy_table(worst, deltas):
+    """The planner's MeasuredSketchAccuracy JSON for `univmon_tail_worst`."""
+    entries = []
+    for (shape, statistic, metric) in sorted(worst):
+        trials, at = worst[(shape, statistic, metric)]
+        points, floor = [], math.inf
+        for delta in sorted(deltas):
+            if delta < 3 / trials:
+                continue
+            floor = min(floor, at[delta][0])
+            points.append({"failure_probability": delta, "error": floor})
+        heap, rows, cols, layers = shape
+        entries.append({"sketch": {"UnivMon": {"heap_size": heap, "sketch_rows": rows,
+                                               "sketch_cols": cols, "layers": layers}},
+                        "statistic": statistic, "accuracy_metric": metric, "trials": trials,
+                        "error_at": points})
+    return {"entries": entries}
+
+
+def univmon_tail(args):
+    """--phase univmon-tail: run univmon-tail over the planner's UnivMon
+    shapes that fit --um-max-state-mb into --out/univmon_tail.jsonl, then
+    write univmon_tail.csv (worst per shape and statistic) and
+    univmon_measured_accuracy.json."""
+    os.makedirs(args.out, exist_ok=True)
+    deltas = [float(d) for d in args.um_deltas.split(",")]
+    shapes = [s for s in univmon_shapes()
+              if univmon_state_bytes(s) <= args.um_max_state_mb * 2**20]
+    for s in univmon_shapes():
+        if s not in shapes:
+            print(f"univmon-tail: shape {s} left out: about "
+                  f"{univmon_state_bytes(s) / 2**20:.0f} MB a state", file=sys.stderr)
+    counts = checkpoints(1, args.um_n_max, args.um_per_decade)
+    raw = os.path.join(args.out, "univmon_tail.jsonl")
+    command = [args.um_binary, "--shapes", ",".join(":".join(map(str, s)) for s in shapes),
+               "--counts", ",".join(map(str, counts)), "--panes", args.um_panes,
+               "--trials", str(args.um_trials), "--deltas", ",".join(map(str, deltas)),
+               "--seed", str(args.hll_seed), "--threads", str(args.hll_threads)]
+    if not args.hll_reduce_only:
+        print(" ".join(command), file=sys.stderr)
+        with open(raw, "w") as f:
+            subprocess.run(command, check=True, stdout=f, stdin=subprocess.DEVNULL)
+    with open(raw) as f:
+        records = [json.loads(line) for line in f if line.strip()]
+    worst = univmon_tail_worst(records, deltas)
+    with open(os.path.join(args.out, "univmon_tail.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["heap_size", "sketch_rows", "sketch_cols", "layers", "statistic",
+                    "accuracy_metric", "trials"]
+                   + [c for d in deltas for c in (f"error_at_{d}", f"worst_n_at_{d}",
+                                                   f"worst_dist_at_{d}")])
+        for (shape, statistic, metric), (trials, at) in sorted(worst.items()):
+            w.writerow(list(shape) + [statistic, metric, trials]
+                       + [x for d in deltas for x in (at[d][0], at[d][1], at[d][3])])
+    with open(os.path.join(args.out, UNIVMON_TAIL_TABLE), "w") as f:
+        json.dump(univmon_measured_accuracy_table(worst, deltas), f, indent=2)
+        f.write("\n")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -865,13 +1119,14 @@ def main():
                         help="parallel accuracy runs (cost runs are always serial)")
     parser.add_argument("--phase",
                         choices=["accuracy", "cost", "crossover", "all", "optimizer-cost",
-                                 "hydra"],
+                                 "hydra", "hll-tail", "univmon-tail"],
                         default="all",
                         help="cost reads saturation_curve.csv from --out; crossover "
                              "recomputes crossover.csv from the cost phase's JSONL in --out; "
                              "optimizer-cost writes the optimizer's cost table to --out "
                              "(the grid's configs at one shape, no curves); hydra writes "
-                             "hydra_saturation.csv (HYDRA_SWEEPS, its own grid)")
+                             "hydra_saturation.csv (HYDRA_SWEEPS, its own grid); hll-tail "
+                             "writes the HLL per-value tail-error table (its own grid)")
     parser.add_argument("--points-from",
                         help="CSV with sketch,config,dist,param,cardinality columns "
                              "(e.g. a filtered saturation.csv): run only those points")
@@ -903,8 +1158,40 @@ def main():
     parser.add_argument("--hydra-groupings",
                         help="hydra: only these groupings, ';'-separated, labels by name "
                              "joined by ',' in schema order")
+    parser.add_argument("--hll-binary", default=HLL_TAIL_BINARY, help="hll-tail: hll-tail-study")
+    parser.add_argument("--hll-lg-ks", default=",".join(map(str, HLL_TAIL_LG_KS)),
+                        help="hll-tail: precisions")
+    parser.add_argument("--hll-n-max", type=float, default=HLL_TAIL_N_MAX,
+                        help="hll-tail: distinct counts 1..this, log-spaced")
+    parser.add_argument("--hll-per-decade", type=int, default=10)
+    parser.add_argument("--hll-panes", default=",".join(map(str, HLL_TAIL_PANES)),
+                        help="hll-tail: pane counts a state is merged from")
+    parser.add_argument("--hll-trials", type=int, default=HLL_TAIL_TRIALS)
+    parser.add_argument("--hll-deltas", default=",".join(map(str, HLL_TAIL_DELTAS)),
+                        help="hll-tail: failure probabilities to record")
+    parser.add_argument("--hll-seed", type=int, default=1)
+    parser.add_argument("--hll-threads", type=int, default=32)
+    parser.add_argument("--hll-target", type=float, default=0.05,
+                        help="hll-tail: relative error hll_tail_ranges.csv checks")
+    parser.add_argument("--hll-target-delta", type=float, default=0.05)
+    parser.add_argument("--hll-reduce-only", action="store_true",
+                        help="hll-tail: reduce --out/hll_tail.jsonl without running")
+    parser.add_argument("--um-binary", default=UNIVMON_TAIL_BINARY,
+                        help="univmon-tail: univmon-tail")
+    parser.add_argument("--um-n-max", type=float, default=1e5,
+                        help="univmon-tail: distinct counts 1..this, log-spaced")
+    parser.add_argument("--um-per-decade", type=int, default=5)
+    parser.add_argument("--um-panes", default=",".join(map(str, UNIVMON_TAIL_PANES)))
+    parser.add_argument("--um-trials", type=int, default=UNIVMON_TAIL_TRIALS)
+    parser.add_argument("--um-deltas", default=",".join(map(str, UNIVMON_TAIL_DELTAS)))
+    parser.add_argument("--um-max-state-mb", type=float, default=64,
+                        help="univmon-tail: leave out shapes with larger states")
     args = parser.parse_args()
     check_filters(args)
+    if args.phase == "hll-tail":
+        return hll_tail(args)
+    if args.phase == "univmon-tail":
+        return univmon_tail(args)
     if args.phase == "hydra":
         return hydra(args)
 
