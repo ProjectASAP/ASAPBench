@@ -36,7 +36,7 @@ approxbench benchmark-external write-throughput --help
 ```
 
 What to run comes from a run directory: the workloads, and the plans if a system runs planned queries.
-`scripts/plan-suite.sh` prepares a run directory from a suite.
+`scripts/plan-suite.sh` prepares a run directory from a suite, and `scripts/clickhouse_baselines.py` adds the ClickHouse baseline variants to it.
 `scripts/one-shot-workload.sh` and `scripts/one-shot-clickbench.sh` prepare one and run every system for one-shot queries.
 `scripts/write-throughput-asapquery-precompute-engine.sh` measures the write throughput of an ASAPQuery precompute engine.
 
@@ -79,6 +79,9 @@ DuckDB and PilotDB are installed by `scripts/install-*.sh`.
 `clickhouse.rs` and `victoriametrics.rs` translate it into what that system can run.
 A plan step the translator has no rule for is refused, so the translator is also the check of what the system can run.
 What each system can run is written down for the planner in [capabilities](../system-bench/capabilities/README.md).
+
+The ClickHouse engine also runs hand-written deployments: `scripts/clickhouse_baselines.py` writes the ClickHouse baseline variants (`clickhouse.native`, `clickhouse.hand-mv` and three sketch variants), SQL written as ClickHouse users write it today, next to the planner's variants.
+Their rules are in [ClickHouse baselines](./clickhouse-baselines.md).
 
 ### planeval
 
