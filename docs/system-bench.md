@@ -20,6 +20,7 @@ Not every system supports every measurement:
 | `druid` | | yes | |
 | `pilotdb` (over DuckDB) | | yes | |
 | `victoriametrics` | yes | | |
+| `influxdb3` ([details](./influxdb3.md)) | yes | | |
 | `asapquery-backend` | yes | | |
 | `asapquery-precompute-engine` | | | yes |
 | `fake` (for tests) | yes | | |
