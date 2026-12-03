@@ -11,6 +11,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -525,7 +526,7 @@ def describe_backend_plan(plan, promql):
     return f"{'; '.join(names) or 'exact'} ({views} materialized views)"
 
 
-def control_plane(binary, spec, queries, arm, workdir, name, calls=None):
+def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout=None):
     max_error = in_process.max_error_of(arm)
     path = os.path.join(workdir, f"{name}-workload.json")
     with open(path, "w") as f:
@@ -539,26 +540,35 @@ def control_plane(binary, spec, queries, arm, workdir, name, calls=None):
         cmd.append("--ignore-accuracy-guarantees")
     log = os.path.join(workdir, f"{name}-control-plane.log")
     started = time.monotonic()
+    timed_out = []
     with open(log, "w") as stderr:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr)
+        timer = None
+        if timeout is not None:
+            timer = threading.Timer(timeout, lambda: (timed_out.append(True), proc.kill()))
+            timer.start()
         _, status, usage = os.wait4(proc.pid, 0)
+        if timer is not None:
+            timer.cancel()
     with open(log) as f:
         lines = f.read().strip().splitlines()
     os.remove(log)
-    failed = os.waitstatus_to_exitcode(status) != 0
+    failed = bool(timed_out) or os.waitstatus_to_exitcode(status) != 0
     if calls is not None:
-        calls.append({"name": name, "queries": len(queries), "planned": not failed,
+        calls.append({"name": name, "queries": len(queries), "planned": not failed, "timed out": bool(timed_out),
                       "seconds": time.monotonic() - started,
                       "peak resident bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
                       "plan bytes": None if failed else os.path.getsize(out)})
+    if timed_out:
+        return None, f"planning did not finish in {timeout:g} s"
     if failed:
         return None, (lines or ["control plane failed"])[-1]
     with open(out) as f:
         return out, json.load(f)
 
 
-def plan_groups(binary, spec, arm, workdir, calls=None):
-    planned, plan = control_plane(binary, spec, spec["queries"], arm, workdir, arm, calls=calls)
+def plan_groups(binary, spec, arm, workdir, calls=None, timeout=None):
+    planned, plan = control_plane(binary, spec, spec["queries"], arm, workdir, arm, calls=calls, timeout=timeout)
     if planned:
         return [(planned, plan, list(spec["queries"]))], {}
     groups, unsupported = [], {}
@@ -568,7 +578,17 @@ def plan_groups(binary, spec, arm, workdir, calls=None):
             groups.append((path, result, [q]))
         else:
             unsupported[q["id"]] = result
-    if groups:
+    if 1 < len(groups) < len(spec["queries"]):
+        supported = [q for _, _, members in groups for q in members]
+        planned, plan = control_plane(binary, spec, supported, arm, workdir, f"{arm}-supported", calls=calls,
+                                      timeout=timeout)
+        if planned:
+            print(f"{arm}: {len(supported)} of {len(spec['queries'])} queries plan; they plan together, one "
+                  "instance", file=sys.stderr)
+            return [(planned, plan, supported)], unsupported
+        print(f"{arm}: the {len(supported)} queries that plan alone do not plan together ({plan})",
+              file=sys.stderr)
+    if len(groups) > 1:
         print(f"{arm}: the queries do not plan together; {len(groups)} plan alone, one instance each",
               file=sys.stderr)
     return groups, unsupported
@@ -958,7 +978,8 @@ def merged_groups(spec, ran):
 def planner_summary(calls):
     if not calls:
         return {}
-    return {"planner calls": len(calls), "planner seconds": sum(c["seconds"] for c in calls),
+    return {"planner calls": len(calls), "planner timeouts": sum(1 for c in calls if c.get("timed out")),
+            "planner seconds": sum(c["seconds"] for c in calls),
             "planner peak resident bytes": max(c["peak resident bytes"] for c in calls),
             "largest plan bytes": max((c["plan bytes"] or 0) for c in calls)}
 
@@ -966,7 +987,7 @@ def planner_summary(calls):
 def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     calls = []
     groups, unsupported = plan_groups(os.path.join(args.backend_dir, "control_plane"), spec, arm, workdir,
-                                      calls=calls)
+                                      calls=calls, timeout=args.joint_plan_timeout)
     planner = planner_summary(calls)
     ran, installed = [], []
     for planned, plan, members in groups:
@@ -1191,6 +1212,9 @@ def main(argv=None):
                         help=f"default ${data_root.ENV}, else datasets/ in the repository")
     parser.add_argument("--keep-data", action="store_true",
                         help=f"keep {VICTORIAMETRICS}'s data directory and {BACKEND}'s view directories")
+    parser.add_argument("--joint-plan-timeout", type=float, default=1800, metavar="SECONDS",
+                        help=f"how long {BACKEND}'s control_plane may take to plan several queries together; past "
+                             "it the queries plan alone, one instance each [1800]")
     parser.add_argument("--trials", type=int, default=1,
                         help="runs of both systems; each starts both systems afresh and writes the data again, "
                              "and runs after the first are named -trialN, as run_use_case.py names them")
