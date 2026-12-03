@@ -9,8 +9,12 @@
 //! other pattern is refused:
 //!
 //! * a stored chain of exact Sum/Count/Min/Max (per series or grouped) or
-//!   Rate/Increase (per series) over an ingestion-time Scan, read by
-//!   `TimeRange` + `SummaryMerge` + `FinalizeExactAccumulator`;
+//!   Counter (per series) over an ingestion-time Scan, read by
+//!   `TimeRange` + `SummaryMerge` + `FinalizeExactAccumulator`; or a
+//!   multi-level chain (the chain plus `SummaryMergeWindows` levels, each
+//!   its own table and view over wider windows) read by `TimeRangeCover` +
+//!   `SummaryMerge` + `FinalizeExactAccumulator`, each level's rows in the
+//!   cover's windows of that level;
 //! * a query-time `SummaryAgg` of the same kinds over `TimeRange` + `Scan`
 //!   (Sum/Count/Min/Max also over another pattern, per series or grouped),
 //!   optionally regrouped by a `SummaryMerge`, then
@@ -26,7 +30,8 @@
 //! that reads stored windows is right only at a `t` that is a window end, so
 //! it fails (`throwIf`) at any other `t`;
 //! [`ClickHouseDeployment::query_time_steps_ms`] gives the step `t` must be a
-//! multiple of. Rate and increase follow Prometheus `extrapolatedRate`
+//! multiple of. A Counter state's finalize reads `rate` or `increase`
+//! (its `counter_readout`), both Prometheus `extrapolatedRate`
 //! (`promql/functions.go`, v3.15.1).
 //!
 //! A stored counter chain keeps `deltaSumTimestamp` states, which add 0 for
@@ -41,8 +46,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::plan_file::{
-    Lifetime, Measure, PlanFile, PlanNode, PlanOperator, Predicate, RangeKind, Reduction, Source,
-    SummaryFamily, Timing,
+    CounterReadout, Lifetime, Measure, PlanFile, PlanNode, PlanOperator, Predicate, RangeKind,
+    Reduction, Source, SummaryFamily, Timing,
 };
 use super::{NodeId, SharingLost, Substitution, TranslationError};
 
@@ -292,7 +297,12 @@ fn refuse_unsupported_fields(node: &PlanNode) -> Result<(), TranslationError> {
             }
         }
         PlanOperator::SummaryEstimate { .. } => refuse("summary estimate"),
+        PlanOperator::TimeRangeCover { offset_ms, .. } if *offset_ms != 0 => {
+            refuse("a time-range cover under an offset")
+        }
         PlanOperator::TimeRange { .. }
+        | PlanOperator::TimeRangeCover { .. }
+        | PlanOperator::SummaryMergeWindows { .. }
         | PlanOperator::SummaryMerge { .. }
         | PlanOperator::FinalizeExactAccumulator { .. }
         | PlanOperator::Project { .. } => Ok(()),
@@ -318,8 +328,8 @@ enum ExactKind {
     Count,
     Min,
     Max,
-    Rate,
-    Increase,
+    /// A counter's state, which a finalize reads as `rate` or `increase`.
+    Counter,
 }
 
 impl ExactKind {
@@ -329,8 +339,7 @@ impl ExactKind {
             "Count" => ExactKind::Count,
             "Min" => ExactKind::Min,
             "Max" => ExactKind::Max,
-            "Rate" => ExactKind::Rate,
-            "Increase" => ExactKind::Increase,
+            "Counter" => ExactKind::Counter,
             _ => return None,
         })
     }
@@ -345,7 +354,7 @@ impl ExactKind {
     }
 
     fn is_counter(self) -> bool {
-        matches!(self, ExactKind::Rate | ExactKind::Increase)
+        self == ExactKind::Counter
     }
 
     /// The aggregate function of a plain kind (`None` for a counter kind).
@@ -355,7 +364,7 @@ impl ExactKind {
             ExactKind::Count => Some("count"),
             ExactKind::Min => Some("min"),
             ExactKind::Max => Some("max"),
-            ExactKind::Rate | ExactKind::Increase => None,
+            ExactKind::Counter => None,
         }
     }
 
@@ -662,13 +671,16 @@ impl Translator<'_> {
     fn relation(&mut self, id: NodeId) -> Result<Relation, TranslationError> {
         let plan = self.plan;
         match &plan.nodes[id].operator {
-            PlanOperator::FinalizeExactAccumulator { child } => self.finalized(id, *child),
+            PlanOperator::FinalizeExactAccumulator {
+                child,
+                counter_readout,
+            } => self.finalized(id, *child, *counter_readout),
             PlanOperator::SummaryAgg {
                 child,
                 family,
                 reduction,
                 ..
-            } => self.summary_agg(id, *child, ExactKind::of_checked(family), reduction),
+            } => self.summary_agg(id, *child, ExactKind::of_checked(family), reduction, None),
             PlanOperator::SummaryMerge { children, group_by } => {
                 let [child] = children[..] else {
                     return Err(unsupported(id, "merge of several inputs"));
@@ -819,29 +831,65 @@ impl Translator<'_> {
         }
     }
 
-    /// `FinalizeExactAccumulator` over a stored chain's merged windows or over
-    /// a query-time state.
-    fn finalized(&mut self, id: NodeId, child: NodeId) -> Result<Relation, TranslationError> {
-        if let PlanOperator::SummaryMerge {
-            children,
-            group_by: None,
-        } = &self.node(child).operator
-        {
-            if let [range] = children[..] {
-                if let PlanOperator::TimeRange {
+    /// `FinalizeExactAccumulator` (reading `readout` of a counter state) over
+    /// a stored chain's merged windows or over a query-time state.
+    fn finalized(
+        &mut self,
+        id: NodeId,
+        child: NodeId,
+        readout: Option<CounterReadout>,
+    ) -> Result<Relation, TranslationError> {
+        // The state a merge of one input without regrouping passes through.
+        let state = match &self.node(child).operator {
+            PlanOperator::SummaryMerge {
+                children,
+                group_by: None,
+            } if children.len() == 1 => children[0],
+            _ => child,
+        };
+        if state != child {
+            match self.node(state).operator {
+                PlanOperator::TimeRange {
                     child: chain,
                     range_ms,
                     kind: RangeKind::Range,
-                } = self.node(range).operator
+                } if matches!(
+                    self.node(chain).operator,
+                    PlanOperator::SummaryTumblingWindowChain { .. }
+                ) =>
                 {
-                    if matches!(
-                        self.node(chain).operator,
-                        PlanOperator::SummaryTumblingWindowChain { .. }
-                    ) {
-                        return self.stored_read(range, chain, range_ms);
-                    }
+                    return self.stored_read(id, state, &[chain], range_ms, readout);
                 }
+                PlanOperator::TimeRangeCover {
+                    ref levels,
+                    range_ms,
+                    ..
+                } => {
+                    let levels = levels.clone();
+                    return self.stored_read(id, state, &levels, range_ms, readout);
+                }
+                _ => {}
             }
+        }
+        let plan = self.plan;
+        if let PlanOperator::SummaryAgg {
+            child: input,
+            family,
+            reduction,
+            ..
+        } = &plan.nodes[state].operator
+        {
+            let kind = ExactKind::of_checked(family);
+            if kind.is_counter() {
+                let readout = counter_readout(id, kind, readout)?;
+                return self.summary_agg(state, *input, kind, reduction, readout);
+            }
+        }
+        if readout.is_some() {
+            return Err(unsupported(
+                id,
+                "a counter readout of a state that is not a counter",
+            ));
         }
         let mut relation = self.relation(child)?;
         if relation.unfinalized_kind.take().is_none() {
@@ -852,12 +900,14 @@ impl Translator<'_> {
 
     /// A query-time `SummaryAgg` of `kind` over `child`: raw samples when
     /// `child` is a range `TimeRange`, otherwise another relation's values.
+    /// A counter state is computed finalized, as its finalize's `readout`.
     fn summary_agg(
         &mut self,
         id: NodeId,
         child: NodeId,
         kind: ExactKind,
         reduction: &Reduction,
+        readout: Option<CounterReadout>,
     ) -> Result<Relation, TranslationError> {
         if self.node(id).timing != Timing::QueryTime {
             return Err(unsupported(id, "summary built at ingestion"));
@@ -881,6 +931,9 @@ impl Translator<'_> {
             if *reduction != Reduction::PerEntity {
                 return Err(unsupported(id, "grouped counter summary"));
             }
+            let Some(readout) = readout else {
+                return Err(unsupported(id, "a counter state not read by a finalize"));
+            };
             let group = column_list(&raw.labels);
             let inner = format!(
                 "SELECT {group}, \
@@ -897,10 +950,10 @@ impl Translator<'_> {
                 raw.table, raw.where_sql
             );
             return Ok(Relation {
-                sql: extrapolated(&group, &inner, range_ms, kind),
+                sql: extrapolated(&group, &inner, range_ms, readout),
                 labels: raw.labels,
                 step_ms: 1,
-                unfinalized_kind: Some(kind),
+                unfinalized_kind: None,
                 source_tables: vec![raw.table],
             });
         }
@@ -966,35 +1019,85 @@ impl Translator<'_> {
         })
     }
 
-    /// The merged windows of stored chain `chain` in `(t − range_ms, t]`,
-    /// read by `TimeRange` node `range`. `t` must be a window end.
+    /// The merged windows in `(t − range_ms, t]` of the stored chain levels
+    /// `levels` (widest first; one level for a `TimeRange` over a chain),
+    /// read by `reader` (the `TimeRange` or `TimeRangeCover`) for finalize
+    /// `finalize`. `t` must be a window end of the narrowest level. Each
+    /// level takes the cover's windows of that level (the planner's
+    /// `cover_windows`): its whole windows in the range, less the span of
+    /// the wider levels' windows.
     fn stored_read(
         &mut self,
-        range: NodeId,
-        chain: NodeId,
+        finalize: NodeId,
+        reader: NodeId,
+        levels: &[NodeId],
         range_ms: u64,
+        readout: Option<CounterReadout>,
     ) -> Result<Relation, TranslationError> {
-        let stored = self.stored_chain(chain)?;
-        if !range_ms.is_multiple_of(stored.width_ms) {
+        let stored: Vec<StoredChain> = levels
+            .iter()
+            .map(|&level| self.stored_chain(level))
+            .collect::<Result<_, _>>()?;
+        let Some(narrowest) = stored.last() else {
+            return Err(unsupported(reader, "a time-range cover of no level"));
+        };
+        let widths: Vec<u64> = stored.iter().map(|level| level.width_ms).collect();
+        if stored.iter().any(|level| {
+            level.kind != narrowest.kind
+                || level.labels != narrowest.labels
+                || level.source_table != narrowest.source_table
+        }) {
+            return Err(unsupported(reader, "cover levels of different states"));
+        }
+        if widths
+            .windows(2)
+            .any(|pair| pair[1] == 0 || pair[0] <= pair[1] || !pair[0].is_multiple_of(pair[1]))
+        {
             return Err(unsupported(
-                range,
+                reader,
+                "cover levels not widest first, each a multiple of the next",
+            ));
+        }
+        let width = narrowest.width_ms;
+        if !range_ms.is_multiple_of(width) {
+            return Err(unsupported(
+                reader,
                 "a range that is not a whole number of windows",
             ));
         }
-        let width = stored.width_ms;
-        let table = stored.table_name();
-        let group = column_list(&stored.labels);
-        let window = format!(
-            "window_end_ms > {{t:Int64}} - {range_ms} AND window_end_ms <= {{t:Int64}} \
-             AND (SELECT throwIf({{t:Int64}} % {width} != 0, \
-             'the evaluation time is not a multiple of the window width, {width} ms')) = 0"
-        );
-        let sql = match stored.kind.function() {
-            Some(function) => grouped_select(
-                &stored.labels,
-                &format!("{function}Merge(state)"),
-                &format!("{table} WHERE {window}"),
+        let readout = counter_readout(finalize, narrowest.kind, readout)?;
+        let kind = narrowest.kind;
+        let labels = narrowest.labels.clone();
+        let source = narrowest.source_table.clone();
+        let group = column_list(&labels);
+        let rows: Vec<String> = stored
+            .iter()
+            .enumerate()
+            .map(|(level, chain)| {
+                format!(
+                    "{} WHERE {}",
+                    chain.table_name(),
+                    cover_window_condition(range_ms, &widths, level)
+                )
+            })
+            .collect();
+        // One level reads its table; a cover reads the union of its levels'
+        // rows, which have the same columns.
+        let rows = match &rows[..] {
+            [one] => one.clone(),
+            _ => format!(
+                "( {})",
+                rows.iter()
+                    .map(|rows| format!("SELECT * FROM {rows}"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
             ),
+        };
+        for chain in stored {
+            self.chains.insert(chain.node, chain);
+        }
+        let sql = match kind.function() {
+            Some(function) => grouped_select(&labels, &format!("{function}Merge(state)"), &rows),
             None => {
                 // Each stored row is one time-ordered segment of a series:
                 // one insert's samples in one window, or adjacent ones a
@@ -1025,31 +1128,55 @@ impl Translator<'_> {
                      finalizeAggregation(s_first_value) AS seg_first_value, \
                      finalizeAggregation(s_last_value) AS seg_last_value, \
                      finalizeAggregation(s_positive_delta_sum) AS seg_positive_delta_sum \
-                     FROM {table} WHERE {window}) \
+                     FROM {rows}) \
                      WINDOW segments AS (PARTITION BY {group} ORDER BY seg_first_ms \
                      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) \
                      GROUP BY {group} HAVING n >= 2 AND max(segments_overlap) = 0"
                 );
-                extrapolated(&group, &inner, range_ms, stored.kind)
+                extrapolated(
+                    &group,
+                    &inner,
+                    range_ms,
+                    readout.expect("a counter state has a readout"),
+                )
             }
         };
-        let labels = stored.labels.clone();
-        let table_source = stored.source_table.clone();
-        self.chains.insert(chain, stored);
         Ok(Relation {
             sql,
             labels,
             step_ms: width,
             unfinalized_kind: None,
-            source_tables: vec![table_source],
+            source_tables: vec![source],
         })
     }
 
     /// The stored chain at `chain`, if this translator supports it:
     /// ingestion-time, kept across evaluations, over an ingestion-time
-    /// time-series Scan; a counter chain per series.
+    /// time-series Scan; a counter chain per series. A `SummaryMergeWindows`
+    /// level is its narrower chain's state over its wider windows, stored
+    /// in its own table, which its view builds from the same source rows.
     fn stored_chain(&self, chain: NodeId) -> Result<StoredChain, TranslationError> {
         let node = self.node(chain);
+        if let PlanOperator::SummaryMergeWindows { child, width_ms } = node.operator {
+            if node.timing != Timing::IngestionTime || node.lifetime != Lifetime::AcrossEvaluations
+            {
+                return Err(unsupported(chain, "window chain not stored at ingestion"));
+            }
+            let narrower = self.stored_chain(child)?;
+            if !width_ms.is_multiple_of(narrower.width_ms) || width_ms <= narrower.width_ms {
+                return Err(unsupported(
+                    chain,
+                    "merged windows not a multiple of the narrower chain's",
+                ));
+            }
+            return Ok(StoredChain {
+                node: chain,
+                width_ms,
+                labels: node.label_columns.clone(),
+                retention_ms: node.retention_ms,
+                ..narrower
+            });
+        }
         let PlanOperator::SummaryTumblingWindowChain {
             child,
             family,
@@ -1058,7 +1185,10 @@ impl Translator<'_> {
             ..
         } = &node.operator
         else {
-            unreachable!("called on a window chain");
+            return Err(unsupported(
+                chain,
+                "a cover level that is not a window chain",
+            ));
         };
         let kind = ExactKind::of_checked(family);
         if kind.is_counter() && *reduction != Reduction::PerEntity {
@@ -1374,8 +1504,8 @@ fn aggregate_value(id: NodeId, measure: &Measure) -> Result<String, TranslationE
 /// the reset-corrected `increase` of the samples in `(t − range_ms, t]`
 /// (at least 2): the 1.1 × average-gap threshold first, then the zero-point
 /// clamp; divided by the range in seconds for a rate.
-fn extrapolated(group: &str, inner: &str, range_ms: u64, kind: ExactKind) -> String {
-    let per_second = if kind == ExactKind::Rate {
+fn extrapolated(group: &str, inner: &str, range_ms: u64, readout: CounterReadout) -> String {
+    let per_second = if readout == CounterReadout::Rate {
         format!(" / {}", milliseconds_as_seconds_literal(range_ms))
     } else {
         String::new()
@@ -1391,6 +1521,63 @@ fn extrapolated(group: &str, inner: &str, range_ms: u64, kind: ExactKind) -> Str
          ({{t:Int64}} - last_ms) / 1000) AS d_end \
          FROM ( {inner}))"
     )
+}
+
+/// The finalize readout of a `kind` state: `Some` for a counter, which
+/// needs one, `None` for any other kind, which takes none.
+fn counter_readout(
+    finalize: NodeId,
+    kind: ExactKind,
+    readout: Option<CounterReadout>,
+) -> Result<Option<CounterReadout>, TranslationError> {
+    match (kind.is_counter(), readout) {
+        (true, None) => Err(unsupported(
+            finalize,
+            "a counter finalize without a readout",
+        )),
+        (false, Some(_)) => Err(unsupported(
+            finalize,
+            "a counter readout of a state that is not a counter",
+        )),
+        _ => Ok(readout),
+    }
+}
+
+/// The condition on `window_end_ms` that selects, of cover level `level`
+/// of the levels of `widths_ms` (widest first, each a multiple of the
+/// next), the windows the planner's `cover_windows` takes in `(t −
+/// range_ms, t]`. Level `i`'s whole windows in the range end in `(lo_i,
+/// hi_i]`, `lo_i = ⌈(t − range)/w_i⌉·w_i` and `hi_i = ⌊t/w_i⌋·w_i`; the
+/// level takes those outside the wider level's `(lo_{i−1}, hi_{i−1}]`,
+/// which holds every wider level's windows (a level with no whole window
+/// has no wider one with any). The narrowest level's bounds are the range
+/// itself, and it checks that `t` is on its grid. Example: 1 h over 900 s
+/// and 60 s at `t` = 4,200 s: 900 s windows ending in (1,800 s, 3,600 s],
+/// 60 s windows ending in (600 s, 1,800 s] and (3,600 s, 4,200 s].
+fn cover_window_condition(range_ms: u64, widths_ms: &[u64], level: usize) -> String {
+    let span = |level: usize| {
+        let width = widths_ms[level];
+        if level + 1 == widths_ms.len() {
+            format!("window_end_ms > {{t:Int64}} - {range_ms} AND window_end_ms <= {{t:Int64}}")
+        } else {
+            format!(
+                "window_end_ms > {{t:Int64}} - {range_ms} + positiveModulo({range_ms} - {{t:Int64}}, \
+                 {width}) AND window_end_ms <= {{t:Int64}} - positiveModulo({{t:Int64}}, {width})"
+            )
+        }
+    };
+    let mut condition = span(level);
+    if level > 0 {
+        condition = format!("{condition} AND NOT ({})", span(level - 1));
+    }
+    if level + 1 == widths_ms.len() {
+        let width = widths_ms[level];
+        condition = format!(
+            "{condition} AND (SELECT throwIf({{t:Int64}} % {width} != 0, \
+             'the evaluation time is not a multiple of the window width, {width} ms')) = 0"
+        );
+    }
+    condition
 }
 
 /// `300000` ms as `300`; a fraction of a second keeps its decimals.

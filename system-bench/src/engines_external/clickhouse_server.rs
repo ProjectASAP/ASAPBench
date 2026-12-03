@@ -277,7 +277,9 @@ fn operator_kind(operator: &PlanOperator) -> String {
     match operator {
         PlanOperator::Scan { .. } => "Scan",
         PlanOperator::TimeRange { .. } => "TimeRange",
+        PlanOperator::TimeRangeCover { .. } => "TimeRangeCover",
         PlanOperator::SummaryTumblingWindowChain { .. } => "SummaryTumblingWindowChain",
+        PlanOperator::SummaryMergeWindows { .. } => "SummaryMergeWindows",
         PlanOperator::SummaryAgg { .. } => "SummaryAgg",
         PlanOperator::SummaryMerge { .. } => "SummaryMerge",
         PlanOperator::FinalizeExactAccumulator { .. } => "FinalizeExactAccumulator",
