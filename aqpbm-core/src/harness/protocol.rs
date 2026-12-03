@@ -553,15 +553,20 @@ fn process_tree_peak_resident_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_memory_sampler(pid: u32) -> Option<PeakMemorySampler> {
+pub(crate) fn process_memory_sampler(pid: u32) -> Option<PeakMemorySampler> {
     Some(PeakMemorySampler::start(
         MEMORY_SAMPLE_INTERVAL,
         move || process_tree_peak_resident_bytes(Path::new("/proc"), pid),
     ))
 }
 
+#[cfg(not(unix))]
+pub(crate) fn process_memory_sampler(_pid: u32) -> Option<PeakMemorySampler> {
+    None
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
-fn process_memory_sampler(_pid: u32) -> Option<PeakMemorySampler> {
+pub(crate) fn process_memory_sampler(_pid: u32) -> Option<PeakMemorySampler> {
     None
 }
 
@@ -581,6 +586,23 @@ pub struct ChildUsage {
     pub memory_samples: u32,
     pub peak_memory_bytes: Option<u64>,
     pub peak_memory_source: Option<PeakMemorySource>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionProcess(Arc<Mutex<Option<u32>>>);
+
+impl SessionProcess {
+    pub fn set(&self, pid: Option<u32>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = pid;
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub fn reset_peak_resident_bytes(proc_root: &Path, pid: u32) -> std::io::Result<()> {
+    std::fs::write(proc_root.join(pid.to_string()).join("clear_refs"), "5\n")
 }
 
 #[derive(Debug, Clone, Default)]

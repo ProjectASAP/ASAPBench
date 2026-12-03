@@ -40,10 +40,12 @@ fn timer_lines_are_summed_and_taken_out_of_the_result() {
 
 #[cfg(unix)]
 #[test]
-fn the_command_line_is_read_only_csv_with_threads_then_the_timer() {
+fn one_kept_read_only_csv_session_gets_threads_the_timer_and_each_query() {
     use std::io::Write;
     let directory = TempDirectory::new("stub");
     let arguments = directory.0.join("arguments");
+    let input = directory.0.join("input");
+    let starts = directory.0.join("starts");
     let program = directory.0.join("duckdb");
     let mut writer = std::process::Command::new("sh")
         .arg("-c")
@@ -59,9 +61,18 @@ fn the_command_line_is_read_only_csv_with_threads_then_the_timer() {
         .write_all(
             format!(
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'v9.9.9 stub'; exit 0; fi\n\
-                 for a in \"$@\"; do printf '%s\\n' \"$a\"; done > {}\n\
-                 printf 'k,count_star()\\n7,3\\n\\\\N,1\\nRun Time (s): real 0.125 user 0.250000 sys 0.000000\\n'\n",
-                arguments.display()
+                 echo start >> {starts}\n\
+                 for a in \"$@\"; do printf '%s\\n' \"$a\"; done > {arguments}\n\
+                 while IFS= read -r line; do\n\
+                 printf '%s\\n' \"$line\" >> {input}\n\
+                 case \"$line\" in\n\
+                 *fail*) echo 'Binder Error: fail' >&2; exit 1;;\n\
+                 .print*) printf 'k,count_star()\\n7,3\\n\\\\N,1\\nRun Time (s): real 0.125 user 0.250000 sys 0.000000\\n'; printf '%s\\n' \"${{line#.print }}\";;\n\
+                 esac\n\
+                 done\n",
+                starts = starts.display(),
+                arguments = arguments.display(),
+                input = input.display(),
             )
             .as_bytes(),
         )
@@ -75,30 +86,58 @@ fn the_command_line_is_read_only_csv_with_threads_then_the_timer() {
     })
     .unwrap();
     assert_eq!(engine.description().version, "v9.9.9 stub");
-    let run = engine
-        .run_query("SELECT k, COUNT(*) FROM t GROUP BY k")
-        .unwrap();
-    assert_eq!(run.table.columns, vec!["k", "count_star()"]);
-    assert_eq!(run.table.rows[1][0], ResultValue::Null);
-    assert_eq!(run.engine_reported_seconds, Some(0.125));
-    assert_eq!(run.engine_reported_cpu_seconds, Some(0.25));
+    for _ in 0..2 {
+        let run = engine
+            .run_query("SELECT k, COUNT(*) FROM t GROUP BY k")
+            .unwrap();
+        assert_eq!(run.table.columns, vec!["k", "count_star()"]);
+        assert_eq!(run.table.rows[1][0], ResultValue::Null);
+        assert_eq!(run.engine_reported_seconds, Some(0.125));
+        assert_eq!(run.engine_reported_cpu_seconds, Some(0.25));
+    }
     let recorded = std::fs::read_to_string(&arguments).unwrap();
     assert_eq!(
         recorded.lines().collect::<Vec<_>>(),
         vec![
             "-readonly",
+            "-bail",
             "-csv",
             "-nullvalue",
             "\\N",
             directory.0.join("hits.db").to_str().unwrap(),
-            "-c",
-            "SET threads = 16",
-            "-c",
-            ".timer on",
-            "-c",
-            "SELECT k, COUNT(*) FROM t GROUP BY k",
         ]
     );
+    let sent = std::fs::read_to_string(&input).unwrap();
+    assert_eq!(
+        sent.lines().collect::<Vec<_>>(),
+        vec![
+            "SET threads = 16;",
+            ".timer on",
+            "SELECT k, COUNT(*) FROM t GROUP BY k",
+            ";",
+            ".print approxbench-end-of-answer-1",
+            "SELECT k, COUNT(*) FROM t GROUP BY k",
+            ";",
+            ".print approxbench-end-of-answer-2",
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);
+    let error = engine.run_query("SELECT fail").unwrap_err();
+    assert!(error.0.contains("Binder Error: fail"), "{error}");
+    engine.run_query("SELECT 1").unwrap();
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 2);
+    engine.restart().unwrap();
+    engine.run_query("SELECT 1").unwrap();
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 3);
+    let pids = std::process::Command::new("pkill")
+        .args(["-f", program.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(pids.success());
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(engine.run_query("SELECT 1").is_err());
+    engine.run_query("SELECT 1").unwrap();
+    assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 4);
     assert_eq!(engine.table_rows("t").unwrap(), None);
 }
 

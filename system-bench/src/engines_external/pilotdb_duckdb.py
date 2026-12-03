@@ -1,8 +1,12 @@
 import json
+import logging
 import os
 import resource
+import shutil
 import sys
+import tempfile
 import time
+import traceback
 
 import duckdb
 import pandas
@@ -48,17 +52,20 @@ def read_text(path):
         return file.read()
 
 
-def answer(database, sql, relative_error, failure_probability, threads):
-    with duckdb.connect(database, read_only=True) as connection:
-        columns, rows = table_metadata(connection)
+def use_threads(threads):
     from pilotdb.db_driver import duckdb_utils
-    from pilotdb.execute import execute_aqp
-    from pilotdb.query import Query
 
     if threads:
         duckdb_utils.connect_to_db = lambda path: duckdb.connect(
             database=path, read_only=False, config={"threads": threads}
         )
+    return duckdb_utils
+
+
+def answer_with(database, columns, rows, sql, relative_error, failure_probability):
+    from pilotdb.execute import execute_aqp
+    from pilotdb.query import Query
+
     query = Query(
         query=sql,
         table_cols=columns,
@@ -98,19 +105,46 @@ def answer(database, sql, relative_error, failure_probability, threads):
     }
 
 
+def serve(database, relative_error, failure_probability, threads, scratch_root):
+    import pilotdb.execute
+    import pilotdb.query
+
+    duckdb_utils = use_threads(threads)
+    held = duckdb_utils.connect_to_db(database)
+    columns, rows = table_metadata(held)
+    root = logging.getLogger()
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        scratch = tempfile.mkdtemp(prefix="pilotdb-", dir=scratch_root)
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+            handler.close()
+        os.chdir(scratch)
+        try:
+            found = answer_with(database, columns, rows, json.loads(line)["sql"], relative_error,
+                                failure_probability)
+            reply = "approxbench-answer " + json.dumps(found, default=str)
+        except Exception:
+            reply = "approxbench-error " + json.dumps(traceback.format_exc()[-4000:])
+        finally:
+            os.chdir(scratch_root)
+            shutil.rmtree(scratch, ignore_errors=True)
+        print(reply, flush=True)
+    held.close()
+
+
 def main():
     mode, database = sys.argv[1], sys.argv[2]
+    if mode == "serve":
+        threads = int(sys.argv[5]) if sys.argv[5] else None
+        serve(database, float(sys.argv[3]), float(sys.argv[4]), threads, sys.argv[6])
+        return
     if mode == "table-rows":
         with duckdb.connect(database, read_only=True) as connection:
             print(json.dumps({"rows": table_rows(connection, sys.argv[3])}))
         return
-    threads = int(sys.argv[6]) if sys.argv[6] else None
-    print(
-        json.dumps(
-            answer(database, sys.argv[3], float(sys.argv[4]), float(sys.argv[5]), threads),
-            default=str,
-        )
-    )
+    sys.exit(f"unknown mode {mode}")
 
 
 main()
