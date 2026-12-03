@@ -1,6 +1,7 @@
 //! A ClickHouse server as an engine under test: each arm is a plan file
-//! translated by [`super::clickhouse::translate`] and installed in a fresh
-//! database of the server over HTTP.
+//! translated by [`super::clickhouse::translate`], or a hand-written
+//! deployment ([`super::clickhouse_hand_written`], the ClickHouse baseline
+//! variants), installed in a fresh database of the server over HTTP.
 //!
 //! Example: an arm whose `engine_options` are `{"plan_file": "sum_over_time.plan.json"}`
 //! installs `src_latency` in database `bench_4711_0`. Each refresh chunk is
@@ -32,6 +33,7 @@ use aqpbm_core::harness::engine::{
 use super::clickhouse::{quoted, translate, SourceTable, INSERT_SETTINGS, SERIES_IDENTITY};
 use super::clickhouse_connection::ClickHouseConnectionOptions;
 use super::clickhouse_connection::{ClickHouseConnection, Http};
+use super::clickhouse_hand_written::{read as read_hand_written, HandWrittenDeployment};
 use super::plan_file::{PlanFile, PlanOperator, RangeKind};
 use super::server_cgroup::ServerCgroupOptions;
 use aqpbm_core::harness::protocol::Protocol;
@@ -123,13 +125,16 @@ impl EngineUnderTest for ClickHouseEngine {
             .ok_or_else(|| EngineError("engine_options has no plan_file".into()))?;
         let text = std::fs::read_to_string(path)
             .map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
-        let plan = PlanFile::from_json(&text)
-            .map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
-        let query_ids = query_ids_of(&plan, workload)?;
-        let deployment =
-            translate(&plan).map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
-        check_evaluation_times(workload, &deployment.query_time_steps_ms)?;
-        if let Some(source) = deployment.sources.iter().find(|source| {
+        let parts = match read_hand_written(&text)
+            .map_err(|error| EngineError(format!("plan file {path}: {error}")))?
+        {
+            Some(hand_written) => hand_written_parts(&hand_written, workload)
+                .map_err(|error| EngineError(format!("plan file {path}: {error}")))?,
+            None => plan_parts(&text, workload)
+                .map_err(|error| EngineError(format!("plan file {path}: {error}")))?,
+        };
+        check_evaluation_times(workload, &parts.steps_ms)?;
+        if let Some(source) = parts.sources.iter().find(|source| {
             source
                 .label_columns
                 .iter()
@@ -153,7 +158,7 @@ impl EngineUnderTest for ClickHouseEngine {
             http: self.http.clone(),
             database,
             max_threads: self.server.max_threads,
-            sources: deployment
+            sources: parts
                 .sources
                 .iter()
                 .map(|source| SourceInsert {
@@ -161,39 +166,109 @@ impl EngineUnderTest for ClickHouseEngine {
                     source: source.clone(),
                 })
                 .collect(),
-            queries: query_ids
+            queries: parts
+                .queries
                 .into_iter()
-                .zip(&deployment.queries)
-                .zip(&plan.roots)
-                .map(|((id, sql), &root)| RootQuery {
+                .map(|query| RootQuery {
                     asked_from_ms: workload
-                        .query(&id)
-                        .and_then(|query| workload.asked_from_ms(query)),
-                    id,
-                    sql: sql.clone(),
-                    keeps_metric_name: matches!(
-                        plan.nodes[root].operator,
-                        PlanOperator::TimeRange {
-                            kind: RangeKind::Instant,
-                            ..
-                        }
-                    ),
+                        .query(&query.id)
+                        .and_then(|q| workload.asked_from_ms(q)),
+                    ..query
                 })
                 .collect(),
-            stored_tables: deployment.stored_tables.clone(),
-            summary: plan_summary(&plan, &deployment),
+            stored_tables: parts.stored_tables,
+            summary: parts.summary,
         };
         // TTL statements are never applied: the harness replays data, and a
         // TTL deletes by wall-clock time.
-        for statement in deployment
-            .tables
-            .iter()
-            .chain(&deployment.materialized_views)
-        {
+        for statement in &parts.statements {
             installed.run(statement, &[], None)?;
         }
         Ok(Box::new(installed))
     }
+}
+
+/// What an arm installs and runs, from a plan file or a hand-written
+/// deployment.
+struct ArmParts {
+    sources: Vec<SourceTable>,
+    /// Run in order at install.
+    statements: Vec<String>,
+    /// Per workload query, in order (`asked_from_ms` not yet set).
+    queries: Vec<RootQuery>,
+    /// Per query, the step its evaluation time must be a multiple of.
+    steps_ms: Vec<u64>,
+    stored_tables: Vec<String>,
+    summary: PlanSummary,
+}
+
+/// An ASAPPlanner plan file, translated.
+fn plan_parts(text: &str, workload: &WorkloadSpec) -> Result<ArmParts, String> {
+    let plan = PlanFile::from_json(text).map_err(|error| error.to_string())?;
+    let query_ids = query_ids_of(&plan, workload).map_err(|EngineError(error)| error)?;
+    let deployment = translate(&plan).map_err(|error| error.to_string())?;
+    Ok(ArmParts {
+        sources: deployment.sources.clone(),
+        statements: deployment
+            .tables
+            .iter()
+            .chain(&deployment.materialized_views)
+            .cloned()
+            .collect(),
+        queries: query_ids
+            .into_iter()
+            .zip(&deployment.queries)
+            .zip(&plan.roots)
+            .map(|((id, sql), &root)| RootQuery {
+                id,
+                sql: sql.clone(),
+                keeps_metric_name: matches!(
+                    plan.nodes[root].operator,
+                    PlanOperator::TimeRange {
+                        kind: RangeKind::Instant,
+                        ..
+                    }
+                ),
+                asked_from_ms: None,
+            })
+            .collect(),
+        steps_ms: deployment.query_time_steps_ms.clone(),
+        stored_tables: deployment.stored_tables.clone(),
+        summary: plan_summary(&plan, &deployment),
+    })
+}
+
+/// A hand-written deployment. Its queries are functions or aggregations of
+/// range selectors, so none keeps `__name__`.
+fn hand_written_parts(
+    hand_written: &HandWrittenDeployment,
+    workload: &WorkloadSpec,
+) -> Result<ArmParts, String> {
+    let checked = hand_written.check(workload)?;
+    Ok(ArmParts {
+        sources: hand_written.sources(),
+        statements: hand_written.statements().to_vec(),
+        queries: checked
+            .query_ids
+            .into_iter()
+            .zip(hand_written.query_sql())
+            .map(|(id, sql)| RootQuery {
+                id,
+                sql,
+                keeps_metric_name: false,
+                asked_from_ms: None,
+            })
+            .collect(),
+        steps_ms: checked.steps_ms,
+        stored_tables: hand_written.stored_tables().to_vec(),
+        summary: PlanSummary {
+            text: hand_written.script(),
+            node_kinds: Vec::new(),
+            stored_outputs: hand_written.stored_tables().to_vec(),
+            substitutions: hand_written.approximations(),
+            sharing_lost: Vec::new(),
+        },
+    })
 }
 
 /// Every evaluation time is a multiple of the evaluation interval from an
