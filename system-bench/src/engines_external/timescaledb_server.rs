@@ -899,7 +899,10 @@ impl EngineUnderTest for TimescaleDbEngine {
             schema,
             sources,
             queries,
-            refreshed_until_ms: None,
+            // Every sample is after the data start, a multiple of each
+            // bucket width; refreshing from -infinity instead would commit
+            // once per batch of empty buckets since the epoch.
+            refreshed_until_ms: workload.data_start_ms(),
             summary,
         };
         for statement in &statements[1..] {
@@ -927,7 +930,7 @@ struct TimescaleDbArm {
     schema: String,
     sources: Vec<SourceTable>,
     queries: Vec<QueryPlan>,
-    /// The end of the last refreshed ingest step.
+    /// The end of the last refreshed ingest step (at first, the data start).
     refreshed_until_ms: Option<i64>,
     summary: PlanSummary,
 }
