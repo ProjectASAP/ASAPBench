@@ -75,3 +75,79 @@ fn public_plans_translate() {
     }
     assert_eq!(failures, expected_refusals, "{failures:#?}");
 }
+
+/// Every plan of a run directory that `scripts/plan-suite.sh` wrote
+/// translates (`#[ignore]`: set `AQPBM_RUN_DIR` to the run directory; run
+/// with `--nocapture` for one line per plan): the ClickHouse and
+/// VictoriaMetrics capability variants with their engine's translator,
+/// `asap.exact` with ClickHouse's (the exact plans ClickHouse also runs).
+/// An equivalent-only plan must have no substitution. A variant's
+/// `<w>.no-plan.json` (the planner selected no plan) is listed, not failed.
+#[test]
+#[ignore = "needs a run directory (AQPBM_RUN_DIR)"]
+fn run_directory_plans_translate() {
+    let run = std::path::PathBuf::from(std::env::var("AQPBM_RUN_DIR").expect("AQPBM_RUN_DIR"));
+    let mut failures = Vec::new();
+    let mut variants: Vec<_> = std::fs::read_dir(run.join("plans"))
+        .expect("plans/")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    variants.sort();
+    for dir in variants {
+        let variant = dir.file_name().unwrap().to_string_lossy().to_string();
+        let clickhouse = variant.starts_with("clickhouse.") || variant == "asap.exact";
+        if !clickhouse && !variant.starts_with("victoriametrics.") {
+            continue;
+        }
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if let Some(workload) = name.strip_suffix(".no-plan.json") {
+                let reason = std::fs::read_to_string(&path).unwrap();
+                println!("{workload} {variant}: no plan {}", reason.trim());
+                continue;
+            }
+            let Some(workload) = name.strip_suffix(".plan.json") else {
+                continue;
+            };
+            let translated = system_bench::engines_external::plan_file::PlanFile::from_json(
+                &std::fs::read_to_string(&path).unwrap(),
+            )
+            .and_then(|plan| {
+                if clickhouse {
+                    clickhouse::translate(&plan)
+                        .map(|d| (d.substitutions, d.stored_tables.len(), d.queries.len()))
+                } else {
+                    victoriametrics::translate(&plan).map(|d| {
+                        (
+                            d.substitutions,
+                            d.stream_aggregations.len(),
+                            d.queries.len(),
+                        )
+                    })
+                }
+            });
+            match translated {
+                Err(error) => {
+                    println!("{workload} {variant}: refused: {error}");
+                    failures.push(format!("{workload} {variant}: {error}"));
+                }
+                Ok((substitutions, stored, queries)) => {
+                    println!(
+                        "{workload} {variant}: translates ({queries} queries, {stored} stored, \
+                         {} substitutions)",
+                        substitutions.len()
+                    );
+                    if variant.ends_with(".equivalent-only") && !substitutions.is_empty() {
+                        failures.push(format!("{workload} {variant}: {substitutions:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
