@@ -74,5 +74,7 @@ pub struct PlanevalCost {
     pub query_seconds: f64,
     pub compile_seconds: f64,
     pub samples_read_at_query: usize,
+    #[serde(default)]
+    pub raw_label_bytes_read_at_query: usize,
     pub state_bytes: usize,
 }

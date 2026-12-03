@@ -48,6 +48,7 @@ pub struct Cost {
     pub query_seconds: f64,
     pub compile_seconds: f64,
     pub samples_read_at_query: usize,
+    pub raw_label_bytes_read_at_query: usize,
     pub state_bytes: usize,
 }
 
@@ -55,14 +56,55 @@ fn samples(slices: &[Slice]) -> usize {
     slices.iter().map(|(_, points)| points.len()).sum()
 }
 
-fn state_bytes(state: &Batch) -> usize {
-    state
-        .to_rows()
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Date(_) => 4,
+        Value::Int64(_) | Value::Float64(_) | Value::Timestamp(_) => 8,
+        Value::Interval { .. } => 16,
+        Value::Utf8(text) => text.len(),
+        Value::List(values) | Value::Struct(values) => values.iter().map(value_bytes).sum(),
+        Value::Map(pairs) => pairs
+            .iter()
+            .map(|(key, value)| value_bytes(key) + value_bytes(value))
+            .sum(),
+        Value::Summary { .. } => 0,
+    }
+}
+
+fn state_bytes<'a>(states: impl Iterator<Item = &'a Batch>) -> usize {
+    let mut seen = BTreeSet::new();
+    let mut shared = BTreeMap::new();
+    let mut bytes = 0;
+    for batch in states {
+        for cell in batch.to_rows().iter().flatten() {
+            match cell {
+                Value::Summary { state, .. } => {
+                    if seen.insert(Arc::as_ptr(state) as *const () as usize) {
+                        bytes += state.approx_memory_bytes();
+                        if let Some((id, shared_bytes)) = state.shared_state() {
+                            shared.insert(id, shared_bytes);
+                        }
+                    }
+                }
+                plain => bytes += value_bytes(plain),
+            }
+        }
+    }
+    bytes + shared.values().sum::<usize>()
+}
+
+fn label_bytes(slices: &[Slice]) -> usize {
+    slices
         .iter()
-        .flatten()
-        .map(|cell| match cell {
-            Value::Summary { state, .. } => state.approx_memory_bytes(),
-            _ => 0,
+        .filter(|(_, points)| !points.is_empty())
+        .map(|(series, _)| {
+            series
+                .labels
+                .iter()
+                .map(|(name, value)| name.len() + value.len())
+                .sum::<usize>()
         })
         .sum()
 }
@@ -419,7 +461,8 @@ impl Driver {
             query_seconds,
             compile_seconds: refresh_compile_seconds + compile_seconds,
             samples_read_at_query: samples(&raw),
-            state_bytes: self.store.values().map(|s| state_bytes(&s.state)).sum(),
+            raw_label_bytes_read_at_query: label_bytes(&raw),
+            state_bytes: state_bytes(self.store.values().map(|s| &s.state)),
         };
         let reference_answers = match &self.reference {
             None => None,

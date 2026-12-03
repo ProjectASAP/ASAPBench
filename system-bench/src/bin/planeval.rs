@@ -215,6 +215,7 @@ async fn main() -> Result<()> {
                 query_seconds: cost.query_seconds,
                 compile_seconds: cost.compile_seconds,
                 samples_read_at_query: cost.samples_read_at_query,
+                raw_label_bytes_read_at_query: cost.raw_label_bytes_read_at_query,
                 state_bytes: cost.state_bytes,
             });
             answered.extend(

@@ -150,8 +150,12 @@ def query_costs(run_id, use_case, signal, exact_query, approx_query):
             rows.append(row(c["time"], "low_level", run_id, {**labels, "arm": arm}, "query_latency",
                             c["query_seconds"], "s"))
             rows.append(row(c["time"], "low_level", run_id, {**labels, "arm": arm}, "query_memory",
-                            c["state_bytes"] + c["samples_read_at_query"] * SAMPLE_BYTES, "bytes"))
+                            c["state_bytes"] + raw_bytes_read(c), "bytes"))
     return rows
+
+
+def raw_bytes_read(cost):
+    return cost["samples_read_at_query"] * SAMPLE_BYTES + cost.get("raw_label_bytes_read_at_query", 0)
 
 
 def mean(values):
@@ -170,6 +174,7 @@ def costs_of(query):
         "mean samples read at query": mean([c["samples_read_at_query"] for c in costs]),
         "peak raw sample bytes read at query": max((c["samples_read_at_query"] * SAMPLE_BYTES for c in costs),
                                                    default=None),
+        "peak raw bytes read at query, labels included": max((raw_bytes_read(c) for c in costs), default=None),
     }
 
 
