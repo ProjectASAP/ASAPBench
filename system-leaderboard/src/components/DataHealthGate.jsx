@@ -4,7 +4,7 @@ import "./DataHealthGate.css";
 function group(problems) {
   const byKind = new Map();
   for (const p of problems) {
-    const key = `${p.field}::${p.message}`;
+    const key = `${p.source ?? ""}::${p.field}::${p.message}`;
     const seen = byKind.get(key);
     if (seen) {
       seen.count += 1;
@@ -20,13 +20,16 @@ function ProblemList({ items }) {
   return (
     <ul className="data-health__list">
       {items.map((p) => (
-        <li key={`${p.field}::${p.message}`}>
+        <li key={`${p.source ?? ""}::${p.field}::${p.message}`}>
           <code className="data-health__field">{p.field}</code>
           <span className="data-health__message">{p.message}</span>
           <span className="data-health__where">
-            {p.count > 1
-              ? `${p.count} records, first at line ${p.firstLine}`
-              : `line ${p.firstLine}`}
+            {p.source ? `${p.source}: ` : ""}
+            {p.firstLine == null
+              ? `${p.count} records`
+              : p.count > 1
+                ? `${p.count} records, first at line ${p.firstLine}`
+                : `line ${p.firstLine}`}
           </span>
         </li>
       ))}
@@ -52,7 +55,7 @@ function FailurePanel({ error }) {
       <p className="data-health__lead">
         {versionOnly ? (
           <>
-            <code>data/all.jsonl</code> was written by a different version of{" "}
+            The published records were written by a different version of{" "}
             <code>scripts/system-leaderboard-data.py</code>. Nothing is damaged
             — the file simply predates the schema this app reads. Regenerate it
             with <code>scripts/leaderboard-data.sh web</code> or{" "}
@@ -61,10 +64,10 @@ function FailurePanel({ error }) {
           </>
         ) : (
           <>
-            <code>data/all.jsonl</code> is not what{" "}
+            The published records are not what{" "}
             <code>scripts/system-leaderboard-data.py</code> wrote. Rather than
             rank on values that may be wrong, the pages are held back until the
-            file is replaced.
+            files are replaced.
           </>
         )}
       </p>

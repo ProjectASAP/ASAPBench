@@ -1,0 +1,33 @@
+{
+  "catalog_version": 1,
+  "systems": {
+    "postgresql": {
+      "name": "TimescaleDB",
+      "description": "PostgreSQL with the timescaledb extension, set up as ClickBench's timescaledb entry: hits is a compressed hypertable; timescaledb_toolkit is installed."
+    }
+  },
+  "configurations": {
+    "clickhouse/exact": {
+      "name": "Exact",
+      "description": "ClickBench's ClickHouse queries, as written; exact answers."
+    },
+    "duckdb/exact": {
+      "name": "Exact",
+      "description": "ClickBench's DuckDB queries, as written; exact answers."
+    },
+    "postgresql/exact": {
+      "name": "Exact",
+      "description": "ClickBench's timescaledb queries, as written; exact answers."
+    },
+    "postgresql/approximate": {
+      "name": "approx_count_distinct rewrite",
+      "description": "ASAPBench's rewrite, not part of ClickBench: each query with COUNT(DISTINCT x) uses timescaledb_toolkit's distinct_count(approx_count_distinct(x)) instead (HyperLogLog++ at the toolkit's default size), computed from the stored rows at every query. Queries without COUNT(DISTINCT) are not run."
+    }
+  },
+  "workloads": {
+    "clickbench-hits": {
+      "name": "ClickBench hits",
+      "description": "ClickBench's 43 queries over its hits table of web analytics events, each system in its own dialect from the ClickBench repository."
+    }
+  }
+}

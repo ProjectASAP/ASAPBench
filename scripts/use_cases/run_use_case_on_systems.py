@@ -17,10 +17,12 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dataset_tools"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bounds
 import cases
 import data_root
+import leaderboard_catalog
 import run_use_case as in_process
 import scenario
 from approx_rows import row, write_run
@@ -1004,10 +1006,13 @@ def returned_by_time(query):
 
 
 def evaluation_counts(query):
-    returned = [c.get("series_returned") for c in query.get("costs", [])]
+    costs = query.get("costs", [])
+    returned = [c.get("series_returned") for c in costs]
+    seconds = [c["query_seconds"] for c in costs if isinstance(c.get("query_seconds"), (int, float))]
     return {"evaluations": query.get("evaluations", len(returned)),
             "failed evaluations": query.get("failed_evaluations", 0),
-            "empty evaluations": sum(r == 0 for r in returned)}
+            "empty evaluations": sum(r == 0 for r in returned),
+            "median query ms": statistics.median(seconds) * 1000 if seconds else None}
 
 
 def plan_text(plans, query):
@@ -1111,6 +1116,10 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
         report = {
             "spec": spec_path,
             "use_case": use_case_label(spec),
+            "workload": name,
+            "reference": names[0],
+            "candidate": names[1],
+            "arm": arm,
             "start_ms": spec["start_ms"],
             "duration_ms": spec["duration_ms"],
             "queries": len(spec["queries"]),
@@ -1137,6 +1146,8 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             json.dump(report, f, indent=1)
         print(f"{name} {arm}: {report[f'supported by {names[1]}']} of {len(spec['queries'])} queries supported by "
               f"{names[1]} in {len(groups)} instances; {out}", file=sys.stderr)
+        leaderboard_catalog.write_sidecar(workdir, *leaderboard_catalog.spec_catalog(
+            [out], leaderboard_catalog.load_texts()))
 
 
 def main(argv=None):
@@ -1253,6 +1264,9 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             continue
         details = {
             "arm": arm_details(args, arm),
+            "arm_name": arm,
+            "reference": names[0],
+            "candidate": names[1],
             "trial": trial,
             "plans": {q["id"]: plan_text(plans, q) for q in spec["queries"] if q["id"] not in unsupported},
             "unsupported": {q: f"not supported by {names[1]}: {reason}" for q, reason in unsupported.items()},
@@ -1278,6 +1292,9 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             details["rules"] = {name: rule["description"] for name, rule in case["rules"].items()}
             details["signal_dashboards"] = {name: "rules" for name in case["rules"]}
         write_arm(args.data, case, run_id, exact, approx, unsupported, details, spec, names[1])
+        runs = os.path.join(args.data, "runs")
+        leaderboard_catalog.write_sidecar(runs, *leaderboard_catalog.use_case_catalog(
+            os.path.join(runs, "index.json"), leaderboard_catalog.load_texts()))
 
 
 if __name__ == "__main__":

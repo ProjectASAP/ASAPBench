@@ -1,19 +1,9 @@
-export function formatConfig(item) {
-  return item.configuration ?? "—";
-}
-
 export function runLabel(item) {
   return `${item.system}/${item.configuration}`;
 }
 
-export function workloadsOf(records) {
-  return [...new Set(records.map((r) => r.workload))];
-}
-
-export function benchmarkLabel(benchmark) {
-  if (benchmark === "one-shot") return "One-shot SQL";
-  if (benchmark === "periodic") return "Periodic PromQL";
-  return benchmark ?? "—";
+export function benchmarkLabel(benchmark, catalog) {
+  return catalog?.benchmarks?.[benchmark]?.name ?? benchmark ?? "—";
 }
 
 export function finiteNumber(v) {
@@ -39,29 +29,24 @@ export function insertThroughput(item) {
   return finiteNumber(item.ingest_samples_per_second);
 }
 
-export function queryThroughput(item) {
-  if (item.benchmark === "periodic") {
-    const ms = finiteNumber(item.median_query_ms);
-    return ms ? 1000 / ms : null;
-  }
+export function answeredPerHotSecond(item) {
+  if (item.benchmark !== "one-shot") return null;
   const total = finiteNumber(item.total_hot_seconds);
   return total ? item.answered_count / total : null;
 }
 
-export function queryLatencySeconds(item) {
-  if (item.benchmark === "periodic") {
-    const ms = finiteNumber(item.median_query_ms);
-    return ms != null ? ms / 1000 : null;
-  }
-  return finiteNumber(item.geomean_hot_seconds);
+export function inverseMedianLatency(item) {
+  if (item.benchmark !== "periodic") return null;
+  const ms = finiteNumber(item.median_query_ms);
+  return ms ? 1000 / ms : null;
 }
 
 export function fmtMemory(bytes) {
   if (isInfinite(bytes)) return "∞";
   if (bytes == null) return "—";
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${Math.round(bytes)} B`;
 }
 
@@ -91,17 +76,28 @@ export function fmtSpeedup(v) {
   return `${v.toFixed(2)}×`;
 }
 
+export function fmtRatio(v) {
+  if (v == null || !Number.isFinite(v)) return "—";
+  return `${v >= 10 ? v.toFixed(1) : v.toFixed(2)}×`;
+}
+
+export function instancesNote(item) {
+  if (!(item.instances > 1)) return null;
+  return `${item.instances} instances, each written all the data: cost totals are not comparable with a single instance`;
+}
+
 export function accuracyRows(item) {
+  const reference = item.error_reference ?? "not recorded";
   const rows = [
     {
       label: "Max relative error",
       value: fmtError(item.max_relative_error),
-      sub: "worst query",
+      sub: `worst query, against ${reference}`,
     },
     {
       label: "Median relative error",
       value: fmtError(item.median_relative_error),
-      sub: "middle query",
+      sub: `middle query, against ${reference}`,
     },
   ];
   if (item.compared_count != null) {
@@ -119,4 +115,25 @@ export function accuracyRows(item) {
     });
   }
   return rows;
+}
+
+export function fmtSpeed(ratio) {
+  if (ratio == null || !Number.isFinite(ratio)) return "—";
+  if (ratio < 1) return `${fmtRatio(1 / ratio)} faster`;
+  if (ratio > 1) return `${fmtRatio(ratio)} slower`;
+  return "same";
+}
+
+export function fmtCount(answered, total) {
+  return `${answered ?? "—"} / ${total ?? "—"}`;
+}
+
+export function fmtMs(v) {
+  const n = finiteNumber(v);
+  return n == null ? "—" : `${n.toFixed(2)} ms`;
+}
+
+export function fmtCpu(v) {
+  const n = finiteNumber(v);
+  return n == null ? "—" : `${n.toFixed(1)} s`;
 }

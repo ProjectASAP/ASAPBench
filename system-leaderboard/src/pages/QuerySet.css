@@ -1,0 +1,148 @@
+.page {
+  padding: 20px;
+  max-width: 1400px;
+}
+
+.kind {
+  color: #555;
+  margin-top: -8px;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 16px;
+  margin: 16px 0;
+}
+
+.facts dt {
+  font-weight: bold;
+}
+
+.facts dd {
+  margin: 0;
+}
+
+.section-note {
+  color: #555;
+  max-width: 900px;
+}
+
+.name-cell {
+  text-align: left !important;
+}
+
+.cell-id {
+  color: #888;
+  font-size: 0.8em;
+}
+
+.cell-sub {
+  color: #777;
+  font-size: 0.8em;
+}
+
+.pending {
+  color: #888;
+  font-style: italic;
+  font-size: 0.9em;
+}
+
+.pending-banner {
+  background: #f6f6f6;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin: 16px 0;
+}
+
+.pending-banner ul {
+  margin: 6px 0 0;
+}
+
+.rules-cell {
+  text-align: left !important;
+  font-size: 0.85em;
+}
+
+.wide-table {
+  overflow-x: auto;
+}
+
+.results-table.compact th,
+.results-table.compact td {
+  padding: 6px 8px;
+  font-size: 0.85em;
+}
+
+.query-cell {
+  text-align: left !important;
+  max-width: 360px;
+}
+
+.query-text {
+  font-family: monospace;
+  font-size: 0.8em;
+  color: #666;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cell-none {
+  color: #aaa;
+}
+
+.cell-bad {
+  color: #a33;
+}
+
+.set-list {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.set-card {
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.set-card h3 {
+  margin: 0 0 6px;
+}
+
+.chart-box {
+  width: 100%;
+  max-width: 900px;
+  height: 420px;
+}
+
+.chart-tip {
+  background: white;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 0.9em;
+}
+
+.chart-legend {
+  list-style: none;
+  padding: 0;
+  font-size: 0.9em;
+}
+
+.chart-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+
+.pair-queries {
+  margin-top: 12px;
+}

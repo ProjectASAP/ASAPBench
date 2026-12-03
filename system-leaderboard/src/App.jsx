@@ -1,12 +1,9 @@
 import { Routes, Route } from "react-router-dom";
 import Navbar from "./components/Navbar";
 import Home from "./pages/Home";
-import ResultTable from "./pages/ResultTable";
-import AccuracyVsCost from "./pages/AccuracyVsCost";
+import QuerySet from "./pages/QuerySet";
 import ResultDetails from "./pages/ResultDetails";
-import Throughput from "./pages/Throughput";
-import Visualization from "./pages/Visualization";
-import DecisionSupport from "./pages/DecisionSupport";
+import SourcesBar from "./components/SourcesBar";
 import { BenchmarkDataProvider } from "./context/BenchmarkDataContext";
 import DataHealthGate from "./components/DataHealthGate";
 
@@ -14,16 +11,13 @@ function App() {
   return (
     <BenchmarkDataProvider>
       <Navbar />
+      <SourcesBar />
 
       <DataHealthGate>
         <Routes>
           <Route path="/" element={<Home />} />
-          <Route path="/results" element={<ResultTable />} />
+          <Route path="/sets/:benchmark/:workload" element={<QuerySet />} />
           <Route path="/results/:index" element={<ResultDetails />} />
-          <Route path="/accuracy-vs-cost" element={<AccuracyVsCost />} />
-          <Route path="/throughput" element={<Throughput />} />
-          <Route path="/visualization" element={<Visualization />} />
-          <Route path="/decision" element={<DecisionSupport />} />
         </Routes>
       </DataHealthGate>
     </BenchmarkDataProvider>

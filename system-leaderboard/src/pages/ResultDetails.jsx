@@ -2,10 +2,14 @@ import { Link, useParams } from "react-router-dom";
 import { useBenchmarkData } from "../hooks/useBenchmarkData";
 import ModeBadge from "../components/ModeBadge";
 import BaselineLink from "../components/BaselineLink";
+import { SourceTag } from "../components/RecordName";
+import { descriptionOf, nameOf } from "../utils/catalog";
 import {
   benchmarkLabel,
   insertThroughput,
-  queryThroughput,
+  answeredPerHotSecond,
+  inverseMedianLatency,
+  instancesNote,
   fmtMemory,
   fmtRate,
   fmtSeconds,
@@ -112,6 +116,7 @@ function PeriodicQueries({ queries }) {
           <th>PromQL</th>
           <th>Status</th>
           <th>Plan</th>
+          <th>Median latency</th>
           <th>Max Error (%)</th>
         </tr>
       </thead>
@@ -122,7 +127,40 @@ function PeriodicQueries({ queries }) {
             <td style={textCell}>{q.text ?? "-"}</td>
             <td>{q.status}</td>
             <td style={textCell}>{q.reason ?? q.plan ?? "-"}</td>
+            <td>{fmtMs(q.median_query_ms)}</td>
             <td>{fmtError(q.max_relative_error)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function cellText(value) {
+  if (value == null) return "—";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function GenericQueries({ queries }) {
+  const keys = [...new Set(queries.flatMap((q) => Object.keys(q)))];
+  return (
+    <table className="results-table">
+      <thead>
+        <tr>
+          {keys.map((k) => (
+            <th key={k}>{k}</th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {queries.map((q, i) => (
+          <tr key={q.query ?? i}>
+            {keys.map((k) => (
+              <td key={k} style={k === "text" ? textCell : undefined}>
+                {cellText(q[k])}
+              </td>
+            ))}
           </tr>
         ))}
       </tbody>
@@ -132,7 +170,7 @@ function PeriodicQueries({ queries }) {
 
 function ResultDetails() {
   const { index } = useParams();
-  const { records, loading } = useBenchmarkData();
+  const { records, loading, catalog } = useBenchmarkData();
 
   if (loading) {
     return <div style={{ padding: "20px" }}>Loading…</div>;
@@ -143,123 +181,198 @@ function ResultDetails() {
     return (
       <div style={{ padding: "20px" }}>
         <p>Run not found.</p>
-        <Link to="/results" className="back-link">
-          ← Back to Results
+        <Link to="/" className="back-link">
+          ← All query sets
         </Link>
       </div>
     );
   }
 
   const oneShot = item.benchmark === "one-shot";
+  const periodic = item.benchmark === "periodic";
   const insert = insertThroughput(item);
-  const query = queryThroughput(item);
   const accs = accuracyRows(item);
   const queries = item.queries ?? [];
+  const instances = instancesNote(item);
+  const descriptions = [
+    ["System", descriptionOf(catalog, "system", item)],
+    ["Configuration", descriptionOf(catalog, "configuration", item)],
+    ["Workload", descriptionOf(catalog, "workload", item)],
+  ].filter(([, text]) => text);
 
   return (
     <div className="detail-page">
-      <Link to="/results" className="back-link">
-        ← Back to Results
+      <Link
+        to={`/sets/${encodeURIComponent(item.benchmark)}/${encodeURIComponent(item.workload)}`}
+        className="back-link"
+      >
+        ← {nameOf(catalog, "workload", item)}
       </Link>
 
       <header className="detail-header">
         <h1>
-          {item.system} · {item.configuration}
+          {nameOf(catalog, "system", item)} ·{" "}
+          {nameOf(catalog, "configuration", item)}
+          <SourceTag item={item} />
         </h1>
         <div className="badges">
           <ModeBadge mode={item.mode} />
-          <span className="badge">{item.workload}</span>
-          <span className="badge">{benchmarkLabel(item.benchmark)}</span>
+          <span className="badge">{nameOf(catalog, "workload", item)}</span>
+          <span className="badge">
+            {benchmarkLabel(item.benchmark, catalog)}
+          </span>
           {item.mode === "approximate" && (
             <span className="badge">
               compared with <BaselineLink records={records} item={item} />
             </span>
           )}
+          <span className="badge">from {item.source ?? "—"}</span>
         </div>
+        {descriptions.map(([label, text]) => (
+          <p key={label} style={{ margin: "6px 0", color: "#555" }}>
+            <strong>{label}:</strong> {text}
+          </p>
+        ))}
+        {instances && (
+          <p style={{ margin: "6px 0", color: "#b35c00" }}>⚠ {instances}</p>
+        )}
+        {item.pending?.length > 0 && (
+          <p style={{ margin: "6px 0", color: "#666" }}>
+            Awaiting a rerun, so left out: {item.pending.join(", ")}.
+          </p>
+        )}
       </header>
 
-      <Card title="Throughput">
-        <Stat
-          label="Query throughput"
-          value={fmtRate(query)}
-          sub={
-            oneShot
-              ? "answered queries / total hot time"
-              : "1000 / median query latency"
-          }
-        />
-        {!oneShot && (
-          <Stat
-            label="Insert throughput"
-            value={fmtRate(insert)}
-            sub="samples per second"
-          />
-        )}
-        <Stat
-          label="Speedup over baseline"
-          value={fmtSpeedup(item.speedup_over_baseline)}
-          sub={
-            item.mode === "exact"
-              ? "exact reference"
-              : oneShot
-                ? "geomean per-query speedup"
-                : "median latency ratio"
-          }
-        />
-      </Card>
+      {!oneShot && !periodic && (
+        <section className="detail-card">
+          <h2>Measurements</h2>
+          <div className="stat-grid">
+            {Object.entries(item)
+              .filter(
+                ([k, v]) =>
+                  k !== "queries" && (v == null || typeof v !== "object"),
+              )
+              .map(([k, v]) => (
+                <Stat key={k} label={k} value={cellText(v)} />
+              ))}
+          </div>
+        </section>
+      )}
 
-      <Card title="Timing (query)">
-        {oneShot ? (
-          <>
+      {(oneShot || periodic) && (
+        <>
+          <Card title="Throughput">
             <Stat
-              label="Total hot time"
-              value={fmtSeconds(item.total_hot_seconds)}
-              sub="sum of answered queries"
+              label={
+                oneShot ? "Answered / total hot time" : "1 / median latency"
+              }
+              value={fmtRate(
+                oneShot
+                  ? answeredPerHotSecond(item)
+                  : inverseMedianLatency(item),
+              )}
+              sub={
+                oneShot
+                  ? "answered queries / total hot time"
+                  : "one query at the median latency"
+              }
             />
+            {!oneShot && (
+              <Stat
+                label="Insert throughput"
+                value={fmtRate(insert)}
+                sub="samples per second"
+              />
+            )}
             <Stat
-              label="Geomean hot time"
-              value={fmtSeconds(item.geomean_hot_seconds)}
-              sub="per answered query"
+              label="Speedup over baseline"
+              value={fmtSpeedup(item.speedup_over_baseline)}
+              sub={
+                item.mode === "exact"
+                  ? "exact reference"
+                  : oneShot
+                    ? "geomean per-query speedup, queries both answered"
+                    : "ratio of whole-run median latencies"
+              }
             />
-            <Stat
-              label="Load time"
-              value={fmtSeconds(item.load_seconds)}
-              sub="table load"
-            />
-          </>
-        ) : (
-          <>
-            <Stat label="Median latency" value={fmtMs(item.median_query_ms)} />
-            <Stat label="p99 latency" value={fmtMs(item.p99_query_ms)} />
-            <Stat
-              label="CPU time"
-              value={fmtSeconds(item.cpu_seconds)}
-              sub="whole run"
-            />
-          </>
-        )}
-      </Card>
+          </Card>
 
-      <Card title="Memory">
-        <Stat
-          label="Peak memory"
-          value={fmtMemory(item.peak_memory_bytes)}
-          sub={oneShot ? "largest query" : "resident, all instances"}
-        />
-        {oneShot ? (
-          <Stat
-            label="Data size"
-            value={fmtMemory(item.data_size_bytes)}
-            sub="loaded table"
-          />
-        ) : (
-          <Stat
-            label="Disk"
-            value={fmtMemory(item.disk_bytes)}
-            sub="stored after the run"
-          />
-        )}
-      </Card>
+          <Card title="Timing (query)">
+            {oneShot ? (
+              <>
+                <Stat
+                  label="Total hot time"
+                  value={fmtSeconds(item.total_hot_seconds)}
+                  sub="sum of answered queries"
+                />
+                <Stat
+                  label="Geomean hot time"
+                  value={fmtSeconds(item.geomean_hot_seconds)}
+                  sub="per answered query"
+                />
+                <Stat
+                  label="Load time"
+                  value={fmtSeconds(item.load_seconds)}
+                  sub="table load"
+                />
+              </>
+            ) : (
+              <>
+                <Stat
+                  label="Median latency"
+                  value={fmtMs(item.median_query_ms)}
+                />
+                <Stat label="p99 latency" value={fmtMs(item.p99_query_ms)} />
+                <Stat
+                  label="Query CPU"
+                  value={fmtSeconds(item.query_cpu_seconds)}
+                  sub="server CPU around the evaluations"
+                />
+                <Stat
+                  label="Ingest CPU"
+                  value={fmtSeconds(item.ingest_cpu_seconds)}
+                  sub="server CPU around the writes"
+                />
+                <Stat
+                  label="CPU time"
+                  value={fmtSeconds(item.cpu_seconds)}
+                  sub="whole run"
+                />
+              </>
+            )}
+          </Card>
+
+          <Card title="Memory">
+            <Stat
+              label="Peak memory"
+              value={fmtMemory(item.peak_memory_bytes)}
+              sub={
+                oneShot ? "largest query" : "resident, summed over instances"
+              }
+            />
+            {periodic && (
+              <Stat
+                label="Largest instance"
+                value={fmtMemory(item.largest_instance_peak_memory_bytes)}
+                sub="peak resident of one instance"
+              />
+            )}
+            {oneShot ? (
+              <Stat
+                label="Data size"
+                value={fmtMemory(item.data_size_bytes)}
+                sub="loaded table"
+              />
+            ) : (
+              <Stat
+                label="Disk"
+                value={fmtMemory(item.disk_bytes)}
+                sub="stored after the run"
+              />
+            )}
+          </Card>
+        </>
+      )}
 
       <Card title="Accuracy">
         {accs.map((a) => (
@@ -269,7 +382,9 @@ function ResultDetails() {
 
       <Card title="Run setup">
         <Stat label="Workload" value={item.workload} />
-        <Stat label="Benchmark" value={benchmarkLabel(item.benchmark)} />
+        <Stat label="System id" value={item.system} />
+        <Stat label="Configuration id" value={item.configuration} />
+        <Stat label="Benchmark" value={item.benchmark} />
         <Stat
           label="Answered"
           value={`${item.answered_count} / ${item.query_count}`}
@@ -294,8 +409,10 @@ function ResultDetails() {
         <h2>Queries ({queries.length})</h2>
         {oneShot ? (
           <OneShotQueries queries={queries} />
-        ) : (
+        ) : periodic ? (
           <PeriodicQueries queries={queries} />
+        ) : (
+          <GenericQueries queries={queries} />
         )}
       </section>
 

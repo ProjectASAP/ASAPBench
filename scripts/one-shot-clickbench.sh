@@ -179,4 +179,5 @@ PY
 
 DUCKDB=$duckdb DUCKDB_DATABASE=${DUCKDB_DATABASE:-$run/hits.duckdb} \
   APPROXIMATE_QUERIES=${APPROXIMATE_QUERIES:-1 2 3 4 8 21 30} \
+  LEADERBOARD_TEXTS="$(dirname "$0")/leaderboard-catalog-clickbench.json${LEADERBOARD_TEXTS:+ $LEADERBOARD_TEXTS}" \
   "$(dirname "$0")/one-shot-workload.sh" "$workload" "$data" "$run"
