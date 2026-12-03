@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::harness::benchmark_external::{median_of, relative_error};
-use crate::harness::one_shot::{OneShotResult, QueryRecord, QueryTime, ResultTable, RunRecord};
+use crate::harness::one_shot::{
+    OneShotResult, QueryRecord, QueryTime, ResultTable, ResultValue, RunRecord,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ConfigurationName {
@@ -45,6 +47,28 @@ pub struct TableComparison {
     pub extra_groups: usize,
 }
 
+fn compare_values(left: &ResultValue, right: &ResultValue) -> std::cmp::Ordering {
+    match (left.as_number(), right.as_number()) {
+        (Some(left), Some(right)) => left.total_cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => left.key_text().cmp(&right.key_text()),
+    }
+}
+
+fn rows_in_value_order(table: &ResultTable) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..table.rows.len()).collect();
+    order.sort_by(|&left, &right| {
+        table.rows[left]
+            .iter()
+            .zip(&table.rows[right])
+            .map(|(left, right)| compare_values(left, right))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    order
+}
+
 pub fn compare_tables(
     answer: &ResultTable,
     truth: &ResultTable,
@@ -69,19 +93,22 @@ pub fn compare_tables(
         ));
     }
     let keyed = |table: &ResultTable| -> BTreeMap<Vec<String>, usize> {
+        if group_by_column_positions.is_empty() {
+            return rows_in_value_order(table)
+                .into_iter()
+                .enumerate()
+                .map(|(rank, index)| (vec![rank.to_string()], index))
+                .collect();
+        }
         table
             .rows
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                let key = if group_by_column_positions.is_empty() {
-                    vec![index.to_string()]
-                } else {
-                    group_by_column_positions
-                        .iter()
-                        .map(|position| row[*position].key_text())
-                        .collect()
-                };
+                let key = group_by_column_positions
+                    .iter()
+                    .map(|position| row[*position].key_text())
+                    .collect();
                 (key, index)
             })
             .collect()
@@ -388,8 +415,11 @@ pub fn one_shot_report(
                 let truth_table = truth_query
                     .and_then(|other| other.runs.iter().find_map(|run| run.result.as_ref()));
                 if let (Some(truth_query), Some(truth_table)) = (truth_query, truth_table) {
-                    row.truth_runs_agree = Some(runs_agree(truth_query, truth_table));
-                    accuracy(&mut row, query, truth_table, result);
+                    let agree = runs_agree(truth_query, truth_table);
+                    row.truth_runs_agree = Some(agree);
+                    if agree {
+                        accuracy(&mut row, query, truth_table, result);
+                    }
                 }
             }
             rows.push(row);
@@ -654,7 +684,7 @@ impl OneShotReport {
     pub fn summary_markdown(&self) -> String {
         let mut text = String::new();
         if let Some(truth) = &self.truth {
-            text.push_str(&format!("Accuracy against {truth}.\n\n"));
+            text.push_str(&format!("Accuracy against {truth}. The rows of a query without group columns are matched in value order, not by position; a query whose truth runs disagree with each other gets no accuracy, as the query does not fix its answer.\n\n"));
         }
         text.push_str(
             "Wall time is measured by the harness around each run, from handing the query to the adapter to getting the parsed answer back, so it includes starting a process or connecting when the adapter does that for each run. Query time is what speedups divide, hot median by hot median; it leaves out starting a process, as ClickBench does.\n\n",

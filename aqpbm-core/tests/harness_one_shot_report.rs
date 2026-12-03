@@ -42,7 +42,7 @@ fn missing_and_extra_groups_are_counted() {
 }
 
 #[test]
-fn without_group_columns_rows_are_matched_by_position() {
+fn without_group_columns_rows_are_matched_in_value_order() {
     let truth = table(vec![vec![n(10.0), t("x"), n(4.0)]]);
     let answer = table(vec![vec![n(9.0), t("y"), n(4.0)]]);
     let comparison = compare_tables(&answer, &truth, &[]).unwrap();
@@ -50,6 +50,19 @@ fn without_group_columns_rows_are_matched_by_position() {
     assert_eq!(comparison.differing_text_cells, 1);
     assert!(compare_tables(&table(vec![vec![n(1.0)]]), &truth, &[]).is_err());
     assert!(compare_tables(&answer, &truth, &[5]).is_err());
+    let tied = table(vec![
+        vec![t("b"), n(2.0)],
+        vec![t("a"), n(1.0)],
+        vec![t("c"), n(3.0)],
+    ]);
+    let reordered = table(vec![
+        vec![t("a"), n(1.0)],
+        vec![t("c"), n(3.0)],
+        vec![t("b"), n(2.0)],
+    ]);
+    let comparison = compare_tables(&reordered, &tied, &[]).unwrap();
+    assert_eq!(comparison.max_relative_error, Some(0.0));
+    assert_eq!(comparison.differing_text_cells, 0);
 }
 
 fn run(seconds: f64, value: f64, exact: Option<bool>) -> RunRecord {
@@ -253,7 +266,7 @@ fn empty_results_compare_whatever_their_header() {
 }
 
 #[test]
-fn a_truth_whose_runs_differ_is_flagged_and_one_run_gives_no_speedup() {
+fn a_truth_whose_runs_differ_is_flagged_scores_nothing_and_one_run_gives_no_speedup() {
     let mut differing = run(2.0, 100.0, None);
     differing.result = Some(table(vec![vec![n(99.0)]]));
     let results = vec![
@@ -269,6 +282,8 @@ fn a_truth_whose_runs_differ_is_flagged_and_one_run_gives_no_speedup() {
     let report = one_shot_report(&results, Some(&truth), std::slice::from_ref(&truth)).unwrap();
     assert_eq!(report.rows[0].truth_runs_agree, Some(false));
     assert_eq!(report.rows[1].truth_runs_agree, Some(false));
+    assert_eq!(report.rows[1].max_relative_error, None);
+    assert_eq!(report.rows[1].differing_text_cells, None);
     assert_eq!(report.rows[1].hot_median_wall_seconds, None);
     assert_eq!(report.rows[1].speedups[0].1, None);
     assert!(report
