@@ -4,6 +4,21 @@
   "description": "Flattened form of the [`Record`]s that share one (sketch, impl,\nsketch_config, dataset) identity: one row per invocation, where the record\nstream writes one per measurement. Built by `aqpbm-cli`'s `flatten_record`.\nLives beside [`Record`] because it is a JSONL wire shape, not CLI logic.",
   "type": "object",
   "properties": {
+    "core": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "core_busy_max": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
     "heap_bytes_net": {
       "description": "Net bytes the tracking allocator attributes to this sketch's lifetime —\n**measured**, where [`Self::memory_bytes`] is a self-reported formula.\nIts own field, so a gap between the two stays visible. Needs `heap-track`.",
       "type": [
@@ -90,6 +105,12 @@
     },
     "language": {
       "$ref": "#/$defs/Language"
+    },
+    "marks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     },
     "memory_bytes": {
       "type": [

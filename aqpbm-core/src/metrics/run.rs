@@ -38,4 +38,8 @@ pub struct RunMetrics {
     /// rather than an opaque blob so the fold covers every key across runs
     /// without knowing any algorithm's shape.
     pub scores: Option<BTreeMap<String, f64>>,
+    pub core: Option<usize>,
+    pub core_busy_before: Option<f64>,
+    pub core_busy_after: Option<f64>,
+    pub marks: Vec<String>,
 }

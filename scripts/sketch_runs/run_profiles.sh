@@ -79,6 +79,7 @@ ALGORITHMS="${ALGORITHMS:-$ALGORITHMS_DEFAULT}"
 # ── Tune these ──────────────────────────────────────────────────
 RUNS=5
 WARMUP=2
+PIN_CORE="${PIN_CORE:-2}"
 SIZE=1000000
 CARDINALITY=100000
 ZIPF_S=1.1
@@ -121,6 +122,7 @@ bench() {
             --variant  "$variant" --library asap_sketchlib --config "$config" \
             --runs      "$RUNS" \
             --warmup-runs "$WARMUP" \
+            --core      "$PIN_CORE" \
             --operations insert --metrics throughput,cpu,memory \
             --report    "$OUT_DIR/${algorithm}_${label}.jsonl" \
             "$@"

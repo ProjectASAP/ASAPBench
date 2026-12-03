@@ -28,6 +28,6 @@ pub use benchmark_result::{
 pub use error::RunError;
 pub use measure::{
     measure, record_calls, runs_for, MeasureConfig, Measurement, Pass, Report, RunOutcome,
-    MIN_MERGE_SHARDS,
+    DEFAULT_MAX_CORE_BUSY_FRACTION, MIN_MERGE_SHARDS,
 };
 pub use metrics::{LatencyRecorder, LatencySnapshot, MetricsMask, RunMetrics};

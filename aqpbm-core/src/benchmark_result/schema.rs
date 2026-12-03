@@ -240,6 +240,14 @@ pub struct BenchSection {
     pub trial: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial_mode: Option<TrialMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_busy_before_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_busy_after_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<String>,
 }
 
 /// Aggregate across N samples: mean / stddev / optional 95% CI, plus the raw
@@ -317,6 +325,12 @@ pub struct MergedRecord {
     pub heap_bytes_net: Option<u64>,
     /// High-water mark of the same counter across construction and insert.
     pub heap_bytes_peak: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_busy_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<String>,
 
     // One slot per operation, and within a slot one field per metric. A
     // measurement is named by both, so a flattened row that named only one of
@@ -503,6 +517,9 @@ pub fn merged_record_schema_json() -> String {
         memory_bytes: None,
         heap_bytes_net: None,
         heap_bytes_peak: None,
+        core: None,
+        core_busy_max: None,
+        marks: Vec::new(),
         insert: InsertMetrics::default(),
         query: QueryMetrics::default(),
         merge: MergeMetrics::default(),

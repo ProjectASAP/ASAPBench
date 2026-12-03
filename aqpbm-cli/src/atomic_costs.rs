@@ -453,6 +453,9 @@ mod tests {
             memory_bytes: Some(12_288),
             heap_bytes_net: None,
             heap_bytes_peak: None,
+            core: None,
+            core_busy_max: None,
+            marks: Vec::new(),
             insert: InsertMetrics {
                 throughput_items_per_sec: Some(stats(1_000_000.0)),
                 wall_time_ms: Some(stats(1000.0)),

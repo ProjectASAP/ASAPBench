@@ -201,6 +201,19 @@ pub struct SketchbenchArgs {
     /// cache measure the wrong thing.
     #[arg(long, default_value_t = 3, help_heading = "Repetition")]
     pub warmup_runs: usize,
+    #[arg(
+        long,
+        help_heading = "Repetition",
+        help = "Pin the measuring thread to this core and check the core is idle around every run; omitted, or with --workers above 1: not pinned and not checked, and each record says so"
+    )]
+    pub core: Option<usize>,
+    #[arg(
+        long,
+        default_value_t = aqpbm_core::DEFAULT_MAX_CORE_BUSY_FRACTION,
+        help_heading = "Repetition",
+        help = "A core busier than this fraction before a run refuses it; after a run, marks it"
+    )]
+    pub max_core_busy: f64,
     /// Re-execute the whole invocation in this many separate processes and
     /// report the 95% CI over their means. The only setting that makes `ci95`
     /// appear. At 1 no interval is claimed. Costs R times the wall clock.
