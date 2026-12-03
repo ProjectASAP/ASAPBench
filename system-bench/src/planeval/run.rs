@@ -16,6 +16,9 @@ use asap_types::ir::NonASAPOp;
 use futures::{executor::block_on, StreamExt};
 
 use usecase_study::data::{between, up_to, Series, Slice};
+use usecase_study::output::JobMeasurement;
+
+use super::measured::EvaluationProtocol;
 
 pub type Answer = (BTreeMap<String, String>, f64);
 
@@ -33,6 +36,7 @@ pub struct Driver {
     reference: Option<InstallablePlan>,
     metrics: BTreeSet<String>,
     max_bytes: usize,
+    measuring: Option<EvaluationProtocol>,
 }
 
 pub struct Evaluation {
@@ -51,6 +55,15 @@ pub struct Cost {
     pub samples_read_at_query: usize,
     pub raw_label_bytes_read_at_query: usize,
     pub state_bytes: usize,
+    pub refresh_job: JobMeasurement,
+    pub query_job: JobMeasurement,
+}
+
+struct Refreshed {
+    built: BTreeMap<u64, (Batch, (i64, i64))>,
+    views_refreshed: usize,
+    samples_ingested: usize,
+    untimed: Untimed,
 }
 
 fn samples(slices: &[Slice]) -> usize {
@@ -335,7 +348,13 @@ impl Driver {
             reference,
             metrics,
             max_bytes: Limits::default().max_bytes,
+            measuring: Some(EvaluationProtocol::single_run()),
         })
+    }
+
+    pub fn with_protocol(mut self, measuring: EvaluationProtocol) -> Driver {
+        self.measuring = Some(measuring);
+        self
     }
 
     pub fn with_max_bytes(mut self, max_bytes: usize) -> Driver {
@@ -358,14 +377,18 @@ impl Driver {
             .collect()
     }
 
-    pub fn evaluate(&mut self, series: &[Series], evaluation_ms: i64) -> Result<Evaluation> {
-        let dag = &self.plan.dag;
-        let mut views_refreshed = 0;
-        let mut samples_ingested = 0;
-        let mut refresh_compile_seconds = 0.0;
-        let mut refresh_raw_batch_seconds = 0.0;
-        let refresh_started = Instant::now();
-        let mut built: BTreeMap<u64, (Batch, (i64, i64))> = BTreeMap::new();
+    fn refresh(&mut self, series: &[Series], evaluation_ms: i64) -> Result<(Refreshed, f64)> {
+        let started = Instant::now();
+        let mut refreshed = Refreshed {
+            built: BTreeMap::new(),
+            views_refreshed: 0,
+            samples_ingested: 0,
+            untimed: Untimed {
+                compile_seconds: 0.0,
+                raw_batch_seconds: 0.0,
+            },
+        };
+        let built = &mut refreshed.built;
         for view in &self.views {
             let built_for_ms = match view.refresh {
                 MaterializedViewRefresh::AtIngestion => view
@@ -406,17 +429,17 @@ impl Driver {
                     },
                 };
                 let slices = self.scanned(between(series, span.0, span.1));
-                samples_ingested += samples(&slices);
+                refreshed.samples_ingested += samples(&slices);
                 let (mut outputs, untimed) = execute(
-                    dag,
+                    &self.plan.dag,
                     sources,
                     &slices,
                     &[view.node_id as u64],
                     scope,
                     self.max_bytes,
                 )?;
-                refresh_compile_seconds += untimed.compile_seconds;
-                refresh_raw_batch_seconds += untimed.raw_batch_seconds;
+                refreshed.untimed.compile_seconds += untimed.compile_seconds;
+                refreshed.untimed.raw_batch_seconds += untimed.raw_batch_seconds;
                 let batches = outputs.remove(0);
                 let schema = batches
                     .first()
@@ -431,15 +454,45 @@ impl Driver {
                         retention_ms: view.retention_ms,
                     },
                 );
-                views_refreshed += 1;
+                refreshed.views_refreshed += 1;
             }
             let stored = self.store.get_mut(&key).expect("just inserted");
             stored.retention_ms = stored.retention_ms.max(view.retention_ms);
             built.insert(view.node_id as u64, (stored.state.clone(), span));
         }
-        let refresh_seconds = refresh_started.elapsed().as_secs_f64()
-            - refresh_compile_seconds
-            - refresh_raw_batch_seconds;
+        let seconds = started.elapsed().as_secs_f64() - refreshed.untimed.seconds();
+        Ok((refreshed, seconds))
+    }
+
+    fn query_once(
+        &self,
+        inputs: &BTreeMap<u64, Batch>,
+        raw: &[Slice],
+        query: &Scope,
+    ) -> Result<((Vec<Answer>, Untimed), f64)> {
+        let inputs = inputs.clone();
+        let started = Instant::now();
+        let (mut outputs, untimed) = execute(
+            &self.plan.dag,
+            inputs,
+            raw,
+            &Self::roots(&self.plan),
+            query.clone(),
+            self.max_bytes,
+        )?;
+        let answers_now = answers(&outputs.remove(0))?;
+        let seconds = started.elapsed().as_secs_f64() - untimed.seconds();
+        Ok(((answers_now, untimed), seconds))
+    }
+
+    pub fn evaluate(&mut self, series: &[Series], evaluation_ms: i64) -> Result<Evaluation> {
+        let mut measuring = self
+            .measuring
+            .take()
+            .ok_or_else(|| anyhow!("an earlier evaluation failed while it was being measured"))?;
+        let (refreshed, refresh_seconds, refresh_job) =
+            measuring.run(false, &mut || self.refresh(series, evaluation_ms))?;
+        let dag = &self.plan.dag;
         let mut inputs = BTreeMap::new();
         let mut pending = Self::roots(&self.plan);
         let mut seen = BTreeSet::new();
@@ -447,7 +500,7 @@ impl Driver {
             if !seen.insert(id) {
                 continue;
             }
-            match built.get(&id) {
+            match refreshed.built.get(&id) {
                 Some((state, _)) => {
                     inputs.insert(id, state.clone());
                 }
@@ -466,28 +519,23 @@ impl Driver {
         let query = Scope::Query {
             evaluation_time_ms: evaluation_ms,
         };
-        let query_started = Instant::now();
-        let (mut outputs, untimed) = execute(
-            dag,
-            inputs,
-            &raw,
-            &Self::roots(&self.plan),
-            query.clone(),
-            self.max_bytes,
-        )?;
-        let answers_now = answers(&outputs.remove(0))?;
-        let query_seconds = query_started.elapsed().as_secs_f64() - untimed.seconds();
+        let ((answers_now, untimed), query_seconds, query_job) =
+            measuring.run(true, &mut || self.query_once(&inputs, &raw, &query))?;
+        self.measuring = Some(measuring);
+        let views_refreshed = refreshed.views_refreshed;
         self.store
             .retain(|_, state| state.start_ms >= evaluation_ms - state.retention_ms as i64);
         let cost = Cost {
             refresh_seconds,
-            samples_ingested,
+            samples_ingested: refreshed.samples_ingested,
             query_seconds,
-            compile_seconds: refresh_compile_seconds + untimed.compile_seconds,
-            raw_batch_seconds: refresh_raw_batch_seconds + untimed.raw_batch_seconds,
+            compile_seconds: refreshed.untimed.compile_seconds + untimed.compile_seconds,
+            raw_batch_seconds: refreshed.untimed.raw_batch_seconds + untimed.raw_batch_seconds,
             samples_read_at_query: samples(&raw),
             raw_label_bytes_read_at_query: label_bytes(&raw),
             state_bytes: state_bytes(self.store.values().map(|s| &s.state)),
+            refresh_job,
+            query_job,
         };
         let reference_answers = match &self.reference {
             None => None,

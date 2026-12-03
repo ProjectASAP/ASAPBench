@@ -79,4 +79,17 @@ pub struct PlanevalCost {
     #[serde(default)]
     pub raw_label_bytes_read_at_query: usize,
     pub state_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_job: Option<JobMeasurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_job: Option<JobMeasurement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobMeasurement {
+    pub core: Option<usize>,
+    pub runs: u32,
+    pub busy_before: Option<f64>,
+    pub busy_after: Option<f64>,
+    pub marks: Vec<String>,
 }

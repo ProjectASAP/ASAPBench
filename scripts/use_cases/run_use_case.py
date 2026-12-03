@@ -23,6 +23,7 @@ from approx_rows import row, write_run
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SAMPLE_BYTES = 16
+ANSWERS_ONLY = ["--runs", "1", "--warmup-runs", "0"]
 
 
 def arm_flags(arm):
@@ -367,6 +368,15 @@ def main(argv=None):
                         help="repeatable; how a rule treats an answer whose error bound leaves its check open: "
                              "plain ignores the bound, bound takes no action, rerun asks the exact plan; "
                              "default every policy the use case supports")
+    parser.add_argument("--core", type=int,
+                        help="pin each evaluation to this core and check the core is idle around it; "
+                             "default not pinned and not checked")
+    parser.add_argument("--runs", type=int, default=5,
+                        help="measured runs of each evaluation's query, odd; the median is kept")
+    parser.add_argument("--warmup-runs", type=int, default=1,
+                        help="runs of each evaluation's query before the measured ones")
+    parser.add_argument("--max-core-busy", type=float, default=0.10,
+                        help="a core busier than this fraction before an evaluation refuses it")
     args = parser.parse_args(argv)
     case = USE_CASES[args.use_case]
     real = args.real is not None
@@ -389,6 +399,10 @@ def main(argv=None):
             if table:
                 data_root.existing(os.path.join(args.data_root, table["dataset"]), args.data_root)
     extra = case.get("planeval_flags", []) + (["--data-root", args.data_root] if real else [])
+    extra += ["--runs", str(args.runs), "--warmup-runs", str(args.warmup_runs),
+              "--max-core-busy", str(args.max_core_busy)]
+    if args.core is not None:
+        extra += ["--core", str(args.core)]
     exact = run_binary(args.binary, spec, exact_out, extra)
     for q in exact["queries"]:
         if "unsupported" in q:

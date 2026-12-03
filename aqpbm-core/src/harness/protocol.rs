@@ -1372,6 +1372,25 @@ impl Protocol {
         self.run_next_job(core, probe, None, clock, job)
     }
 
+    pub fn run_job_after(
+        &self,
+        core: usize,
+        probe: &mut dyn LoadProbe,
+        previous: Option<&JobRecord>,
+        clock: &EngineClock,
+        job: &mut dyn FnMut() -> Result<StepReport, EngineError>,
+    ) -> Result<JobRecord, ProtocolError> {
+        self.run_next_job(
+            core,
+            probe,
+            previous
+                .filter(|previous| previous.core == core)
+                .map(JobRecord::load_after),
+            clock,
+            job,
+        )
+    }
+
     /// [`Protocol::run_job`] after another job on the same core.
     /// `load_before` is the previous job's after-sample: nothing but the
     /// harness ran on the core between the two, so it stands in for a fresh

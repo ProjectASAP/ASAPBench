@@ -319,7 +319,8 @@ def main(argv=None):
         samples_path = os.path.join(args.raw_out, f"{prefix}-samples.jsonl") if ranked else None
         exact_out = os.path.join(args.raw_out, f"{prefix}-injected-exact.json")
         exact = in_process.run_binary(args.binary, spec_path, exact_out, case.get("planeval_flags", [])
-                                      + (["--samples-out", samples_path] if samples_path else []))
+                                      + (["--samples-out", samples_path] if samples_path else [])
+                                      + in_process.ANSWERS_ONLY)
     for q in exact["queries"]:
         if "unsupported" in q:
             sys.exit(f"the exact plan of {q['id']} is unsupported: {q['unsupported']}")

@@ -7,6 +7,8 @@ use clap::Parser;
 
 use aqpbm_core::harness::data::workload_series;
 use aqpbm_core::harness::engine::QueryLanguage;
+use aqpbm_core::harness::protocol::Protocol;
+use system_bench::planeval::measured::EvaluationProtocol;
 use system_bench::planeval::plan::{plan, summary, Arm};
 use system_bench::planeval::run::Driver;
 use usecase_study::accuracy::AnswerAt;
@@ -87,6 +89,33 @@ struct Args {
 
     #[arg(long)]
     out: PathBuf,
+
+    #[arg(
+        long,
+        help = "Pin each evaluation to this core and check the core is idle before and after it; omitted: not pinned and not checked"
+    )]
+    core: Option<usize>,
+
+    #[arg(
+        long,
+        default_value_t = 5,
+        help = "Measured runs of each evaluation's query; odd, so the median is one of them"
+    )]
+    runs: u32,
+
+    #[arg(
+        long,
+        default_value_t = 1,
+        help = "Runs of each evaluation's query before the measured ones, discarded"
+    )]
+    warmup_runs: u32,
+
+    #[arg(
+        long,
+        default_value_t = 0.10,
+        help = "A core busier than this fraction before an evaluation refuses it, after one marks it"
+    )]
+    max_core_busy: f64,
 }
 
 fn write_samples(path: &Path, series: &[Series]) -> Result<()> {
@@ -108,6 +137,12 @@ fn write_samples(path: &Path, series: &[Series]) -> Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let protocol = Protocol {
+        warmup_runs: args.warmup_runs,
+        measured_runs: args.runs,
+        max_core_busy_fraction: args.max_core_busy,
+    };
+    protocol.check_run_count()?;
     let spec = read_workload(&args.spec)?;
     let arm = Arm {
         max_error: args.max_error,
@@ -191,6 +226,7 @@ async fn main() -> Result<()> {
         if let Some(max_bytes) = args.executor_max_bytes {
             driver = driver.with_max_bytes(max_bytes);
         }
+        driver = driver.with_protocol(EvaluationProtocol::new(protocol.clone(), args.core));
         let started = Instant::now();
         let mut answered: Vec<AnswerAt> = Vec::new();
         let mut costs: Vec<PlanevalCost> = Vec::new();
@@ -218,6 +254,8 @@ async fn main() -> Result<()> {
                 samples_read_at_query: cost.samples_read_at_query,
                 raw_label_bytes_read_at_query: cost.raw_label_bytes_read_at_query,
                 state_bytes: cost.state_bytes,
+                refresh_job: Some(cost.refresh_job.clone()),
+                query_job: Some(cost.query_job.clone()),
             });
             answered.extend(
                 evaluation

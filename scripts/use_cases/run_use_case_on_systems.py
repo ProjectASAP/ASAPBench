@@ -1211,7 +1211,8 @@ def main(argv=None):
 
     truth_path = os.path.join(workdir, "truth.json")
     truth = in_process.run_binary(args.planeval, spec_path, truth_path,
-                                  case.get("planeval_flags", []) + ["--data-root", args.data_root])
+                                  case.get("planeval_flags", []) + ["--data-root", args.data_root]
+                                  + in_process.ANSWERS_ONLY)
     for trial in range(1, args.trials + 1):
         trial_workdir = workdir if trial == 1 else os.path.join(args.raw_out, trial_name(run_prefix, trial))
         os.makedirs(trial_workdir, exist_ok=True)
