@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from study_saturation import (  # noqa: E402
     HYDRA_COLUMNS, HYDRA_DATAGEN, HYDRA_SWEEPS, check_filters, checkpoints, covered_max,
-    filtered_configs, hll_tail_ranges, hll_tail_worst, hydra_groupings, measured_accuracy_table,
+    filtered_configs, hll_switch_counts, hll_tail_ranges, hll_tail_worst, hydra_groupings, measured_accuracy_table,
     univmon_measured_accuracy_table, univmon_shapes, univmon_tail_worst,
     hydra_jobs, hydra_labels, hydra_spec, n_saturation, n_star, read_curve, read_per_group)
 
@@ -903,6 +903,15 @@ class HllTailTest(unittest.TestCase):
         rows = hll_tail_ranges(self.RECORDS, 0.05, 0.047, ranges=((1, 100), (100, 100_001)))
         self.assertEqual(rows[0], (1, 100, {12: 0.0, 14: 0.0}, 12))
         self.assertEqual(rows[1], (100, 100_001, {12: 0.048, 14: 0.012}, 14))
+
+
+class HllSwitchBandTest(unittest.TestCase):
+    def test_band_covers_the_switch_finely(self):
+        counts = hll_switch_counts(12)
+        self.assertEqual((counts[0], counts[-1]), (8192, 13107))
+        self.assertIn(9748, counts)  # 2.38 * 4096, where p12's worst sits
+        fine = [n for n in counts if 2.25 * 4096 <= n <= 2.6 * 4096]
+        self.assertTrue(all(b - a <= 41 for a, b in zip(fine, fine[1:])))
 
 
 class UnivMonTailTest(unittest.TestCase):

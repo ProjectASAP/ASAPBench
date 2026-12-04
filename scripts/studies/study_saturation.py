@@ -849,6 +849,14 @@ HLL_TAIL_LG_KS = tuple(range(12, 19))
 # linear counting to the harmonic mean, near 2.5 · 2^lg_k (655,360 at
 # lg_k 18), so a smaller top count misses it for the large precisions.
 HLL_TAIL_N_MAX = 1e6
+# The switch band: near n = 2.4 · 2^lg_k the error spikes over a band about
+# 0.05 · 2^lg_k wide (the estimate crosses 2.5 · 2^lg_k and jumps from linear
+# counting to the harmonic mean), which a 10-per-decade grid steps over. Per
+# precision the band adds counts at 0.01 · 2^lg_k steps over [2.25, 2.6] ·
+# 2^lg_k and 0.05 · 2^lg_k steps over [2.0, 3.2] · 2^lg_k, at one pane
+# (merging changes no state: every pane count gives the same errors) and
+# HLL_TAIL_SWITCH_TRIALS trials.
+HLL_TAIL_SWITCH_TRIALS = 1000
 HLL_TAIL_PANES = (1, 6, 60, 360)
 HLL_TAIL_TRIALS = 2000
 HLL_TAIL_DELTAS = (0.005, 0.01, 0.02, 0.05, 0.1)
@@ -917,6 +925,14 @@ def hll_tail_ranges(records, delta, target, ranges=HLL_TAIL_RANGES):
     return rows
 
 
+def hll_switch_counts(lg_k):
+    """The switch band's counts for `lg_k` (see HLL_TAIL_N_MAX)."""
+    m = 2 ** lg_k
+    fine = [round(m * (2.25 + 0.01 * i)) for i in range(36)]
+    coarse = [round(m * (2.0 + 0.05 * i)) for i in range(25)]
+    return sorted(set(fine + coarse))
+
+
 def read_hll_tail(path):
     """hll-tail-study's records in `path`, one per (lg_k, n, panes) (a point
     rerun after an interruption is the same deterministic record), sorted; a
@@ -949,6 +965,16 @@ def hll_tail(args):
         print(" ".join(command), file=sys.stderr)
         with open(raw, "w") as f:
             subprocess.run(command, check=True, stdout=f, stdin=subprocess.DEVNULL)
+    if not args.hll_reduce_only and args.hll_switch_band:
+        for lg_k in args.hll_lg_ks.split(","):
+            band = [n for n in hll_switch_counts(int(lg_k)) if n <= args.hll_n_max]
+            band_command = command[:]
+            for flag, value in (("--lg-ks", lg_k), ("--counts", ",".join(map(str, band))),
+                                ("--panes", "1"), ("--trials", str(args.hll_switch_trials))):
+                band_command[band_command.index(flag) + 1] = value
+            print(" ".join(band_command), file=sys.stderr)
+            with open(raw, "a") as f:
+                subprocess.run(band_command, check=True, stdout=f, stdin=subprocess.DEVNULL)
     records = read_hll_tail(raw)
     with open(os.path.join(args.out, "hll_tail.csv"), "w", newline="") as f:
         w = csv.writer(f)
@@ -1174,6 +1200,9 @@ def main():
     parser.add_argument("--hll-target", type=float, default=0.05,
                         help="hll-tail: relative error hll_tail_ranges.csv checks")
     parser.add_argument("--hll-target-delta", type=float, default=0.05)
+    parser.add_argument("--hll-switch-band", action=argparse.BooleanOptionalAction,
+                        default=True, help="hll-tail: also run hll_switch_counts per precision")
+    parser.add_argument("--hll-switch-trials", type=int, default=HLL_TAIL_SWITCH_TRIALS)
     parser.add_argument("--hll-reduce-only", action="store_true",
                         help="hll-tail: reduce --out/hll_tail.jsonl without running")
     parser.add_argument("--um-binary", default=UNIVMON_TAIL_BINARY,

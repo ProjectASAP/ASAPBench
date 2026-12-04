@@ -394,7 +394,9 @@ worst over every count and pane count (`hll_tail_worst`) and writes:
   `Cardinality`, `accuracy_metric` `relative`, `trials`, and `error_at` for
   every δ ≥ 3 / trials (the planner's validity rule).
 
-Defaults: `lg_k` 12..18, counts 1..1e6 at 10 per decade (58 counts). Small
+Defaults: `lg_k` 12..18, counts 1..1e6 at 10 per decade (58 counts) plus
+the switch band per precision (`hll_switch_counts`: steps of `0.01 m` over
+`[2.25, 2.6] m` and `0.05 m` over `[2.0, 3.2] m`, one pane, 1,000 trials). Small
 counts are included because below `1/ε` one register collision is already an
 error above ε; counts go to 1e6 because the worst error sits where the
 estimator switches from linear counting to the harmonic mean, near
@@ -409,27 +411,30 @@ python3 scripts/studies/study_saturation.py --phase hll-tail --hll-threads 32 --
 python3 scripts/studies/study_saturation.py --phase hll-tail --hll-reduce-only --out out_hll
 ```
 
-Results (2026-12-03, `HyperLogLogSparse` at sketchlib `d28d5a6`, the
-defaults above, 1,624 points of 2,000 trials each). In every one of the 406
-(lg_k, n) pairs, all pane counts give the same errors, as the merge-equals-union
+Results (2026-12-04, `HyperLogLogSparse` at sketchlib `d28d5a6`). The decade
+grid (1,624 points, 2,000 trials each) plus the switch band (53 counts per
+precision at one pane, 1,000 trials each). In all 406 (lg_k, n) pairs of the
+decade grid, every pane count gives the same errors, as the merge-equals-union
 property predicts. Below `m/8` items the state is sparse and every error is 0.
-Worst relative error per value (the table's entries):
+Worst relative error per value (the table's entries, `trials` = 1,000):
 
 | lg_k | δ 0.005 | δ 0.01 | δ 0.02 | δ 0.05 | δ 0.1 | worst at (δ 0.05) |
 |---|---|---|---|---|---|---|
-| 12 | 0.0587 | 0.0568 | 0.0527 | 0.0477 | 0.0428 | n = 10,000 |
-| 13 | 0.0504 | 0.0478 | 0.0460 | 0.0421 | 0.0384 | n = 19,953 |
-| 14 | 0.0428 | 0.0404 | 0.0395 | 0.0369 | 0.0346 | n = 39,811 |
-| 15 | 0.0379 | 0.0372 | 0.0360 | 0.0342 | 0.0327 | n = 79,433 |
-| 16 | 0.0353 | 0.0345 | 0.0163 | 0.0150 | 0.0137 | n = 199,526 |
-| 17 | 0.0159 | 0.0154 | 0.0147 | 0.0136 | 0.0127 | n = 398,107 |
-| 18 | 0.0140 | 0.0138 | 0.0132 | 0.0126 | 0.0119 | n = 794,328 |
+| 12 | 0.0635 | 0.0599 | 0.0556 | 0.0507 | 0.0449 | n = 9,789 (2.39 m) |
+| 13 | 0.0508 | 0.0492 | 0.0464 | 0.0426 | 0.0388 | n = 19,743 (2.41 m) |
+| 14 | 0.0437 | 0.0422 | 0.0399 | 0.0375 | 0.0353 | n = 39,649 (2.42 m) |
+| 15 | 0.0390 | 0.0384 | 0.0376 | 0.0342 | 0.0327 | n = 79,299 (2.42 m) |
+| 16 | 0.0356 | 0.0345 | 0.0334 | 0.0319 | 0.0309 | n = 159,252 (2.43 m) |
+| 17 | 0.0331 | 0.0321 | 0.0317 | 0.0308 | 0.0301 | n = 318,505 (2.43 m) |
+| 18 | 0.0310 | 0.0306 | 0.0303 | 0.0297 | 0.0291 | n = 637,010 (2.43 m) |
 
-Each worst case sits at the classic estimator's switch from linear counting to
-the harmonic mean (about `2.5 · 2^lg_k`). For relative error 0.05 at δ 0.05 per
-value, the least passing precision is 12 in every count range (1–10, …,
-1e5–1e6, `hll_tail_ranges.csv`). For 0.05 at δ 0.005 it is 14 (13 misses:
-0.0504).
+Every worst case sits in the switch band, about `0.05 m` wide, where the
+estimate crosses `2.5 m` and jumps from linear counting to the harmonic mean.
+The decade grid alone stepped over it and understated the error by up to 2×
+(p16 0.0150, p18 0.0126), which is why the band is part of the default run.
+For relative error 0.05 at δ 0.05 per value, the least passing precision is
+13: p12 misses (0.0507), in the 1e3–1e4 range (`hll_tail_ranges.csv`). For
+0.05 at δ 0.005 it is 14.
 
 ### UnivMon (`--phase univmon-tail`)
 
