@@ -228,13 +228,17 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(describe_backend_plan(plan, "c"), "exact (0 materialized views)")
 
 
-def planner(unplannable, conflicts):
-    def control_plane(binary, spec, queries, arm, workdir, name, calls=None):
+def planner(unplannable, conflicts, too_slow=None, asked=None):
+    def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout=None):
         ids = {q["id"] for q in queries}
+        if asked is not None:
+            asked.append((sorted(ids), timeout))
         if ids & unplannable:
             return None, "unsupported"
         if any(pair <= ids for pair in conflicts):
             return None, "not together"
+        if too_slow is not None and len(ids) >= too_slow:
+            return None, f"planning did not finish in {timeout:g} s"
         return f"{name}-plan.json", {"ids": sorted(ids)}
     return control_plane
 
@@ -244,19 +248,37 @@ def spec_of(*ids):
 
 
 class PlanGroupsTest(unittest.TestCase):
-    def groups(self, spec, unplannable=(), conflicts=()):
+    def groups(self, spec, unplannable=(), conflicts=(), too_slow=None, asked=None):
         with mock.patch.object(run_use_case_on_systems, "control_plane",
-                               planner(set(unplannable), [set(c) for c in conflicts])):
-            groups, unsupported = plan_groups("cp", spec, "noraw", "/tmp")
+                               planner(set(unplannable), [set(c) for c in conflicts], too_slow, asked)):
+            groups, unsupported = plan_groups("cp", spec, "noraw", "/tmp", timeout=60)
         return [[q["id"] for q in members] for _, _, members in groups], unsupported
 
     def test_one_group_when_everything_plans_together(self):
         self.assertEqual(self.groups(spec_of("a", "b", "c")), ([["a", "b", "c"]], {}))
 
-    def test_unplannable_queries_are_recorded_and_the_rest_plan_alone(self):
-        groups, unsupported = self.groups(spec_of("a", "b", "c"), unplannable={"b"})
+    def test_unplannable_queries_are_recorded_and_the_rest_plan_together(self):
+        asked = []
+        groups, unsupported = self.groups(spec_of("a", "b", "c"), unplannable={"b"}, asked=asked)
+        self.assertEqual(groups, [["a", "c"]])
+        self.assertEqual(unsupported, {"b": "unsupported"})
+        self.assertEqual(asked, [(["a", "b", "c"], 60), (["a"], None), (["b"], None), (["c"], None),
+                                 (["a", "c"], 60)])
+
+    def test_the_supported_queries_plan_alone_when_they_do_not_plan_together(self):
+        groups, unsupported = self.groups(spec_of("a", "b", "c"), unplannable={"b"}, conflicts=[("a", "c")])
         self.assertEqual(groups, [["a"], ["c"]])
         self.assertEqual(unsupported, {"b": "unsupported"})
+
+    def test_the_supported_queries_plan_alone_when_planning_them_together_takes_too_long(self):
+        groups, unsupported = self.groups(spec_of("a", "b", "c", "d"), unplannable={"b"}, too_slow=2)
+        self.assertEqual(groups, [["a"], ["c"], ["d"]])
+        self.assertEqual(unsupported, {"b": "unsupported"})
+
+    def test_the_same_queries_are_not_planned_together_twice(self):
+        asked = []
+        self.groups(spec_of("a", "b"), too_slow=2, asked=asked)
+        self.assertEqual(asked, [(["a", "b"], 60), (["a"], None), (["b"], None)])
 
     def test_queries_that_do_not_plan_together_plan_alone(self):
         groups, unsupported = self.groups(spec_of("a", "b", "c"), conflicts=[("a", "c")])
@@ -426,13 +448,14 @@ class BenchmarkExternalTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
                 mock.patch.object(run_use_case_on_systems, "plan_groups",
-                                  lambda binary, spec_, arm, workdir, calls=None: (
+                                  lambda binary, spec_, arm, workdir, calls=None, timeout=None: (
                                       [("plan.json", {}, list(spec_["queries"]))], {})), \
                 mock.patch.object(run_use_case_on_systems, "start_backend", start), \
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
             asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
-                argparse.Namespace(backend_dir=root, speed=None, keep_data=True), "asapquery-backend", "spec.json",
+                argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800),
+                "asapquery-backend", "spec.json",
                 spec, "noraw", root, None)
         self.assertEqual(started, ["noraw", "noraw-query-q1", "noraw-query-q2", "noraw-query-q3"])
         self.assertEqual([(q["id"], q["evaluations"], q.get("failed"), q["failed_evaluations"])
@@ -728,12 +751,12 @@ class EvaluationIntervalsTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root, \
                 mock.patch.object(run_use_case_on_systems, "plan_groups",
-                                  lambda binary, spec_, arm, workdir, calls=None: (
+                                  lambda binary, spec_, arm, workdir, calls=None, timeout=None: (
                                       [("plan.json", {}, list(spec_["queries"]))], {})), \
                 mock.patch.object(run_use_case_on_systems, "start_backend", start), \
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
-            args = argparse.Namespace(backend_dir=root, speed=None, keep_data=True)
+            args = argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800)
             asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
                 args, "asapquery-backend", "spec.json", spec, "noraw", root, None)
         self.assertEqual(started, ["noraw-every-10000ms", "noraw-every-60000ms"])
@@ -744,7 +767,7 @@ class EvaluationIntervalsTest(unittest.TestCase):
 
 class ReferenceBackendTest(unittest.TestCase):
     def systems(self, root, planned, unplannable):
-        def plan_groups_(binary, spec, arm, workdir, calls=None):
+        def plan_groups_(binary, spec, arm, workdir, calls=None, timeout=None):
             members = [q for q in spec["queries"] if q["id"] in planned]
             return ([("plan.json", {}, members)] if members else []), {i: "refused" for i in unplannable}
 
@@ -776,7 +799,8 @@ class ReferenceBackendTest(unittest.TestCase):
     def args(self, root):
         return argparse.Namespace(reference="asapquery-backend", candidate="victoriametrics", backend_dir=root,
                                   planeval="planeval", data_root="d", speed=None, keep_data=True, arm=None,
-                                  trials=1, approxbench="approxbench", max_core_busy=0.1, own_cgroup=False)
+                                  trials=1, approxbench="approxbench", max_core_busy=0.1, own_cgroup=False,
+                                  joint_plan_timeout=1800)
 
     def test_a_spec_runs_with_the_backend_as_reference_and_is_scored_against_its_answers(self):
         spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
