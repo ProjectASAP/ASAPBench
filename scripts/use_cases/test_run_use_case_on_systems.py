@@ -88,6 +88,11 @@ class RawStoreTest(unittest.TestCase):
                 args, root, "raw-eps0.01", {"start_ms": 0}, "plan.json", raw_store=raw_store)
             return servers, server, flags, views, root
 
+    def test_raw_samples_alone_start_no_raw_store(self):
+        args = argparse.Namespace(candidate="asapquery-backend", victoriametrics="/vm/victoria-metrics-v1",
+                                  forward_unplanned_queries=False)
+        self.assertIsNone(run_use_case_on_systems.arm_details(args, "raw-eps0.01")["raw_store"])
+
     def test_without_raw_samples_the_data_plane_forwards_nothing(self):
         servers, server, _, _, _ = self.started(False)
         self.assertEqual([s.name for s in servers], ["ASAPQuery-backend"])
@@ -106,7 +111,8 @@ class RawStoreTest(unittest.TestCase):
         self.assertEqual(server.data_directories, [os.path.join(root, "raw-eps0.01-raw-store-data")])
 
     def test_the_arm_records_its_raw_store(self):
-        args = argparse.Namespace(candidate="asapquery-backend", victoriametrics="/vm/victoria-metrics-v1")
+        args = argparse.Namespace(candidate="asapquery-backend", victoriametrics="/vm/victoria-metrics-v1",
+                                  forward_unplanned_queries=True)
         self.assertEqual(run_use_case_on_systems.arm_details(args, "raw-eps0.01")["raw_store"],
                          "VictoriaMetrics victoria-metrics-v1")
         self.assertIsNone(run_use_case_on_systems.arm_details(args, "noraw-eps0.01")["raw_store"])
