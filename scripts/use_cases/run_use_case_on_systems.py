@@ -993,7 +993,7 @@ def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     for planned, plan, members in groups:
         name = arm if len(groups) == 1 else f"{arm}-{workload_name(members[0]['id'])}"
         asked, summary = run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path,
-                                   raw_retained(arm))
+                                   raw_retained(arm) and args.forward_unplanned_queries)
         if asked is None:
             for q in members:
                 unsupported[q["id"]] = summary
@@ -1085,7 +1085,7 @@ def arm_details(args, arm):
 
 
 def raw_store_of(args, arm):
-    if args.candidate not in PLANNED or not raw_retained(arm):
+    if args.candidate not in PLANNED or not raw_retained(arm) or not args.forward_unplanned_queries:
         return None
     return f"{VICTORIAMETRICS} {os.path.basename(args.victoriametrics)}"
 
@@ -1210,6 +1210,11 @@ def main(argv=None):
                         help="read the use case's recorded data from --data-root, as run_use_case.py does")
     parser.add_argument("--data-root", default=data_root.default(),
                         help=f"default ${data_root.ENV}, else datasets/ in the repository")
+    parser.add_argument("--forward-unplanned-queries", action="store_true",
+                        help=f"give {BACKEND} a {VICTORIAMETRICS} raw store for arms that keep raw samples: the "
+                             "data plane copies its writes there and forwards the queries its plan does not answer; "
+                             "default runs those arms with --no-forward, and the data plane keeps the raw samples "
+                             "itself")
     parser.add_argument("--keep-data", action="store_true",
                         help=f"keep {VICTORIAMETRICS}'s data directory and {BACKEND}'s view directories")
     parser.add_argument("--joint-plan-timeout", type=float, default=1800, metavar="SECONDS",
