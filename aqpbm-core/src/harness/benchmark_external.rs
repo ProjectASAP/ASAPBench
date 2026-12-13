@@ -257,6 +257,7 @@ pub struct EngineRunSetup<'a> {
     pub args: Vec<String>,
     pub harness_version: String,
     pub machine: Option<MachineDescription>,
+    pub scheduled: crate::harness::schedule::ScheduledRunSettings,
 }
 
 /// Runs every (workload, variant) cell of `run_directory` on `engine`, the
@@ -373,6 +374,16 @@ fn run_cell(
     engine_options: serde_json::Value,
     setup: &mut EngineRunSetup,
 ) -> Result<(), String> {
+    if workload.schedule.is_some() {
+        return run_scheduled_cell(
+            run_directory,
+            engine,
+            workload,
+            variant,
+            engine_options,
+            setup,
+        );
+    }
     let schedule = ArmSchedule::for_workload(workload).map_err(|e| e.to_string())?;
     let arm = ArmSpec {
         name: variant.name.clone(),
@@ -403,6 +414,55 @@ fn run_cell(
         .write_arm(&result)
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(feature = "import")]
+fn run_scheduled_cell(
+    run_directory: &RunDirectory,
+    engine: &dyn EngineUnderTest,
+    workload: &WorkloadSpec,
+    variant: &Variant,
+    engine_options: serde_json::Value,
+    setup: &mut EngineRunSetup,
+) -> Result<(), String> {
+    let arm = ArmSpec {
+        name: variant.name.clone(),
+        raw_data_retained: true,
+        engine_options,
+    };
+    let directory = run_directory
+        .path()
+        .join("results")
+        .join(engine.description().id);
+    crate::harness::scheduled_run::run_scheduled(
+        engine,
+        workload,
+        setup.data_root,
+        &arm,
+        &setup.scheduled,
+        setup.protocol,
+        setup.core,
+        setup.probe,
+        &directory,
+        &format!("{}__{}", workload.name, variant.name),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "import"))]
+fn run_scheduled_cell(
+    _run_directory: &RunDirectory,
+    _engine: &dyn EngineUnderTest,
+    workload: &WorkloadSpec,
+    _variant: &Variant,
+    _engine_options: serde_json::Value,
+    _setup: &mut EngineRunSetup,
+) -> Result<(), String> {
+    Err(format!(
+        "workload {} has a schedule, which needs aqpbm-core's import feature",
+        workload.name
+    ))
 }
 
 /// One row of `summary.csv`: one cell of one engine. Every number is absolute;
@@ -635,9 +695,17 @@ pub fn report(
                 continue;
             }
             let cell: EngineRunCell = read_json(&path)?;
+            let base = format!("{}__{}", cell.workload, cell.variant);
+            if matches!(cell.outcome, CellOutcome::Ran)
+                && engine_directory
+                    .join(format!("{base}.scheduled.json"))
+                    .exists()
+            {
+                continue;
+            }
             let result = match cell.outcome {
                 CellOutcome::Ran => Some(read_json::<ArmResult>(
-                    &engine_directory.join(format!("{}__{}.json", cell.workload, cell.variant)),
+                    &engine_directory.join(format!("{base}.json")),
                 )?),
                 _ => None,
             };

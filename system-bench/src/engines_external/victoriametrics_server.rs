@@ -60,7 +60,8 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::data::Sample;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, QueryLanguage, SampleChunk, SeriesLabels, StepReport, WorkloadSpec,
+    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestSender, Response,
+    SampleChunk, SeriesLabels, StepReport, WorkloadSpec,
 };
 use serde_json::Value;
 
@@ -1048,6 +1049,25 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
         )
     }
 
+    fn execute(&mut self, request: &Request) -> Result<Response, RequestError> {
+        crate::prometheus_api::request::send(
+            &self.http.agent,
+            &self.http.url,
+            request,
+            &[QueryLanguage::MetricsQl, QueryLanguage::PromQl],
+            &[("nocache", "1")],
+        )
+    }
+
+    fn request_sender(&self) -> Option<RequestSender> {
+        Some(crate::prometheus_api::request::sender(
+            self.http.agent.clone(),
+            self.http.url.clone(),
+            vec![QueryLanguage::MetricsQl, QueryLanguage::PromQl],
+            vec![("nocache".into(), "1".into())],
+        ))
+    }
+
     fn footprint(&self) -> Result<Footprint, EngineError> {
         self.http.force_flush()?;
         Ok(Footprint {
@@ -1167,6 +1187,12 @@ pub struct VictoriaMetricsOptions {
         help = "A shell command that restarts the VictoriaMetrics server with its data deleted, e.g. `scripts/extbench-up-victoriametrics.sh restart /data/run-1/victoriametrics`, run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm without a plan file can run with warm-up and more than one measured run (engine `victoriametrics`)"
     )]
     pub victoriametrics_restart_command: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 600,
+        help = "How long one HTTP request to the server may take, in seconds: a write, a mark that data is written through a time, or a query"
+    )]
+    pub request_timeout_seconds: u64,
 }
 
 pub fn periodic_queries(
@@ -1190,7 +1216,7 @@ pub fn periodic_queries(
         url,
         cgroup,
         stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
-        request_timeout: Duration::from_secs(600),
+        request_timeout: Duration::from_secs(options.request_timeout_seconds),
         speed: options.speed,
     })?;
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;

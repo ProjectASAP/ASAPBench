@@ -1,0 +1,503 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::harness::engine::{QueryText, Request};
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "through", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WrittenThrough {
+    SendTime { lag_ms: i64 },
+    DataEnd,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledRunSettings {
+    pub written_through: WrittenThrough,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    pub senders: usize,
+    pub idle_check_interval_ms: u64,
+    pub samples_per_write: usize,
+    #[serde(default = "default_harness_late_limit_ms")]
+    pub harness_late_limit_ms: f64,
+}
+
+fn default_harness_late_limit_ms() -> f64 {
+    100.0
+}
+
+impl Default for ScheduledRunSettings {
+    fn default() -> Self {
+        ScheduledRunSettings {
+            written_through: WrittenThrough::SendTime { lag_ms: 0 },
+            speed: None,
+            senders: 1,
+            idle_check_interval_ms: 1000,
+            samples_per_write: 1 << 20,
+            harness_late_limit_ms: default_harness_late_limit_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestKind {
+    Instant,
+    Range,
+    Labels,
+    LabelValues,
+}
+
+impl RequestKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            RequestKind::Instant => "instant",
+            RequestKind::Range => "range",
+            RequestKind::Labels => "labels",
+            RequestKind::LabelValues => "label_values",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<RequestKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sample_seed: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl ScheduleFilter {
+    pub fn is_empty(&self) -> bool {
+        *self == ScheduleFilter::default()
+    }
+
+    fn keeps(&self, index: u64, entry: &ScheduleEntry, kind: RequestKind) -> bool {
+        if self.after_ms.is_some_and(|after| entry.send_ms <= after)
+            || self
+                .through_ms
+                .is_some_and(|through| entry.send_ms > through)
+            || (!self.classes.is_empty()
+                && !entry
+                    .class
+                    .as_ref()
+                    .is_some_and(|class| self.classes.contains(class)))
+            || (!self.kinds.is_empty() && !self.kinds.contains(&kind))
+            || (!self.queries.is_empty() && !self.queries.contains(&entry.query))
+        {
+            return false;
+        }
+        match self.sample_fraction {
+            Some(fraction) => {
+                let draw =
+                    aqpbm_datagen::splitmix64(self.sample_seed ^ aqpbm_datagen::splitmix64(index));
+                ((draw >> 11) as f64 / (1u64 << 53) as f64) < fraction
+            }
+            None => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleFiles {
+    pub queries: String,
+    pub requests: String,
+    #[serde(default, skip_serializing_if = "ScheduleFilter::is_empty")]
+    pub filter: ScheduleFilter,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledQuery {
+    pub id: String,
+    pub kind: RequestKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<QueryText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matchers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleEntry {
+    pub send_ms: i64,
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RequestKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduledRequest {
+    pub index: u64,
+    pub send_ms: i64,
+    pub kind: RequestKind,
+    pub class: Option<String>,
+    pub query: Arc<ScheduledQuery>,
+    pub request: Request,
+}
+
+impl ScheduledRequest {
+    pub fn window_starts_before(&self, data_start_ms: i64) -> bool {
+        self.query
+            .lookback_ms
+            .is_some_and(|lookback| self.request.reads_from_ms(lookback) < data_start_ms)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{file} line {line}: {message}")]
+pub struct ScheduleReadError {
+    pub file: String,
+    pub line: u64,
+    pub message: String,
+}
+
+fn json_lines<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    mut each: impl FnMut(u64, T) -> Result<(), String>,
+) -> Result<(), ScheduleReadError> {
+    let failed = |line: u64, message: String| ScheduleReadError {
+        file: path.display().to_string(),
+        line,
+        message,
+    };
+    let file = std::fs::File::open(path).map_err(|error| failed(0, error.to_string()))?;
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let number = index as u64 + 1;
+        let line = line.map_err(|error| failed(number, error.to_string()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value =
+            serde_json::from_str(&line).map_err(|error| failed(number, error.to_string()))?;
+        each(number, value).map_err(|message| failed(number, message))?;
+    }
+    Ok(())
+}
+
+pub fn read_queries(
+    path: &Path,
+) -> Result<HashMap<String, Arc<ScheduledQuery>>, ScheduleReadError> {
+    let mut queries = HashMap::new();
+    json_lines(path, |_, query: ScheduledQuery| {
+        match query.kind {
+            RequestKind::Instant | RequestKind::Range if query.texts.is_empty() => {
+                return Err(format!(
+                    "{} query {} has no texts",
+                    query.kind.name(),
+                    query.id
+                ))
+            }
+            RequestKind::LabelValues if query.label.is_none() => {
+                return Err(format!("label_values query {} has no label", query.id))
+            }
+            _ => {}
+        }
+        let id = query.id.clone();
+        if queries.insert(id.clone(), Arc::new(query)).is_some() {
+            return Err(format!("query {id} is listed twice"));
+        }
+        Ok(())
+    })?;
+    Ok(queries)
+}
+
+fn kind_of(query: &ScheduledQuery, entry: &ScheduleEntry) -> Result<RequestKind, String> {
+    let kind = entry.kind.unwrap_or(query.kind);
+    let text_query = matches!(query.kind, RequestKind::Instant | RequestKind::Range);
+    let text_request = matches!(kind, RequestKind::Instant | RequestKind::Range);
+    if text_query != text_request || (!text_request && kind != query.kind) {
+        return Err(format!(
+            "a {} request cannot run the {} query {}",
+            kind.name(),
+            query.kind.name(),
+            query.id
+        ));
+    }
+    Ok(kind)
+}
+
+fn request_of(
+    query: &Arc<ScheduledQuery>,
+    entry: &ScheduleEntry,
+    kind: RequestKind,
+) -> Result<Request, String> {
+    let need = |value: Option<i64>, field: &str| {
+        value.ok_or_else(|| {
+            format!(
+                "a {} request of query {} needs {field}",
+                kind.name(),
+                query.id
+            )
+        })
+    };
+    Ok(match kind {
+        RequestKind::Instant => Request::Instant {
+            texts: query.texts.clone().into(),
+            time_ms: need(entry.time_ms, "time_ms")?,
+            step_ms: entry.step_ms,
+        },
+        RequestKind::Range => Request::Range {
+            texts: query.texts.clone().into(),
+            start_ms: need(entry.start_ms, "start_ms")?,
+            end_ms: need(entry.end_ms, "end_ms")?,
+            step_ms: entry.step_ms.filter(|step| *step > 0).ok_or_else(|| {
+                format!(
+                    "a range request of query {} needs a positive step_ms",
+                    query.id
+                )
+            })?,
+        },
+        RequestKind::Labels => Request::Labels {
+            matchers: query.matchers.clone().into(),
+            start_ms: need(entry.start_ms, "start_ms")?,
+            end_ms: need(entry.end_ms, "end_ms")?,
+        },
+        RequestKind::LabelValues => Request::LabelValues {
+            label: query.label.as_deref().unwrap_or_default().into(),
+            matchers: query.matchers.clone().into(),
+            start_ms: need(entry.start_ms, "start_ms")?,
+            end_ms: need(entry.end_ms, "end_ms")?,
+            limit: query.limit,
+        },
+    })
+}
+
+pub fn read_schedule(
+    files: &ScheduleFiles,
+    root: &Path,
+) -> Result<Vec<ScheduledRequest>, ScheduleReadError> {
+    let queries = read_queries(&root.join(&files.queries))?;
+    let mut out = Vec::new();
+    let mut previous = i64::MIN;
+    json_lines(&root.join(&files.requests), |line, entry: ScheduleEntry| {
+        if entry.send_ms < previous {
+            return Err(format!(
+                "send_ms {} is before the previous request's {previous}",
+                entry.send_ms
+            ));
+        }
+        previous = entry.send_ms;
+        let query = queries
+            .get(&entry.query)
+            .ok_or_else(|| format!("query {} is not in {}", entry.query, files.queries))?;
+        let kind = kind_of(query, &entry)?;
+        if !files.filter.keeps(line, &entry, kind) {
+            return Ok(());
+        }
+        out.push(ScheduledRequest {
+            index: line,
+            send_ms: entry.send_ms,
+            kind,
+            class: entry.class.clone(),
+            request: request_of(query, &entry, kind)?,
+            query: Arc::clone(query),
+        });
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::engine::QueryLanguage;
+
+    fn scratch(name: &str, queries: &str, requests: &str) -> std::path::PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("schedule-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("q.jsonl"), queries).unwrap();
+        std::fs::write(directory.join("r.jsonl"), requests).unwrap();
+        directory
+    }
+
+    const QUERIES: &str = concat!(
+        r#"{"id":"a","kind":"instant","texts":[{"language":"PromQl","text":"up"}],"lookback_ms":300000}"#,
+        "\n",
+        r#"{"id":"b","kind":"range","texts":[{"language":"PromQl","text":"rate(x[1m])"}]}"#,
+        "\n",
+        r#"{"id":"c","kind":"label_values","label":"job","matchers":["up"],"limit":10}"#,
+        "\n"
+    );
+
+    const REQUESTS: &str = concat!(
+        r#"{"send_ms":1000,"query":"a","class":"rule","time_ms":1000,"step_ms":300000}"#,
+        "\n",
+        r#"{"send_ms":2000,"query":"b","class":"dashboard","start_ms":0,"end_ms":2000,"step_ms":1000}"#,
+        "\n",
+        r#"{"send_ms":3000,"query":"c","class":"adhoc","start_ms":0,"end_ms":3000}"#,
+        "\n",
+        r#"{"send_ms":4000,"query":"a","class":"rule","time_ms":3900}"#,
+        "\n",
+        r#"{"send_ms":5000,"query":"b","kind":"instant","class":"programmatic","time_ms":5000}"#,
+        "\n"
+    );
+
+    fn files(filter: ScheduleFilter) -> ScheduleFiles {
+        ScheduleFiles {
+            queries: "q.jsonl".into(),
+            requests: "r.jsonl".into(),
+            filter,
+        }
+    }
+
+    #[test]
+    fn joins_requests_to_their_queries() {
+        let root = scratch("join", QUERIES, REQUESTS);
+        let requests = read_schedule(&files(ScheduleFilter::default()), &root).unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[4].kind, RequestKind::Instant);
+        assert!(matches!(
+            requests[4].request,
+            Request::Instant { time_ms: 5000, .. }
+        ));
+        assert_eq!(requests[0].index, 1);
+        assert_eq!(
+            requests[0].request.texts()[0].language,
+            QueryLanguage::PromQl
+        );
+        assert!(matches!(
+            requests[1].request,
+            Request::Range { step_ms: 1000, .. }
+        ));
+        assert!(
+            matches!(&requests[2].request, Request::LabelValues { label, limit: Some(10), .. } if &**label == "job")
+        );
+        assert!(requests[0].window_starts_before(1000));
+        assert!(!requests[3].window_starts_before(-1_000_000));
+    }
+
+    #[test]
+    fn filters_by_time_class_kind_query_and_sample() {
+        let root = scratch("filter", QUERIES, REQUESTS);
+        let kept = |filter| {
+            read_schedule(&files(filter), &root)
+                .unwrap()
+                .iter()
+                .map(|r| r.index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept(ScheduleFilter {
+                after_ms: Some(1000),
+                through_ms: Some(3000),
+                ..Default::default()
+            }),
+            vec![2, 3]
+        );
+        assert_eq!(
+            kept(ScheduleFilter {
+                classes: vec!["rule".into()],
+                ..Default::default()
+            }),
+            vec![1, 4]
+        );
+        assert_eq!(
+            kept(ScheduleFilter {
+                kinds: vec![RequestKind::Range],
+                ..Default::default()
+            }),
+            vec![2]
+        );
+        assert_eq!(
+            kept(ScheduleFilter {
+                kinds: vec![RequestKind::Instant],
+                ..Default::default()
+            }),
+            vec![1, 4, 5]
+        );
+        assert_eq!(
+            kept(ScheduleFilter {
+                queries: vec!["c".into()],
+                ..Default::default()
+            }),
+            vec![3]
+        );
+        let half = ScheduleFilter {
+            sample_fraction: Some(0.5),
+            sample_seed: 9,
+            ..Default::default()
+        };
+        assert_eq!(kept(half.clone()), kept(half));
+        assert_eq!(
+            kept(ScheduleFilter {
+                sample_fraction: Some(1.0),
+                ..Default::default()
+            })
+            .len(),
+            5
+        );
+        assert!(kept(ScheduleFilter {
+            sample_fraction: Some(0.0),
+            ..Default::default()
+        })
+        .is_empty());
+    }
+
+    #[test]
+    fn refuses_unknown_queries_missing_fields_and_unordered_requests() {
+        let unknown = scratch(
+            "unknown",
+            QUERIES,
+            r#"{"send_ms":1,"query":"z","time_ms":1}"#,
+        );
+        assert!(read_schedule(&files(ScheduleFilter::default()), &unknown).is_err());
+        let missing = scratch("missing", QUERIES, r#"{"send_ms":1,"query":"a"}"#);
+        assert!(read_schedule(&files(ScheduleFilter::default()), &missing).is_err());
+        let mismatched = scratch(
+            "mismatched",
+            QUERIES,
+            r#"{"send_ms":1,"query":"c","kind":"instant","time_ms":1}"#,
+        );
+        assert!(read_schedule(&files(ScheduleFilter::default()), &mismatched).is_err());
+        let unordered = scratch(
+            "unordered",
+            QUERIES,
+            concat!(
+                r#"{"send_ms":5,"query":"a","time_ms":5}"#,
+                "\n",
+                r#"{"send_ms":4,"query":"a","time_ms":4}"#
+            ),
+        );
+        assert!(read_schedule(&files(ScheduleFilter::default()), &unordered).is_err());
+    }
+}

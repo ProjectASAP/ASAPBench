@@ -7,7 +7,9 @@ use clap::{Parser, Subcommand};
 
 use crate::atomic_costs_cmd;
 use crate::benchmark_external_cmd;
+use crate::describe_schedule_cmd;
 use crate::flatten_cmd;
+use crate::prepare_data_cmd;
 
 #[derive(Parser, Debug)]
 // `max_term_width` is pinned so `--help` renders identically under any
@@ -37,6 +39,14 @@ pub enum Cmd {
     Flatten(flatten_cmd::FlattenArgs),
     /// Run one engine of a comparison over a run directory, or report all engine runs.
     BenchmarkExternal(benchmark_external_cmd::BenchmarkExternalArgs),
+    #[command(
+        about = "Prepare a workload's data files once: a time-ordered copy beside the data, and optionally its metric facts"
+    )]
+    PrepareData(prepare_data_cmd::PrepareDataArgs),
+    #[command(
+        about = "Describe a workload's schedule, its filter applied: per query its requests' kinds, classes, evaluation times and range steps"
+    )]
+    DescribeSchedule(describe_schedule_cmd::DescribeScheduleArgs),
 }
 
 /// One target of the sketch bundle: one variant, one library, one construction

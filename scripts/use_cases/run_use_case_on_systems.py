@@ -778,7 +778,8 @@ def start_victoriametrics(args, workdir, name, slice_=None):
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     server = Server(VICTORIAMETRICS, [args.victoriametrics, f"-storageDataPath={data}", "-retentionPeriod=100y",
-                                      f"-httpListenAddr=127.0.0.1:{port}", "-loggerLevel=ERROR"],
+                                      f"-httpListenAddr=127.0.0.1:{port}", "-loggerLevel=ERROR",
+                                      *(getattr(args, "victoriametrics_flag", None) or [])],
                     url + "/health", os.path.join(workdir, f"{name}.log"), args.own_cgroup, slice_)
     return server, ["--victoriametrics-url", url], data
 
@@ -798,7 +799,7 @@ def start_backend(args, workdir, name, spec, plan, raw_store=False):
     try:
         server = Server(BACKEND, [os.path.join(args.backend_dir, "data_plane"), "--plan", plan, *forward,
                                   "--stream-start-ms", str(spec["start_ms"]), "--listen", f"127.0.0.1:{port}",
-                                  "--view-dir", views],
+                                  "--view-dir", views, *(getattr(args, "backend_flag", None) or [])],
                         url + "/-/ready", os.path.join(workdir, f"{name}-data-plane.log"), args.own_cgroup, slice_)
     except RuntimeError:
         if store:

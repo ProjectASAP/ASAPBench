@@ -8,8 +8,8 @@
 //! only on serde, rand, rand_distr, rand_xoshiro and thiserror, so another
 //! workspace can use it as a git dependency without the benchmark. The
 //! `files` feature adds serde_json and serde_norway for
-//! `TableDescription::from_path`; `import` adds polars, csv, chrono, flate2
-//! and anyhow for external datasets; `schema` adds schemars.
+//! `TableDescription::from_path`; `import` adds polars, csv, chrono, flate2,
+//! zstd and anyhow for external datasets; `schema` adds schemars.
 
 pub mod burst;
 pub mod column;
@@ -21,6 +21,8 @@ pub mod rule;
 pub mod table;
 pub mod timeseries;
 pub mod value;
+#[cfg(feature = "import")]
+pub mod victoriametrics_json_lines;
 
 pub use burst::{inject_interval_bursts, BurstSpec};
 pub use column::{ColumnSpec, KeyOffset, DATA_TYPES};
@@ -39,6 +41,8 @@ pub use timeseries::{
     TimeSeriesSamples,
 };
 pub use value::{ColumnData, ColumnItem, StrCfg, StringOpts};
+#[cfg(feature = "import")]
+pub use victoriametrics_json_lines::{ByteObserver, JsonLinesReader, SeriesLine};
 
 #[cfg(test)]
 mod tests {

@@ -157,6 +157,7 @@ fn run_fake(run: &RunDirectory, only: Option<&[String]>) -> Result<Vec<EngineRun
             args: vec!["test".into()],
             harness_version: "0.1.0+test".into(),
             machine: Some(test_machine()),
+            scheduled: Default::default(),
         },
     )
     .map_err(|error| error.to_string())
@@ -1320,6 +1321,7 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
             args: vec!["test".into()],
             harness_version: "0.1.0+test".into(),
             machine: None,
+            scheduled: Default::default(),
         },
     )
     .unwrap();

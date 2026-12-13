@@ -50,7 +50,12 @@ pub fn ask_with_parameters(
     }
     let response = request.call();
     let text = match response {
-        Ok(response) => response.into_string().map_err(|e| e.to_string()),
+        Ok(response) => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut response.into_reader(), &mut text)
+                .map(|_| text)
+                .map_err(|e| e.to_string())
+        }
         Err(ureq::Error::Status(_, response)) => response.into_string().map_err(|e| e.to_string()),
         Err(error) => Err(error.to_string()),
     };

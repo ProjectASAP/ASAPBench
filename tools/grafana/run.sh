@@ -11,10 +11,11 @@ phase=()
 while [ $# -gt 0 ]; do
   case $1 in
     --check) check=1; shift ;;
-    --phase) [ $# -ge 2 ] || { echo "usage: $0 [--check] [--phase 2|3]... [--real-data] [--one-shot]" >&2; exit 2; }; phase+=(--phase "$2"); shift 2 ;;
+    --phase) [ $# -ge 2 ] || { echo "usage: $0 [--check] [--phase 2|3]... [--real-data] [--one-shot] [--scheduled]" >&2; exit 2; }; phase+=(--phase "$2"); shift 2 ;;
     --real-data) phase+=(--real-data); shift ;;
     --one-shot) phase+=(--one-shot); shift ;;
-    *) echo "usage: $0 [--check] [--phase 2|3]... [--real-data] [--one-shot]" >&2; exit 2 ;;
+    --scheduled) phase+=(--scheduled); shift ;;
+    *) echo "usage: $0 [--check] [--phase 2|3]... [--real-data] [--one-shot] [--scheduled]" >&2; exit 2 ;;
   esac
 done
 
