@@ -275,8 +275,9 @@ fn data_file_cursor(
     data_root: &Path,
 ) -> Result<(crate::harness::prepared_data::SampleCursor, i64, i64), DataError> {
     use crate::harness::prepared_data::{PrepareOptions, PreparedSet};
-    let set = PreparedSet::open_prepared(&workload.data_files, data_root, &PrepareOptions::default())
-        .map_err(|error| data_files_error(workload, format!("{error:#}")))?;
+    let set =
+        PreparedSet::open_prepared(&workload.data_files, data_root, &PrepareOptions::default())
+            .map_err(|error| data_files_error(workload, format!("{error:#}")))?;
     let (start_ms, duration_ms) = match (workload.start_ms, workload.duration_ms) {
         (Some(start_ms), Some(duration_ms)) => (start_ms, duration_ms),
         _ => {
@@ -334,7 +335,10 @@ fn data_file_series(workload: &WorkloadSpec, data_root: &Path) -> Result<Vec<Ser
             break;
         }
         for sample in samples {
-            points.entry(sample.labels).or_default().push((sample.ts_ms, sample.value));
+            points
+                .entry(sample.labels)
+                .or_default()
+                .push((sample.ts_ms, sample.value));
         }
     }
     Ok(points
@@ -352,7 +356,10 @@ fn data_file_chunks(
     _data_root: &Path,
     _refresh_ms: u64,
 ) -> Result<ChunkSource, DataError> {
-    Err(data_files_error(workload, "reading data_files needs aqpbm-core's import feature".into()))
+    Err(data_files_error(
+        workload,
+        "reading data_files needs aqpbm-core's import feature".into(),
+    ))
 }
 
 #[cfg(not(feature = "import"))]
@@ -360,7 +367,10 @@ fn data_file_series(workload: &WorkloadSpec, _data_root: &Path) -> Result<Vec<Se
     if workload.data_files.is_empty() {
         return Ok(Vec::new());
     }
-    Err(data_files_error(workload, "reading data_files needs aqpbm-core's import feature".into()))
+    Err(data_files_error(
+        workload,
+        "reading data_files needs aqpbm-core's import feature".into(),
+    ))
 }
 
 type ChunkSource = Box<dyn Iterator<Item = Result<SampleChunk, DataError>>>;

@@ -56,7 +56,10 @@ impl JsonLinesReader {
             inner: File::open(path).with_context(|| format!("opening {}", path.display()))?,
             observe,
         };
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         let input: Box<dyn BufRead + Send> = if name.ends_with(".gz") {
             Box::new(BufReader::with_capacity(
                 READ_BUFFER_BYTES,
@@ -84,8 +87,13 @@ impl JsonLinesReader {
     }
 
     fn parse(&self, text: &[u8]) -> Result<SeriesLine> {
-        let parsed: Line = serde_json::from_slice(text)
-            .with_context(|| format!("{} line {}: not a series line", self.path.display(), self.line))?;
+        let parsed: Line = serde_json::from_slice(text).with_context(|| {
+            format!(
+                "{} line {}: not a series line",
+                self.path.display(),
+                self.line
+            )
+        })?;
         if parsed.values.len() != parsed.timestamps.len() {
             bail!(
                 "{} line {}: {} values but {} timestamps",
@@ -95,7 +103,11 @@ impl JsonLinesReader {
                 parsed.timestamps.len()
             );
         }
-        if let Some(at) = parsed.timestamps.windows(2).position(|pair| pair[1] <= pair[0]) {
+        if let Some(at) = parsed
+            .timestamps
+            .windows(2)
+            .position(|pair| pair[1] <= pair[0])
+        {
             bail!(
                 "{} line {}: timestamp {} at position {} does not increase on {}",
                 self.path.display(),
@@ -110,7 +122,11 @@ impl JsonLinesReader {
         labels.retain(|_, value| !value.is_empty());
         let empty_labels = (before - labels.len()) as u64;
         if !labels.contains_key("__name__") {
-            bail!("{} line {}: the series has no __name__", self.path.display(), self.line);
+            bail!(
+                "{} line {}: the series has no __name__",
+                self.path.display(),
+                self.line
+            );
         }
         let mut null_values = 0;
         let mut points = Vec::with_capacity(parsed.values.len());
@@ -176,7 +192,8 @@ mod tests {
             encoder.write_all(bytes).unwrap();
             encoder.finish().unwrap();
         } else if name.ends_with(".zst") {
-            file.write_all(&zstd::encode_all(bytes, 1).unwrap()).unwrap();
+            file.write_all(&zstd::encode_all(bytes, 1).unwrap())
+                .unwrap();
         } else {
             file.write_all(bytes).unwrap();
         }
@@ -184,7 +201,8 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!("vm-json-lines-{name}-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("vm-json-lines-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         directory
@@ -221,8 +239,14 @@ mod tests {
     fn reads_gzip_and_zstd_alike() {
         let directory = scratch("compressed");
         let plain = read_all(&written(&directory, "a.jsonl", TWO_SERIES)).unwrap();
-        assert_eq!(read_all(&written(&directory, "a.jsonl.gz", TWO_SERIES)).unwrap(), plain);
-        assert_eq!(read_all(&written(&directory, "a.jsonl.zst", TWO_SERIES)).unwrap(), plain);
+        assert_eq!(
+            read_all(&written(&directory, "a.jsonl.gz", TWO_SERIES)).unwrap(),
+            plain
+        );
+        assert_eq!(
+            read_all(&written(&directory, "a.jsonl.zst", TWO_SERIES)).unwrap(),
+            plain
+        );
     }
 
     #[test]
@@ -231,11 +255,16 @@ mod tests {
         let path = written(&directory, "a.jsonl.gz", TWO_SERIES);
         let seen = std::sync::Arc::new(std::sync::Mutex::new(0u64));
         let counter = std::sync::Arc::clone(&seen);
-        let reader =
-            JsonLinesReader::open_observed(&path, Box::new(move |bytes| *counter.lock().unwrap() += bytes.len() as u64))
-                .unwrap();
+        let reader = JsonLinesReader::open_observed(
+            &path,
+            Box::new(move |bytes| *counter.lock().unwrap() += bytes.len() as u64),
+        )
+        .unwrap();
         assert_eq!(reader.count(), 2);
-        assert_eq!(*seen.lock().unwrap(), std::fs::metadata(&path).unwrap().len());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            std::fs::metadata(&path).unwrap().len()
+        );
     }
 
     #[test]

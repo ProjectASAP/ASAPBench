@@ -40,7 +40,10 @@ impl Lines {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         Ok(Lines {
             path: path.display().to_string(),
-            input: Box::new(BufReader::with_capacity(1 << 20, zstd::stream::read::Decoder::new(file)?)),
+            input: Box::new(BufReader::with_capacity(
+                1 << 20,
+                zstd::stream::read::Decoder::new(file)?,
+            )),
             buffer: String::new(),
         })
     }
@@ -50,9 +53,9 @@ impl Lines {
         if self.input.read_line(&mut self.buffer)? == 0 {
             return Ok(None);
         }
-        Ok(Some(
-            serde_json::from_str(&self.buffer).with_context(|| format!("parsing a line of {}", self.path))?,
-        ))
+        Ok(Some(serde_json::from_str(&self.buffer).with_context(
+            || format!("parsing a line of {}", self.path),
+        )?))
     }
 }
 
@@ -77,10 +80,58 @@ pub struct Agreement {
     pub window_before_data: u64,
 }
 
+const ERROR_PERCENTILE_ACCURACY: f64 = 0.001;
+
+#[derive(Default)]
+struct ErrorDistribution {
+    zeros: u64,
+    buckets: BTreeMap<i32, u64>,
+    count: u64,
+    max: Option<f64>,
+}
+
+impl ErrorDistribution {
+    fn log_gamma() -> f64 {
+        ((1.0 + ERROR_PERCENTILE_ACCURACY) / (1.0 - ERROR_PERCENTILE_ACCURACY)).ln()
+    }
+
+    fn add(&mut self, error: f64) {
+        self.count += 1;
+        self.max = Some(self.max.map_or(error, |max| max.max(error)));
+        if error == 0.0 {
+            self.zeros += 1;
+        } else {
+            let index = (error.ln() / Self::log_gamma()).ceil() as i32;
+            *self.buckets.entry(index).or_default() += 1;
+        }
+    }
+
+    fn at(&self, fraction: f64) -> Option<f64> {
+        let max = self.max?;
+        let rank = ((self.count - 1) as f64 * fraction).round() as u64;
+        if rank + 1 >= self.count {
+            return Some(max);
+        }
+        if rank < self.zeros {
+            return Some(0.0);
+        }
+        let log_gamma = Self::log_gamma();
+        let mut seen = self.zeros;
+        for (index, count) in &self.buckets {
+            seen += count;
+            if rank < seen {
+                let estimate = 2.0 * (*index as f64 * log_gamma).exp() / (log_gamma.exp() + 1.0);
+                return Some(estimate.min(max));
+            }
+        }
+        Some(max)
+    }
+}
+
 #[derive(Default)]
 struct Tally {
     agreement: Agreement,
-    errors: Vec<f64>,
+    errors: ErrorDistribution,
 }
 
 impl Tally {
@@ -99,20 +150,18 @@ impl Tally {
         a.exact_points += compared.errors.iter().filter(|e| **e == 0.0).count() as u64;
         a.missing_points += compared.missing;
         a.extra_points += compared.extra;
-        a.unbounded_error_points += compared.errors.iter().filter(|e| e.is_infinite()).count() as u64;
-        self.errors.extend(compared.errors.iter().copied().filter(|e| e.is_finite()));
+        a.unbounded_error_points +=
+            compared.errors.iter().filter(|e| e.is_infinite()).count() as u64;
+        for error in compared.errors.iter().copied().filter(|e| e.is_finite()) {
+            self.errors.add(error);
+        }
     }
 
     fn finish(mut self) -> Agreement {
-        self.errors.sort_by(f64::total_cmp);
-        let at = |fraction: f64| {
-            (!self.errors.is_empty())
-                .then(|| self.errors[((self.errors.len() - 1) as f64 * fraction).round() as usize])
-        };
-        self.agreement.relative_error_median = at(0.5);
-        self.agreement.relative_error_p90 = at(0.9);
-        self.agreement.relative_error_p99 = at(0.99);
-        self.agreement.relative_error_max = at(1.0);
+        self.agreement.relative_error_median = self.errors.at(0.5);
+        self.agreement.relative_error_p90 = self.errors.at(0.9);
+        self.agreement.relative_error_p99 = self.errors.at(0.99);
+        self.agreement.relative_error_max = self.errors.at(1.0);
         self.agreement
     }
 }
@@ -135,7 +184,10 @@ fn number(text: &str) -> f64 {
     text.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-fn compare_points(want: &BTreeMap<(SeriesLabels, i64), f64>, got: &BTreeMap<(SeriesLabels, i64), f64>) -> (Vec<f64>, u64, u64) {
+fn compare_points(
+    want: &BTreeMap<(SeriesLabels, i64), f64>,
+    got: &BTreeMap<(SeriesLabels, i64), f64>,
+) -> (Vec<f64>, u64, u64) {
     let mut errors = Vec::with_capacity(want.len());
     let mut missing = 0;
     for (key, truth) in want {
@@ -161,11 +213,15 @@ fn points_of(response: &Response) -> Option<BTreeMap<(SeriesLabels, i64), f64>> 
                 .iter()
                 .flat_map(|(labels, points)| {
                     let labels = without_name(labels);
-                    points.iter().map(move |(t, value)| ((labels.clone(), *t), number(value)))
+                    points
+                        .iter()
+                        .map(move |(t, value)| ((labels.clone(), *t), number(value)))
                 })
                 .collect(),
         ),
-        Response::Scalar { value } => Some(BTreeMap::from([((SeriesLabels::new(), 0), number(value))])),
+        Response::Scalar { value } => {
+            Some(BTreeMap::from([((SeriesLabels::new(), 0), number(value))]))
+        }
         Response::Strings { .. } => None,
     }
 }
@@ -180,7 +236,11 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Compared {
                         let want: BTreeSet<&String> = want.iter().collect();
                         let got: BTreeSet<&String> = got.iter().collect();
                         let common = want.intersection(&got).count();
-                        (vec![0.0; common], (want.len() - common) as u64, (got.len() - common) as u64)
+                        (
+                            vec![0.0; common],
+                            (want.len() - common) as u64,
+                            (got.len() - common) as u64,
+                        )
                     }
                     _ => (Vec::new(), 1, 1),
                 },
@@ -235,7 +295,10 @@ fn failure_kind(line: &RequestLine) -> &'static str {
         "not_sent"
     } else if LIMIT_WORDS.iter().any(|word| error.contains(word)) {
         "limit"
-    } else if line.status.is_some_and(|status| (400..500).contains(&status)) {
+    } else if line
+        .status
+        .is_some_and(|status| (400..500).contains(&status))
+    {
         "refused"
     } else if line.status.is_some() {
         "server_error"
@@ -290,7 +353,12 @@ fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
-pub fn compare_scheduled(reference: &Path, candidate: &Path, out_directory: &Path, name: &str) -> Result<ScheduledComparison> {
+pub fn compare_scheduled(
+    reference: &Path,
+    candidate: &Path,
+    out_directory: &Path,
+    name: &str,
+) -> Result<ScheduledComparison> {
     let mut want = Lines::open(reference)?;
     let mut got = Lines::open(candidate)?;
     std::fs::create_dir_all(out_directory)?;
@@ -359,7 +427,12 @@ pub fn compare_scheduled(reference: &Path, candidate: &Path, out_directory: &Pat
                 points: compared.errors.len(),
                 missing: compared.missing,
                 extra: compared.extra,
-                max_relative_error: compared.errors.iter().copied().filter(|e| e.is_finite()).max_by(f64::total_cmp),
+                max_relative_error: compared
+                    .errors
+                    .iter()
+                    .copied()
+                    .filter(|e| e.is_finite())
+                    .max_by(f64::total_cmp),
                 unbounded_errors: compared.errors.iter().filter(|e| e.is_infinite()).count(),
                 candidate_error: c.error.as_deref(),
             },
@@ -378,7 +451,10 @@ pub fn compare_scheduled(reference: &Path, candidate: &Path, out_directory: &Pat
         .collect();
     per_query.sort_by(|a, b| a.query.cmp(&b.query));
     let queries_file = format!("{name}.queries.json");
-    std::fs::write(out_directory.join(&queries_file), serde_json::to_string_pretty(&per_query)?)?;
+    std::fs::write(
+        out_directory.join(&queries_file),
+        serde_json::to_string_pretty(&per_query)?,
+    )?;
     let comparison = ScheduledComparison {
         reference: reference.display().to_string(),
         candidate: candidate.display().to_string(),
@@ -408,24 +484,76 @@ mod tests {
     }
 
     #[test]
+    fn error_percentiles_stay_within_their_accuracy_of_the_sorted_errors() {
+        let mut errors: Vec<f64> = (1..=20_000)
+            .map(|i| {
+                if i % 5 == 0 {
+                    0.0
+                } else {
+                    (i as f64 * 0.7311).fract() * 10f64.powi(i % 9 - 4)
+                }
+            })
+            .collect();
+        let mut distribution = ErrorDistribution::default();
+        for error in &errors {
+            distribution.add(*error);
+        }
+        errors.sort_by(f64::total_cmp);
+        for fraction in [0.0, 0.1, 0.2, 0.5, 0.9, 0.99, 0.999, 1.0] {
+            let exact = errors[((errors.len() - 1) as f64 * fraction).round() as usize];
+            let estimate = distribution.at(fraction).unwrap();
+            assert!(
+                (estimate - exact).abs() <= exact * ERROR_PERCENTILE_ACCURACY,
+                "{fraction}: {estimate} against {exact}"
+            );
+        }
+        assert_eq!(distribution.at(1.0), errors.last().copied());
+        assert_eq!(ErrorDistribution::default().at(0.5), None);
+    }
+
+    #[test]
     fn compares_answers_point_by_point_and_counts_failures() {
-        let directory = std::env::temp_dir().join(format!("scheduled-compare-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("scheduled-compare-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let reference = written(&directory, "r.zst", &[
-            r#"{"index":1,"send_ms":1,"query":"a","class":"rule","kind":"instant","outcome":"answered","response":{"type":"vector","series":[[{"__name__":"m","job":"x"},"10"],[{"job":"y"},"NaN"]]}}"#,
-            r#"{"index":2,"send_ms":2,"query":"b","kind":"range","outcome":"answered","window_before_data":true,"response":{"type":"matrix","series":[[{"job":"x"},[[1000,"1"],[2000,"2"]]]]}}"#,
-            r#"{"index":3,"send_ms":3,"query":"c","kind":"labels","outcome":"answered","response":{"type":"strings","values":["job","instance"]}}"#,
-        ]);
-        let candidate = written(&directory, "c.zst", &[
-            r#"{"index":1,"send_ms":1,"query":"a","class":"rule","kind":"instant","outcome":"answered","response":{"type":"vector","series":[[{"job":"x"},"11"],[{"job":"y"},"NaN"]]}}"#,
-            r#"{"index":2,"send_ms":2,"query":"b","kind":"range","outcome":"answered","response":{"type":"matrix","series":[[{"job":"x"},[[1000,"1"],[3000,"2"]]]]}}"#,
-            r#"{"index":3,"send_ms":3,"query":"c","kind":"labels","outcome":"failed","status":422,"error":"cannot select more than 10 series"}"#,
-        ]);
+        let reference = written(
+            &directory,
+            "r.zst",
+            &[
+                r#"{"index":1,"send_ms":1,"query":"a","class":"rule","kind":"instant","outcome":"answered","response":{"type":"vector","series":[[{"__name__":"m","job":"x"},"10"],[{"job":"y"},"NaN"]]}}"#,
+                r#"{"index":2,"send_ms":2,"query":"b","kind":"range","outcome":"answered","window_before_data":true,"response":{"type":"matrix","series":[[{"job":"x"},[[1000,"1"],[2000,"2"]]]]}}"#,
+                r#"{"index":3,"send_ms":3,"query":"c","kind":"labels","outcome":"answered","response":{"type":"strings","values":["job","instance"]}}"#,
+            ],
+        );
+        let candidate = written(
+            &directory,
+            "c.zst",
+            &[
+                r#"{"index":1,"send_ms":1,"query":"a","class":"rule","kind":"instant","outcome":"answered","response":{"type":"vector","series":[[{"job":"x"},"11"],[{"job":"y"},"NaN"]]}}"#,
+                r#"{"index":2,"send_ms":2,"query":"b","kind":"range","outcome":"answered","response":{"type":"matrix","series":[[{"job":"x"},[[1000,"1"],[3000,"2"]]]]}}"#,
+                r#"{"index":3,"send_ms":3,"query":"c","kind":"labels","outcome":"failed","status":422,"error":"cannot select more than 10 series"}"#,
+            ],
+        );
         let result = compare_scheduled(&reference, &candidate, &directory, "x").unwrap();
         let overall = &result.overall;
-        assert_eq!((overall.requests, overall.both_answered, overall.candidate_failed), (3, 2, 1));
-        assert_eq!((overall.points, overall.exact_points, overall.missing_points, overall.extra_points), (3, 2, 1, 1));
+        assert_eq!(
+            (
+                overall.requests,
+                overall.both_answered,
+                overall.candidate_failed
+            ),
+            (3, 2, 1)
+        );
+        assert_eq!(
+            (
+                overall.points,
+                overall.exact_points,
+                overall.missing_points,
+                overall.extra_points
+            ),
+            (3, 2, 1, 1)
+        );
         assert_eq!(overall.relative_error_max, Some(0.1));
         assert_eq!(overall.unbounded_error_points, 0);
         assert_eq!(result.without_window_before_data.requests, 2);

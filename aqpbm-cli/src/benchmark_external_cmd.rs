@@ -65,11 +65,20 @@ pub enum BenchmarkExternalCmd {
 #[derive(Parser, Debug)]
 #[command(next_line_help = true)]
 pub struct CompareScheduledArgs {
-    #[arg(long, help = "The reference run's <workload>__<variant>.requests.jsonl.zst")]
+    #[arg(
+        long,
+        help = "The reference run's <workload>__<variant>.requests.jsonl.zst"
+    )]
     pub reference: PathBuf,
-    #[arg(long, help = "The candidate run's <workload>__<variant>.requests.jsonl.zst")]
+    #[arg(
+        long,
+        help = "The candidate run's <workload>__<variant>.requests.jsonl.zst"
+    )]
     pub candidate: PathBuf,
-    #[arg(long, help = "Directory that gets <name>.comparison.json, <name>.queries.json and <name>.compared.jsonl.zst")]
+    #[arg(
+        long,
+        help = "Directory that gets <name>.comparison.json, <name>.queries.json and <name>.compared.jsonl.zst"
+    )]
     pub out_directory: PathBuf,
     #[arg(long, help = "The name the written files start with")]
     pub name: String,

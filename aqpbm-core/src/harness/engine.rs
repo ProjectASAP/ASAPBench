@@ -157,15 +157,24 @@ impl Request {
     }
 }
 
-pub type RequestSender = std::sync::Arc<dyn Fn(&Request) -> Result<Response, RequestError> + Send + Sync>;
+pub type RequestSender =
+    std::sync::Arc<dyn Fn(&Request) -> Result<Response, RequestError> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
-    Vector { series: Vec<(SeriesLabels, String)> },
-    Matrix { series: Vec<(SeriesLabels, Vec<(i64, String)>)> },
-    Scalar { value: String },
-    Strings { values: Vec<String> },
+    Vector {
+        series: Vec<(SeriesLabels, String)>,
+    },
+    Matrix {
+        series: Vec<(SeriesLabels, Vec<(i64, String)>)>,
+    },
+    Scalar {
+        value: String,
+    },
+    Strings {
+        values: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

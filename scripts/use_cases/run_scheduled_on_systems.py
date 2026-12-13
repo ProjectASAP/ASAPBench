@@ -83,20 +83,21 @@ def regular_interval(times):
     return int(round(middle)) if close >= REGULAR_SHARE * len(gaps) else None
 
 
-def predictability(classes):
-    if classes and set(classes) <= {"adhoc"}:
+def predictability(classes, ad_hoc_classes):
+    if classes and set(classes) <= set(ad_hoc_classes):
         return "ad_hoc"
     return {"predictable": {"known_at": None}}
 
 
-def describe_query(entry, mode, span_seconds):
+def describe_query(entry, mode, span_seconds, ad_hoc_classes=()):
     times = sorted(set(entry["evaluation_times_ms"]))
     text = next((t["text"] for t in entry["query"]["texts"] if t["language"] == "PromQl"), None)
     if text is None:
         return None, "the backend reads PromQL, and this query has no PromQL text"
     kinds = entry["kinds"]
     dominant = max(kinds, key=kinds.get)
-    description = {"query": text, "requirements": {}, "predictability": predictability(entry["classes"])}
+    description = {"query": text, "requirements": {},
+                   "predictability": predictability(entry["classes"], ad_hoc_classes)}
     if dominant == "range" and entry["ranges"]:
         common = max(entry["ranges"], key=lambda r: r["requests"])
         step = common["step_ms"]
@@ -116,7 +117,7 @@ def describe_query(entry, mode, span_seconds):
                                                         "valid_for": None}}}), None
 
 
-def planner_workload(described, facts, mode, max_error, failure_probability):
+def planner_workload(described, facts, mode, max_error, failure_probability, ad_hoc_classes=()):
     first, last = described["first_send_ms"], described["last_send_ms"]
     span_seconds = ((last or 0) - (first or 0)) / 1000.0
     batch, repeating, skipped, chosen = [], [], {}, {}
@@ -125,7 +126,7 @@ def planner_workload(described, facts, mode, max_error, failure_probability):
         if entry["query"]["kind"] in ("labels", "label_values"):
             skipped[entry["id"]] = "a label request, not a query the planner plans"
             continue
-        kept, why = describe_query(entry, mode, span_seconds)
+        kept, why = describe_query(entry, mode, span_seconds, ad_hoc_classes)
         if kept is None:
             skipped[entry["id"]] = why
             continue
@@ -378,7 +379,8 @@ def run_scope(args, spec, scope, env):
     result["reference"] = {"system": systems.VICTORIAMETRICS, "summary": reference[1]}
     for arm in args.arm:
         max_error = in_process.max_error_of(arm)
-        planner_input, chosen, skipped, ids = planner_workload(described, facts, args.describe, max_error, 0.01)
+        planner_input, chosen, skipped, ids = planner_workload(described, facts, args.describe, max_error, 0.01,
+                                                               scope.get("ad_hoc_classes", []))
         parts, unsupported, attempts = plan_with_fallback(args, arm, planner_input, ids, workdir)
         not_planned = {**skipped, **unsupported}
         descriptions = os.path.join(workdir, f"{arm}-descriptions.json")
@@ -392,6 +394,7 @@ def run_scope(args, spec, scope, env):
             continue
         outputs, summaries, absent = [], [], {q: "not planned: " + why for q, why in not_planned.items()}
         stopped_part = None
+        filtered = len(parts) > 1 or bool(not_planned)
         for number, (plan_path, members) in enumerate(parts, start=1):
             if stopped_part:
                 why = (f"not sent: part {stopped_part[0]} stopped with its data written through "
@@ -401,9 +404,10 @@ def run_scope(args, spec, scope, env):
                 summaries.append({"skipped": why})
                 continue
             part_workload = workload
-            if len(parts) > 1:
+            if filtered:
                 part_workload = json.loads(json.dumps(workload))
-                part_workload["name"] = f"{workload['name']}-part{number:03d}"
+                if len(parts) > 1:
+                    part_workload["name"] = f"{workload['name']}-part{number:03d}"
                 part_workload["schedule"].setdefault("filter", {})["queries"] = members
             server, flags, views = systems.start_backend(args, workdir, f"backend-{arm}-{number}", part_workload,
                                                          plan_path, raw_store=False)
@@ -424,7 +428,7 @@ def run_scope(args, spec, scope, env):
                                    "parts": summaries if len(parts) > 1 else None}
         if reference[0] and outputs:
             candidate_requests = outputs[0] + ".requests.jsonl.zst"
-            if len(parts) > 1:
+            if filtered:
                 candidate_requests = merged_candidate(reference[0] + ".requests.jsonl.zst",
                                                       [o + ".requests.jsonl.zst" for o in outputs],
                                                       os.path.join(workdir, f"backend-{arm}-merged.requests.jsonl.zst"),
@@ -441,8 +445,12 @@ def run_scope(args, spec, scope, env):
     return result
 
 
+def is_summary(summary):
+    return isinstance(summary, dict) and "requests" in summary
+
+
 def latency_rows(system, summary):
-    if not summary:
+    if not is_summary(summary):
         return []
     return [{"system": system, "class": g["class"], "kind": g["kind"], "requests": g["requests"],
              "answered": g["answered"], "failed": g["failed"], "median_ms": g["wall_ms_median"],
@@ -451,7 +459,7 @@ def latency_rows(system, summary):
 
 
 def write_rows(system, summary):
-    if not summary:
+    if not is_summary(summary):
         return []
     return [{"system": system, "phase": phase, "writes": totals["writes"], "samples": totals["samples"],
              "wall_s": totals["wall_ns"] / 1e9,
@@ -461,6 +469,8 @@ def write_rows(system, summary):
 
 
 def total_row(system, summary):
+    if not is_summary(summary):
+        return {"system": system, "stopped_because": f"did not run: {summary}"}
     memory = (summary.get("server_memory_after") or {}).get("current_bytes")
     cpu = summary.get("server_cpu_ns_whole_run")
     footprint = summary.get("footprint")
@@ -492,12 +502,10 @@ def part_rows(parts):
     rows = []
     for number, summary in enumerate(parts or [], start=1):
         system = f"{systems.BACKEND} part {number}"
-        if isinstance(summary, dict) and "requests" in summary:
-            rows.append(total_row(system, summary))
-        elif isinstance(summary, dict) and "skipped" in summary:
+        if isinstance(summary, dict) and "skipped" in summary:
             rows.append({"system": system, "stopped_because": summary["skipped"]})
         else:
-            rows.append({"system": system, "stopped_because": f"did not run: {summary}"})
+            rows.append(total_row(system, summary))
     return rows
 
 
@@ -549,8 +557,9 @@ def main(argv=None):
                                                  "compare their answers request by request")
     parser.add_argument("--spec", required=True,
                         help="a scheduled spec: name, data_files (each with a region), schedules (each a name, the "
-                             "regions it reads, its queries and requests files and an optional filter), and "
-                             "optionally start_ms and duration_ms")
+                             "regions it reads, its queries and requests files, an optional filter and optional "
+                             "ad_hoc_classes, the request classes whose queries are described to the planner as ad "
+                             "hoc; default none), and optionally start_ms and duration_ms")
     parser.add_argument("--schedule", action="append", dest="schedules",
                         help="repeatable; the spec's schedules to run; default all")
     parser.add_argument("--data-root", required=True, help="directory the data files' and schedule files' paths are "
@@ -568,7 +577,7 @@ def main(argv=None):
                                                        "noraw-eps0.01")
     parser.add_argument("--filter", type=json.loads, default={},
                         help="JSON object merged over each schedule's filter, such as "
-                             "'{\"through_ms\": 1767226200000, \"classes\": [\"rule\"]}'")
+                             "'{\"through_ms\": 1700000000000, \"classes\": [\"rule\"]}'")
     parser.add_argument("--written-through", choices=["send-time", "data-end"], default="send-time")
     parser.add_argument("--written-through-lag-ms", type=int, default=0)
     parser.add_argument("--speed", type=float, help="send requests at this many times the schedule's pace; default "

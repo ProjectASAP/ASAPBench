@@ -98,7 +98,9 @@ pub fn run(args: PrepareDataArgs) -> Result<()> {
         .collect();
     println!(
         "{}",
-        serde_json::to_string_pretty(&json!({"files": files, "span_ms": set.span_ms(), "samples": set.samples()}))?
+        serde_json::to_string_pretty(
+            &json!({"files": files, "span_ms": set.span_ms(), "samples": set.samples()})
+        )?
     );
     Ok(())
 }

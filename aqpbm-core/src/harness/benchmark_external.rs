@@ -375,7 +375,14 @@ fn run_cell(
     setup: &mut EngineRunSetup,
 ) -> Result<(), String> {
     if workload.schedule.is_some() {
-        return run_scheduled_cell(run_directory, engine, workload, variant, engine_options, setup);
+        return run_scheduled_cell(
+            run_directory,
+            engine,
+            workload,
+            variant,
+            engine_options,
+            setup,
+        );
     }
     let schedule = ArmSchedule::for_workload(workload).map_err(|e| e.to_string())?;
     let arm = ArmSpec {
@@ -690,7 +697,9 @@ pub fn report(
             let cell: EngineRunCell = read_json(&path)?;
             let base = format!("{}__{}", cell.workload, cell.variant);
             if matches!(cell.outcome, CellOutcome::Ran)
-                && engine_directory.join(format!("{base}.scheduled.json")).exists()
+                && engine_directory
+                    .join(format!("{base}.scheduled.json"))
+                    .exists()
             {
                 continue;
             }

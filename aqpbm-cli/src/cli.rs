@@ -7,8 +7,8 @@ use clap::{Parser, Subcommand};
 
 use crate::atomic_costs_cmd;
 use crate::benchmark_external_cmd;
-use crate::flatten_cmd;
 use crate::describe_schedule_cmd;
+use crate::flatten_cmd;
 use crate::prepare_data_cmd;
 
 #[derive(Parser, Debug)]

@@ -60,8 +60,8 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::data::Sample;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestSender, Response, SampleChunk,
-    SeriesLabels, StepReport, WorkloadSpec,
+    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestSender, Response,
+    SampleChunk, SeriesLabels, StepReport, WorkloadSpec,
 };
 use serde_json::Value;
 

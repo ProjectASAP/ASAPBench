@@ -113,7 +113,8 @@ fn open_records(path: &Path) -> Result<RecordInput> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     Ok(BufReader::with_capacity(
         1 << 20,
-        zstd::stream::read::Decoder::new(file).with_context(|| format!("reading {}", path.display()))?,
+        zstd::stream::read::Decoder::new(file)
+            .with_context(|| format!("reading {}", path.display()))?,
     ))
 }
 
@@ -130,7 +131,10 @@ type RecordOutput = zstd::stream::write::Encoder<'static, BufWriter<File>>;
 
 fn create_records(path: &Path) -> Result<RecordOutput> {
     let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    Ok(zstd::stream::write::Encoder::new(BufWriter::with_capacity(1 << 20, file), 1)?)
+    Ok(zstd::stream::write::Encoder::new(
+        BufWriter::with_capacity(1 << 20, file),
+        1,
+    )?)
 }
 
 fn finish_records(output: RecordOutput) -> Result<()> {
@@ -153,7 +157,8 @@ fn identity(path: &Path) -> Result<(u64, i64)> {
 }
 
 fn cache_key(path: &Path, bytes: u64, modified: i64, options: &PrepareOptions) -> Result<String> {
-    let absolute = fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
+    let absolute =
+        fs::canonicalize(path).with_context(|| format!("resolving {}", path.display()))?;
     let text = format!(
         "{PREPARED_FORMAT_VERSION}\n{}\n{bytes}\n{modified}\n{}",
         absolute.display(),
@@ -302,7 +307,10 @@ impl BlockWriter {
 }
 
 fn merge_runs(runs: &[PathBuf], blocks: &mut BlockWriter, logical: &str) -> Result<()> {
-    let mut inputs: Vec<RecordInput> = runs.iter().map(|path| open_records(path)).collect::<Result<_>>()?;
+    let mut inputs: Vec<RecordInput> = runs
+        .iter()
+        .map(|path| open_records(path))
+        .collect::<Result<_>>()?;
     let mut pending: Vec<Option<Record>> = Vec::with_capacity(inputs.len());
     let mut heap = BinaryHeap::new();
     for (index, input) in inputs.iter_mut().enumerate() {
@@ -314,7 +322,9 @@ fn merge_runs(runs: &[PathBuf], blocks: &mut BlockWriter, logical: &str) -> Resu
     }
     let mut previous: Option<(i64, u32)> = None;
     while let Some(Reverse((ts, id, index))) = heap.pop() {
-        let record = pending[index].take().expect("a pending record per heap entry");
+        let record = pending[index]
+            .take()
+            .expect("a pending record per heap entry");
         if previous == Some((ts, id)) {
             bail!("{logical}: two samples of one series at {ts} ms");
         }
@@ -355,7 +365,8 @@ fn build(
         lines += 1;
         null_values += line.null_values;
         empty_labels += line.empty_labels;
-        let (Some(&(first, _)), Some(&(last, _))) = (line.points.first(), line.points.last()) else {
+        let (Some(&(first, _)), Some(&(last, _))) = (line.points.first(), line.points.last())
+        else {
             continue;
         };
         let next = series.len() as u32;
@@ -427,7 +438,10 @@ fn build(
         last_ms: series.iter().map(|entry| entry.last_ms).max(),
         blocks: blocks.blocks,
     };
-    fs::write(directory.join(MANIFEST), serde_json::to_string_pretty(&manifest)?)?;
+    fs::write(
+        directory.join(MANIFEST),
+        serde_json::to_string_pretty(&manifest)?,
+    )?;
     Ok(manifest)
 }
 
@@ -506,7 +520,10 @@ impl PreparedSet {
             }
         });
         let mut files = Vec::with_capacity(data_files.len());
-        for (data_file, outcome) in data_files.iter().zip(results.into_inner().expect("results lock")) {
+        for (data_file, outcome) in data_files
+            .iter()
+            .zip(results.into_inner().expect("results lock"))
+        {
             let directory = outcome.expect("every file prepared")?;
             files.push(PreparedFile::open(data_file.clone(), &directory)?);
         }
@@ -524,34 +541,52 @@ impl PreparedSet {
     }
 
     fn check_overlaps_across_files(&self) -> Result<()> {
-        let mut spans: HashMap<(Option<&str>, &SeriesLabels), (i64, i64, &str)> = HashMap::new();
+        type Spans<'a> = Vec<(i64, i64, &'a str)>;
+        let mut spans: HashMap<(Option<&str>, &SeriesLabels), Spans> = HashMap::new();
         for file in &self.files {
             let region = file.data_file.region.as_deref();
             for entry in &file.series {
-                let key = (region, &entry.labels);
-                if let Some(&(first, last, other)) = spans.get(&key) {
-                    if entry.first_ms <= last && first <= entry.last_ms {
-                        bail!(
-                            "the series {:?} is in {} ({}..{}) and {} ({}..{}) over overlapping times",
-                            entry.labels,
-                            other,
-                            first,
-                            last,
-                            file.data_file.path,
-                            entry.first_ms,
-                            entry.last_ms
-                        );
-                    }
+                spans.entry((region, &entry.labels)).or_default().push((
+                    entry.first_ms,
+                    entry.last_ms,
+                    file.data_file.path.as_str(),
+                ));
+            }
+        }
+        for ((_, labels), held) in &mut spans {
+            if held.len() < 2 {
+                continue;
+            }
+            held.sort_unstable();
+            for pair in held.windows(2) {
+                if pair[1].0 <= pair[0].1 {
+                    bail!(
+                        "the series {:?} is in {} ({}..{}) and {} ({}..{}) over overlapping times",
+                        labels,
+                        pair[0].2,
+                        pair[0].0,
+                        pair[0].1,
+                        pair[1].2,
+                        pair[1].0,
+                        pair[1].1
+                    );
                 }
-                spans.insert(key, (entry.first_ms, entry.last_ms, file.data_file.path.as_str()));
             }
         }
         Ok(())
     }
 
     pub fn span_ms(&self) -> Option<(i64, i64)> {
-        let first = self.files.iter().filter_map(|file| file.manifest.first_ms).min()?;
-        let last = self.files.iter().filter_map(|file| file.manifest.last_ms).max()?;
+        let first = self
+            .files
+            .iter()
+            .filter_map(|file| file.manifest.first_ms)
+            .min()?;
+        let last = self
+            .files
+            .iter()
+            .filter_map(|file| file.manifest.last_ms)
+            .max()?;
         Some((first, last))
     }
 
@@ -619,9 +654,11 @@ impl PreparedSet {
         if window.is_none() {
             for file in &self.files {
                 for entry in &file.series {
-                    let slot = per_series
-                        .entry(&entry.labels)
-                        .or_insert((0, f64::INFINITY, f64::NEG_INFINITY));
+                    let slot = per_series.entry(&entry.labels).or_insert((
+                        0,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                    ));
                     slot.0 += entry.samples;
                     slot.1 = slot.1.min(entry.min_value);
                     slot.2 = slot.2.max(entry.max_value);
@@ -638,7 +675,9 @@ impl PreparedSet {
                 }
                 for sample in batch {
                     let key = Arc::as_ptr(&sample.labels);
-                    let slot = counted.entry(key).or_insert((0, f64::INFINITY, f64::NEG_INFINITY));
+                    let slot = counted
+                        .entry(key)
+                        .or_insert((0, f64::INFINITY, f64::NEG_INFINITY));
                     slot.0 += 1;
                     slot.1 = slot.1.min(sample.value);
                     slot.2 = slot.2.max(sample.value);
@@ -696,16 +735,18 @@ impl PreparedSet {
             through_ms,
             metrics: metrics
                 .into_iter()
-                .map(|(name, (series, samples, min_value, max_value))| MetricFacts {
-                    name,
-                    series,
-                    samples,
-                    samples_per_second: samples as f64 * 1000.0 / span_ms,
-                    mean_sample_interval_ms: span_ms * series as f64 / samples as f64,
-                    non_negative: min_value >= 0.0,
-                    min_value,
-                    max_value,
-                })
+                .map(
+                    |(name, (series, samples, min_value, max_value))| MetricFacts {
+                        name,
+                        series,
+                        samples,
+                        samples_per_second: samples as f64 * 1000.0 / span_ms,
+                        mean_sample_interval_ms: span_ms * series as f64 / samples as f64,
+                        non_negative: min_value >= 0.0,
+                        min_value,
+                        max_value,
+                    },
+                )
                 .collect(),
         }
     }
@@ -748,7 +789,8 @@ pub struct MetricFactsFile {
 
 impl MetricFactsFile {
     pub fn read(path: &Path) -> Result<MetricFactsFile> {
-        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let text =
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 }
@@ -765,7 +807,12 @@ struct FileStream {
 }
 
 impl FileStream {
-    fn new(file: &PreparedFile, labels: Vec<Arc<SeriesLabels>>, after_ms: i64, through_ms: i64) -> FileStream {
+    fn new(
+        file: &PreparedFile,
+        labels: Vec<Arc<SeriesLabels>>,
+        after_ms: i64,
+        through_ms: i64,
+    ) -> FileStream {
         let blocks = file.manifest.blocks.clone();
         let next_block = blocks.partition_point(|block| block.last_ms <= after_ms);
         FileStream {
@@ -839,7 +886,10 @@ impl SampleCursor {
                 break;
             }
             self.heap.pop();
-            let record = self.streams[index].pending.take().expect("a pending record per heap entry");
+            let record = self.streams[index]
+                .pending
+                .take()
+                .expect("a pending record per heap entry");
             out.push(Sample {
                 labels: Arc::clone(&self.streams[index].labels[record.id as usize]),
                 ts_ms: record.ts,
@@ -877,8 +927,10 @@ impl ReadAhead {
             }
         });
         let (spent, discarded) = channel::<Vec<Sample>>();
-        std::thread::spawn(move || for samples in discarded {
-            drop(samples);
+        std::thread::spawn(move || {
+            for samples in discarded {
+                drop(samples);
+            }
         });
         ReadAhead {
             receiver,
@@ -907,7 +959,9 @@ impl ReadAhead {
         let mut out: Vec<Sample> = Vec::new();
         while out.len() < max_samples {
             self.fill()?;
-            let due = self.batch.partition_point(|sample| sample.ts_ms <= through_ms);
+            let due = self
+                .batch
+                .partition_point(|sample| sample.ts_ms <= through_ms);
             let taken = due.min(max_samples - out.len());
             if taken == 0 {
                 break;
@@ -936,7 +990,8 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!("prepared-data-{name}-{}", std::process::id()));
+        let directory =
+            std::env::temp_dir().join(format!("prepared-data-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         directory
@@ -978,20 +1033,37 @@ mod tests {
         let root = scratch("ordered");
         fs::write(root.join("day.jsonl"), DAY).unwrap();
         fs::write(root.join("history.jsonl"), HISTORY).unwrap();
-        let files = [data_file("day.jsonl", Some("r")), data_file("history.jsonl", Some("r"))];
-        let set = PreparedSet::prepare(&files, &root, &root.join("prepared"), &small_options()).unwrap();
+        let files = [
+            data_file("day.jsonl", Some("r")),
+            data_file("history.jsonl", Some("r")),
+        ];
+        let set =
+            PreparedSet::prepare(&files, &root, &root.join("prepared"), &small_options()).unwrap();
         assert_eq!(set.samples(), 8);
         assert_eq!(set.span_ms(), Some((100, 4000)));
         assert_eq!(set.files[0].manifest.null_values, 1);
         let mut cursor = set.cursor(i64::MIN, i64::MAX).unwrap();
         let first = cursor.take_through(1500, usize::MAX).unwrap();
-        assert_eq!(first.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![100, 500, 1000, 1500]);
+        assert_eq!(
+            first.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![100, 500, 1000, 1500]
+        );
         assert_eq!(cursor.next_ms(), Some(2000));
         let rest = cursor.take_through(i64::MAX, 2).unwrap();
-        assert_eq!(rest.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![2000, 3000]);
+        assert_eq!(
+            rest.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![2000, 3000]
+        );
         assert!(Arc::ptr_eq(&first[0].labels, &rest[0].labels));
-        let windowed = set.cursor(1000, 3000).unwrap().take_through(i64::MAX, usize::MAX).unwrap();
-        assert_eq!(windowed.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![1500, 2000, 3000]);
+        let windowed = set
+            .cursor(1000, 3000)
+            .unwrap()
+            .take_through(i64::MAX, usize::MAX)
+            .unwrap();
+        assert_eq!(
+            windowed.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![1500, 2000, 3000]
+        );
         assert_eq!(set.samples_in(1000, 3000).unwrap(), 3);
         assert_eq!(set.samples_in(i64::MIN, i64::MAX).unwrap(), 8);
     }
@@ -1001,17 +1073,30 @@ mod tests {
         let root = scratch("ahead");
         fs::write(root.join("day.jsonl"), DAY).unwrap();
         fs::write(root.join("history.jsonl"), HISTORY).unwrap();
-        let files = [data_file("day.jsonl", Some("r")), data_file("history.jsonl", Some("r"))];
-        let set = PreparedSet::prepare(&files, &root, &root.join("prepared"), &small_options()).unwrap();
+        let files = [
+            data_file("day.jsonl", Some("r")),
+            data_file("history.jsonl", Some("r")),
+        ];
+        let set =
+            PreparedSet::prepare(&files, &root, &root.join("prepared"), &small_options()).unwrap();
         let mut ahead = ReadAhead::new(set.cursor(i64::MIN, i64::MAX).unwrap(), 1);
         let first = ahead.take_through(1500, usize::MAX).unwrap();
-        assert_eq!(first.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![100, 500, 1000, 1500]);
+        assert_eq!(
+            first.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![100, 500, 1000, 1500]
+        );
         assert_eq!(ahead.next_ms().unwrap(), Some(2000));
         let two = ahead.take_through(i64::MAX, 2).unwrap();
-        assert_eq!(two.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![2000, 3000]);
+        assert_eq!(
+            two.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![2000, 3000]
+        );
         assert!(Arc::ptr_eq(&first[0].labels, &two[0].labels));
         let rest = ahead.take_through(i64::MAX, usize::MAX).unwrap();
-        assert_eq!(rest.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![3500, 4000]);
+        assert_eq!(
+            rest.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+            vec![3500, 4000]
+        );
         assert_eq!(ahead.next_ms().unwrap(), None);
         assert!(ahead.take_through(i64::MAX, usize::MAX).unwrap().is_empty());
     }
@@ -1021,11 +1106,32 @@ mod tests {
         let root = scratch("reuse");
         fs::write(root.join("day.jsonl"), DAY).unwrap();
         let options = small_options();
-        let first = prepare_file(&root.join("day.jsonl"), "day.jsonl", &root.join("p"), None, &options).unwrap();
+        let first = prepare_file(
+            &root.join("day.jsonl"),
+            "day.jsonl",
+            &root.join("p"),
+            None,
+            &options,
+        )
+        .unwrap();
         let sha = read_manifest(&first).unwrap().source.sha256;
-        let again = prepare_file(&root.join("day.jsonl"), "day.jsonl", &root.join("p"), Some(&sha), &options).unwrap();
+        let again = prepare_file(
+            &root.join("day.jsonl"),
+            "day.jsonl",
+            &root.join("p"),
+            Some(&sha),
+            &options,
+        )
+        .unwrap();
         assert_eq!(first, again);
-        assert!(prepare_file(&root.join("day.jsonl"), "day.jsonl", &root.join("p"), Some("00"), &options).is_err());
+        assert!(prepare_file(
+            &root.join("day.jsonl"),
+            "day.jsonl",
+            &root.join("p"),
+            Some("00"),
+            &options
+        )
+        .is_err());
     }
 
     #[test]
@@ -1038,8 +1144,14 @@ mod tests {
             "\n"
         );
         fs::write(root.join("d.jsonl"), text).unwrap();
-        let error = prepare_file(&root.join("d.jsonl"), "d.jsonl", &root.join("p"), None, &small_options())
-            .unwrap_err();
+        let error = prepare_file(
+            &root.join("d.jsonl"),
+            "d.jsonl",
+            &root.join("p"),
+            None,
+            &small_options(),
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("lines 1 and 2"), "{error:#}");
         let files = [data_file("x.jsonl", None), data_file("y.jsonl", None)];
         fs::write(root.join("x.jsonl"), DAY).unwrap();
@@ -1048,20 +1160,61 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_series_whose_times_overlap_across_files_that_are_not_next_to_each_other() {
+        let root = scratch("overlap-three");
+        let line = |times: &str| {
+            format!(r#"{{"metric":{{"__name__":"a"}},"values":[1,2],"timestamps":[{times}]}}"#)
+                + "\n"
+        };
+        fs::write(root.join("one.jsonl"), line("100,200")).unwrap();
+        fs::write(root.join("two.jsonl"), line("300,400")).unwrap();
+        fs::write(root.join("three.jsonl"), line("150,250")).unwrap();
+        let files = [
+            data_file("one.jsonl", None),
+            data_file("two.jsonl", None),
+            data_file("three.jsonl", None),
+        ];
+        let error =
+            PreparedSet::prepare(&files, &root, &root.join("p"), &small_options()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("one.jsonl (100..200) and three.jsonl (150..250)"),
+            "{error:#}"
+        );
+        let apart = [data_file("one.jsonl", None), data_file("two.jsonl", None)];
+        assert!(PreparedSet::prepare(&apart, &root, &root.join("p"), &small_options()).is_ok());
+    }
+
+    #[test]
     fn facts_count_each_series_once_over_files_and_windows() {
         let root = scratch("facts");
         fs::write(root.join("day.jsonl"), DAY).unwrap();
         fs::write(root.join("history.jsonl"), HISTORY).unwrap();
-        let files = [data_file("day.jsonl", None), data_file("history.jsonl", None)];
+        let files = [
+            data_file("day.jsonl", None),
+            data_file("history.jsonl", None),
+        ];
         let set = PreparedSet::prepare(&files, &root, &root.join("p"), &small_options()).unwrap();
         let whole = set.metric_facts(None).unwrap();
         assert_eq!((whole.after_ms, whole.through_ms), (99, 4000));
         let a = &whole.metrics[0];
-        assert_eq!((a.name.as_str(), a.series, a.samples, a.non_negative), ("a", 1, 6, true));
+        assert_eq!(
+            (a.name.as_str(), a.series, a.samples, a.non_negative),
+            ("a", 1, 6, true)
+        );
         let b = &whole.metrics[1];
-        assert_eq!((b.series, b.samples, b.non_negative, b.min_value), (1, 2, false, -5.0));
+        assert_eq!(
+            (b.series, b.samples, b.non_negative, b.min_value),
+            (1, 2, false, -5.0)
+        );
         let leading = set.metric_facts(Some((999, 2000))).unwrap();
-        assert_eq!(leading.metrics.iter().map(|m| m.samples).collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(
+            leading
+                .metrics
+                .iter()
+                .map(|m| m.samples)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
         assert_eq!(leading.metrics[0].samples_per_second, 2.0 * 1000.0 / 1001.0);
     }
 }

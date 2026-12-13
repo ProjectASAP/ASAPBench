@@ -10,7 +10,10 @@ fn fixtures() -> PathBuf {
 }
 
 fn read(file: &str) -> (PreparedSet, Vec<(String, i64, f64)>) {
-    let prepared = std::env::temp_dir().join(format!("victoriametrics-export-{file}-{}", std::process::id()));
+    let prepared = std::env::temp_dir().join(format!(
+        "victoriametrics-export-{file}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&prepared);
     let options = PrepareOptions {
         block_samples: 16,
@@ -30,7 +33,17 @@ fn read(file: &str) -> (PreparedSet, Vec<(String, i64, f64)>) {
         .take_through(i64::MAX, usize::MAX)
         .unwrap()
         .into_iter()
-        .map(|s| (s.labels.get("instance").or(s.labels.get("zone")).cloned().unwrap_or_default(), s.ts_ms, s.value))
+        .map(|s| {
+            (
+                s.labels
+                    .get("instance")
+                    .or(s.labels.get("zone"))
+                    .cloned()
+                    .unwrap_or_default(),
+                s.ts_ms,
+                s.value,
+            )
+        })
         .collect();
     (set, samples)
 }
@@ -49,9 +62,16 @@ fn reads_a_victoriametrics_export_split_over_lines_and_gzipped_alike() {
         samples
     };
     assert_eq!(sorted(&split_samples), sorted(&gzipped_samples));
-    let b: Vec<f64> = split_samples.iter().filter(|s| s.0 == "b:9100").map(|s| s.2).collect();
+    let b: Vec<f64> = split_samples
+        .iter()
+        .filter(|s| s.0 == "b:9100")
+        .map(|s| s.2)
+        .collect();
     assert_eq!(b, (0..20).map(|i| 3.0 * i as f64).collect::<Vec<_>>());
-    assert_eq!(split_samples.iter().find(|s| s.0 == "a:9100").map(|s| s.1), Some(1_700_000_000_000));
+    assert_eq!(
+        split_samples.iter().find(|s| s.0 == "a:9100").map(|s| s.1),
+        Some(1_700_000_000_000)
+    );
     assert!(split_samples.iter().any(|s| s.1 % 1000 != 0));
     let site = split.files[0]
         .series
@@ -59,6 +79,16 @@ fn reads_a_victoriametrics_export_split_over_lines_and_gzipped_alike() {
         .find_map(|series| series.labels.get("site").cloned());
     assert_eq!(site.as_deref(), Some("sé\"1"));
     let facts = split.metric_facts(None).unwrap();
-    let names: Vec<_> = facts.metrics.iter().map(|m| (m.name.as_str(), m.series, m.samples, m.non_negative)).collect();
-    assert_eq!(names, vec![("fixture_requests_total", 2, 40, true), ("fixture_temperature", 1, 20, true)]);
+    let names: Vec<_> = facts
+        .metrics
+        .iter()
+        .map(|m| (m.name.as_str(), m.series, m.samples, m.non_negative))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("fixture_requests_total", 2, 40, true),
+            ("fixture_temperature", 1, 20, true)
+        ]
+    );
 }

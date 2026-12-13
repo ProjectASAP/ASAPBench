@@ -5,8 +5,8 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestSender, Response, StepReport,
-    WorkloadSpec,
+    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestSender, Response,
+    StepReport, WorkloadSpec,
 };
 
 use super::restart_command::restart_and_wait;

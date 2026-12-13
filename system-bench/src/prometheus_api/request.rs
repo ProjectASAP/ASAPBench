@@ -54,7 +54,12 @@ pub fn parse_response(status: u16, text: &str) -> Result<Response, RequestError>
         return Ok(Response::Strings {
             values: values
                 .iter()
-                .map(|value| value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()))
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string())
+                })
                 .collect(),
         });
     }
@@ -64,7 +69,12 @@ pub fn parse_response(status: u16, text: &str) -> Result<Response, RequestError>
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|sample| Ok((labels_of(&sample["metric"])?, text_value(&sample["value"][1])?)))
+                .map(|sample| {
+                    Ok((
+                        labels_of(&sample["metric"])?,
+                        text_value(&sample["value"][1])?,
+                    ))
+                })
                 .collect::<Result<_, RequestError>>()?,
         }),
         Some("matrix") => Ok(Response::Matrix {
@@ -86,11 +96,17 @@ pub fn parse_response(status: u16, text: &str) -> Result<Response, RequestError>
         Some("scalar") | Some("string") => Ok(Response::Scalar {
             value: text_value(&data["result"][1])?,
         }),
-        other => Err(failure(Some(status), format!("unknown result type {other:?}"))),
+        other => Err(failure(
+            Some(status),
+            format!("unknown result type {other:?}"),
+        )),
     }
 }
 
-pub fn pick_text<'a>(request: &'a Request, languages: &[QueryLanguage]) -> Result<Option<&'a str>, RequestError> {
+pub fn pick_text<'a>(
+    request: &'a Request,
+    languages: &[QueryLanguage],
+) -> Result<Option<&'a str>, RequestError> {
     let texts = request.texts();
     if texts.is_empty() {
         return Ok(None);
@@ -104,7 +120,11 @@ pub fn pick_text<'a>(request: &'a Request, languages: &[QueryLanguage]) -> Resul
                 None,
                 format!(
                     "no text in a language this engine reads ({})",
-                    languages.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
+                    languages
+                        .iter()
+                        .map(|l| format!("{l:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             )
         })
@@ -119,7 +139,9 @@ pub fn send(
 ) -> Result<Response, RequestError> {
     let text = pick_text(request, languages)?;
     let mut call = match request {
-        Request::Instant { time_ms, step_ms, .. } => {
+        Request::Instant {
+            time_ms, step_ms, ..
+        } => {
             let mut call = agent
                 .get(&format!("{base}/api/v1/query"))
                 .query("query", text.unwrap_or_default())
@@ -203,7 +225,10 @@ pub fn sender(
     parameters: Vec<(String, String)>,
 ) -> RequestSender {
     Arc::new(move |request: &Request| {
-        let pairs: Vec<(&str, &str)> = parameters.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        let pairs: Vec<(&str, &str)> = parameters
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
         send(&agent, &base, request, &languages, &pairs)
     })
 }
@@ -218,18 +243,27 @@ mod tests {
         assert_eq!(
             parse_response(200, vector).unwrap(),
             Response::Vector {
-                series: vec![(BTreeMap::from([("job".to_string(), "a".to_string())]), "NaN".to_string())]
+                series: vec![(
+                    BTreeMap::from([("job".to_string(), "a".to_string())]),
+                    "NaN".to_string()
+                )]
             }
         );
         let matrix = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1.001,"1"],[2,"+Inf"]]}]}}"#;
         assert_eq!(
             parse_response(200, matrix).unwrap(),
             Response::Matrix {
-                series: vec![(BTreeMap::new(), vec![(1001, "1".to_string()), (2000, "+Inf".to_string())])]
+                series: vec![(
+                    BTreeMap::new(),
+                    vec![(1001, "1".to_string()), (2000, "+Inf".to_string())]
+                )]
             }
         );
         let scalar = r#"{"status":"success","data":{"resultType":"scalar","result":[3,"7"]}}"#;
-        assert_eq!(parse_response(200, scalar).unwrap(), Response::Scalar { value: "7".into() });
+        assert_eq!(
+            parse_response(200, scalar).unwrap(),
+            Response::Scalar { value: "7".into() }
+        );
         let strings = r#"{"status":"success","data":["job","__name__"]}"#;
         assert_eq!(
             parse_response(200, strings).unwrap(),
@@ -237,7 +271,8 @@ mod tests {
                 values: vec!["job".into(), "__name__".into()]
             }
         );
-        let refused = r#"{"status":"error","errorType":"422","error":"cannot select more than 10 series"}"#;
+        let refused =
+            r#"{"status":"error","errorType":"422","error":"cannot select more than 10 series"}"#;
         assert_eq!(
             parse_response(422, refused).unwrap_err(),
             RequestError {

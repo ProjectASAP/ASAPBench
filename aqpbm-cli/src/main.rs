@@ -23,7 +23,8 @@ static GLOBAL: aqpbm_core::metrics::heap_track::TrackingAllocator<std::alloc::Sy
 use anyhow::Result;
 use aqpbm_cli::cli::{Cli, Cmd};
 use aqpbm_cli::{
-    atomic_costs_cmd, benchmark_external_cmd, describe_schedule_cmd, flatten_cmd, prepare_data_cmd, sketchbench,
+    atomic_costs_cmd, benchmark_external_cmd, describe_schedule_cmd, flatten_cmd, prepare_data_cmd,
+    sketchbench,
 };
 use clap::Parser;
 

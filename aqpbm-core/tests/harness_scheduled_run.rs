@@ -7,11 +7,13 @@ use std::sync::{Arc, Mutex};
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, DataFile, DataFileFormat, EngineDescription, EngineError,
-    EngineUnderTest, Footprint, InstalledArm, PlanSummary, Request, RequestError, RequestSender, Response,
-    StepReport, WorkloadSpec,
+    EngineUnderTest, Footprint, InstalledArm, PlanSummary, Request, RequestError, RequestSender,
+    Response, StepReport, WorkloadSpec,
 };
 use aqpbm_core::harness::protocol::{NoIdleCheck, Protocol};
-use aqpbm_core::harness::schedule::{ScheduleFiles, ScheduleFilter, ScheduledRunSettings, WrittenThrough};
+use aqpbm_core::harness::schedule::{
+    ScheduleFiles, ScheduleFilter, ScheduledRunSettings, WrittenThrough,
+};
 use aqpbm_core::harness::scheduled_run::run_scheduled;
 
 #[derive(Default)]
@@ -45,7 +47,11 @@ impl EngineUnderTest for Recorder {
         CpuAccounting::NotMeasured
     }
 
-    fn install(&self, _workload: &WorkloadSpec, _arm: &ArmSpec) -> Result<Box<dyn InstalledArm>, EngineError> {
+    fn install(
+        &self,
+        _workload: &WorkloadSpec,
+        _arm: &ArmSpec,
+    ) -> Result<Box<dyn InstalledArm>, EngineError> {
         Ok(Box::new(RecorderArm {
             seen: Arc::clone(&self.seen),
             through_ms: i64::MIN,
@@ -60,15 +66,17 @@ impl InstalledArm for RecorderArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        if self.fail_writing_past_ms.is_some_and(|limit| chunk.end_ms > limit) {
+        if self
+            .fail_writing_past_ms
+            .is_some_and(|limit| chunk.end_ms > limit)
+        {
             return Err(EngineError("timed out".into()));
         }
         self.through_ms = chunk.end_ms;
-        self.seen
-            .lock()
-            .unwrap()
-            .written
-            .push((chunk.end_ms, chunk.samples.iter().map(|s| s.ts_ms).collect()));
+        self.seen.lock().unwrap().written.push((
+            chunk.end_ms,
+            chunk.samples.iter().map(|s| s.ts_ms).collect(),
+        ));
         Ok(StepReport::default())
     }
 
@@ -83,7 +91,11 @@ impl InstalledArm for RecorderArm {
                 message: "only instant requests".into(),
             });
         };
-        self.seen.lock().unwrap().asked.push((*time_ms, self.through_ms));
+        self.seen
+            .lock()
+            .unwrap()
+            .asked
+            .push((*time_ms, self.through_ms));
         Ok(Response::Scalar {
             value: self.through_ms.to_string(),
         })
@@ -97,7 +109,9 @@ impl InstalledArm for RecorderArm {
                     message: "only instant requests".into(),
                 });
             };
-            std::thread::sleep(std::time::Duration::from_millis((6000 - *time_ms as u64) / 20));
+            std::thread::sleep(std::time::Duration::from_millis(
+                (6000 - *time_ms as u64) / 20,
+            ));
             Ok(Response::Scalar {
                 value: time_ms.to_string(),
             })
@@ -114,7 +128,8 @@ impl InstalledArm for RecorderArm {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!("scheduled-run-{name}-{}", std::process::id()));
+    let directory =
+        std::env::temp_dir().join(format!("scheduled-run-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     directory
@@ -179,16 +194,28 @@ fn lines(path: &Path) -> Vec<serde_json::Value> {
         .unwrap()
         .read_to_string(&mut text)
         .unwrap();
-    text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 type Ran = (
     Seen,
     PathBuf,
-    Result<aqpbm_core::harness::scheduled_run::ScheduledSummary, aqpbm_core::harness::scheduled_run::ScheduledRunError>,
+    Result<
+        aqpbm_core::harness::scheduled_run::ScheduledSummary,
+        aqpbm_core::harness::scheduled_run::ScheduledRunError,
+    >,
 );
 
-fn run(name: &str, written_through: WrittenThrough) -> (Seen, PathBuf, aqpbm_core::harness::scheduled_run::ScheduledSummary) {
+fn run(
+    name: &str,
+    written_through: WrittenThrough,
+) -> (
+    Seen,
+    PathBuf,
+    aqpbm_core::harness::scheduled_run::ScheduledSummary,
+) {
     let settings = ScheduledRunSettings {
         written_through,
         ..ScheduledRunSettings::default()
@@ -197,7 +224,11 @@ fn run(name: &str, written_through: WrittenThrough) -> (Seen, PathBuf, aqpbm_cor
     (seen, root, summary.unwrap())
 }
 
-fn run_failing(name: &str, written_through: WrittenThrough, fail_writing_past_ms: Option<i64>) -> Ran {
+fn run_failing(
+    name: &str,
+    written_through: WrittenThrough,
+    fail_writing_past_ms: Option<i64>,
+) -> Ran {
     let settings = ScheduledRunSettings {
         written_through,
         ..ScheduledRunSettings::default()
@@ -206,7 +237,10 @@ fn run_failing(name: &str, written_through: WrittenThrough, fail_writing_past_ms
 }
 
 fn run_with(name: &str, settings: ScheduledRunSettings, fail_writing_past_ms: Option<i64>) -> Ran {
-    std::env::set_var("ASAPBENCH_PREPARED_ROOT", std::env::temp_dir().join(format!("scheduled-run-prepared-{}", std::process::id())));
+    std::env::set_var(
+        "ASAPBENCH_PREPARED_ROOT",
+        std::env::temp_dir().join(format!("scheduled-run-prepared-{}", std::process::id())),
+    );
     let root = scratch(name);
     let workload = setup(&root);
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -224,7 +258,18 @@ fn run_with(name: &str, settings: ScheduledRunSettings, fail_writing_past_ms: Op
         measured_runs: 1,
         ..Protocol::default()
     };
-    let summary = run_scheduled(&engine, &workload, &root, &arm, &settings, &protocol, 0, &mut NoIdleCheck, &root.join("out"), "w__text");
+    let summary = run_scheduled(
+        &engine,
+        &workload,
+        &root,
+        &arm,
+        &settings,
+        &protocol,
+        0,
+        &mut NoIdleCheck,
+        &root.join("out"),
+        "w__text",
+    );
     let seen = std::mem::take(&mut *seen.lock().unwrap());
     (seen, root, summary)
 }
@@ -234,9 +279,15 @@ fn writes_data_through_each_send_time_before_its_request() {
     let (seen, root, summary) = run("send-time", WrittenThrough::SendTime { lag_ms: 0 });
     assert_eq!(seen.asked, vec![(2000, 2000), (2500, 2600), (4700, 4700)]);
     assert_eq!(seen.written[0], (2000, vec![1000, 1500, 2000]));
-    assert_eq!(seen.written[seen.written.len() - 2], (4600, vec![3000, 4000, 4500]));
+    assert_eq!(
+        seen.written[seen.written.len() - 2],
+        (4600, vec![3000, 4000, 4500])
+    );
     assert_eq!(seen.written.last().unwrap(), &(4700, vec![]));
-    assert_eq!((summary.requests, summary.answered, summary.failed), (4, 3, 1));
+    assert_eq!(
+        (summary.requests, summary.answered, summary.failed),
+        (4, 3, 1)
+    );
     assert_eq!(summary.samples_not_written, 1);
     assert_eq!(summary.window_before_data, 2);
     assert_eq!(summary.writes_before_first_request.samples, 3);
@@ -246,7 +297,11 @@ fn writes_data_through_each_send_time_before_its_request() {
     assert_eq!(records[2]["status"], 400);
     assert_eq!(records[0]["window_before_data"], true);
     assert_eq!(records[1]["response"]["value"], "2600");
-    let totals: Vec<_> = summary.by_class_and_kind.iter().map(|t| (t.class.as_str(), t.kind.as_str(), t.requests)).collect();
+    let totals: Vec<_> = summary
+        .by_class_and_kind
+        .iter()
+        .map(|t| (t.class.as_str(), t.kind.as_str(), t.requests))
+        .collect();
     assert_eq!(totals, vec![("adhoc", "labels", 1), ("rule", "instant", 3)]);
 }
 
@@ -269,23 +324,64 @@ fn lags_the_data_behind_each_send_time() {
 
 #[test]
 fn a_write_that_fails_keeps_the_logs_and_counts_the_rest_as_not_sent() {
-    let (seen, root, ran) = run_failing("stopped", WrittenThrough::SendTime { lag_ms: 0 }, Some(3000));
+    let (seen, root, ran) = run_failing(
+        "stopped",
+        WrittenThrough::SendTime { lag_ms: 0 },
+        Some(3000),
+    );
     assert!(ran.is_err());
     assert_eq!(seen.asked, vec![(2000, 2000), (2500, 2600)]);
     let out = root.join("out");
     let summary: aqpbm_core::harness::scheduled_run::ScheduledSummary =
-        serde_json::from_str(&std::fs::read_to_string(out.join("w__text.scheduled.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(out.join("w__text.scheduled.json")).unwrap())
+            .unwrap();
     let stopped = summary.stopped.as_ref().unwrap();
     assert_eq!(stopped.written_through_ms, 2600);
     assert!(stopped.error.contains("timed out"));
-    assert_eq!((summary.answered, summary.failed, summary.not_sent), (2, 0, 2));
+    assert_eq!(
+        (summary.answered, summary.failed, summary.not_sent),
+        (2, 0, 2)
+    );
     assert!(summary.footprint.is_none());
     let records = lines(&out.join(&summary.requests_file));
-    let indexes: Vec<_> = records.iter().map(|r| r["index"].as_u64().unwrap()).collect();
+    let indexes: Vec<_> = records
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap())
+        .collect();
     assert_eq!(indexes, vec![1, 2, 3, 4]);
     assert_eq!(records[2]["outcome"], "failed");
-    assert!(records[2]["error"].as_str().unwrap().starts_with("not sent: the run stopped"));
+    assert!(records[2]["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("not sent: the run stopped"));
     assert_eq!(lines(&out.join(&summary.writes_file)).len(), 2);
+}
+
+#[test]
+fn several_senders_stop_sending_soon_after_a_write_fails() {
+    let settings = ScheduledRunSettings {
+        speed: Some(0.5),
+        senders: 4,
+        ..ScheduledRunSettings::default()
+    };
+    let started = std::time::Instant::now();
+    let (_, root, ran) = run_with("senders-stopped", settings, Some(3000));
+    let elapsed = started.elapsed();
+    assert!(ran.is_err());
+    assert!(
+        elapsed < std::time::Duration::from_millis(5000),
+        "{elapsed:?}"
+    );
+    let out = root.join("out");
+    let summary: aqpbm_core::harness::scheduled_run::ScheduledSummary =
+        serde_json::from_str(&std::fs::read_to_string(out.join("w__text.scheduled.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary.not_sent, 2);
+    let records = lines(&out.join(&summary.requests_file));
+    assert!(records[2..].iter().all(|r| r["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("not sent: the run stopped")));
 }
 
 #[test]
@@ -297,18 +393,29 @@ fn several_senders_record_answers_in_request_order() {
     };
     let (_, root, ran) = run_with("senders", settings, None);
     let summary = ran.unwrap();
-    assert_eq!((summary.requests, summary.answered, summary.failed), (4, 3, 1));
+    assert_eq!(
+        (summary.requests, summary.answered, summary.failed),
+        (4, 3, 1)
+    );
     let out = root.join("out");
     let records = lines(&out.join(&summary.requests_file));
-    let indexes: Vec<_> = records.iter().map(|r| r["index"].as_u64().unwrap()).collect();
+    let indexes: Vec<_> = records
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap())
+        .collect();
     assert_eq!(indexes, vec![1, 2, 3, 4]);
     assert_eq!(records[0]["response"]["value"], "2000");
     assert_eq!(records[3]["response"]["value"], "4700");
-    assert!(records.iter().all(|r| r["data_written_through_ms"].is_i64() && r["queued_ms"].is_f64()));
+    assert!(records
+        .iter()
+        .all(|r| r["data_written_through_ms"].is_i64() && r["queued_ms"].is_f64()));
     assert!(summary.harness_kept_time.is_some());
     assert!(summary.data_behind_requests.is_some());
     let writes = lines(&out.join(&summary.writes_file));
-    assert!(writes.iter().filter(|w| w["before_first_request"] == false).all(|w| w["harness_late_ms"].is_f64()));
+    assert!(writes
+        .iter()
+        .filter(|w| w["before_first_request"] == false)
+        .all(|w| w["harness_late_ms"].is_f64()));
     assert_eq!(writes.last().unwrap()["through_ms"], 4700);
     let compared = aqpbm_core::harness::scheduled_compare::compare_scheduled(
         &out.join(&summary.requests_file),

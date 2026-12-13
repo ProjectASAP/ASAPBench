@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+
+import argparse
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import run_scheduled_on_systems as scheduled
+
+SPEC = {"name": "w", "start_ms": 0, "duration_ms": 10_000,
+        "data_files": [{"path": "a.jsonl", "region": "r"}],
+        "schedules": [{"name": "r", "queries": "q.jsonl", "requests": "s.jsonl"}]}
+
+
+def arguments(directory):
+    return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", raw_out=directory,
+                              data=directory, keep_data=True, approxbench="approxbench", data_root=directory,
+                              written_through="send-time")
+
+
+class RunScopeTest(unittest.TestCase):
+    def run_scope(self, parts, not_planned, skipped):
+        with tempfile.TemporaryDirectory() as directory:
+            facts = os.path.join(directory, "facts.json")
+            scheduled.write_json(facts, {"metrics": []})
+            backend_workloads, merges = [], []
+
+            def run(cmd, env=None, capture=False):
+                if "describe-schedule" in cmd:
+                    out = cmd[cmd.index("--out") + 1]
+                    scheduled.write_json(out, {"queries": [], "requests": 3, "first_send_ms": 0,
+                                               "last_send_ms": 0})
+                    return None
+                return "{}"
+
+            def run_engine(args, engine, server, flags, workload, path, env):
+                if engine == "asapquery-backend":
+                    backend_workloads.append(workload)
+                return os.path.join(directory, engine), {"requests": 1}
+
+            def merged(reference, outputs, out_path, absent):
+                merges.append(absent)
+                return out_path
+
+            server = mock.Mock(cgroup_directory=None)
+            with mock.patch.object(scheduled, "prepare", return_value=(facts, {}, None)), \
+                    mock.patch.object(scheduled, "run", side_effect=run), \
+                    mock.patch.object(scheduled, "run_engine", side_effect=run_engine), \
+                    mock.patch.object(scheduled, "loopback_only"), \
+                    mock.patch.object(scheduled, "settings_of", return_value={}), \
+                    mock.patch.object(scheduled, "records_of", return_value=[]), \
+                    mock.patch.object(scheduled, "append_records"), \
+                    mock.patch.object(scheduled, "merged_candidate", side_effect=merged), \
+                    mock.patch.object(scheduled, "planner_workload", return_value=({}, {}, skipped, ["q1"])), \
+                    mock.patch.object(scheduled, "plan_with_fallback", return_value=(parts, not_planned, [])), \
+                    mock.patch.object(scheduled.systems, "start_victoriametrics",
+                                      return_value=(server, [], directory)), \
+                    mock.patch.object(scheduled.systems, "start_backend", return_value=(server, [], directory)):
+                scheduled.run_scope(arguments(directory), SPEC, SPEC["schedules"][0], {})
+            return backend_workloads, merges
+
+    def test_one_part_with_unplanned_queries_sends_only_the_planned_ones(self):
+        workloads, merges = self.run_scope([("plan.json", ["q1"])], {"q2": "too hard"},
+                                           {"names": "a label request, not a query the planner plans"})
+        self.assertEqual(len(workloads), 1)
+        self.assertEqual(workloads[0]["name"], "w-r")
+        self.assertEqual(workloads[0]["schedule"]["filter"]["queries"], ["q1"])
+        self.assertEqual(sorted(merges[0]), ["names", "q2"])
+        self.assertTrue(all(why.startswith("not planned: ") for why in merges[0].values()))
+
+    def test_one_part_with_every_query_planned_sends_the_whole_schedule(self):
+        workloads, merges = self.run_scope([("plan.json", ["q1"])], {}, {})
+        self.assertNotIn("filter", workloads[0]["schedule"])
+        self.assertEqual(merges, [])
+
+    def test_several_parts_each_send_their_own_queries(self):
+        workloads, merges = self.run_scope([("a.json", ["q1"]), ("b.json", ["q2"])], {}, {})
+        self.assertEqual([w["name"] for w in workloads], ["w-r-part001", "w-r-part002"])
+        self.assertEqual([w["schedule"]["filter"]["queries"] for w in workloads], [["q1"], ["q2"]])
+        self.assertEqual(len(merges), 1)
+
+
+class RecordsTest(unittest.TestCase):
+    def test_a_system_that_did_not_run_is_a_row_not_a_crash(self):
+        not_run = {"NotRun": {"error": "the server did not start"}}
+        result = {"scope": "r", "settings": {}, "requests": 3, "reference": {"summary": not_run},
+                  "arms": {"noraw-eps0.01": {"planning": {}, "not_planned": 0,
+                                             "candidate": {"summary": not_run, "parts": None}}}}
+        record, = scheduled.records_of({"name": "w"}, result, "now")
+        self.assertEqual((record["latency"], record["writes"]), ([], []))
+        self.assertEqual([row["system"] for row in record["totals"]],
+                         [scheduled.systems.VICTORIAMETRICS, scheduled.systems.BACKEND])
+        self.assertTrue(all(row["stopped_because"].startswith("did not run: ") for row in record["totals"]))
+
+
+class PredictabilityTest(unittest.TestCase):
+    def test_only_the_declared_classes_are_ad_hoc(self):
+        self.assertEqual(scheduled.predictability(["manual"], ["manual"]), "ad_hoc")
+        self.assertEqual(scheduled.predictability(["manual", "rule"], ["manual"]),
+                         {"predictable": {"known_at": None}})
+        self.assertEqual(scheduled.predictability(["adhoc"], []), {"predictable": {"known_at": None}})
+
+
+if __name__ == "__main__":
+    unittest.main()
