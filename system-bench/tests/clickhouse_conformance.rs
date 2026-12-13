@@ -806,6 +806,7 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
                 args: vec![],
                 harness_version: system_bench::HARNESS_VERSION.into(),
                 machine: None,
+                scheduled: Default::default(),
             },
         )
         .unwrap();

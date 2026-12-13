@@ -1,0 +1,980 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::harness::cgroup::{CgroupMemory, CgroupSource};
+use crate::harness::data::SampleChunk;
+use crate::harness::engine::{
+    ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestError, RequestSender,
+    Response, WorkloadSpec,
+};
+use crate::harness::prepared_data::{PrepareOptions, PreparedSet, ReadAhead};
+use crate::harness::protocol::{LoadProbe, Protocol};
+use crate::harness::schedule::{read_schedule, ScheduledRequest, ScheduledRunSettings, WrittenThrough};
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ScheduledRunError {
+    #[error("{0}")]
+    Setup(String),
+    #[error("writing data through {through_ms} ms: {message}")]
+    Write { through_ms: i64, message: String },
+    #[error("recording the run: {0}")]
+    Record(String),
+}
+
+fn setup(message: impl std::fmt::Display) -> ScheduledRunError {
+    ScheduledRunError::Setup(message.to_string())
+}
+
+fn record_error(error: impl std::fmt::Display) -> ScheduledRunError {
+    ScheduledRunError::Record(error.to_string())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteTotals {
+    pub writes: u64,
+    pub samples: u64,
+    pub wall_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cpu_ns: Option<u64>,
+}
+
+impl WriteTotals {
+    fn add(&mut self, samples: u64, wall_ns: u64, server_cpu_ns: Option<u64>) {
+        self.writes += 1;
+        self.samples += samples;
+        self.wall_ns += wall_ns;
+        if let Some(cpu) = server_cpu_ns {
+            *self.server_cpu_ns.get_or_insert(0) += cpu;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestTotals {
+    pub class: String,
+    pub kind: String,
+    pub requests: u64,
+    pub answered: u64,
+    pub failed: u64,
+    pub wall_ms_median: f64,
+    pub wall_ms_p90: f64,
+    pub wall_ms_p99: f64,
+    pub wall_ms_max: f64,
+    pub wall_ms_sum: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cpu_ms_sum: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stopped {
+    pub written_through_ms: i64,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledSummary {
+    pub engine: String,
+    pub workload: String,
+    pub arm: String,
+    pub settings: ScheduledRunSettings,
+    pub data_after_ms: i64,
+    pub data_through_ms: i64,
+    pub data_first_ms: Option<i64>,
+    pub requests: u64,
+    pub answered: u64,
+    pub failed: u64,
+    #[serde(default)]
+    pub not_sent: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<Stopped>,
+    pub window_before_data: u64,
+    pub core_busy: u64,
+    pub idle_checks: u64,
+    pub idle_checks_busy: u64,
+    pub samples_not_written: u64,
+    pub writes_before_first_request: WriteTotals,
+    pub writes_after_first_request: WriteTotals,
+    pub by_class_and_kind: Vec<RequestTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_late_ms_p99: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_late_ms_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_write_late_ms_p99: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_write_late_ms_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_request_late_ms_p99: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_request_late_ms_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_kept_time: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_ms_p99: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_ms_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_behind_requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_behind_ms_p99: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_behind_ms_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cpu_ns_whole_run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_memory_before: Option<CgroupMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_memory_after: Option<CgroupMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footprint: Option<Footprint>,
+    pub wall_seconds: f64,
+    pub requests_file: String,
+    pub writes_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cpu_by_second_file: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WriteRecord {
+    through_ms: i64,
+    samples: u64,
+    wall_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_cpu_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness_late_ms: Option<f64>,
+    before_first_request: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum Outcome<'a> {
+    Answered { response: &'a Response },
+    Failed { status: Option<u16>, error: &'a str },
+}
+
+#[derive(Serialize)]
+struct RequestRecord<'a> {
+    index: u64,
+    send_ms: i64,
+    query: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    class: Option<&'a str>,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sent_late_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness_late_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queued_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_written_through_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_behind_ms: Option<i64>,
+    wall_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_cpu_ns: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    core_busy: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    window_before_data: bool,
+    #[serde(flatten)]
+    outcome: Outcome<'a>,
+}
+
+type JsonLinesOut = zstd::stream::write::Encoder<'static, BufWriter<File>>;
+
+fn create_json_lines(path: &Path) -> Result<JsonLinesOut, ScheduledRunError> {
+    let file = File::create(path).map_err(|error| record_error(format!("creating {}: {error}", path.display())))?;
+    zstd::stream::write::Encoder::new(BufWriter::with_capacity(1 << 20, file), 3).map_err(record_error)
+}
+
+fn write_line(out: &mut JsonLinesOut, value: &impl Serialize) -> Result<(), ScheduledRunError> {
+    serde_json::to_writer(&mut *out, value).map_err(record_error)?;
+    out.write_all(b"\n").map_err(record_error)
+}
+
+fn finish_json_lines(out: JsonLinesOut) -> Result<(), ScheduledRunError> {
+    out.finish().map_err(record_error)?.flush().map_err(record_error)
+}
+
+fn cgroup_cpu(source: Option<&CgroupSource>) -> Option<u64> {
+    source.and_then(|source| source.cpu().ok()).map(|cpu| cpu.usage_ns)
+}
+
+#[derive(Default)]
+struct Group {
+    requests: u64,
+    answered: u64,
+    failed: u64,
+    wall_ns: Vec<u64>,
+    server_cpu_ns: Option<u64>,
+}
+
+fn percentile(sorted: &[u64], fraction: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let rank = ((sorted.len() - 1) as f64 * fraction).round() as usize;
+    sorted[rank] as f64 / 1e6
+}
+
+fn group_totals(groups: BTreeMap<(String, &'static str), Group>) -> Vec<RequestTotals> {
+    groups
+        .into_iter()
+        .map(|((class, kind), mut group)| {
+            group.wall_ns.sort_unstable();
+            RequestTotals {
+                class,
+                kind: kind.to_string(),
+                requests: group.requests,
+                answered: group.answered,
+                failed: group.failed,
+                wall_ms_median: percentile(&group.wall_ns, 0.5),
+                wall_ms_p90: percentile(&group.wall_ns, 0.9),
+                wall_ms_p99: percentile(&group.wall_ns, 0.99),
+                wall_ms_max: percentile(&group.wall_ns, 1.0),
+                wall_ms_sum: group.wall_ns.iter().sum::<u64>() as f64 / 1e6,
+                server_cpu_ms_sum: group.server_cpu_ns.map(|ns| ns as f64 / 1e6),
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct Pace {
+    paced_from: Instant,
+    first_send: i64,
+    speed: f64,
+    written_through: WrittenThrough,
+}
+
+impl Pace {
+    fn wall_at(&self, send_ms: i64) -> Instant {
+        self.paced_from + Duration::from_secs_f64((send_ms - self.first_send).max(0) as f64 / 1000.0 / self.speed)
+    }
+
+    fn data_due_ms(&self, now: Instant) -> i64 {
+        let elapsed_ms = now.saturating_duration_since(self.paced_from).as_secs_f64() * 1000.0 * self.speed;
+        target_of(self.written_through, self.first_send + elapsed_ms as i64)
+    }
+
+    fn data_due_at(&self, data_ms: i64) -> Instant {
+        match self.written_through {
+            WrittenThrough::SendTime { lag_ms } => self.wall_at(data_ms.saturating_add(lag_ms)),
+            WrittenThrough::DataEnd => self.paced_from,
+        }
+    }
+}
+
+struct DataWriter {
+    cursor: ReadAhead,
+    written_through_ms: i64,
+    samples_per_write: usize,
+    out: JsonLinesOut,
+    before: WriteTotals,
+    after: WriteTotals,
+    pace: Option<Pace>,
+    acked_through_ms: Arc<AtomicI64>,
+    last_acked_at: Option<Instant>,
+    harness_late_ms: Vec<f64>,
+}
+
+impl DataWriter {
+    fn write_through(
+        &mut self,
+        install: &mut dyn InstalledArm,
+        target_ms: i64,
+        cgroup: Option<&CgroupSource>,
+        before_first_request: bool,
+    ) -> Result<(), ScheduledRunError> {
+        let write_error = |error: anyhow::Error| ScheduledRunError::Write {
+            through_ms: target_ms,
+            message: format!("{error:#}"),
+        };
+        if target_ms <= self.written_through_ms
+            && self.cursor.next_ms().map_err(write_error)?.is_none_or(|next| next > target_ms)
+        {
+            return Ok(());
+        }
+        loop {
+            let samples = self
+                .cursor
+                .take_through(target_ms, self.samples_per_write)
+                .map_err(write_error)?;
+            let more = self.cursor.next_ms().map_err(write_error)?.is_some_and(|next| next <= target_ms);
+            let end_ms = match (more, target_ms) {
+                (false, i64::MAX) => samples.last().map_or(self.written_through_ms, |s| s.ts_ms),
+                (false, target) => target,
+                (true, _) => samples.last().map_or(target_ms, |s| s.ts_ms),
+            };
+            let count = samples.len() as u64;
+            if count == 0 && end_ms <= self.written_through_ms {
+                return Ok(());
+            }
+            let first_ms = samples.first().map_or(end_ms, |sample| sample.ts_ms);
+            let chunk = SampleChunk { end_ms, samples };
+            let cpu_before = cgroup_cpu(cgroup);
+            let started = Instant::now();
+            let harness_late_ms = self.pace.map(|pace| {
+                let ready = self.last_acked_at.map_or(pace.data_due_at(first_ms), |acked| acked.max(pace.data_due_at(first_ms)));
+                started.saturating_duration_since(ready).as_secs_f64() * 1000.0
+            });
+            install.ingest(&chunk).map_err(|error| ScheduledRunError::Write {
+                through_ms: end_ms,
+                message: error.to_string(),
+            })?;
+            let wall_ns = started.elapsed().as_nanos() as u64;
+            let server_cpu_ns = cpu_before.zip(cgroup_cpu(cgroup)).map(|(a, b)| b.saturating_sub(a));
+            self.written_through_ms = self.written_through_ms.max(end_ms);
+            self.acked_through_ms.store(self.written_through_ms, Ordering::SeqCst);
+            self.last_acked_at = Some(Instant::now());
+            self.cursor.discard(chunk.samples);
+            if let Some(late) = harness_late_ms {
+                self.harness_late_ms.push(late);
+            }
+            write_line(
+                &mut self.out,
+                &WriteRecord {
+                    through_ms: end_ms,
+                    samples: count,
+                    wall_ns,
+                    server_cpu_ns,
+                    harness_late_ms,
+                    before_first_request,
+                },
+            )?;
+            if before_first_request {
+                self.before.add(count, wall_ns, server_cpu_ns);
+            } else {
+                self.after.add(count, wall_ns, server_cpu_ns);
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn target_of(written_through: WrittenThrough, send_ms: i64) -> i64 {
+    match written_through {
+        WrittenThrough::SendTime { lag_ms } => send_ms.saturating_sub(lag_ms),
+        WrittenThrough::DataEnd => i64::MAX,
+    }
+}
+
+struct RequestLog {
+    out: JsonLinesOut,
+    groups: BTreeMap<(String, &'static str), Group>,
+    sent_late: Vec<f64>,
+    answered: u64,
+    failed: u64,
+    not_sent: u64,
+    recorded: std::collections::HashSet<u64>,
+    held: BTreeMap<usize, Finished>,
+    next_to_record: usize,
+    window_before_data: u64,
+    core_busy: u64,
+    harness_late: Vec<f64>,
+    queued: Vec<f64>,
+    data_behind: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SentTiming {
+    sent_late_ms: f64,
+    harness_late_ms: f64,
+    queued_ms: f64,
+    data_written_through_ms: i64,
+    data_behind_ms: i64,
+}
+
+struct Finished {
+    position: usize,
+    outcome: Result<Response, RequestError>,
+    wall_ns: u64,
+    timing: SentTiming,
+}
+
+impl RequestLog {
+    fn hold(&mut self, finished: Finished) {
+        self.held.insert(finished.position, finished);
+    }
+
+    fn record_held_in_order(
+        &mut self,
+        requests: &[ScheduledRequest],
+        window_before: &dyn Fn(&ScheduledRequest) -> bool,
+    ) -> Result<(), ScheduledRunError> {
+        while let Some(held) = self.held.remove(&self.next_to_record) {
+            let request = &requests[self.next_to_record];
+            self.record(request, &held.outcome, held.wall_ns, None, None, Some(held.timing), false, window_before(request))?;
+            self.next_to_record += 1;
+        }
+        Ok(())
+    }
+
+    fn record_not_sent(&mut self, request: &ScheduledRequest, error: &str, window_before_data: bool) -> Result<(), ScheduledRunError> {
+        self.not_sent += 1;
+        self.recorded.insert(request.index);
+        write_line(
+            &mut self.out,
+            &RequestRecord {
+                index: request.index,
+                send_ms: request.send_ms,
+                query: &request.query.id,
+                class: request.class.as_deref(),
+                kind: request.kind.name(),
+                sent_late_ms: None,
+                harness_late_ms: None,
+                queued_ms: None,
+                data_written_through_ms: None,
+                data_behind_ms: None,
+                wall_ns: 0,
+                server_cpu_ns: None,
+                core_busy: false,
+                window_before_data,
+                outcome: Outcome::Failed { status: None, error },
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        request: &ScheduledRequest,
+        outcome: &Result<Response, RequestError>,
+        wall_ns: u64,
+        server_cpu_ns: Option<u64>,
+        sent_late_ms: Option<f64>,
+        sent: Option<SentTiming>,
+        core_busy: bool,
+        window_before_data: bool,
+    ) -> Result<(), ScheduledRunError> {
+        let sent_late_ms = sent_late_ms.or(sent.map(|timing| timing.sent_late_ms));
+        if let Some(timing) = sent {
+            self.harness_late.push(timing.harness_late_ms);
+            self.queued.push(timing.queued_ms);
+            if timing.data_behind_ms > 0 {
+                self.data_behind.push(timing.data_behind_ms as f64);
+            }
+        }
+        let kind = request.kind.name();
+        let group = self
+            .groups
+            .entry((request.class.clone().unwrap_or_default(), kind))
+            .or_default();
+        group.requests += 1;
+        group.wall_ns.push(wall_ns);
+        if let Some(cpu) = server_cpu_ns {
+            *group.server_cpu_ns.get_or_insert(0) += cpu;
+        }
+        let outcome = match outcome {
+            Ok(response) => {
+                group.answered += 1;
+                self.answered += 1;
+                Outcome::Answered { response }
+            }
+            Err(error) => {
+                group.failed += 1;
+                self.failed += 1;
+                Outcome::Failed {
+                    status: error.status,
+                    error: &error.message,
+                }
+            }
+        };
+        if let Some(late) = sent_late_ms {
+            self.sent_late.push(late);
+        }
+        self.window_before_data += window_before_data as u64;
+        self.core_busy += core_busy as u64;
+        self.recorded.insert(request.index);
+        write_line(
+            &mut self.out,
+            &RequestRecord {
+                index: request.index,
+                send_ms: request.send_ms,
+                query: &request.query.id,
+                class: request.class.as_deref(),
+                kind,
+                sent_late_ms,
+                harness_late_ms: sent.map(|timing| timing.harness_late_ms),
+                queued_ms: sent.map(|timing| timing.queued_ms),
+                data_written_through_ms: sent.map(|timing| timing.data_written_through_ms),
+                data_behind_ms: sent.map(|timing| timing.data_behind_ms),
+                wall_ns,
+                server_cpu_ns,
+                core_busy,
+                window_before_data,
+                outcome,
+            },
+        )
+    }
+}
+
+struct IdleChecks {
+    every: Duration,
+    next: Instant,
+    busy: bool,
+    checks: u64,
+    busy_checks: u64,
+    limit: f64,
+}
+
+impl IdleChecks {
+    fn check(&mut self, probe: &mut dyn LoadProbe, core: usize) -> Result<bool, ScheduledRunError> {
+        if !probe.checks_idle() || self.every.is_zero() {
+            return Ok(false);
+        }
+        if Instant::now() >= self.next {
+            let fraction = probe.core_busy_fraction(core).map_err(setup)?;
+            self.busy = fraction > self.limit;
+            self.checks += 1;
+            self.busy_checks += self.busy as u64;
+            self.next = Instant::now() + self.every;
+        }
+        Ok(self.busy)
+    }
+}
+
+fn sorted_stats(values: &mut [f64]) -> (Option<f64>, Option<f64>) {
+    if values.is_empty() {
+        return (None, None);
+    }
+    values.sort_by(f64::total_cmp);
+    let p99 = values[((values.len() - 1) as f64 * 0.99).round() as usize];
+    (Some(p99), values.last().copied())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_scheduled(
+    engine: &dyn EngineUnderTest,
+    workload: &WorkloadSpec,
+    data_root: &Path,
+    arm: &ArmSpec,
+    settings: &ScheduledRunSettings,
+    protocol: &Protocol,
+    core: usize,
+    probe: &mut dyn LoadProbe,
+    out_directory: &Path,
+    base_name: &str,
+) -> Result<ScheduledSummary, ScheduledRunError> {
+    let files = workload
+        .schedule
+        .as_ref()
+        .ok_or_else(|| setup(format!("workload {} has no schedule", workload.name)))?;
+    if protocol.warmup_runs + protocol.measured_runs != 1 {
+        return Err(setup("a scheduled run installs the arm once: pass --warmup 0 --runs 1"));
+    }
+    if settings.senders == 0 {
+        return Err(setup("senders must be at least 1"));
+    }
+    if settings.senders > 1 && settings.speed.is_none() {
+        return Err(setup("more than one sender sends at the schedule's times, so it needs a speed"));
+    }
+    if settings.speed.is_some_and(|speed| speed <= 0.0 || !speed.is_finite()) {
+        return Err(setup("the speed must be a positive number"));
+    }
+    let requests = read_schedule(files, data_root).map_err(setup)?;
+    let (Some(after_ms), Some(duration_ms)) = (workload.start_ms, workload.duration_ms) else {
+        return Err(setup(format!(
+            "workload {} needs start_ms and duration_ms: the span (start, start + duration] of data to write",
+            workload.name
+        )));
+    };
+    let through_ms = after_ms + duration_ms;
+    let set = PreparedSet::open_prepared(&workload.data_files, data_root, &PrepareOptions::default())
+        .map_err(|error| setup(format!("{error:#}")))?;
+    let data_first_ms = set.span_ms().map(|(first, _)| first.max(after_ms + 1));
+    let cursor = set.cursor(after_ms, through_ms).map_err(|error| setup(format!("{error:#}")))?;
+    std::fs::create_dir_all(out_directory).map_err(record_error)?;
+    let requests_file = format!("{base_name}.requests.jsonl.zst");
+    let writes_file = format!("{base_name}.writes.jsonl.zst");
+    let cgroup = match engine.cpu_accounting() {
+        CpuAccounting::Cgroup(source) => Some(source),
+        _ => None,
+    };
+    let memory_before = cgroup.as_ref().and_then(|source| source.memory().ok());
+    let cpu_at_start = cgroup_cpu(cgroup.as_ref());
+    let started = Instant::now();
+    let mut install = engine.install(workload, arm).map_err(setup)?;
+    let mut writer = DataWriter {
+        cursor: ReadAhead::new(cursor, settings.samples_per_write.max(1).saturating_mul(2)),
+        written_through_ms: after_ms,
+        samples_per_write: settings.samples_per_write.max(1),
+        out: create_json_lines(&out_directory.join(&writes_file))?,
+        before: WriteTotals::default(),
+        after: WriteTotals::default(),
+        pace: None,
+        acked_through_ms: Arc::new(AtomicI64::new(after_ms)),
+        last_acked_at: None,
+        harness_late_ms: Vec::new(),
+    };
+    let mut log = RequestLog {
+        out: create_json_lines(&out_directory.join(&requests_file))?,
+        groups: BTreeMap::new(),
+        sent_late: Vec::new(),
+        answered: 0,
+        failed: 0,
+        not_sent: 0,
+        recorded: std::collections::HashSet::new(),
+        held: BTreeMap::new(),
+        next_to_record: 0,
+        harness_late: Vec::new(),
+        queued: Vec::new(),
+        data_behind: Vec::new(),
+        window_before_data: 0,
+        core_busy: 0,
+    };
+    let mut idle = IdleChecks {
+        every: Duration::from_millis(settings.idle_check_interval_ms),
+        next: Instant::now(),
+        busy: false,
+        checks: 0,
+        busy_checks: 0,
+        limit: protocol.max_core_busy_fraction,
+    };
+    let window_before = |request: &ScheduledRequest| data_first_ms.is_some_and(|first| request.window_starts_before(first));
+    let mut server_cpu_by_second_file = None;
+    let ran = (|| -> Result<(), ScheduledRunError> {
+        if let Some(first) = requests.first() {
+            writer.write_through(
+                install.as_mut(),
+                target_of(settings.written_through, first.send_ms),
+                cgroup.as_ref(),
+                true,
+            )?;
+        }
+        if settings.senders == 1 {
+            let paced_from = Instant::now();
+            let first_send = requests.first().map_or(0, |request| request.send_ms);
+            for request in &requests {
+                writer.write_through(
+                    install.as_mut(),
+                    target_of(settings.written_through, request.send_ms),
+                    cgroup.as_ref(),
+                    false,
+                )?;
+                let sent_late_ms = settings.speed.map(|speed| {
+                    let due = paced_from + Duration::from_secs_f64((request.send_ms - first_send) as f64 / 1000.0 / speed);
+                    let now = Instant::now();
+                    if due > now {
+                        std::thread::sleep(due - now);
+                    }
+                    Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0
+                });
+                let busy = idle.check(probe, core)?;
+                let cpu_before = cgroup_cpu(cgroup.as_ref());
+                let asked = Instant::now();
+                let outcome = install.execute(&request.request);
+                let wall_ns = asked.elapsed().as_nanos() as u64;
+                let server_cpu_ns = cpu_before
+                    .zip(cgroup_cpu(cgroup.as_ref()))
+                    .map(|(a, b)| b.saturating_sub(a));
+                log.record(request, &outcome, wall_ns, server_cpu_ns, sent_late_ms, None, busy, window_before(request))?;
+            }
+        } else {
+            let sender = install
+                .request_sender()
+                .ok_or_else(|| setup("this engine cannot send requests from several senders"))?;
+            let by_second = format!("{base_name}.server-cpu-by-second.jsonl.zst");
+            concurrent(
+                install.as_mut(),
+                &mut writer,
+                &mut log,
+                &requests,
+                settings,
+                sender,
+                cgroup.as_ref(),
+                &window_before,
+                &out_directory.join(&by_second),
+            )?;
+            server_cpu_by_second_file = Some(by_second);
+        }
+        Ok(())
+    })();
+    let stopped = ran.as_ref().err().map(|error| Stopped {
+        written_through_ms: writer.written_through_ms,
+        error: error.to_string(),
+    });
+    if let Some(stopped) = &stopped {
+        let message = format!("not sent: the run stopped: {}", stopped.error);
+        for (position, request) in requests.iter().enumerate() {
+            if log.recorded.contains(&request.index) {
+                continue;
+            }
+            match log.held.remove(&position) {
+                Some(held) => log.record(
+                    request,
+                    &held.outcome,
+                    held.wall_ns,
+                    None,
+                    None,
+                    Some(held.timing),
+                    false,
+                    window_before(request),
+                )?,
+                None => log.record_not_sent(request, &message, window_before(request))?,
+            }
+        }
+    }
+    let written = writer.before.samples + writer.after.samples;
+    let samples_not_written = set
+        .samples_in(after_ms, through_ms)
+        .map_err(|error| setup(format!("{error:#}")))?
+        .saturating_sub(written);
+    let footprint = match &stopped {
+        Some(_) => None,
+        None => Some(install.footprint().map_err(setup)?),
+    };
+    let memory_after = cgroup.as_ref().and_then(|source| source.memory().ok());
+    let server_cpu_ns_whole_run = cpu_at_start
+        .zip(cgroup_cpu(cgroup.as_ref()))
+        .map(|(a, b)| b.saturating_sub(a));
+    drop(install);
+    finish_json_lines(writer.out)?;
+    finish_json_lines(log.out)?;
+    let (sent_late_ms_p99, sent_late_ms_max) = sorted_stats(&mut log.sent_late);
+    let several_senders = settings.senders > 1;
+    let (harness_write_late_ms_p99, harness_write_late_ms_max) = sorted_stats(&mut writer.harness_late_ms);
+    let (harness_request_late_ms_p99, harness_request_late_ms_max) = sorted_stats(&mut log.harness_late);
+    let within_limit = |p99: Option<f64>| p99.is_none_or(|p99| p99 <= settings.harness_late_limit_ms);
+    let harness_kept_time = several_senders
+        .then(|| within_limit(harness_write_late_ms_p99) && within_limit(harness_request_late_ms_p99));
+    let (queued_ms_p99, queued_ms_max) = sorted_stats(&mut log.queued);
+    let data_behind_requests = several_senders.then_some(log.data_behind.len() as u64);
+    let (data_behind_ms_p99, data_behind_ms_max) = sorted_stats(&mut log.data_behind);
+    let summary = ScheduledSummary {
+        engine: engine.description().id,
+        workload: workload.name.clone(),
+        arm: arm.name.clone(),
+        settings: settings.clone(),
+        data_after_ms: after_ms,
+        data_through_ms: through_ms,
+        data_first_ms,
+        requests: requests.len() as u64,
+        answered: log.answered,
+        failed: log.failed,
+        not_sent: log.not_sent,
+        stopped,
+        window_before_data: log.window_before_data,
+        core_busy: log.core_busy,
+        idle_checks: idle.checks,
+        idle_checks_busy: idle.busy_checks,
+        samples_not_written,
+        writes_before_first_request: writer.before,
+        writes_after_first_request: writer.after,
+        by_class_and_kind: group_totals(log.groups),
+        sent_late_ms_p99,
+        sent_late_ms_max,
+        harness_write_late_ms_p99,
+        harness_write_late_ms_max,
+        harness_request_late_ms_p99,
+        harness_request_late_ms_max,
+        harness_kept_time,
+        queued_ms_p99,
+        queued_ms_max,
+        data_behind_requests,
+        data_behind_ms_p99,
+        data_behind_ms_max,
+        server_cpu_ns_whole_run,
+        server_memory_before: memory_before,
+        server_memory_after: memory_after,
+        footprint,
+        wall_seconds: started.elapsed().as_secs_f64(),
+        requests_file,
+        writes_file,
+        server_cpu_by_second_file,
+    };
+    let path = out_directory.join(format!("{base_name}.scheduled.json"));
+    std::fs::write(&path, serde_json::to_string_pretty(&summary).map_err(record_error)?)
+        .map_err(|error| record_error(format!("writing {}: {error}", path.display())))?;
+    ran.map(|_| summary)
+}
+
+#[derive(Serialize)]
+struct SecondRecord {
+    wall_second: u64,
+    server_cpu_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_memory_bytes: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn concurrent(
+    install: &mut dyn InstalledArm,
+    writer: &mut DataWriter,
+    log: &mut RequestLog,
+    requests: &[ScheduledRequest],
+    settings: &ScheduledRunSettings,
+    sender: RequestSender,
+    cgroup: Option<&CgroupSource>,
+    window_before: &(dyn Fn(&ScheduledRequest) -> bool + Sync),
+    by_second_path: &Path,
+) -> Result<(), ScheduledRunError> {
+    let speed = settings.speed.expect("checked by run_scheduled");
+    let (Some(first), Some(last)) = (requests.first(), requests.last()) else {
+        return Ok(());
+    };
+    let written_through = settings.written_through;
+    let final_target = target_of(written_through, last.send_ms);
+    let pace = Pace {
+        paced_from: Instant::now(),
+        first_send: first.send_ms,
+        speed,
+        written_through,
+    };
+    writer.pace = Some(pace);
+    writer.last_acked_at = None;
+    let acked_through_ms = Arc::clone(&writer.acked_through_ms);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (work_tx, work_rx) = mpsc::sync_channel::<(usize, Instant, f64)>(settings.senders * 4);
+    let work_rx = Arc::new(Mutex::new(work_rx));
+    let (done_tx, done_rx) = mpsc::channel::<Finished>();
+    std::thread::scope(|scope| -> Result<(), ScheduledRunError> {
+        for _ in 0..settings.senders {
+            let work_rx = Arc::clone(&work_rx);
+            let done_tx = done_tx.clone();
+            let sender = Arc::clone(&sender);
+            let acked_through_ms = Arc::clone(&acked_through_ms);
+            scope.spawn(move || loop {
+                let next = work_rx.lock().expect("work lock").recv();
+                let Ok((position, due_at, harness_late_ms)) = next else {
+                    break;
+                };
+                let request = &requests[position];
+                let picked = Instant::now();
+                let data_written_through_ms = acked_through_ms.load(Ordering::SeqCst);
+                let sent_late_ms = picked.saturating_duration_since(due_at).as_secs_f64() * 1000.0;
+                let timing = SentTiming {
+                    sent_late_ms,
+                    harness_late_ms,
+                    queued_ms: (sent_late_ms - harness_late_ms).max(0.0),
+                    data_written_through_ms,
+                    data_behind_ms: (target_of(written_through, request.send_ms) - data_written_through_ms).max(0),
+                };
+                let outcome = sender(&request.request);
+                let wall_ns = picked.elapsed().as_nanos() as u64;
+                let finished = Finished {
+                    position,
+                    outcome,
+                    wall_ns,
+                    timing,
+                };
+                if done_tx.send(finished).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(done_tx);
+        let dispatcher_stop = Arc::clone(&stop);
+        scope.spawn(move || {
+            let mut queue_freed_at: Option<Instant> = None;
+            for (position, request) in requests.iter().enumerate() {
+                if dispatcher_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let due_at = pace.wall_at(request.send_ms);
+                let now = Instant::now();
+                if due_at > now {
+                    std::thread::sleep(due_at - now);
+                }
+                let ready = queue_freed_at.map_or(due_at, |freed| freed.max(due_at));
+                let harness_late_ms = Instant::now().saturating_duration_since(ready).as_secs_f64() * 1000.0;
+                if work_tx.send((position, due_at, harness_late_ms)).is_err() {
+                    break;
+                }
+                queue_freed_at = Some(Instant::now());
+            }
+        });
+        let collector_stop = Arc::clone(&stop);
+        let collector = scope.spawn(move || -> Result<(), ScheduledRunError> {
+            let result = (|| -> Result<(), ScheduledRunError> {
+                let mut by_second = create_json_lines(by_second_path)?;
+                let mut next_second = Instant::now() + Duration::from_secs(1);
+                let mut second = 0u64;
+                let mut cpu_mark = cgroup_cpu(cgroup);
+                loop {
+                    match done_rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(finished) => {
+                            log.hold(finished);
+                            log.record_held_in_order(requests, window_before)?;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    if Instant::now() >= next_second {
+                        let now_cpu = cgroup_cpu(cgroup);
+                        write_line(
+                            &mut by_second,
+                            &SecondRecord {
+                                wall_second: second,
+                                server_cpu_ns: cpu_mark.zip(now_cpu).map_or(0, |(a, b)| b.saturating_sub(a)),
+                                server_memory_bytes: cgroup.and_then(|source| source.memory().ok()).map(|m| m.current_bytes),
+                            },
+                        )?;
+                        cpu_mark = now_cpu;
+                        second += 1;
+                        next_second += Duration::from_secs(1);
+                    }
+                }
+                log.record_held_in_order(requests, window_before)?;
+                finish_json_lines(by_second)
+            })();
+            if result.is_err() {
+                collector_stop.store(true, Ordering::SeqCst);
+            }
+            result
+        });
+        let written = (|| -> Result<(), ScheduledRunError> {
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let now = Instant::now();
+                let target = pace.data_due_ms(now).min(final_target);
+                writer.write_through(install, target, cgroup, false)?;
+                let next_ms = writer
+                    .cursor
+                    .next_ms()
+                    .map_err(|error| ScheduledRunError::Write {
+                        through_ms: target,
+                        message: format!("{error:#}"),
+                    })?
+                    .filter(|next| *next <= final_target);
+                if target >= final_target && next_ms.is_none() {
+                    return Ok(());
+                }
+                let mut wake = now + Duration::from_millis(20);
+                if let Some(next) = next_ms {
+                    wake = wake.min(pace.data_due_at(next));
+                }
+                let now = Instant::now();
+                if wake > now {
+                    std::thread::sleep(wake - now);
+                }
+            }
+        })();
+        if written.is_err() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let collected = collector.join().expect("collector thread");
+        written.and(collected)
+    })
+}
+
+pub fn summary_path(out_directory: &Path, base_name: &str) -> PathBuf {
+    out_directory.join(format!("{base_name}.scheduled.json"))
+}

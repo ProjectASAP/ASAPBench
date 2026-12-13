@@ -1610,6 +1610,91 @@ def one_shot_dashboard():
                      {"from": "now-1h", "to": "now"})
 
 
+SCHEDULED_RECORDS = "http://localhost:8000/scheduled/records.json"
+SCHEDULED_FOLDER = "Scheduled workloads"
+
+
+def scheduled_run():
+    return ('( $r := $[benchmark="scheduled" and workload="${workload}" and scope="${scope}" and arm="${arm}"]; '
+            '$r[start = $max($r.start)] )')
+
+
+def scheduled_table(board, title, description, list_name, fields, x, y, w, h, units=None):
+    overrides = [{"matcher": {"id": "byName", "options": name},
+                  "properties": [{"id": "unit", "value": unit}]} for name, unit in (units or {}).items()]
+    root = scheduled_run() + f".{list_name}"
+    board.panel({"type": "table", "title": title, "description": description,
+                 "targets": [iq("A", SCHEDULED_RECORDS, root, [col(k, k, t) for k, t in fields])],
+                 "transformations": order(*[k for k, _ in fields]),
+                 "fieldConfig": {"defaults": {"custom": {"cellOptions": {"type": "auto", "wrapText": True}}},
+                                 "overrides": overrides},
+                 "options": {"showHeader": True}}, x, y, w, h)
+
+
+def scheduled_dashboard():
+    b = Board()
+    b.row("The run", 0)
+    b.panel(key_panel(
+        "One schedule of a scheduled workload, run on VictoriaMetrics (the reference) and on ASAPQuery-backend "
+        "(the candidate) on instances of its own, each request sent at its place in the schedule and timed by the "
+        "ASAPBench harness. The latest run of the chosen workload, schedule and backend arm is shown."), 0, 1, 24, 2)
+    scheduled_table(b, "Each system over the whole run", "A run that stopped (a write failed or timed out) "
+                    "names the time its data was written through and why; the requests after it count as not sent. "
+                    "With more than one sender: harness_kept_time says whether the harness sent its writes and "
+                    "requests on time; when it did not, the run is not comparable. Time a request waited for a free "
+                    "sender (queued) and data the server had not yet acknowledged when a request went out "
+                    "(data_behind) are the server's, and stay in the results.",
+                    "totals",
+                    [("system", "string"), ("requests", "number"), ("answered", "number"), ("failed", "number"),
+                     ("not_sent", "number"), ("wall_s", "number"), ("server_cpu_s", "number"),
+                     ("server_memory_after_bytes", "number"), ("held_bytes", "number"),
+                     ("samples_not_written", "number"), ("stopped_through_ms", "number"),
+                     ("stopped_because", "string"), ("harness_kept_time", "boolean"),
+                     ("harness_write_late_p99_ms", "number"), ("harness_request_late_p99_ms", "number"),
+                     ("queued_p99_ms", "number"),
+                     ("data_behind_requests", "number"), ("data_behind_p99_ms", "number")], 0, 3, 24, 4,
+                    units={"wall_s": "s", "server_cpu_s": "s", "server_memory_after_bytes": "bytes",
+                           "held_bytes": "bytes"})
+    b.row("Request time by sender class and request kind", 7)
+    scheduled_table(b, "Request time", "Wall time of each request as the harness saw it; server CPU is summed over "
+                    "the requests when the server ran in a group of its own and one request was in flight at once.",
+                    "latency",
+                    [("system", "string"), ("class", "string"), ("kind", "string"), ("requests", "number"),
+                     ("answered", "number"), ("failed", "number"), ("median_ms", "number"), ("p90_ms", "number"),
+                     ("p99_ms", "number"), ("max_ms", "number"), ("server_cpu_ms", "number")], 0, 8, 24, 9,
+                    units={"median_ms": "ms", "p90_ms": "ms", "p99_ms": "ms", "max_ms": "ms", "server_cpu_ms": "ms"})
+    b.row("Do the candidate's answers match the reference's?", 17)
+    scheduled_table(b, "Agreement", "Points are series (and range steps) of an answer; relative error per point "
+                    "against the reference. Unbounded errors (reference 0, or NaN on one side only) are counted apart and "
+                    "left out of the percentiles. Windows that start before the data start are counted apart: both "
+                    "systems answer them from partial data.", "agreement",
+                    [("group", "string"), ("requests", "number"), ("both_answered", "number"),
+                     ("identical", "number"), ("candidate_failed", "number"), ("reference_failed", "number"),
+                     ("points", "number"), ("exact_points", "number"), ("missing_points", "number"),
+                     ("extra_points", "number"), ("unbounded_error_points", "number"),
+                     ("median_relative_error", "number"),
+                     ("p99_relative_error", "number"), ("max_relative_error", "number"),
+                     ("window_before_data", "number")], 0, 18, 24, 9,
+                    units={"median_relative_error": "percentunit", "p99_relative_error": "percentunit",
+                           "max_relative_error": "percentunit"})
+    scheduled_table(b, "Failed requests", "limit: the message names a configured limit; refused: another 4xx; "
+                    "server_error: 5xx; no_answer: no HTTP answer (a timeout or a refused connection); not_planned: the "
+                    "planner gave the query no plan; not_sent: the run stopped before the request, or its part was "
+                    "skipped.", "failures",
+                    [("side", "string"), ("kind", "string"), ("requests", "number")], 0, 27, 12, 6)
+    scheduled_table(b, "Writes", "Writes before the first request hold the data, history included, that is "
+                    "already stored when the schedule starts.", "writes",
+                    [("system", "string"), ("phase", "string"), ("writes", "number"), ("samples", "number"),
+                     ("wall_s", "number"), ("server_cpu_s", "number")], 12, 27, 12, 6,
+                    units={"wall_s": "s", "server_cpu_s": "s"})
+    variables = [variable("workload", SCHEDULED_RECORDS, '$[benchmark="scheduled"]', "workload"),
+                 variable("scope", SCHEDULED_RECORDS, '$[benchmark="scheduled" and workload="${workload}"]', "scope"),
+                 variable("arm", SCHEDULED_RECORDS,
+                          '$[benchmark="scheduled" and workload="${workload}" and scope="${scope}"]', "arm")]
+    return dashboard("scheduled-workloads", "Scheduled workloads", b, variables, [],
+                     {"from": "now-1h", "to": "now"})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Write the Grafana dashboards of the five use cases.")
     parser.add_argument("--phase", type=int, choices=(2, 3), action="append",
@@ -1620,6 +1705,9 @@ def main():
     parser.add_argument("--one-shot", action="store_true",
                         help=f"also write the one-shot query dashboard into {ONE_SHOT_FOLDER}/, reading "
                              "leaderboard/records.json")
+    parser.add_argument("--scheduled", action="store_true",
+                        help=f"also write the scheduled workload dashboard into {SCHEDULED_FOLDER}/, reading "
+                             "scheduled/records.json")
     parser.add_argument("--real-data", action="store_true",
                         help="also show runs on real datasets and describe those datasets; by default the dashboards "
                              "show synthetic data only")
@@ -1641,6 +1729,12 @@ def main():
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, "one-shot-queries.json"), "w") as f:
             json.dump(one_shot_dashboard(), f, indent=2)
+            f.write("\n")
+    if args.scheduled:
+        folder = os.path.join(args.out, SCHEDULED_FOLDER)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "scheduled-workloads.json"), "w") as f:
+            json.dump(scheduled_dashboard(), f, indent=2)
             f.write("\n")
 
 

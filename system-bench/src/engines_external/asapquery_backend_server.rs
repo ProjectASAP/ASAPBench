@@ -5,7 +5,8 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, QueryLanguage, StepReport, WorkloadSpec,
+    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestSender, Response, StepReport,
+    WorkloadSpec,
 };
 
 use super::restart_command::restart_and_wait;
@@ -36,6 +37,7 @@ const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct AsapqueryBackendConnection {
     pub agent: ureq::Agent,
     pub base: String,
+    pub request_timeout: Duration,
 }
 
 impl AsapqueryBackendConnection {
@@ -46,6 +48,7 @@ impl AsapqueryBackendConnection {
                 .timeout(request_timeout)
                 .build(),
             base: url.trim_end_matches('/').to_string(),
+            request_timeout,
         }
     }
 
@@ -57,7 +60,12 @@ impl AsapqueryBackendConnection {
                 self.base
             ))
             .call()
-            .with_context(|| format!("closing panes through {through_ms}"))?;
+            .with_context(|| {
+                format!(
+                    "closing panes through {through_ms}, each request allowed {} s",
+                    self.request_timeout.as_secs()
+                )
+            })?;
         Ok(())
     }
 
@@ -207,6 +215,25 @@ impl InstalledArm for AsapqueryBackendArm {
         )
     }
 
+    fn execute(&mut self, request: &Request) -> Result<Response, RequestError> {
+        crate::prometheus_api::request::send(
+            &self.connection.agent,
+            &self.connection.base,
+            request,
+            &[QueryLanguage::PromQl],
+            &[],
+        )
+    }
+
+    fn request_sender(&self) -> Option<RequestSender> {
+        Some(crate::prometheus_api::request::sender(
+            self.connection.agent.clone(),
+            self.connection.base.clone(),
+            vec![QueryLanguage::PromQl],
+            Vec::new(),
+        ))
+    }
+
     fn footprint(&self) -> Result<Footprint, EngineError> {
         self.connection
             .held_bytes()
@@ -232,6 +259,12 @@ pub struct AsapqueryBackendOptions {
         help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `scripts/extbench-up-asapquery-backend.sh restart /data/run-1/asapquery-backend` (a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
     )]
     pub asapquery_backend_restart_command: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 600,
+        help = "How long one HTTP request to the server may take, in seconds: a write, a mark that data is written through a time, or a query"
+    )]
+    pub request_timeout_seconds: u64,
 }
 
 pub fn periodic_queries(
@@ -254,7 +287,7 @@ pub fn periodic_queries(
     let mut engine = AsapqueryBackendEngine::new(AsapqueryBackendServer {
         url,
         cgroup,
-        request_timeout: Duration::from_secs(600),
+        request_timeout: Duration::from_secs(options.request_timeout_seconds),
         speed: options.speed,
     })?;
     engine.restart_command = options.asapquery_backend_restart_command;

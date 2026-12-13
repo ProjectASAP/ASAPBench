@@ -211,6 +211,12 @@ pub fn workload_sample_chunks(
     for record in &workload.data {
         sources.push(Box::new(refresh_chunks(record, refresh_ms)?));
     }
+    if !workload.data_files.is_empty() {
+        if refresh_ms == 0 {
+            return Err(DataError::ZeroRefresh);
+        }
+        sources.push(data_file_chunks(workload, data_root, refresh_ms)?);
+    }
     if !workload.metrics.is_empty() {
         if refresh_ms == 0 {
             return Err(DataError::ZeroRefresh);
@@ -252,7 +258,109 @@ pub fn workload_series(
         }
     }
     out.extend(metric_series(workload, data_root)?);
+    out.extend(data_file_series(workload, data_root)?);
     Ok(out)
+}
+
+fn data_files_error(workload: &WorkloadSpec, message: String) -> DataError {
+    DataError::Generator {
+        metric: workload.name.clone(),
+        message,
+    }
+}
+
+#[cfg(feature = "import")]
+fn data_file_cursor(
+    workload: &WorkloadSpec,
+    data_root: &Path,
+) -> Result<(crate::harness::prepared_data::SampleCursor, i64, i64), DataError> {
+    use crate::harness::prepared_data::{PrepareOptions, PreparedSet};
+    let set = PreparedSet::open_prepared(&workload.data_files, data_root, &PrepareOptions::default())
+        .map_err(|error| data_files_error(workload, format!("{error:#}")))?;
+    let (start_ms, duration_ms) = match (workload.start_ms, workload.duration_ms) {
+        (Some(start_ms), Some(duration_ms)) => (start_ms, duration_ms),
+        _ => {
+            return Err(data_files_error(
+                workload,
+                "a workload with data_files needs start_ms and duration_ms: the span (start, start + duration] of data to write".into(),
+            ))
+        }
+    };
+    let through_ms = start_ms + duration_ms;
+    let cursor = set
+        .cursor(start_ms, through_ms)
+        .map_err(|error| data_files_error(workload, format!("{error:#}")))?;
+    Ok((cursor, start_ms, through_ms))
+}
+
+#[cfg(feature = "import")]
+fn data_file_chunks(
+    workload: &WorkloadSpec,
+    data_root: &Path,
+    refresh_ms: u64,
+) -> Result<ChunkSource, DataError> {
+    let (mut cursor, start_ms, through_ms) = data_file_cursor(workload, data_root)?;
+    let name = workload.name.clone();
+    let mut end_ms = start_ms;
+    Ok(Box::new(std::iter::from_fn(move || {
+        if end_ms >= through_ms {
+            return None;
+        }
+        end_ms += refresh_ms as i64;
+        Some(
+            cursor
+                .take_through(end_ms, usize::MAX)
+                .map(|samples| SampleChunk { end_ms, samples })
+                .map_err(|error| DataError::Generator {
+                    metric: name.clone(),
+                    message: format!("{error:#}"),
+                }),
+        )
+    })))
+}
+
+#[cfg(feature = "import")]
+fn data_file_series(workload: &WorkloadSpec, data_root: &Path) -> Result<Vec<Series>, DataError> {
+    if workload.data_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut cursor, _, through_ms) = data_file_cursor(workload, data_root)?;
+    let mut points: BTreeMap<Arc<SeriesLabels>, Vec<(i64, f64)>> = BTreeMap::new();
+    loop {
+        let samples = cursor
+            .take_through(through_ms, 1 << 20)
+            .map_err(|error| data_files_error(workload, format!("{error:#}")))?;
+        if samples.is_empty() {
+            break;
+        }
+        for sample in samples {
+            points.entry(sample.labels).or_default().push((sample.ts_ms, sample.value));
+        }
+    }
+    Ok(points
+        .into_iter()
+        .map(|(labels, points)| Series {
+            labels: (*labels).clone(),
+            points,
+        })
+        .collect())
+}
+
+#[cfg(not(feature = "import"))]
+fn data_file_chunks(
+    workload: &WorkloadSpec,
+    _data_root: &Path,
+    _refresh_ms: u64,
+) -> Result<ChunkSource, DataError> {
+    Err(data_files_error(workload, "reading data_files needs aqpbm-core's import feature".into()))
+}
+
+#[cfg(not(feature = "import"))]
+fn data_file_series(workload: &WorkloadSpec, _data_root: &Path) -> Result<Vec<Series>, DataError> {
+    if workload.data_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    Err(data_files_error(workload, "reading data_files needs aqpbm-core's import feature".into()))
 }
 
 type ChunkSource = Box<dyn Iterator<Item = Result<SampleChunk, DataError>>>;

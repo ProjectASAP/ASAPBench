@@ -25,6 +25,7 @@ use aqpbm_core::harness::protocol::{
     load_probe_for, MeasurementClocks, OsCpuClock, ProcessCpuFiles, Protocol,
 };
 use aqpbm_core::harness::run_directory::RunDirectory;
+use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
 use aqpbm_core::harness::write_throughput::{run_write_throughput, WriteLoad};
 use clap::{Parser, Subcommand};
 use system_bench::registry::{
@@ -55,6 +56,23 @@ pub enum BenchmarkExternalCmd {
         about = "Join the one-shot results into one-shot-summary.csv, one-shot-summary.md and one-shot-tables.csv"
     )]
     OneShotReport(OneShotReportArgs),
+    #[command(
+        about = "Compare two scheduled runs of one workload request by request: the reference's answers against the candidate's, and each side's failures"
+    )]
+    CompareScheduled(CompareScheduledArgs),
+}
+
+#[derive(Parser, Debug)]
+#[command(next_line_help = true)]
+pub struct CompareScheduledArgs {
+    #[arg(long, help = "The reference run's <workload>__<variant>.requests.jsonl.zst")]
+    pub reference: PathBuf,
+    #[arg(long, help = "The candidate run's <workload>__<variant>.requests.jsonl.zst")]
+    pub candidate: PathBuf,
+    #[arg(long, help = "Directory that gets <name>.comparison.json, <name>.queries.json and <name>.compared.jsonl.zst")]
+    pub out_directory: PathBuf,
+    #[arg(long, help = "The name the written files start with")]
+    pub name: String,
 }
 
 #[derive(Parser, Debug)]
@@ -88,8 +106,56 @@ pub struct RunArgs {
         help = "Directory that imported tables' dataset paths are relative to"
     )]
     pub data_root: PathBuf,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = WrittenThroughChoice::SendTime,
+        help = "A workload with a schedule: before each request, write data through its send time (minus --written-through-lag-ms), or write all data before the first request"
+    )]
+    pub written_through: WrittenThroughChoice,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "A workload with a schedule and --written-through send-time: data is written through this many ms before each send time"
+    )]
+    pub written_through_lag_ms: i64,
+    #[arg(
+        long,
+        help = "A workload with a schedule: send each request no earlier than its send time after the first divided by this; omitted sends each request as soon as the previous one is answered"
+    )]
+    pub schedule_speed: Option<f64>,
+    #[arg(
+        long,
+        default_value_t = ScheduledRunSettings::default().senders,
+        help = "A workload with a schedule: requests in flight at once; more than 1 sends at the schedule's times (needs --schedule-speed) and reports latency and server totals per second instead of each request's server CPU"
+    )]
+    pub senders: usize,
+    #[arg(
+        long,
+        default_value_t = ScheduledRunSettings::default().idle_check_interval_ms,
+        help = "A workload with a schedule: check that the server's core is idle once every this many ms; 0 never checks"
+    )]
+    pub idle_check_interval_ms: u64,
+    #[arg(
+        long,
+        default_value_t = ScheduledRunSettings::default().samples_per_write,
+        help = "A workload with a schedule: the most samples one write sends"
+    )]
+    pub samples_per_write: usize,
+    #[arg(
+        long,
+        default_value_t = ScheduledRunSettings::default().harness_late_limit_ms,
+        help = "A workload with a schedule and more than one sender: the run kept its own time when the 99th percentile of how late the harness itself sent its writes, and that of its requests, beyond what the server held them up, are each at most this many ms; past it the run is marked as not having kept time"
+    )]
+    pub harness_late_limit_ms: f64,
     #[command(flatten)]
     pub systems: SystemOptions<PeriodicQueries>,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrittenThroughChoice {
+    SendTime,
+    DataEnd,
 }
 
 #[derive(Parser, Debug)]
@@ -259,6 +325,16 @@ pub fn run(args: BenchmarkExternalArgs) -> Result<()> {
         BenchmarkExternalCmd::WriteThroughput(args) => write_throughput_cmd(*args),
         BenchmarkExternalCmd::OneShotQueries(args) => one_shot_queries_cmd(*args),
         BenchmarkExternalCmd::OneShotReport(args) => one_shot_report_cmd(args),
+        BenchmarkExternalCmd::CompareScheduled(args) => {
+            let comparison = aqpbm_core::harness::scheduled_compare::compare_scheduled(
+                &args.reference,
+                &args.candidate,
+                &args.out_directory,
+                &args.name,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&comparison)?);
+            Ok(())
+        }
     }
 }
 
@@ -435,6 +511,19 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
             args: std::env::args().collect(),
             harness_version: system_bench::HARNESS_VERSION.to_string(),
             machine: this_machine(),
+            scheduled: ScheduledRunSettings {
+                written_through: match args.written_through {
+                    WrittenThroughChoice::SendTime => WrittenThrough::SendTime {
+                        lag_ms: args.written_through_lag_ms,
+                    },
+                    WrittenThroughChoice::DataEnd => WrittenThrough::DataEnd,
+                },
+                speed: args.schedule_speed,
+                senders: args.senders,
+                idle_check_interval_ms: args.idle_check_interval_ms,
+                samples_per_write: args.samples_per_write,
+                harness_late_limit_ms: args.harness_late_limit_ms,
+            },
         },
     )?;
     for cell in cells {

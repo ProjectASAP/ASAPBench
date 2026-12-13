@@ -102,8 +102,94 @@ pub struct WorkloadSpec {
     pub seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metrics: Vec<MetricSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_files: Vec<DataFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<crate::harness::schedule::ScheduleFiles>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub each_query_from_own_window: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Instant {
+        texts: std::sync::Arc<[QueryText]>,
+        time_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_ms: Option<u64>,
+    },
+    Range {
+        texts: std::sync::Arc<[QueryText]>,
+        start_ms: i64,
+        end_ms: i64,
+        step_ms: u64,
+    },
+    Labels {
+        matchers: std::sync::Arc<[String]>,
+        start_ms: i64,
+        end_ms: i64,
+    },
+    LabelValues {
+        label: std::sync::Arc<str>,
+        matchers: std::sync::Arc<[String]>,
+        start_ms: i64,
+        end_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+    },
+}
+
+impl Request {
+    pub fn texts(&self) -> &[QueryText] {
+        match self {
+            Request::Instant { texts, .. } | Request::Range { texts, .. } => texts,
+            Request::Labels { .. } | Request::LabelValues { .. } => &[],
+        }
+    }
+
+    pub fn reads_from_ms(&self, lookback_ms: u64) -> i64 {
+        match self {
+            Request::Instant { time_ms, .. } => time_ms - lookback_ms as i64,
+            Request::Range { start_ms, .. } => start_ms - lookback_ms as i64,
+            Request::Labels { start_ms, .. } | Request::LabelValues { start_ms, .. } => *start_ms,
+        }
+    }
+}
+
+pub type RequestSender = std::sync::Arc<dyn Fn(&Request) -> Result<Response, RequestError> + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Response {
+    Vector { series: Vec<(SeriesLabels, String)> },
+    Matrix { series: Vec<(SeriesLabels, Vec<(i64, String)>)> },
+    Scalar { value: String },
+    Strings { values: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{}{message}", status.map(|code| format!("HTTP {code}: ")).unwrap_or_default())]
+pub struct RequestError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataFileFormat {
+    #[serde(rename = "victoriametrics-json-lines")]
+    VictoriaMetricsJsonLines,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataFile {
+    pub format: DataFileFormat,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 impl WorkloadSpec {
@@ -122,6 +208,8 @@ impl WorkloadSpec {
             duration_ms: None,
             seed: None,
             metrics: Vec::new(),
+            data_files: Vec::new(),
+            schedule: None,
             each_query_from_own_window: false,
         }
     }
@@ -141,6 +229,8 @@ impl WorkloadSpec {
             duration_ms: None,
             seed: None,
             metrics: Vec::new(),
+            data_files: Vec::new(),
+            schedule: None,
             each_query_from_own_window: false,
         }
     }
@@ -174,7 +264,7 @@ impl WorkloadSpec {
     }
 
     fn metrics_span(&self) -> Option<(i64, i64)> {
-        if self.metrics.is_empty() {
+        if self.metrics.is_empty() && self.data_files.is_empty() {
             return None;
         }
         let start_ms = self.start_ms.unwrap_or(0);
@@ -448,6 +538,15 @@ pub trait InstalledArm {
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError>;
     /// Answers of every query at `at_ms`; the harness times the call.
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError>;
+    fn execute(&mut self, _request: &Request) -> Result<Response, RequestError> {
+        Err(RequestError {
+            status: None,
+            message: "this engine does not answer scheduled requests".into(),
+        })
+    }
+    fn request_sender(&self) -> Option<RequestSender> {
+        None
+    }
     /// Bytes held after the run.
     fn footprint(&self) -> Result<Footprint, EngineError>;
     /// Per-operator timing hook: per node, per batch, the CPU the node itself

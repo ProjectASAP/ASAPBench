@@ -33,8 +33,15 @@ pub mod gate;
 pub mod machine;
 pub mod one_shot;
 pub mod one_shot_report;
+#[cfg(feature = "import")]
+pub mod prepared_data;
 pub mod protocol;
 pub mod records;
 pub mod run_directory;
+pub mod schedule;
+#[cfg(feature = "import")]
+pub mod scheduled_compare;
+#[cfg(feature = "import")]
+pub mod scheduled_run;
 pub mod sweep;
 pub mod write_throughput;
