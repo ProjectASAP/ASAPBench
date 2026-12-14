@@ -28,6 +28,8 @@ struct RequestLine {
     error: Option<String>,
     #[serde(default)]
     response: Option<Box<RawValue>>,
+    #[serde(default)]
+    query_data_age_ms: Option<i64>,
 }
 
 struct Lines {
@@ -336,6 +338,8 @@ pub struct ScheduledComparison {
     pub overall: Agreement,
     pub by_class_and_kind: BTreeMap<String, Agreement>,
     pub without_window_before_data: Agreement,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_query_data_age: BTreeMap<String, Agreement>,
     pub failures: BTreeMap<String, BTreeMap<String, u64>>,
     pub unpaired_requests: u64,
     pub queries_file: String,
@@ -357,10 +361,27 @@ struct ComparedLine<'a> {
     unbounded_errors: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     candidate_error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query_data_age_ms: Option<i64>,
 }
 
 fn is_zero(count: &usize) -> bool {
     *count == 0
+}
+
+pub const QUERY_DATA_AGE_BOUNDS_MS: [i64; 4] = [0, 1_000, 5_000, 30_000];
+
+fn age_group(bounds_ms: &[i64], age_ms: i64) -> String {
+    let above = bounds_ms.partition_point(|bound| *bound <= age_ms);
+    match (
+        above.checked_sub(1).map(|i| bounds_ms[i]),
+        bounds_ms.get(above),
+    ) {
+        (None, Some(upper)) => format!("below_{upper}_ms"),
+        (Some(lower), Some(upper)) => format!("{lower}_to_{upper}_ms"),
+        (Some(lower), None) => format!("{lower}_ms_and_above"),
+        (None, None) => "all".to_string(),
+    }
 }
 
 struct Parts<'a> {
@@ -411,6 +432,7 @@ impl Parts<'_> {
                     .unwrap_or_else(|| "not planned: in no planned part".to_string()),
             ),
             response: None,
+            query_data_age_ms: reference.query_data_age_ms,
         })
     }
 
@@ -433,6 +455,7 @@ enum Candidate<'a> {
 pub fn compare_scheduled(
     reference: &Path,
     candidate: &Path,
+    age_bounds_ms: &[i64],
     out_directory: &Path,
     name: &str,
 ) -> Result<ScheduledComparison> {
@@ -442,6 +465,7 @@ pub fn compare_scheduled(
         Candidate::Whole(lines),
         candidate.display().to_string(),
         Vec::new(),
+        age_bounds_ms,
         out_directory,
         name,
     )
@@ -451,6 +475,7 @@ pub fn compare_scheduled_parts(
     reference: &Path,
     parts: &[PathBuf],
     not_answered: &BTreeMap<String, String>,
+    age_bounds_ms: &[i64],
     out_directory: &Path,
     name: &str,
 ) -> Result<ScheduledComparison> {
@@ -460,6 +485,7 @@ pub fn compare_scheduled_parts(
         Candidate::Parts(Parts::open(parts, not_answered)?),
         paths.first().cloned().unwrap_or_default(),
         if paths.len() > 1 { paths } else { Vec::new() },
+        age_bounds_ms,
         out_directory,
         name,
     )
@@ -470,9 +496,13 @@ fn compare_with(
     mut candidate: Candidate,
     candidate_name: String,
     candidate_parts: Vec<String>,
+    age_bounds_ms: &[i64],
     out_directory: &Path,
     name: &str,
 ) -> Result<ScheduledComparison> {
+    if !age_bounds_ms.is_sorted_by(|a, b| a < b) {
+        bail!("the query data age bounds must increase: {age_bounds_ms:?}");
+    }
     let mut want = Lines::open(reference)?;
     std::fs::create_dir_all(out_directory)?;
     let lines_name = format!("{name}.compared.jsonl.zst");
@@ -483,6 +513,7 @@ fn compare_with(
     let mut overall = Tally::default();
     let mut clean = Tally::default();
     let mut groups: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut ages: BTreeMap<String, Tally> = BTreeMap::new();
     let mut queries: HashMap<String, (Tally, BTreeSet<String>, Option<String>)> = HashMap::new();
     let mut failures: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let mut unpaired = 0u64;
@@ -526,6 +557,12 @@ fn compare_with(
             .entry(format!("{}/{}", r.class.as_deref().unwrap_or(""), r.kind))
             .or_default()
             .add(&compared, r.window_before_data);
+        let query_data_age_ms = r.query_data_age_ms.or(c.query_data_age_ms);
+        if let Some(age_ms) = query_data_age_ms {
+            ages.entry(age_group(age_bounds_ms, age_ms))
+                .or_default()
+                .add(&compared, r.window_before_data);
+        }
         let entry = queries.entry(r.query.clone()).or_default();
         entry.0.add(&compared, r.window_before_data);
         entry.1.insert(r.kind.clone());
@@ -560,6 +597,7 @@ fn compare_with(
                     .max_by(f64::total_cmp),
                 unbounded_errors: compared.errors.iter().filter(|e| e.is_infinite()).count(),
                 candidate_error: c.error.as_deref(),
+                query_data_age_ms,
             },
         )?;
         lines_out.write_all(b"\n")?;
@@ -587,6 +625,7 @@ fn compare_with(
         overall: overall.finish(),
         by_class_and_kind: groups.into_iter().map(|(k, t)| (k, t.finish())).collect(),
         without_window_before_data: clean.finish(),
+        by_query_data_age: ages.into_iter().map(|(k, t)| (k, t.finish())).collect(),
         failures,
         unpaired_requests: unpaired,
         queries_file,
@@ -661,7 +700,14 @@ mod tests {
                 r#"{"index":3,"send_ms":3,"query":"c","kind":"labels","outcome":"failed","status":422,"error":"cannot select more than 10 series"}"#,
             ],
         );
-        let result = compare_scheduled(&reference, &candidate, &directory, "x").unwrap();
+        let result = compare_scheduled(
+            &reference,
+            &candidate,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "x",
+        )
+        .unwrap();
         let overall = &result.overall;
         assert_eq!(
             (
@@ -708,11 +754,19 @@ mod tests {
         let whole = written(&directory, "whole.zst", &all);
         let first = written(&directory, "p1.zst", &[ANSWERED_1, ANSWERED_3]);
         let second = written(&directory, "p2.zst", &[ANSWERED_2, ANSWERED_4]);
-        let from_whole = compare_scheduled(&reference, &whole, &directory, "whole").unwrap();
+        let from_whole = compare_scheduled(
+            &reference,
+            &whole,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "whole",
+        )
+        .unwrap();
         let from_parts = compare_scheduled_parts(
             &reference,
             &[first, second],
             &BTreeMap::new(),
+            &QUERY_DATA_AGE_BOUNDS_MS,
             &directory,
             "parts",
         )
@@ -742,8 +796,15 @@ mod tests {
         );
         let part = written(&directory, "p1.zst", &[ANSWERED_1, ANSWERED_3]);
         let not_answered = BTreeMap::from([("b".to_string(), "not planned: too wide".to_string())]);
-        let result =
-            compare_scheduled_parts(&reference, &[part], &not_answered, &directory, "x").unwrap();
+        let result = compare_scheduled_parts(
+            &reference,
+            &[part],
+            &not_answered,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "x",
+        )
+        .unwrap();
         assert_eq!(
             (
                 result.overall.both_answered,
@@ -775,8 +836,15 @@ mod tests {
         let directory = scratch("extra");
         let reference = written(&directory, "r.zst", &[ANSWERED_1, ANSWERED_3]);
         let part = written(&directory, "p1.zst", &[ANSWERED_1, ANSWERED_2, ANSWERED_3]);
-        let error = compare_scheduled_parts(&reference, &[part], &BTreeMap::new(), &directory, "x")
-            .unwrap_err();
+        let error = compare_scheduled_parts(
+            &reference,
+            &[part],
+            &BTreeMap::new(),
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "x",
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("request 2"), "{error:#}");
     }
 
@@ -797,9 +865,85 @@ mod tests {
                 r#"{"index":1,"send_ms":1,"query":"a","kind":"instant","outcome":"failed","status":500,"error":"x"}"#,
             ],
         );
-        let result = compare_scheduled(&reference, &failed, &directory, "failed").unwrap();
+        let result = compare_scheduled(
+            &reference,
+            &failed,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "failed",
+        )
+        .unwrap();
         assert_eq!(result.overall.candidate_failed, 1);
         let answered = written(&directory, "a.zst", &[ANSWERED_1]);
-        assert!(compare_scheduled(&reference, &answered, &directory, "answered").is_err());
+        assert!(compare_scheduled(
+            &reference,
+            &answered,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "answered"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn groups_requests_by_how_far_their_end_is_behind_their_send_time() {
+        let directory = scratch("ages");
+        let line = |index: u64, age: Option<i64>, value: &str| {
+            let age = age.map_or(String::new(), |age| {
+                format!(r#","query_data_age_ms":{age}"#)
+            });
+            format!(
+                r#"{{"index":{index},"send_ms":{index},"query":"a","kind":"instant","outcome":"answered"{age},"response":{{"type":"scalar","value":"{value}"}}}}"#
+            )
+        };
+        let reference: Vec<String> = [(1, -5), (2, 0), (3, 999), (4, 4_000), (5, 30_000)]
+            .into_iter()
+            .map(|(index, age)| line(index, Some(age), "1"))
+            .collect();
+        let candidate: Vec<String> = [(1, "1"), (2, "2"), (3, "1"), (4, "1"), (5, "1")]
+            .into_iter()
+            .map(|(index, value)| line(index, None, value))
+            .collect();
+        let reference = written(
+            &directory,
+            "r.zst",
+            &reference.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let candidate = written(
+            &directory,
+            "c.zst",
+            &candidate.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let result = compare_scheduled(
+            &reference,
+            &candidate,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "x",
+        )
+        .unwrap();
+        let groups: Vec<(&str, u64, u64)> = result
+            .by_query_data_age
+            .iter()
+            .map(|(name, a)| (name.as_str(), a.requests, a.identical_answers))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("0_to_1000_ms", 2, 1),
+                ("1000_to_5000_ms", 1, 1),
+                ("30000_ms_and_above", 1, 1),
+                ("below_0_ms", 1, 1),
+            ]
+        );
+        assert_eq!(age_group(&[], 7), "all");
+        assert!(compare_scheduled(&reference, &candidate, &[10, 10], &directory, "x").is_err());
+        let old = written(&directory, "old.zst", &[ANSWERED_1]);
+        let without =
+            compare_scheduled(&old, &old, &QUERY_DATA_AGE_BOUNDS_MS, &directory, "o").unwrap();
+        assert!(without.by_query_data_age.is_empty());
+        assert!(!serde_json::to_string(&without)
+            .unwrap()
+            .contains("by_query_data_age"));
     }
 }

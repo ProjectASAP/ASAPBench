@@ -25,10 +25,24 @@ pub struct ScheduledRunSettings {
     pub samples_per_write: usize,
     #[serde(default = "default_harness_late_limit_ms")]
     pub harness_late_limit_ms: f64,
+    #[serde(default = "default_flush_each_write")]
+    pub flush_each_write: bool,
+    #[serde(default = "default_write_batch_samples")]
+    pub write_batch_samples: usize,
+    #[serde(default)]
+    pub write_flush_interval_ms: u64,
 }
 
 fn default_harness_late_limit_ms() -> f64 {
     100.0
+}
+
+fn default_flush_each_write() -> bool {
+    true
+}
+
+fn default_write_batch_samples() -> usize {
+    1
 }
 
 impl Default for ScheduledRunSettings {
@@ -40,6 +54,9 @@ impl Default for ScheduledRunSettings {
             idle_check_interval_ms: 1000,
             samples_per_write: 1 << 20,
             harness_late_limit_ms: default_harness_late_limit_ms(),
+            flush_each_write: default_flush_each_write(),
+            write_batch_samples: default_write_batch_samples(),
+            write_flush_interval_ms: 0,
         }
     }
 }
@@ -178,6 +195,10 @@ impl ScheduledRequest {
         self.query
             .lookback_ms
             .is_some_and(|lookback| self.request.reads_from_ms(lookback) < data_start_ms)
+    }
+
+    pub fn query_data_age_ms(&self) -> i64 {
+        self.send_ms - self.request.query_end_ms()
     }
 }
 

@@ -955,6 +955,17 @@ impl ReadAhead {
         Ok(self.batch.front().map(|sample| sample.ts_ms))
     }
 
+    pub fn ms_at(&mut self, position: usize) -> Result<Option<i64>> {
+        self.fill()?;
+        while self.batch.len() <= position && !self.ended {
+            match self.receiver.recv() {
+                Ok(batch) => self.batch.extend(batch?),
+                Err(_) => self.ended = true,
+            }
+        }
+        Ok(self.batch.get(position).map(|sample| sample.ts_ms))
+    }
+
     pub fn take_through(&mut self, through_ms: i64, max_samples: usize) -> Result<Vec<Sample>> {
         let mut out: Vec<Sample> = Vec::new();
         while out.len() < max_samples {
@@ -1086,6 +1097,8 @@ mod tests {
             vec![100, 500, 1000, 1500]
         );
         assert_eq!(ahead.next_ms().unwrap(), Some(2000));
+        assert_eq!(ahead.ms_at(2).unwrap(), Some(3500));
+        assert_eq!(ahead.ms_at(4).unwrap(), None);
         let two = ahead.take_through(i64::MAX, 2).unwrap();
         assert_eq!(
             two.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),

@@ -17,15 +17,16 @@ SPEC = {"name": "w", "start_ms": 0, "duration_ms": 10_000,
 def arguments(directory):
     return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", raw_out=directory,
                               data=directory, keep_data=True, approxbench="approxbench", data_root=directory,
-                              written_through="send-time")
+                              written_through="send-time", reference_requests=None,
+                              query_data_age_bounds_ms=None)
 
 
 class RunScopeTest(unittest.TestCase):
-    def run_scope(self, parts, not_planned, skipped):
+    def run_scope(self, parts, not_planned, skipped, **settings):
         with tempfile.TemporaryDirectory() as directory:
             facts = os.path.join(directory, "facts.json")
             scheduled.write_json(facts, {"metrics": []})
-            backend_workloads, compares = [], []
+            backend_workloads, compares, references = [], [], []
 
             def run(cmd, env=None, capture=False):
                 if "describe-schedule" in cmd:
@@ -40,6 +41,7 @@ class RunScopeTest(unittest.TestCase):
                         with open(cmd[cmd.index("--not-answered") + 1]) as f:
                             not_answered = json.load(f)
                     compares.append((candidates, not_answered))
+                    references.append(cmd[cmd.index("--reference") + 1])
                 return "{}"
 
             def run_engine(args, engine, server, flags, workload, path, env):
@@ -60,7 +62,10 @@ class RunScopeTest(unittest.TestCase):
                     mock.patch.object(scheduled.systems, "start_victoriametrics",
                                       return_value=(server, [], directory)), \
                     mock.patch.object(scheduled.systems, "start_backend", return_value=(server, [], directory)):
-                scheduled.run_scope(arguments(directory), SPEC, SPEC["schedules"][0], {})
+                args = arguments(directory)
+                vars(args).update(settings)
+                scheduled.run_scope(args, SPEC, SPEC["schedules"][0], {})
+            self.references = [os.path.basename(r) for r in references]
             return backend_workloads, compares
 
     def test_one_part_with_unplanned_queries_sends_only_the_planned_ones(self):
@@ -86,6 +91,32 @@ class RunScopeTest(unittest.TestCase):
         (candidates, not_answered), = compares
         self.assertEqual(len(candidates), 2)
         self.assertEqual(not_answered, {})
+
+    def test_a_given_reference_is_what_both_systems_are_compared_against(self):
+        workloads, compares = self.run_scope([("plan.json", ["q1"])], {}, {}, reference_requests="truth.jsonl.zst")
+        self.assertEqual(self.references, ["truth.jsonl.zst", "truth.jsonl.zst"])
+        self.assertEqual([[os.path.basename(c) for c in candidates] for candidates, _ in compares],
+                         [["victoriametrics.requests.jsonl.zst"], ["asapquery-backend.requests.jsonl.zst"]])
+
+    def test_without_a_given_reference_victoriametrics_is_the_reference(self):
+        self.run_scope([("plan.json", ["q1"])], {}, {})
+        self.assertEqual(self.references, ["victoriametrics.requests.jsonl.zst"])
+
+
+class ScheduledFlagsTest(unittest.TestCase):
+    def flags(self, **given):
+        settings = dict(written_through="send-time", written_through_lag_ms=0, senders=4,
+                        idle_check_interval_ms=1000, speed=None, request_timeout_seconds=None,
+                        harness_late_limit_ms=None, flush_each_write=None, write_batch_samples=None,
+                        write_flush_interval_ms=None)
+        settings.update(given)
+        return [str(flag) for flag in scheduled.scheduled_flags(argparse.Namespace(**settings))]
+
+    def test_write_settings_are_passed_only_when_given(self):
+        self.assertFalse(any(flag.startswith("--write-") or flag == "--flush-each-write" for flag in self.flags()))
+        flags = self.flags(flush_each_write="false", write_batch_samples=10000, write_flush_interval_ms=1000)
+        self.assertEqual(flags[-6:], ["--flush-each-write", "false", "--write-batch-samples", "10000",
+                                      "--write-flush-interval-ms", "1000"])
 
 
 class RecordsTest(unittest.TestCase):

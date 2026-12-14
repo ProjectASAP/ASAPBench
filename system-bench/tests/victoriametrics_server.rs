@@ -432,6 +432,7 @@ fn a_query_time_arm_ingests_then_evaluates() {
             .collect(),
     };
     installed.ingest(&chunk).unwrap();
+    installed.flush().unwrap();
     let (answers, report) = installed.evaluate(10_000).unwrap();
     assert!(answers.0["q0"].is_empty());
     assert_eq!(report.query_wall_ns.keys().collect::<Vec<_>>(), ["q0"]);

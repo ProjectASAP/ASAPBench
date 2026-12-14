@@ -19,6 +19,7 @@ use aqpbm_core::harness::scheduled_run::run_scheduled;
 #[derive(Default)]
 struct Seen {
     written: Vec<(i64, Vec<i64>)>,
+    flushed: Vec<i64>,
     asked: Vec<(i64, i64)>,
 }
 
@@ -78,6 +79,11 @@ impl InstalledArm for RecorderArm {
             chunk.samples.iter().map(|s| s.ts_ms).collect(),
         ));
         Ok(StepReport::default())
+    }
+
+    fn flush(&mut self) -> Result<(), EngineError> {
+        self.seen.lock().unwrap().flushed.push(self.through_ms);
+        Ok(())
     }
 
     fn evaluate(&mut self, _at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
@@ -285,6 +291,10 @@ fn writes_data_through_each_send_time_before_its_request() {
     );
     assert_eq!(seen.written.last().unwrap(), &(4700, vec![]));
     assert_eq!(
+        seen.flushed,
+        seen.written.iter().map(|(end, _)| *end).collect::<Vec<_>>()
+    );
+    assert_eq!(
         (summary.requests, summary.answered, summary.failed),
         (4, 3, 1)
     );
@@ -297,6 +307,11 @@ fn writes_data_through_each_send_time_before_its_request() {
     assert_eq!(records[2]["status"], 400);
     assert_eq!(records[0]["window_before_data"], true);
     assert_eq!(records[1]["response"]["value"], "2600");
+    let ages: Vec<_> = records
+        .iter()
+        .map(|r| r["query_data_age_ms"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ages, vec![0, 100, 0, 0]);
     let totals: Vec<_> = summary
         .by_class_and_kind
         .iter()
@@ -420,9 +435,119 @@ fn several_senders_record_answers_in_request_order() {
     let compared = aqpbm_core::harness::scheduled_compare::compare_scheduled(
         &out.join(&summary.requests_file),
         &out.join(&summary.requests_file),
+        &aqpbm_core::harness::scheduled_compare::QUERY_DATA_AGE_BOUNDS_MS,
         &out,
         "self",
     )
     .unwrap();
     assert_eq!(compared.overall.both_answered, 3);
+}
+
+#[test]
+fn without_a_flush_each_write_the_data_before_the_first_request_is_flushed_once() {
+    let settings = ScheduledRunSettings {
+        flush_each_write: false,
+        ..ScheduledRunSettings::default()
+    };
+    let (seen, _, ran) = run_with("flush-once", settings, None);
+    ran.unwrap();
+    assert!(seen.written.len() > 1);
+    assert_eq!(seen.flushed, vec![2000]);
+}
+
+fn samples_written_after_the_first_request(seen: &Seen) -> Vec<Vec<i64>> {
+    seen.written[1..]
+        .iter()
+        .map(|(_, samples)| samples.clone())
+        .filter(|samples| !samples.is_empty())
+        .collect()
+}
+
+#[test]
+fn several_senders_write_once_a_batch_is_full_or_the_data_ends() {
+    let unbatched = ScheduledRunSettings {
+        speed: Some(5.0),
+        senders: 4,
+        ..ScheduledRunSettings::default()
+    };
+    let (seen, _, ran) = run_with("unbatched", unbatched.clone(), None);
+    ran.unwrap();
+    assert_eq!(
+        samples_written_after_the_first_request(&seen),
+        vec![vec![3000], vec![4000], vec![4500]]
+    );
+    let batched = ScheduledRunSettings {
+        write_batch_samples: 2,
+        write_flush_interval_ms: 60_000,
+        flush_each_write: false,
+        ..unbatched
+    };
+    let (seen, _, ran) = run_with("batched", batched, None);
+    let summary = ran.unwrap();
+    assert_eq!(
+        samples_written_after_the_first_request(&seen),
+        vec![vec![3000, 4000], vec![4500]]
+    );
+    assert_eq!(seen.flushed, vec![2000]);
+    assert!(
+        summary.harness_write_late_ms_max.unwrap() < summary.settings.harness_late_limit_ms,
+        "{:?}",
+        summary.harness_write_late_ms_max
+    );
+    assert_eq!(summary.harness_kept_time, Some(true));
+}
+
+#[test]
+fn several_senders_write_a_part_batch_once_its_first_sample_waited_long_enough() {
+    let settings = ScheduledRunSettings {
+        speed: Some(5.0),
+        senders: 4,
+        write_batch_samples: 100,
+        write_flush_interval_ms: 1,
+        ..ScheduledRunSettings::default()
+    };
+    let (seen, _, ran) = run_with("batch-waited", settings, None);
+    ran.unwrap();
+    let written = samples_written_after_the_first_request(&seen);
+    assert_eq!(written.concat(), vec![3000, 4000, 4500]);
+    assert!(written.len() > 1, "{written:?}");
+}
+
+#[test]
+fn with_all_data_written_first_several_senders_need_no_speed() {
+    let settings = ScheduledRunSettings {
+        written_through: WrittenThrough::DataEnd,
+        senders: 4,
+        ..ScheduledRunSettings::default()
+    };
+    let (seen, root, ran) = run_with("unpaced", settings, None);
+    let summary = ran.unwrap();
+    assert_eq!(seen.written.len(), 1);
+    assert_eq!(
+        (summary.requests, summary.answered, summary.failed),
+        (4, 3, 1)
+    );
+    assert_eq!(summary.harness_kept_time, None);
+    assert_eq!(summary.data_behind_requests, None);
+    let records = lines(&root.join("out").join(&summary.requests_file));
+    let indexes: Vec<_> = records
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(indexes, vec![1, 2, 3, 4]);
+    assert!(records
+        .iter()
+        .all(|r| r.get("sent_late_ms").is_none() && r.get("queued_ms").is_none()));
+    let paced_without_speed = ScheduledRunSettings {
+        senders: 4,
+        ..ScheduledRunSettings::default()
+    };
+    assert!(run_with("send-time-unpaced", paced_without_speed, None)
+        .2
+        .is_err());
+    let empty_batch = ScheduledRunSettings {
+        write_batch_samples: 0,
+        ..ScheduledRunSettings::default()
+    };
+    assert!(run_with("empty-batch", empty_batch, None).2.is_err());
 }

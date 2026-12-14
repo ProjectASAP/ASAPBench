@@ -423,7 +423,10 @@ fn steps_on_every_install_at_once(
         ingested_samples += chunk.samples.len() as u64;
         let mut call = 0;
         let job = protocol.run_next_job(core, probe, load, clock, &mut || {
-            let report = installs[call].ingest(&chunk);
+            let install = &mut installs[call];
+            let report = install
+                .ingest(&chunk)
+                .and_then(|report| install.flush().map(|_| report));
             call += 1;
             report
         })?;
@@ -523,8 +526,11 @@ fn steps_one_install_at_a_time(
         for chunk in workload_sample_chunks(workload, data_root, schedule.refresh_ms)? {
             let chunk = chunk?;
             ingested_samples += chunk.samples.len() as u64;
-            let job =
-                one_call.run_next_job(core, probe, load, clock, &mut || install.ingest(&chunk))?;
+            let job = one_call.run_next_job(core, probe, load, clock, &mut || {
+                install
+                    .ingest(&chunk)
+                    .and_then(|report| install.flush().map(|_| report))
+            })?;
             load = Some(job.load_after());
             ingest.push(job);
             while let Some(at_ms) = pending_evaluations.next_if(|&at_ms| at_ms <= chunk.end_ms) {
