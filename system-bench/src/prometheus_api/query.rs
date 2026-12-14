@@ -11,8 +11,10 @@ pub struct Asked {
     pub outcome: Result<Vec<(Labels, f64)>, String>,
 }
 
-fn seconds_text(ms: i64) -> String {
-    format!("{}.{:03}", ms.div_euclid(1000), ms.rem_euclid(1000))
+pub fn seconds_text(ms: i64) -> String {
+    let sign = if ms < 0 { "-" } else { "" };
+    let magnitude = ms.unsigned_abs();
+    format!("{sign}{}.{:03}", magnitude / 1000, magnitude % 1000)
 }
 
 fn vector(body: &Value) -> Result<Vec<(Labels, f64)>> {
@@ -66,4 +68,19 @@ pub fn ask_with_parameters(
             .and_then(|body| vector(&body).map_err(|e| e.to_string()))
     });
     Asked { seconds, outcome }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seconds_text_keeps_the_sign_apart_from_the_milliseconds() {
+        assert_eq!(seconds_text(0), "0.000");
+        assert_eq!(seconds_text(1), "0.001");
+        assert_eq!(seconds_text(-1), "-0.001");
+        assert_eq!(seconds_text(-1500), "-1.500");
+        assert_eq!(seconds_text(12_345), "12.345");
+        assert_eq!(seconds_text(i64::MIN), "-9223372036854775.808");
+    }
 }

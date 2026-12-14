@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use aqpbm_core::harness::data::{Sample as HarnessSample, SeriesLabels};
@@ -73,13 +74,36 @@ pub fn send_to(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<Sent> {
     }
 }
 
-pub fn send_until_accepted(agent: &ureq::Agent, base: &str, body: &[u8]) -> Result<u64> {
+pub const BUSY_RETRY_LIMIT: Duration = Duration::from_secs(60);
+
+const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+pub fn send_until_accepted(
+    agent: &ureq::Agent,
+    base: &str,
+    body: &[u8],
+    stop: &AtomicBool,
+    busy_limit: Duration,
+) -> Result<u64> {
+    let started = Instant::now();
     let mut retries = 0;
-    while let Sent::Busy = send(agent, base, body)? {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            bail!("stopped: a write over another connection failed");
+        }
+        if let Sent::Accepted = send(agent, base, body)? {
+            return Ok(retries);
+        }
+        if started.elapsed() >= busy_limit {
+            bail!(
+                "{} answered busy (429 or 503) to every retry for {} s",
+                write_url(base),
+                busy_limit.as_secs_f64()
+            );
+        }
         retries += 1;
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(BUSY_RETRY_INTERVAL);
     }
-    Ok(retries)
 }
 
 pub fn request_of(samples: &[HarnessSample]) -> WriteRequest {

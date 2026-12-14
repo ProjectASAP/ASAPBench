@@ -73,7 +73,8 @@ use super::victoriametrics::{
 };
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, check_speed, encoders_for, queries_to_ask, write_chunk, QueryToAsk, Replay,
+    ask_every_query, check_speed, encoders_for, queries_to_ask, request_senders, write_chunk,
+    QueryToAsk, Replay,
 };
 use crate::prometheus_api::remote_write::RemoteWriteEncoder;
 use aqpbm_core::harness::protocol::Protocol;
@@ -135,7 +136,18 @@ const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
 impl VictoriaMetricsEngine {
     /// Connects to the server and reads its version.
     pub fn new(server: VictoriaMetricsServer) -> Result<VictoriaMetricsEngine, EngineError> {
-        let http = VictoriaMetricsConnection::new(&server.url, server.request_timeout);
+        VictoriaMetricsEngine::with_request_senders(server, 1)
+    }
+
+    pub fn with_request_senders(
+        server: VictoriaMetricsServer,
+        request_senders: usize,
+    ) -> Result<VictoriaMetricsEngine, EngineError> {
+        let http = VictoriaMetricsConnection::new(
+            &server.url,
+            server.request_timeout,
+            server.write_connections + request_senders,
+        );
         let metrics = ServerMetrics::parse(&http.get("/metrics", &[])?, "");
         let version = metrics
             .app_version
@@ -945,11 +957,7 @@ impl InstalledArm for VictoriaMetricsArm {
                 "evaluation at data time {at_ms} ms before its data was ingested"
             )));
         }
-        let time = format!(
-            "{}.{:03}",
-            wall_ms.div_euclid(1000),
-            wall_ms.rem_euclid(1000)
-        );
+        let time = crate::prometheus_api::query::seconds_text(wall_ms);
         let mut answers = BTreeMap::new();
         let mut query_wall_ns = BTreeMap::new();
         for query in &self.queries {
@@ -1124,11 +1132,12 @@ impl VictoriaMetricsConnection {
         self.get("/internal/force_flush", &[])
     }
 
-    pub fn new(url: &str, timeout: Duration) -> VictoriaMetricsConnection {
+    pub fn new(url: &str, timeout: Duration, idle_connections: usize) -> VictoriaMetricsConnection {
         VictoriaMetricsConnection {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
-                .max_idle_connections_per_host(64)
+                .max_idle_connections(idle_connections)
+                .max_idle_connections_per_host(idle_connections)
                 .timeout(timeout)
                 .build(),
             url: url.trim_end_matches('/').to_string(),
@@ -1232,14 +1241,17 @@ pub fn periodic_queries(
     if options.write_connections == 0 {
         anyhow::bail!("--write-connections must be at least 1");
     }
-    let mut engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
-        url,
-        cgroup,
-        stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
-        request_timeout: Duration::from_secs(options.request_timeout_seconds),
-        speed: options.speed,
-        write_connections: options.write_connections,
-    })?;
+    let mut engine = VictoriaMetricsEngine::with_request_senders(
+        VictoriaMetricsServer {
+            url,
+            cgroup,
+            stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
+            request_timeout: Duration::from_secs(options.request_timeout_seconds),
+            speed: options.speed,
+            write_connections: options.write_connections,
+        },
+        request_senders(matches),
+    )?;
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
     engine.restart_command = options.victoriametrics_restart_command;
     Ok(Box::new(engine))
