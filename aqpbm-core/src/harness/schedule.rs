@@ -138,8 +138,12 @@ impl ScheduleFilter {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleFiles {
-    pub queries: String,
-    pub requests: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_schedule: Option<String>,
     #[serde(default, skip_serializing_if = "ScheduleFilter::is_empty")]
     pub filter: ScheduleFilter,
 }
@@ -210,7 +214,7 @@ pub struct ScheduleReadError {
     pub message: String,
 }
 
-fn json_lines<T: serde::de::DeserializeOwned>(
+pub(crate) fn json_lines<T: serde::de::DeserializeOwned>(
     path: &Path,
     mut each: impl FnMut(u64, T) -> Result<(), String>,
 ) -> Result<(), ScheduleReadError> {
@@ -233,24 +237,26 @@ fn json_lines<T: serde::de::DeserializeOwned>(
     Ok(())
 }
 
+pub(crate) fn check_query(query: &ScheduledQuery) -> Result<(), String> {
+    match query.kind {
+        RequestKind::Instant | RequestKind::Range if query.texts.is_empty() => Err(format!(
+            "{} query {} has no texts",
+            query.kind.name(),
+            query.id
+        )),
+        RequestKind::LabelValues if query.label.is_none() => {
+            Err(format!("label_values query {} has no label", query.id))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn read_queries(
     path: &Path,
 ) -> Result<HashMap<String, Arc<ScheduledQuery>>, ScheduleReadError> {
     let mut queries = HashMap::new();
     json_lines(path, |_, query: ScheduledQuery| {
-        match query.kind {
-            RequestKind::Instant | RequestKind::Range if query.texts.is_empty() => {
-                return Err(format!(
-                    "{} query {} has no texts",
-                    query.kind.name(),
-                    query.id
-                ))
-            }
-            RequestKind::LabelValues if query.label.is_none() => {
-                return Err(format!("label_values query {} has no label", query.id))
-            }
-            _ => {}
-        }
+        check_query(&query)?;
         let id = query.id.clone();
         if queries.insert(id.clone(), Arc::new(query)).is_some() {
             return Err(format!("query {id} is listed twice"));
@@ -260,8 +266,20 @@ pub fn read_queries(
     Ok(queries)
 }
 
-fn kind_of(query: &ScheduledQuery, entry: &ScheduleEntry) -> Result<RequestKind, String> {
-    let kind = entry.kind.unwrap_or(query.kind);
+pub fn read_requests(path: &Path) -> Result<Vec<ScheduleEntry>, ScheduleReadError> {
+    let mut entries = Vec::new();
+    json_lines(path, |_, entry: ScheduleEntry| {
+        entries.push(entry);
+        Ok(())
+    })?;
+    Ok(entries)
+}
+
+pub(crate) fn kind_of(
+    query: &ScheduledQuery,
+    requested: Option<RequestKind>,
+) -> Result<RequestKind, String> {
+    let kind = requested.unwrap_or(query.kind);
     let text_query = matches!(query.kind, RequestKind::Instant | RequestKind::Range);
     let text_request = matches!(kind, RequestKind::Instant | RequestKind::Range);
     if text_query != text_request || (!text_request && kind != query.kind) {
@@ -275,7 +293,7 @@ fn kind_of(query: &ScheduledQuery, entry: &ScheduleEntry) -> Result<RequestKind,
     Ok(kind)
 }
 
-fn request_of(
+pub(crate) fn request_of(
     query: &Arc<ScheduledQuery>,
     entry: &ScheduleEntry,
     kind: RequestKind,
@@ -321,38 +339,87 @@ fn request_of(
     })
 }
 
+fn accept(
+    queries: &HashMap<String, Arc<ScheduledQuery>>,
+    queries_file: &str,
+    filter: &ScheduleFilter,
+    index: u64,
+    entry: &ScheduleEntry,
+    out: &mut Vec<ScheduledRequest>,
+) -> Result<(), String> {
+    let query = queries
+        .get(&entry.query)
+        .ok_or_else(|| format!("query {} is not in {queries_file}", entry.query))?;
+    let kind = kind_of(query, entry.kind)?;
+    if !filter.keeps(index, entry, kind) {
+        return Ok(());
+    }
+    out.push(ScheduledRequest {
+        index,
+        send_ms: entry.send_ms,
+        kind,
+        class: entry.class.clone(),
+        request: request_of(query, entry, kind)?,
+        query: Arc::clone(query),
+    });
+    Ok(())
+}
+
 pub fn read_schedule(
     files: &ScheduleFiles,
     root: &Path,
 ) -> Result<Vec<ScheduledRequest>, ScheduleReadError> {
-    let queries = read_queries(&root.join(&files.queries))?;
     let mut out = Vec::new();
-    let mut previous = i64::MIN;
-    json_lines(&root.join(&files.requests), |line, entry: ScheduleEntry| {
-        if entry.send_ms < previous {
-            return Err(format!(
-                "send_ms {} is before the previous request's {previous}",
-                entry.send_ms
-            ));
+    match (&files.queries, &files.requests, &files.query_schedule) {
+        (Some(queries_file), Some(requests_file), None) => {
+            let queries = read_queries(&root.join(queries_file))?;
+            let mut previous = i64::MIN;
+            json_lines(&root.join(requests_file), |line, entry: ScheduleEntry| {
+                if entry.send_ms < previous {
+                    return Err(format!(
+                        "send_ms {} is before the previous request's {previous}",
+                        entry.send_ms
+                    ));
+                }
+                previous = entry.send_ms;
+                accept(
+                    &queries,
+                    queries_file,
+                    &files.filter,
+                    line,
+                    &entry,
+                    &mut out,
+                )
+            })?;
         }
-        previous = entry.send_ms;
-        let query = queries
-            .get(&entry.query)
-            .ok_or_else(|| format!("query {} is not in {}", entry.query, files.queries))?;
-        let kind = kind_of(query, &entry)?;
-        if !files.filter.keeps(line, &entry, kind) {
-            return Ok(());
+        (None, None, Some(path)) => {
+            let schedule = crate::harness::schedule_yaml::read_query_schedule(&root.join(path))?;
+            let expanded = schedule.expand(path, root)?;
+            for (position, entry) in expanded.entries.iter().enumerate() {
+                let index = position as u64 + 1;
+                accept(
+                    &expanded.queries,
+                    path,
+                    &files.filter,
+                    index,
+                    entry,
+                    &mut out,
+                )
+                .map_err(|message| ScheduleReadError {
+                    file: path.clone(),
+                    line: 0,
+                    message: format!("request {index}: {message}"),
+                })?;
+            }
         }
-        out.push(ScheduledRequest {
-            index: line,
-            send_ms: entry.send_ms,
-            kind,
-            class: entry.class.clone(),
-            request: request_of(query, &entry, kind)?,
-            query: Arc::clone(query),
-        });
-        Ok(())
-    })?;
+        _ => return Err(ScheduleReadError {
+            file: String::new(),
+            line: 0,
+            message:
+                "a schedule names either its queries and requests files or one query_schedule file"
+                    .into(),
+        }),
+    }
     Ok(out)
 }
 
@@ -395,8 +462,9 @@ mod tests {
 
     fn files(filter: ScheduleFilter) -> ScheduleFiles {
         ScheduleFiles {
-            queries: "q.jsonl".into(),
-            requests: "r.jsonl".into(),
+            queries: Some("q.jsonl".into()),
+            requests: Some("r.jsonl".into()),
+            query_schedule: None,
             filter,
         }
     }

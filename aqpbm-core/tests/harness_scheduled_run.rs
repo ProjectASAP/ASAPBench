@@ -186,8 +186,9 @@ fn setup(root: &Path) -> WorkloadSpec {
             sha256: None,
         }],
         schedule: Some(ScheduleFiles {
-            queries: "queries.jsonl".into(),
-            requests: "requests.jsonl".into(),
+            queries: Some("queries.jsonl".into()),
+            requests: Some("requests.jsonl".into()),
+            query_schedule: None,
             filter: ScheduleFilter::default(),
         }),
         ..WorkloadSpec::periodic("w".into(), Vec::new(), Vec::new())
@@ -550,4 +551,80 @@ fn with_all_data_written_first_several_senders_need_no_speed() {
         ..ScheduledRunSettings::default()
     };
     assert!(run_with("empty-batch", empty_batch, None).2.is_err());
+}
+
+#[test]
+fn a_query_schedule_file_runs_like_the_queries_and_requests_files_it_was_derived_from() {
+    let settings = ScheduledRunSettings::default();
+    let (_, root, ran) = run_with("from-lines", settings.clone(), None);
+    let from_lines = ran.unwrap();
+    std::fs::write(
+        root.join("schedule.yaml"),
+        r#"
+version: 1
+name: w
+span: {start_ms: 2000, duration_ms: 2701}
+queries:
+  - {id: q, kind: instant, texts: [{language: PromQl, text: m}], lookback_ms: 2000}
+  - {id: l, kind: labels}
+repetitive:
+  - {query: q, class: rule, period_ms: 2700}
+non_repetitive:
+  - {query: q, class: rule, offset_ms: 600, query_data_age_ms: 100}
+  - {query: l, class: adhoc, offset_ms: 2600, range_span_ms: 4600}
+"#,
+    )
+    .unwrap();
+    let workload = WorkloadSpec {
+        schedule: Some(ScheduleFiles {
+            queries: None,
+            requests: None,
+            query_schedule: Some("schedule.yaml".into()),
+            filter: ScheduleFilter::default(),
+        }),
+        ..setup(&root)
+    };
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let engine = Recorder {
+        seen: Arc::clone(&seen),
+        fail_writing_past_ms: None,
+    };
+    let arm = ArmSpec {
+        name: "text".into(),
+        raw_data_retained: true,
+        engine_options: serde_json::json!({}),
+    };
+    let protocol = Protocol {
+        warmup_runs: 0,
+        measured_runs: 1,
+        ..Protocol::default()
+    };
+    let from_yaml = run_scheduled(
+        &engine,
+        &workload,
+        &root,
+        &arm,
+        &settings,
+        &protocol,
+        0,
+        &mut NoIdleCheck,
+        &root.join("yaml"),
+        "w__text",
+    )
+    .unwrap();
+    let without_timing = |path: PathBuf| {
+        lines(&path)
+            .into_iter()
+            .map(|mut record| {
+                record.as_object_mut().unwrap().remove("wall_ns");
+                record
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = without_timing(root.join("out").join(&from_lines.requests_file));
+    assert_eq!(expected.len(), 4);
+    assert_eq!(
+        without_timing(root.join("yaml").join(&from_yaml.requests_file)),
+        expected
+    );
 }

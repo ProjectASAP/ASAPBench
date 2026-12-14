@@ -45,6 +45,7 @@ rand_xoshiro = { workspace = true }
 # `rc`: the harness's samples share their series labels through `Arc<SeriesLabels>`.
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+serde_norway.workspace = true
 schemars = { workspace = true, optional = true }
 chrono.workspace = true
 csv.workspace = true

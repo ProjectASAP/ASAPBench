@@ -39,6 +39,7 @@ pub mod protocol;
 pub mod records;
 pub mod run_directory;
 pub mod schedule;
+pub mod schedule_yaml;
 #[cfg(feature = "import")]
 pub mod scheduled_compare;
 #[cfg(feature = "import")]
