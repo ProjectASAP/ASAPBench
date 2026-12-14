@@ -22,7 +22,7 @@ def arguments(directory):
 
 
 class RunScopeTest(unittest.TestCase):
-    def run_scope(self, parts, not_planned, skipped, **settings):
+    def run_scope(self, parts, not_planned, skipped, spec=SPEC, **settings):
         with tempfile.TemporaryDirectory() as directory:
             facts = os.path.join(directory, "facts.json")
             scheduled.write_json(facts, {"metrics": []})
@@ -64,7 +64,7 @@ class RunScopeTest(unittest.TestCase):
                     mock.patch.object(scheduled.systems, "start_backend", return_value=(server, [], directory)):
                 args = arguments(directory)
                 vars(args).update(settings)
-                scheduled.run_scope(args, SPEC, SPEC["schedules"][0], {})
+                scheduled.run_scope(args, spec, spec["schedules"][0], {})
             self.references = [os.path.basename(r) for r in references]
             return backend_workloads, compares
 
@@ -91,6 +91,13 @@ class RunScopeTest(unittest.TestCase):
         (candidates, not_answered), = compares
         self.assertEqual(len(candidates), 2)
         self.assertEqual(not_answered, {})
+
+    def test_a_query_schedule_file_is_split_by_query_like_queries_and_requests_files(self):
+        spec = {**SPEC, "schedules": [{"name": "r", "query_schedule": "s.yaml", "filter": {"classes": ["rule"]}}]}
+        workloads, _ = self.run_scope([("a.json", ["q1"]), ("b.json", ["q2"])], {}, {}, spec=spec)
+        self.assertEqual([w["schedule"] for w in workloads],
+                         [{"query_schedule": "s.yaml", "filter": {"classes": ["rule"], "queries": [q]}}
+                          for q in ("q1", "q2")])
 
     def test_a_given_reference_is_what_both_systems_are_compared_against(self):
         workloads, compares = self.run_scope([("plan.json", ["q1"])], {}, {}, reference_requests="truth.jsonl.zst")

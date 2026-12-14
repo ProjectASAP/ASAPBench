@@ -42,7 +42,7 @@ def scope_workload(spec, scope, args):
     files = [f for f in spec["data_files"] if f.get("region") in regions]
     if not files:
         raise SystemExit(f"schedule {scope['name']} reads regions {regions}, which no data file has")
-    schedule = {"queries": scope["queries"], "requests": scope["requests"]}
+    schedule = {key: scope[key] for key in ("queries", "requests", "query_schedule") if key in scope}
     schedule_filter = {**scope.get("filter", {}), **args.filter}
     if schedule_filter:
         schedule["filter"] = schedule_filter
@@ -537,9 +537,10 @@ def main(argv=None):
                                                  "compare their answers request by request")
     parser.add_argument("--spec", required=True,
                         help="a scheduled spec: name, data_files (each with a region), schedules (each a name, the "
-                             "regions it reads, its queries and requests files, an optional filter and optional "
-                             "ad_hoc_classes, the request classes whose queries are described to the planner as ad "
-                             "hoc; default none), and optionally start_ms and duration_ms")
+                             "regions it reads, its queries and requests files or one query_schedule file, an "
+                             "optional filter and optional ad_hoc_classes, the request classes whose queries are "
+                             "described to the planner as ad hoc; default none), and optionally start_ms and "
+                             "duration_ms")
     parser.add_argument("--schedule", action="append", dest="schedules",
                         help="repeatable; the spec's schedules to run; default all")
     parser.add_argument("--data-root", required=True, help="directory the data files' and schedule files' paths are "

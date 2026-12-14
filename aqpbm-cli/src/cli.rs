@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 use crate::atomic_costs_cmd;
 use crate::benchmark_external_cmd;
+use crate::derive_schedule_cmd;
 use crate::describe_schedule_cmd;
 use crate::flatten_cmd;
 use crate::prepare_data_cmd;
@@ -47,6 +48,10 @@ pub enum Cmd {
         about = "Describe a workload's schedule, its filter applied: per query its requests' kinds, classes, evaluation times and range steps"
     )]
     DescribeSchedule(describe_schedule_cmd::DescribeScheduleArgs),
+    #[command(
+        about = "Write a schedule's queries and requests files as one YAML query schedule: each query whose requests repeat at a fixed period as one rule, the rest one by one; then expand it and report whether it gives the same requests"
+    )]
+    DeriveSchedule(derive_schedule_cmd::DeriveScheduleArgs),
 }
 
 /// One target of the sketch bundle: one variant, one library, one construction
