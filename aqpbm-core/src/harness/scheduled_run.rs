@@ -7,6 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::harness::cgroup::{CgroupMemory, CgroupSource};
 use crate::harness::data::SampleChunk;
@@ -23,6 +24,8 @@ use crate::harness::schedule::{
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 pub const UNPACED_REQUESTS_AHEAD_PER_SENDER: usize = 256;
+
+const COMPRESSION_THREADS: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ScheduledRunError {
@@ -166,8 +169,19 @@ struct WriteRecord {
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 enum Outcome<'a> {
-    Answered { response: &'a Response },
+    Answered { response: &'a RawValue },
     Failed { status: Option<u16>, error: &'a str },
+}
+
+type Answer = Result<Box<RawValue>, RequestError>;
+
+fn answer_of(outcome: Result<Response, RequestError>) -> Answer {
+    outcome.and_then(|response| {
+        serde_json::value::to_raw_value(&response).map_err(|error| RequestError {
+            status: None,
+            message: format!("writing the answer as JSON: {error}"),
+        })
+    })
 }
 
 #[derive(Serialize)]
@@ -205,8 +219,10 @@ type JsonLinesOut = zstd::stream::write::Encoder<'static, BufWriter<File>>;
 fn create_json_lines(path: &Path) -> Result<JsonLinesOut, ScheduledRunError> {
     let file = File::create(path)
         .map_err(|error| record_error(format!("creating {}: {error}", path.display())))?;
-    zstd::stream::write::Encoder::new(BufWriter::with_capacity(1 << 20, file), 3)
-        .map_err(record_error)
+    let mut out = zstd::stream::write::Encoder::new(BufWriter::with_capacity(1 << 20, file), 3)
+        .map_err(record_error)?;
+    out.multithread(COMPRESSION_THREADS).map_err(record_error)?;
+    Ok(out)
 }
 
 fn write_line(out: &mut JsonLinesOut, value: &impl Serialize) -> Result<(), ScheduledRunError> {
@@ -513,7 +529,7 @@ struct SentTiming {
 
 struct Finished {
     position: usize,
-    outcome: Result<Response, RequestError>,
+    outcome: Answer,
     wall_ns: u64,
     timing: Option<SentTiming>,
 }
@@ -583,7 +599,7 @@ impl RequestLog {
     fn record(
         &mut self,
         request: &ScheduledRequest,
-        outcome: &Result<Response, RequestError>,
+        outcome: &Answer,
         wall_ns: u64,
         server_cpu_ns: Option<u64>,
         sent_late_ms: Option<f64>,
@@ -835,6 +851,7 @@ pub fn run_scheduled(
                 let asked = Instant::now();
                 let outcome = install.execute(&request.request);
                 let wall_ns = asked.elapsed().as_nanos() as u64;
+                let outcome = answer_of(outcome);
                 let server_cpu_ns = cpu_before
                     .zip(cgroup_cpu(cgroup.as_ref()))
                     .map(|(a, b)| b.saturating_sub(a));
@@ -1045,6 +1062,7 @@ fn concurrent(
                 });
                 let outcome = sender(&request.request);
                 let wall_ns = picked.elapsed().as_nanos() as u64;
+                let outcome = answer_of(outcome);
                 let finished = Finished {
                     position,
                     outcome,
