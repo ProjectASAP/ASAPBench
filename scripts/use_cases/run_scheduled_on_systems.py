@@ -246,48 +246,6 @@ def plan_with_fallback(args, arm, workload, ids, workdir):
     return parts, unsupported, attempts
 
 
-def json_lines_of(path):
-    reader = subprocess.Popen(["zstd", "-dcq", path], stdout=subprocess.PIPE)
-    try:
-        for line in reader.stdout:
-            line = line.rstrip(b"\n")
-            if line:
-                yield json.loads(line)["index"], line
-    finally:
-        reader.stdout.close()
-        if reader.wait() != 0:
-            raise RuntimeError(f"zstd could not read {path}")
-
-
-def merged_candidate(reference_requests, parts, out_path, absent):
-    readers = [json_lines_of(path) for path in parts]
-    heads = [next(reader, None) for reader in readers]
-    writer = subprocess.Popen(["zstd", "-q", "-f", "-o", out_path], stdin=subprocess.PIPE)
-    try:
-        for index, line in json_lines_of(reference_requests):
-            kept = None
-            for number, head in enumerate(heads):
-                if head is not None and head[0] == index:
-                    kept = head[1]
-                    heads[number] = next(readers[number], None)
-                    break
-            if kept is None:
-                record = json.loads(line)
-                kept = json.dumps({key: record[key] for key in ("index", "send_ms", "query", "class", "kind")
-                                   if key in record} | {"wall_ns": 0, "outcome": "failed", "status": None,
-                                                        "error": absent.get(record["query"],
-                                                                            "not planned: in no planned part")}).encode()
-            writer.stdin.write(kept + b"\n")
-    finally:
-        writer.stdin.close()
-        if writer.wait() != 0:
-            raise RuntimeError(f"zstd could not write {out_path}")
-    leftover = [head for head in heads if head is not None]
-    if leftover:
-        raise RuntimeError(f"a part answered request {leftover[0][0]}, which the reference does not have")
-    return out_path
-
-
 def loopback_only(server):
     if not shutil.which("ss"):
         return
@@ -427,16 +385,16 @@ def run_scope(args, spec, scope, env):
         arm_result["candidate"] = {"system": systems.BACKEND, "summary": summaries[0] if len(parts) == 1 else None,
                                    "parts": summaries if len(parts) > 1 else None}
         if reference[0] and outputs:
-            candidate_requests = outputs[0] + ".requests.jsonl.zst"
+            compare = [args.approxbench, "benchmark-external", "compare-scheduled",
+                       "--reference", reference[0] + ".requests.jsonl.zst",
+                       "--out-directory", workdir, "--name", f"{arm}"]
+            for output in outputs:
+                compare += ["--candidate", output + ".requests.jsonl.zst"]
             if filtered:
-                candidate_requests = merged_candidate(reference[0] + ".requests.jsonl.zst",
-                                                      [o + ".requests.jsonl.zst" for o in outputs],
-                                                      os.path.join(workdir, f"backend-{arm}-merged.requests.jsonl.zst"),
-                                                      absent)
-            comparison = json.loads(run([args.approxbench, "benchmark-external", "compare-scheduled",
-                                         "--reference", reference[0] + ".requests.jsonl.zst",
-                                         "--candidate", candidate_requests,
-                                         "--out-directory", workdir, "--name", f"{arm}"], capture=True))
+                not_answered = os.path.join(workdir, f"backend-{arm}-not-answered.json")
+                write_json(not_answered, absent)
+                compare += ["--not-answered", not_answered]
+            comparison = json.loads(run(compare, capture=True))
             arm_result["comparison"] = comparison
     write_json(os.path.join(workdir, "scope-result.json"), result)
     if result["reference"]["summary"]:

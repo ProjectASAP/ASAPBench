@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use aqpbm_core::harness::benchmark_external::{
     check_dialects, read_workloads, report, run_engine, write_report, EngineRunSetup, ReportTruth,
 };
@@ -72,9 +72,15 @@ pub struct CompareScheduledArgs {
     pub reference: PathBuf,
     #[arg(
         long,
-        help = "The candidate run's <workload>__<variant>.requests.jsonl.zst"
+        required = true,
+        help = "The candidate run's <workload>__<variant>.requests.jsonl.zst; give it once per part when the candidate ran its queries in parts"
     )]
-    pub candidate: PathBuf,
+    pub candidate: Vec<PathBuf>,
+    #[arg(
+        long,
+        help = "JSON object from query to why the candidate did not answer it. With it, the candidate files are parts that each answered some of the reference's requests, matched by index; a request no part answered counts as failed with the reason given for its query"
+    )]
+    pub not_answered: Option<PathBuf>,
     #[arg(
         long,
         help = "Directory that gets <name>.comparison.json, <name>.queries.json and <name>.compared.jsonl.zst"
@@ -335,12 +341,32 @@ pub fn run(args: BenchmarkExternalArgs) -> Result<()> {
         BenchmarkExternalCmd::OneShotQueries(args) => one_shot_queries_cmd(*args),
         BenchmarkExternalCmd::OneShotReport(args) => one_shot_report_cmd(args),
         BenchmarkExternalCmd::CompareScheduled(args) => {
-            let comparison = aqpbm_core::harness::scheduled_compare::compare_scheduled(
-                &args.reference,
-                &args.candidate,
-                &args.out_directory,
-                &args.name,
-            )?;
+            let comparison = match &args.not_answered {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    let not_answered: BTreeMap<String, String> = serde_json::from_str(&text)
+                        .with_context(|| format!("parsing {}", path.display()))?;
+                    aqpbm_core::harness::scheduled_compare::compare_scheduled_parts(
+                        &args.reference,
+                        &args.candidate,
+                        &not_answered,
+                        &args.out_directory,
+                        &args.name,
+                    )?
+                }
+                None => {
+                    let [candidate] = args.candidate.as_slice() else {
+                        bail!("several --candidate files are parts: say which queries no part answered with --not-answered");
+                    };
+                    aqpbm_core::harness::scheduled_compare::compare_scheduled(
+                        &args.reference,
+                        candidate,
+                        &args.out_directory,
+                        &args.name,
+                    )?
+                }
+            };
             println!("{}", serde_json::to_string_pretty(&comparison)?);
             Ok(())
         }

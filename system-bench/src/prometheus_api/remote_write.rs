@@ -107,10 +107,13 @@ pub fn request_of(samples: &[HarnessSample]) -> WriteRequest {
     }
 }
 
+const FIRST_PRUNE_AT: usize = 1024;
+
 pub struct RemoteWriteEncoder {
     labels_of_series: HashMap<usize, (Arc<SeriesLabels>, Vec<Label>)>,
     snappy: snap::raw::Encoder,
     buffer: Vec<u8>,
+    prune_at: usize,
 }
 
 impl Default for RemoteWriteEncoder {
@@ -119,6 +122,7 @@ impl Default for RemoteWriteEncoder {
             labels_of_series: HashMap::new(),
             snappy: snap::raw::Encoder::new(),
             buffer: Vec::new(),
+            prune_at: FIRST_PRUNE_AT,
         }
     }
 }
@@ -163,8 +167,85 @@ impl RemoteWriteEncoder {
                 *labels = series.labels;
             }
         }
+        if self.labels_of_series.len() >= self.prune_at {
+            self.labels_of_series
+                .retain(|_, (series, _)| Arc::strong_count(series) > 1);
+            self.prune_at = FIRST_PRUNE_AT.max(2 * self.labels_of_series.len());
+        }
         self.snappy
             .compress_vec(&self.buffer)
             .expect("snappy compresses any buffer")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Point = (Vec<(String, String)>, i64, u64);
+
+    fn decoded(body: &[u8]) -> Vec<Point> {
+        let bytes = snap::raw::Decoder::new().decompress_vec(body).unwrap();
+        let request = WriteRequest::decode(bytes.as_slice()).unwrap();
+        let mut points: Vec<_> = request
+            .timeseries
+            .iter()
+            .flat_map(|series| {
+                let labels: Vec<_> = series
+                    .labels
+                    .iter()
+                    .map(|l| (l.name.clone(), l.value.clone()))
+                    .collect();
+                series
+                    .samples
+                    .iter()
+                    .map(move |s| (labels.clone(), s.timestamp, s.value.to_bits()))
+            })
+            .collect();
+        points.sort();
+        points
+    }
+
+    fn series(name: &str) -> Arc<SeriesLabels> {
+        Arc::new(SeriesLabels::from([
+            ("__name__".to_string(), name.to_string()),
+            ("job".to_string(), "j".to_string()),
+        ]))
+    }
+
+    fn sample(labels: &Arc<SeriesLabels>, ts_ms: i64, value: f64) -> HarnessSample {
+        HarnessSample {
+            labels: Arc::clone(labels),
+            ts_ms,
+            value,
+        }
+    }
+
+    #[test]
+    fn the_cached_encoder_writes_the_same_points_as_a_fresh_request() {
+        let (a, b) = (series("a"), series("b"));
+        let first = vec![sample(&a, 1, 1.0), sample(&b, 1, 2.0), sample(&a, 2, 3.0)];
+        let second = vec![sample(&b, 3, 4.0), sample(&a, 3, f64::NAN)];
+        let mut encoder = RemoteWriteEncoder::default();
+        for batch in [&first, &second, &first] {
+            assert_eq!(
+                decoded(&encoder.encode(batch)),
+                decoded(&encode(&request_of(batch)))
+            );
+        }
+    }
+
+    #[test]
+    fn the_cache_forgets_series_no_one_else_holds() {
+        let mut encoder = RemoteWriteEncoder::default();
+        let kept = series("kept");
+        for round in 0..(4 * FIRST_PRUNE_AT) as i64 {
+            let gone = series(&format!("gone{round}"));
+            encoder.encode(&[sample(&kept, round, 1.0), sample(&gone, round, 1.0)]);
+        }
+        assert!(encoder.labels_of_series.len() < 2 * FIRST_PRUNE_AT);
+        assert!(encoder
+            .labels_of_series
+            .contains_key(&(Arc::as_ptr(&kept) as usize)));
     }
 }

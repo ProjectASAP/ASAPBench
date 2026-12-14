@@ -14,6 +14,7 @@ use super::server_cgroup::ServerCgroupOptions;
 use crate::prometheus_api::query_text_arm::{
     ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
 };
+use crate::prometheus_api::remote_write::RemoteWriteEncoder;
 use aqpbm_core::harness::protocol::Protocol;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +175,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
                 .server
                 .speed
                 .map(|speed| Replay::new(speed, workload.data_start_ms().unwrap_or(0))),
+            encoder: RemoteWriteEncoder::default(),
         }))
     }
 }
@@ -182,6 +184,7 @@ struct AsapqueryBackendArm {
     connection: AsapqueryBackendConnection,
     queries: Vec<QueryToAsk>,
     replay: Option<Replay>,
+    encoder: RemoteWriteEncoder,
 }
 
 impl InstalledArm for AsapqueryBackendArm {
@@ -193,6 +196,7 @@ impl InstalledArm for AsapqueryBackendArm {
         write_chunk(
             &self.connection.agent,
             &self.connection.base,
+            &mut self.encoder,
             chunk,
             self.replay.as_mut(),
         )?;
