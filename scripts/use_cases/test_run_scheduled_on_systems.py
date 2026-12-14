@@ -22,7 +22,8 @@ def arguments(directory):
 
 
 class RunScopeTest(unittest.TestCase):
-    def run_scope(self, parts, not_planned, skipped, spec=SPEC, **settings):
+    def run_scope(self, parts, not_planned, skipped, spec=SPEC, described=None, engine_results=None,
+                  start_backend=None, start_victoriametrics=None, **settings):
         with tempfile.TemporaryDirectory() as directory:
             facts = os.path.join(directory, "facts.json")
             scheduled.write_json(facts, {"metrics": []})
@@ -31,8 +32,8 @@ class RunScopeTest(unittest.TestCase):
             def run(cmd, env=None, capture=False):
                 if "describe-schedule" in cmd:
                     out = cmd[cmd.index("--out") + 1]
-                    scheduled.write_json(out, {"queries": [], "requests": 3, "first_send_ms": 0,
-                                               "last_send_ms": 0})
+                    scheduled.write_json(out, described or {"queries": [], "requests": 3, "first_send_ms": 0,
+                                                            "last_send_ms": 0})
                     return None
                 if "compare-scheduled" in cmd:
                     candidates = [cmd[i + 1] for i, word in enumerate(cmd) if word == "--candidate"]
@@ -47,24 +48,30 @@ class RunScopeTest(unittest.TestCase):
             def run_engine(args, engine, server, flags, workload, path, env):
                 if engine == "asapquery-backend":
                     backend_workloads.append(workload)
+                    if workload["name"] in (engine_results or {}):
+                        return engine_results[workload["name"]]
                 return os.path.join(directory, engine), {"requests": 1}
 
             server = mock.Mock(cgroup_directory=None)
+            appended = mock.Mock()
             with mock.patch.object(scheduled, "prepare", return_value=(facts, {}, None)), \
                     mock.patch.object(scheduled, "run", side_effect=run), \
                     mock.patch.object(scheduled, "run_engine", side_effect=run_engine), \
                     mock.patch.object(scheduled, "loopback_only"), \
                     mock.patch.object(scheduled, "settings_of", return_value={}), \
                     mock.patch.object(scheduled, "records_of", return_value=[]), \
-                    mock.patch.object(scheduled, "append_records"), \
+                    mock.patch.object(scheduled, "append_records", appended), \
                     mock.patch.object(scheduled, "planner_workload", return_value=({}, {}, skipped, ["q1"])), \
                     mock.patch.object(scheduled, "plan_with_fallback", return_value=(parts, not_planned, [])), \
                     mock.patch.object(scheduled.systems, "start_victoriametrics",
-                                      return_value=(server, [], directory)), \
-                    mock.patch.object(scheduled.systems, "start_backend", return_value=(server, [], directory)):
+                                      side_effect=start_victoriametrics, return_value=(server, [], directory)), \
+                    mock.patch.object(scheduled.systems, "start_backend", side_effect=start_backend,
+                                      return_value=(server, [], directory)):
                 args = arguments(directory)
                 vars(args).update(settings)
-                scheduled.run_scope(args, spec, spec["schedules"][0], {})
+                self.result = scheduled.run_scope(args, spec, spec["schedules"][0], {})
+                self.result_written = os.path.exists(os.path.join(directory, "w-r", "scope-result.json"))
+            self.records_appended = appended.call_count
             self.references = [os.path.basename(r) for r in references]
             return backend_workloads, compares
 
@@ -109,6 +116,54 @@ class RunScopeTest(unittest.TestCase):
         self.run_scope([("plan.json", ["q1"])], {}, {})
         self.assertEqual(self.references, ["victoriametrics.requests.jsonl.zst"])
 
+    def test_a_filtered_run_keeps_the_data_its_earliest_read_needs(self):
+        spec = {**SPEC, "schedules": [{**SPEC["schedules"][0], "filter": {"classes": ["rule"]}}]}
+        described = {"requests": 3, "first_send_ms": 5000, "last_send_ms": 8500,
+                     "queries": [{"id": "q1", "evaluation_times_ms": [5000, 8000], "earliest_read_ms": 3000},
+                                 {"id": "q2", "evaluation_times_ms": [6000], "earliest_read_ms": 4000}]}
+        workloads, _ = self.run_scope([("plan.json", ["q1", "q2"])], {}, {}, spec=spec, described=described)
+        self.assertEqual((workloads[0]["start_ms"], workloads[0]["duration_ms"]), (2999, 5501))
+
+    def test_a_part_that_did_not_run_marks_its_queries_not_sent(self):
+        not_run = {"NotRun": {"error": "the plan was refused"}}
+        _, compares = self.run_scope([("a.json", ["q1"]), ("b.json", ["q2", "q3"])], {}, {},
+                                     engine_results={"w-r-part002": (None, not_run)})
+        (candidates, not_answered), = compares
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(not_answered, {q: "not sent: part 2 did not run: the plan was refused" for q in ("q2", "q3")})
+        self.assertEqual(self.result["arms"]["noraw-eps0.01"]["candidate"]["parts"][1], not_run)
+
+    def test_a_backend_part_that_fails_to_start_is_recorded_and_the_others_still_run(self):
+        started = []
+
+        def start_backend(args, workdir, name, workload, plan, raw_store=False):
+            started.append(name)
+            if len(started) == 1:
+                raise RuntimeError("the data plane exited")
+            return mock.Mock(cgroup_directory=None), [], workdir
+
+        workloads, compares = self.run_scope([("a.json", ["q1"]), ("b.json", ["q2"])], {}, {},
+                                             start_backend=start_backend)
+        self.assertEqual([w["name"] for w in workloads], ["w-r-part002"])
+        parts = self.result["arms"]["noraw-eps0.01"]["candidate"]["parts"]
+        self.assertEqual(parts[0], {"NotRun": {"error": "asapquery-backend did not start: the data plane exited"}})
+        (candidates, not_answered), = compares
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(not_answered["q1"],
+                         "not sent: part 1 did not run: asapquery-backend did not start: the data plane exited")
+        self.assertTrue(self.result_written)
+        self.assertEqual(self.records_appended, 1)
+
+    def test_a_reference_that_fails_to_start_is_recorded_and_the_results_still_written(self):
+        workloads, compares = self.run_scope([("plan.json", ["q1"])], {}, {},
+                                             start_victoriametrics=RuntimeError("no such binary"))
+        self.assertEqual(self.result["reference"]["summary"],
+                         {"NotRun": {"error": "victoriametrics did not start: no such binary"}})
+        self.assertEqual(len(workloads), 1)
+        self.assertEqual(compares, [])
+        self.assertTrue(self.result_written)
+        self.assertEqual(self.records_appended, 1)
+
 
 class ScheduledFlagsTest(unittest.TestCase):
     def flags(self, **given):
@@ -138,6 +193,30 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual([row["system"] for row in record["totals"]],
                          [scheduled.systems.VICTORIAMETRICS, scheduled.systems.BACKEND])
         self.assertTrue(all(row["stopped_because"].startswith("did not run: ") for row in record["totals"]))
+
+
+    def test_each_part_has_its_own_latency_and_write_rows(self):
+        def ran(requests):
+            group = {"class": "rule", "kind": "instant", "requests": requests, "answered": requests, "failed": 0,
+                     "wall_ms_median": 1, "wall_ms_p90": 2, "wall_ms_p99": 3, "wall_ms_max": 4}
+            writes = {"writes": 1, "samples": 10, "wall_ns": 1e9}
+            return {"requests": requests, "answered": requests, "failed": 0, "wall_seconds": 1.0,
+                    "samples_not_written": 0, "by_class_and_kind": [group],
+                    "writes_before_first_request": writes, "writes_after_first_request": writes}
+
+        parts = [ran(2), {"NotRun": {"error": "the plan was refused"}}, ran(5)]
+        result = {"scope": "r", "settings": {}, "requests": 8, "reference": {"summary": ran(8)},
+                  "arms": {"noraw-eps0.01": {"planning": {}, "not_planned": 0,
+                                             "candidate": {"summary": None, "parts": parts}}}}
+        record, = scheduled.records_of({"name": "w"}, result, "now")
+        backend = scheduled.systems.BACKEND
+        self.assertEqual([(row["system"], row["requests"]) for row in record["latency"]],
+                         [(scheduled.systems.VICTORIAMETRICS, 8), (f"{backend} part 1", 2), (f"{backend} part 3", 5)])
+        self.assertEqual([row["system"] for row in record["writes"]],
+                         [scheduled.systems.VICTORIAMETRICS] * 2 + [f"{backend} part 1"] * 2 +
+                         [f"{backend} part 3"] * 2)
+        self.assertEqual(record["totals"][2], {"system": f"{backend} part 2",
+                                               "stopped_because": "did not run: the plan was refused"})
 
 
 class PredictabilityTest(unittest.TestCase):
