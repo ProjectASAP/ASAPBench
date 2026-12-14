@@ -64,7 +64,14 @@ jobs:
   test:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+
     - uses: actions/checkout@v4
 
     - name: Read the pinned Rust version
@@ -93,6 +100,9 @@ jobs:
       run: cargo test --workspace --locked
       env:
         RUSTC_WRAPPER: sccache
+
+    - name: Show free disk space
+      run: df -h /
 
     - name: Run system-bench tests with planeval
       run: cargo test -p system-bench --features planeval --locked

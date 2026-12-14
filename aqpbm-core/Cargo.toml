@@ -52,7 +52,7 @@ csv.workspace = true
 thiserror.workspace = true
 tikv-jemalloc-ctl = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-zstd = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true, features = ["zstdmt"] }
 
 # `metrics::time` reads CPU time via `getrusage`.
 [target.'cfg(unix)'.dependencies]
