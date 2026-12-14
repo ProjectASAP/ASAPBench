@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ use crate::harness::schedule::{
 };
 
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+pub const UNPACED_REQUESTS_AHEAD_PER_SENDER: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ScheduledRunError {
@@ -1012,6 +1014,8 @@ fn concurrent(
         mpsc::sync_channel::<(usize, Option<(Instant, f64)>)>(settings.senders * 4);
     let work_rx = Arc::new(Mutex::new(work_rx));
     let (done_tx, done_rx) = mpsc::channel::<Finished>();
+    let recorded = Arc::new(AtomicUsize::new(0));
+    let unpaced_ahead = settings.senders * UNPACED_REQUESTS_AHEAD_PER_SENDER;
     std::thread::scope(|scope| -> Result<(), ScheduledRunError> {
         for _ in 0..settings.senders {
             let work_rx = Arc::clone(&work_rx);
@@ -1054,10 +1058,17 @@ fn concurrent(
         }
         drop(done_tx);
         let dispatcher_stop = Arc::clone(&stop);
+        let dispatcher_recorded = Arc::clone(&recorded);
         scope.spawn(move || {
             let mut queue_freed_at: Option<Instant> = None;
             'requests: for (position, request) in requests.iter().enumerate() {
                 let Some(pace) = pace else {
+                    while position >= dispatcher_recorded.load(Ordering::SeqCst) + unpaced_ahead {
+                        if dispatcher_stop.load(Ordering::SeqCst) {
+                            break 'requests;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     if dispatcher_stop.load(Ordering::SeqCst)
                         || work_tx.send((position, None)).is_err()
                     {
@@ -1102,6 +1113,7 @@ fn concurrent(
                         Ok(finished) => {
                             log.hold(finished);
                             log.record_held_in_order(requests, window_before)?;
+                            recorded.store(log.next_to_record, Ordering::SeqCst);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,

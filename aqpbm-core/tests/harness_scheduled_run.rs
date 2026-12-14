@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aqpbm_core::harness::data::SampleChunk;
@@ -23,15 +24,24 @@ struct Seen {
     asked: Vec<(i64, i64)>,
 }
 
+#[derive(Default)]
+struct SlowFirstRequest {
+    first_ms: i64,
+    first_answered: AtomicBool,
+    latest_started_meanwhile_ms: AtomicI64,
+}
+
 struct Recorder {
     seen: Arc<Mutex<Seen>>,
     fail_writing_past_ms: Option<i64>,
+    slow_first: Option<Arc<SlowFirstRequest>>,
 }
 
 struct RecorderArm {
     seen: Arc<Mutex<Seen>>,
     through_ms: i64,
     fail_writing_past_ms: Option<i64>,
+    slow_first: Option<Arc<SlowFirstRequest>>,
 }
 
 impl EngineUnderTest for Recorder {
@@ -57,6 +67,7 @@ impl EngineUnderTest for Recorder {
             seen: Arc::clone(&self.seen),
             through_ms: i64::MIN,
             fail_writing_past_ms: self.fail_writing_past_ms,
+            slow_first: self.slow_first.clone(),
         }))
     }
 }
@@ -108,6 +119,26 @@ impl InstalledArm for RecorderArm {
     }
 
     fn request_sender(&self) -> Option<RequestSender> {
+        if let Some(slow) = self.slow_first.clone() {
+            return Some(Arc::new(move |request: &Request| {
+                let Request::Instant { time_ms, .. } = request else {
+                    return Err(RequestError {
+                        status: Some(400),
+                        message: "only instant requests".into(),
+                    });
+                };
+                if *time_ms == slow.first_ms {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    slow.first_answered.store(true, Ordering::SeqCst);
+                } else if !slow.first_answered.load(Ordering::SeqCst) {
+                    slow.latest_started_meanwhile_ms
+                        .fetch_max(*time_ms, Ordering::SeqCst);
+                }
+                Ok(Response::Scalar {
+                    value: time_ms.to_string(),
+                })
+            }));
+        }
         Some(Arc::new(|request: &Request| {
             let Request::Instant { time_ms, .. } = request else {
                 return Err(RequestError {
@@ -254,6 +285,7 @@ fn run_with(name: &str, settings: ScheduledRunSettings, fail_writing_past_ms: Op
     let engine = Recorder {
         seen: Arc::clone(&seen),
         fail_writing_past_ms,
+        slow_first: None,
     };
     let arm = ArmSpec {
         name: "text".into(),
@@ -588,6 +620,7 @@ non_repetitive:
     let engine = Recorder {
         seen: Arc::clone(&seen),
         fail_writing_past_ms: None,
+        slow_first: None,
     };
     let arm = ArmSpec {
         name: "text".into(),
@@ -627,4 +660,73 @@ non_repetitive:
         without_timing(root.join("yaml").join(&from_yaml.requests_file)),
         expected
     );
+}
+
+#[test]
+fn unpaced_senders_stop_sending_far_ahead_of_a_slow_request() {
+    std::env::set_var(
+        "ASAPBENCH_PREPARED_ROOT",
+        std::env::temp_dir().join(format!("scheduled-run-prepared-{}", std::process::id())),
+    );
+    let root = scratch("slow-first");
+    let workload = setup(&root);
+    let count = 3000i64;
+    let requests: String = (0..count)
+        .map(|n| {
+            format!(
+                "{{\"send_ms\":{},\"query\":\"q\",\"class\":\"rule\",\"time_ms\":{}}}\n",
+                2000 + n,
+                2000 + n
+            )
+        })
+        .collect();
+    std::fs::write(root.join("requests.jsonl"), requests).unwrap();
+    let slow = Arc::new(SlowFirstRequest {
+        first_ms: 2000,
+        ..SlowFirstRequest::default()
+    });
+    let engine = Recorder {
+        seen: Arc::new(Mutex::new(Seen::default())),
+        fail_writing_past_ms: None,
+        slow_first: Some(Arc::clone(&slow)),
+    };
+    let arm = ArmSpec {
+        name: "text".into(),
+        raw_data_retained: true,
+        engine_options: serde_json::json!({}),
+    };
+    let protocol = Protocol {
+        warmup_runs: 0,
+        measured_runs: 1,
+        ..Protocol::default()
+    };
+    let senders = 4;
+    let settings = ScheduledRunSettings {
+        written_through: WrittenThrough::DataEnd,
+        senders,
+        ..ScheduledRunSettings::default()
+    };
+    let summary = run_scheduled(
+        &engine,
+        &workload,
+        &root,
+        &arm,
+        &settings,
+        &protocol,
+        0,
+        &mut NoIdleCheck,
+        &root.join("out"),
+        "w__text",
+    )
+    .unwrap();
+    assert_eq!(summary.answered, count as u64);
+    let ahead = (slow.latest_started_meanwhile_ms.load(Ordering::SeqCst) - 2000) as usize;
+    let limit = senders * aqpbm_core::harness::scheduled_run::UNPACED_REQUESTS_AHEAD_PER_SENDER
+        + senders * 5;
+    assert!(ahead > 0 && ahead <= limit, "{ahead} > {limit}");
+    let indexes: Vec<u64> = lines(&root.join("out").join(&summary.requests_file))
+        .iter()
+        .map(|r| r["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(indexes, (1..=count as u64).collect::<Vec<_>>());
 }
