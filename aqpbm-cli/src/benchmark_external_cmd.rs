@@ -83,6 +83,13 @@ pub struct CompareScheduledArgs {
     pub not_answered: Option<PathBuf>,
     #[arg(
         long,
+        value_delimiter = ',',
+        default_values_t = aqpbm_core::harness::scheduled_compare::QUERY_DATA_AGE_BOUNDS_MS,
+        help = "Increasing bounds, in ms, that split requests by how far their query's end is behind their send time; each group gets its own agreement in by_query_data_age"
+    )]
+    pub query_data_age_bounds_ms: Vec<i64>,
+    #[arg(
+        long,
         help = "Directory that gets <name>.comparison.json, <name>.queries.json and <name>.compared.jsonl.zst"
     )]
     pub out_directory: PathBuf,
@@ -142,7 +149,7 @@ pub struct RunArgs {
     #[arg(
         long,
         default_value_t = ScheduledRunSettings::default().senders,
-        help = "A workload with a schedule: requests in flight at once; more than 1 sends at the schedule's times (needs --schedule-speed) and reports latency and server totals per second instead of each request's server CPU"
+        help = "A workload with a schedule: requests in flight at once; more than 1 sends at the schedule's times (needs --schedule-speed, unless --written-through data-end, where omitting it sends every request as soon as a sender is free) and reports latency and server totals per second instead of each request's server CPU"
     )]
     pub senders: usize,
     #[arg(
@@ -163,6 +170,25 @@ pub struct RunArgs {
         help = "A workload with a schedule and more than one sender: the run kept its own time when the 99th percentile of how late the harness itself sent its writes, and that of its requests, beyond what the server held them up, are each at most this many ms; past it the run is marked as not having kept time"
     )]
     pub harness_late_limit_ms: f64,
+    #[arg(
+        long,
+        default_value_t = ScheduledRunSettings::default().flush_each_write,
+        action = clap::ArgAction::Set,
+        help = "A workload with a schedule: make each write searchable before the next step (an engine without a flush does nothing); false makes the data written before the first request searchable once, and leaves later writes to the engine"
+    )]
+    pub flush_each_write: bool,
+    #[arg(
+        long,
+        default_value_t = ScheduledRunSettings::default().write_batch_samples,
+        help = "A workload with a schedule and more than one sender: after the first request, write as soon as this many samples are due"
+    )]
+    pub write_batch_samples: usize,
+    #[arg(
+        long,
+        default_value_t = ScheduledRunSettings::default().write_flush_interval_ms,
+        help = "A workload with a schedule and more than one sender: after the first request, write at the latest this many ms after the earliest unwritten data came due"
+    )]
+    pub write_flush_interval_ms: u64,
     #[command(flatten)]
     pub systems: SystemOptions<PeriodicQueries>,
 }
@@ -351,6 +377,7 @@ pub fn run(args: BenchmarkExternalArgs) -> Result<()> {
                         &args.reference,
                         &args.candidate,
                         &not_answered,
+                        &args.query_data_age_bounds_ms,
                         &args.out_directory,
                         &args.name,
                     )?
@@ -362,6 +389,7 @@ pub fn run(args: BenchmarkExternalArgs) -> Result<()> {
                     aqpbm_core::harness::scheduled_compare::compare_scheduled(
                         &args.reference,
                         candidate,
+                        &args.query_data_age_bounds_ms,
                         &args.out_directory,
                         &args.name,
                     )?
@@ -558,6 +586,9 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
                 idle_check_interval_ms: args.idle_check_interval_ms,
                 samples_per_write: args.samples_per_write,
                 harness_late_limit_ms: args.harness_late_limit_ms,
+                flush_each_write: args.flush_each_write,
+                write_batch_samples: args.write_batch_samples,
+                write_flush_interval_ms: args.write_flush_interval_ms,
             },
         },
     )?;

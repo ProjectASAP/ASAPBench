@@ -929,9 +929,11 @@ impl InstalledArm for VictoriaMetricsArm {
         let tick = chunk.end_ms + self.offset_ms;
         sleep_until_wall_ms(tick);
         self.wait_for_flushes(tick)?;
-        // Make the new rows and stream outputs searchable.
-        self.http.force_flush()?;
         Ok(StepReport::default())
+    }
+
+    fn flush(&mut self) -> Result<(), EngineError> {
+        self.http.force_flush().map(|_| ())
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
@@ -1039,8 +1041,11 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
         if let Some(replay) = &mut self.replay {
             replay.wait_until(chunk.end_ms);
         }
-        self.http.force_flush()?;
         Ok(StepReport::default())
+    }
+
+    fn flush(&mut self) -> Result<(), EngineError> {
+        self.http.force_flush().map(|_| ())
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {

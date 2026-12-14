@@ -278,7 +278,25 @@ def scheduled_flags(args):
         flags += ["--request-timeout-seconds", args.request_timeout_seconds]
     if args.harness_late_limit_ms is not None:
         flags += ["--harness-late-limit-ms", args.harness_late_limit_ms]
+    if args.flush_each_write is not None:
+        flags += ["--flush-each-write", args.flush_each_write]
+    if args.write_batch_samples is not None:
+        flags += ["--write-batch-samples", args.write_batch_samples]
+    if args.write_flush_interval_ms is not None:
+        flags += ["--write-flush-interval-ms", args.write_flush_interval_ms]
     return flags
+
+
+def compare_scheduled(args, reference, candidates, workdir, name, not_answered_file=None):
+    cmd = [args.approxbench, "benchmark-external", "compare-scheduled", "--reference", reference,
+           "--out-directory", workdir, "--name", name]
+    for candidate in candidates:
+        cmd += ["--candidate", candidate + ".requests.jsonl.zst"]
+    if not_answered_file is not None:
+        cmd += ["--not-answered", not_answered_file]
+    if args.query_data_age_bounds_ms:
+        cmd += ["--query-data-age-bounds-ms", args.query_data_age_bounds_ms]
+    return json.loads(run(cmd, capture=True))
 
 
 def run_engine(args, engine, server, flags, workload, path, env):
@@ -335,6 +353,13 @@ def run_scope(args, spec, scope, env):
         if not args.keep_data:
             shutil.rmtree(vm_data, ignore_errors=True)
     result["reference"] = {"system": systems.VICTORIAMETRICS, "summary": reference[1]}
+    reference_requests = reference[0] and reference[0] + ".requests.jsonl.zst"
+    if args.reference_requests:
+        reference_requests = args.reference_requests
+        result["reference_requests"] = reference_requests
+        if reference[0]:
+            result["victoriametrics_comparison"] = compare_scheduled(args, reference_requests, [reference[0]],
+                                                                     workdir, "victoriametrics")
     for arm in args.arm:
         max_error = in_process.max_error_of(arm)
         planner_input, chosen, skipped, ids = planner_workload(described, facts, args.describe, max_error, 0.01,
@@ -384,18 +409,13 @@ def run_scope(args, spec, scope, env):
                 stopped_part = (number, summary["stopped"])
         arm_result["candidate"] = {"system": systems.BACKEND, "summary": summaries[0] if len(parts) == 1 else None,
                                    "parts": summaries if len(parts) > 1 else None}
-        if reference[0] and outputs:
-            compare = [args.approxbench, "benchmark-external", "compare-scheduled",
-                       "--reference", reference[0] + ".requests.jsonl.zst",
-                       "--out-directory", workdir, "--name", f"{arm}"]
-            for output in outputs:
-                compare += ["--candidate", output + ".requests.jsonl.zst"]
+        if reference_requests and outputs:
+            not_answered = None
             if filtered:
                 not_answered = os.path.join(workdir, f"backend-{arm}-not-answered.json")
                 write_json(not_answered, absent)
-                compare += ["--not-answered", not_answered]
-            comparison = json.loads(run(compare, capture=True))
-            arm_result["comparison"] = comparison
+            arm_result["comparison"] = compare_scheduled(args, reference_requests, outputs, workdir, arm,
+                                                         not_answered)
     write_json(os.path.join(workdir, "scope-result.json"), result)
     if result["reference"]["summary"]:
         append_records(os.path.join(args.data, "scheduled", "records.json"),
@@ -506,7 +526,9 @@ def settings_of(args):
             "describe": args.describe, "facts_leading_ms": args.facts_leading_ms, "deployment": args.deployment,
             "filter": args.filter, "arms": args.arm, "victoriametrics_flags": args.victoriametrics_flag,
             "backend_flags": args.backend_flag, "request_timeout_seconds": args.request_timeout_seconds,
-            "harness_late_limit_ms": args.harness_late_limit_ms}
+            "harness_late_limit_ms": args.harness_late_limit_ms, "flush_each_write": args.flush_each_write,
+            "write_batch_samples": args.write_batch_samples, "write_flush_interval_ms": args.write_flush_interval_ms,
+            "reference_requests": args.reference_requests, "victoriametrics_only": args.victoriametrics_only}
 
 
 def main(argv=None):
@@ -540,7 +562,27 @@ def main(argv=None):
     parser.add_argument("--written-through-lag-ms", type=int, default=0)
     parser.add_argument("--speed", type=float, help="send requests at this many times the schedule's pace; default "
                                                     "as fast as each system answers")
-    parser.add_argument("--senders", type=int, default=1)
+    parser.add_argument("--senders", type=int, default=1,
+                        help="requests in flight at once; more than 1 needs --speed, unless --written-through "
+                             "data-end, where omitting it sends every request as soon as a sender is free")
+    parser.add_argument("--flush-each-write", choices=["true", "false"],
+                        help="make each write searchable before the next step; false makes the data written before "
+                             "the first request searchable once and leaves later writes to each system; default true")
+    parser.add_argument("--write-batch-samples", type=int,
+                        help="with more than one sender: after the first request, write as soon as this many samples "
+                             "are due; default 1")
+    parser.add_argument("--write-flush-interval-ms", type=int,
+                        help="with more than one sender: after the first request, write at the latest this many ms "
+                             "after the earliest unwritten data came due; default 0")
+    parser.add_argument("--reference-requests",
+                        help="a requests.jsonl.zst of an earlier run of the same schedule, such as one with "
+                             "--written-through data-end, that both systems' answers are compared against; "
+                             "VictoriaMetrics' own run is then compared against it too")
+    parser.add_argument("--victoriametrics-only", action="store_true",
+                        help="run only VictoriaMetrics, such as to make a reference for --reference-requests")
+    parser.add_argument("--query-data-age-bounds-ms",
+                        help="comma-separated increasing bounds, in ms, that split compared requests by how far "
+                             "their query's end is behind their send time; default the comparison's own")
     parser.add_argument("--idle-check-interval-ms", type=int, default=1000)
     parser.add_argument("--max-core-busy", type=float, default=0.1)
     parser.add_argument("--describe", choices=["derived", "exact"], default="derived",
@@ -574,9 +616,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.deployment == "shared-storage":
         parser.error("shared-storage needs VictoriaMetrics cluster binaries and is not implemented yet")
-    args.arm = args.arm or ["noraw-eps0.01"]
+    args.arm = [] if args.victoriametrics_only else args.arm or ["noraw-eps0.01"]
     args.reference, args.candidate = "victoriametrics", "asapquery-backend"
-    systems.check_backend_pin(parser, args)
+    if not args.victoriametrics_only:
+        systems.check_backend_pin(parser, args)
     args.own_cgroup = systems.own_cgroup_available()
     if not args.own_cgroup:
         print("the servers run without a cgroup v2 group of their own, so their CPU and memory are not measured",

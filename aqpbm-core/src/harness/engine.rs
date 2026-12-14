@@ -148,6 +148,15 @@ impl Request {
         }
     }
 
+    pub fn query_end_ms(&self) -> i64 {
+        match self {
+            Request::Instant { time_ms, .. } => *time_ms,
+            Request::Range { end_ms, .. }
+            | Request::Labels { end_ms, .. }
+            | Request::LabelValues { end_ms, .. } => *end_ms,
+        }
+    }
+
     pub fn reads_from_ms(&self, lookback_ms: u64) -> i64 {
         match self {
             Request::Instant { time_ms, .. } => time_ms - lookback_ms as i64,
@@ -545,6 +554,9 @@ pub trait InstalledArm {
     }
     /// One refresh chunk; the harness times the call.
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError>;
+    fn flush(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Answers of every query at `at_ms`; the harness times the call.
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError>;
     fn execute(&mut self, _request: &Request) -> Result<Response, RequestError> {

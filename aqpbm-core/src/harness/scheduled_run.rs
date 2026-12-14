@@ -176,6 +176,7 @@ struct RequestRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     class: Option<&'a str>,
     kind: &'static str,
+    query_data_age_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     sent_late_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -297,6 +298,9 @@ struct DataWriter {
     cursor: ReadAhead,
     written_through_ms: i64,
     samples_per_write: usize,
+    flush_each_write: bool,
+    batch_samples: usize,
+    batch_wait: Duration,
     out: JsonLinesOut,
     before: WriteTotals,
     after: WriteTotals,
@@ -351,15 +355,25 @@ impl DataWriter {
             let cpu_before = cgroup_cpu(cgroup);
             let started = Instant::now();
             let harness_late_ms = self.pace.map(|pace| {
+                let waited = pace.data_due_at(first_ms) + self.batch_wait;
+                let batch_ready = chunk
+                    .samples
+                    .get(self.batch_samples - 1)
+                    .map_or(waited, |sample| waited.min(pace.data_due_at(sample.ts_ms)));
                 let ready = self
                     .last_acked_at
-                    .map_or(pace.data_due_at(first_ms), |acked| {
-                        acked.max(pace.data_due_at(first_ms))
-                    });
+                    .map_or(batch_ready, |acked| acked.max(batch_ready));
                 started.saturating_duration_since(ready).as_secs_f64() * 1000.0
             });
             install
                 .ingest(&chunk)
+                .and_then(|_| {
+                    if self.flush_each_write {
+                        install.flush()
+                    } else {
+                        Ok(())
+                    }
+                })
                 .map_err(|error| ScheduledRunError::Write {
                     through_ms: end_ms,
                     message: error.to_string(),
@@ -396,6 +410,69 @@ impl DataWriter {
                 return Ok(());
             }
         }
+    }
+
+    fn flush_unless_each_write_was(
+        &self,
+        install: &mut dyn InstalledArm,
+    ) -> Result<(), ScheduledRunError> {
+        if self.flush_each_write {
+            return Ok(());
+        }
+        install.flush().map_err(|error| ScheduledRunError::Write {
+            through_ms: self.written_through_ms,
+            message: error.to_string(),
+        })
+    }
+
+    fn batch_due(&mut self, target_ms: i64, now: Instant) -> Result<bool, ScheduledRunError> {
+        let pace = self.pace.expect("a paced writer");
+        let peek_error = |error: anyhow::Error| ScheduledRunError::Write {
+            through_ms: target_ms,
+            message: format!("{error:#}"),
+        };
+        if self
+            .cursor
+            .ms_at(self.batch_samples - 1)
+            .map_err(peek_error)?
+            .is_some_and(|ms| ms <= target_ms)
+        {
+            return Ok(true);
+        }
+        let opened_ms = match self.cursor.next_ms().map_err(peek_error)? {
+            Some(next) if next <= target_ms => next,
+            _ if target_ms > self.written_through_ms => self.written_through_ms.saturating_add(1),
+            _ => return Ok(false),
+        };
+        Ok(now >= pace.data_due_at(opened_ms) + self.batch_wait)
+    }
+
+    fn next_batch_at(&mut self, final_target: i64) -> Result<Option<Instant>, ScheduledRunError> {
+        let pace = self.pace.expect("a paced writer");
+        let peek_error = |error: anyhow::Error| ScheduledRunError::Write {
+            through_ms: final_target,
+            message: format!("{error:#}"),
+        };
+        let Some(next) = self
+            .cursor
+            .next_ms()
+            .map_err(peek_error)?
+            .filter(|next| *next <= final_target)
+        else {
+            return Ok(None);
+        };
+        let waited = pace.data_due_at(next) + self.batch_wait;
+        Ok(Some(
+            match self
+                .cursor
+                .ms_at(self.batch_samples - 1)
+                .map_err(peek_error)?
+                .filter(|ms| *ms <= final_target)
+            {
+                Some(full) => waited.min(pace.data_due_at(full)),
+                None => waited,
+            },
+        ))
     }
 }
 
@@ -436,7 +513,7 @@ struct Finished {
     position: usize,
     outcome: Result<Response, RequestError>,
     wall_ns: u64,
-    timing: SentTiming,
+    timing: Option<SentTiming>,
 }
 
 impl RequestLog {
@@ -457,7 +534,7 @@ impl RequestLog {
                 held.wall_ns,
                 None,
                 None,
-                Some(held.timing),
+                held.timing,
                 false,
                 window_before(request),
             )?;
@@ -482,6 +559,7 @@ impl RequestLog {
                 query: &request.query.id,
                 class: request.class.as_deref(),
                 kind: request.kind.name(),
+                query_data_age_ms: request.query_data_age_ms(),
                 sent_late_ms: None,
                 harness_late_ms: None,
                 queued_ms: None,
@@ -558,6 +636,7 @@ impl RequestLog {
                 query: &request.query.id,
                 class: request.class.as_deref(),
                 kind,
+                query_data_age_ms: request.query_data_age_ms(),
                 sent_late_ms,
                 harness_late_ms: sent.map(|timing| timing.harness_late_ms),
                 queued_ms: sent.map(|timing| timing.queued_ms),
@@ -632,10 +711,16 @@ pub fn run_scheduled(
     if settings.senders == 0 {
         return Err(setup("senders must be at least 1"));
     }
-    if settings.senders > 1 && settings.speed.is_none() {
+    if settings.senders > 1
+        && settings.speed.is_none()
+        && settings.written_through != WrittenThrough::DataEnd
+    {
         return Err(setup(
-            "more than one sender sends at the schedule's times, so it needs a speed",
+            "more than one sender sends at the schedule's times, so it needs a speed; only with all data written before the first request may they send as fast as they can",
         ));
+    }
+    if settings.write_batch_samples == 0 {
+        return Err(setup("a write batch holds at least 1 sample"));
     }
     if settings
         .speed
@@ -673,6 +758,9 @@ pub fn run_scheduled(
         cursor: ReadAhead::new(cursor, settings.samples_per_write.max(1).saturating_mul(2)),
         written_through_ms: after_ms,
         samples_per_write: settings.samples_per_write.max(1),
+        flush_each_write: settings.flush_each_write,
+        batch_samples: settings.write_batch_samples,
+        batch_wait: Duration::from_millis(settings.write_flush_interval_ms),
         out: create_json_lines(&out_directory.join(&writes_file))?,
         before: WriteTotals::default(),
         after: WriteTotals::default(),
@@ -718,6 +806,7 @@ pub fn run_scheduled(
                 true,
             )?;
         }
+        writer.flush_unless_each_write_was(install.as_mut())?;
         if settings.senders == 1 {
             let paced_from = Instant::now();
             let first_send = requests.first().map_or(0, |request| request.send_ms);
@@ -795,7 +884,7 @@ pub fn run_scheduled(
                     held.wall_ns,
                     None,
                     None,
-                    Some(held.timing),
+                    held.timing,
                     false,
                     window_before(request),
                 )?,
@@ -820,7 +909,7 @@ pub fn run_scheduled(
     finish_json_lines(writer.out)?;
     finish_json_lines(log.out)?;
     let (sent_late_ms_p99, sent_late_ms_max) = sorted_stats(&mut log.sent_late);
-    let several_senders = settings.senders > 1;
+    let several_senders = settings.senders > 1 && settings.speed.is_some();
     let (harness_write_late_ms_p99, harness_write_late_ms_max) =
         sorted_stats(&mut writer.harness_late_ms);
     let (harness_request_late_ms_p99, harness_request_late_ms_max) =
@@ -904,23 +993,23 @@ fn concurrent(
     window_before: &(dyn Fn(&ScheduledRequest) -> bool + Sync),
     by_second_path: &Path,
 ) -> Result<(), ScheduledRunError> {
-    let speed = settings.speed.expect("checked by run_scheduled");
     let (Some(first), Some(last)) = (requests.first(), requests.last()) else {
         return Ok(());
     };
     let written_through = settings.written_through;
     let final_target = target_of(written_through, last.send_ms);
-    let pace = Pace {
+    let pace = settings.speed.map(|speed| Pace {
         paced_from: Instant::now(),
         first_send: first.send_ms,
         speed,
         written_through,
-    };
-    writer.pace = Some(pace);
+    });
+    writer.pace = pace;
     writer.last_acked_at = None;
     let acked_through_ms = Arc::clone(&writer.acked_through_ms);
     let stop = Arc::new(AtomicBool::new(false));
-    let (work_tx, work_rx) = mpsc::sync_channel::<(usize, Instant, f64)>(settings.senders * 4);
+    let (work_tx, work_rx) =
+        mpsc::sync_channel::<(usize, Option<(Instant, f64)>)>(settings.senders * 4);
     let work_rx = Arc::new(Mutex::new(work_rx));
     let (done_tx, done_rx) = mpsc::channel::<Finished>();
     std::thread::scope(|scope| -> Result<(), ScheduledRunError> {
@@ -931,22 +1020,25 @@ fn concurrent(
             let acked_through_ms = Arc::clone(&acked_through_ms);
             scope.spawn(move || loop {
                 let next = work_rx.lock().expect("work lock").recv();
-                let Ok((position, due_at, harness_late_ms)) = next else {
+                let Ok((position, paced)) = next else {
                     break;
                 };
                 let request = &requests[position];
                 let picked = Instant::now();
                 let data_written_through_ms = acked_through_ms.load(Ordering::SeqCst);
-                let sent_late_ms = picked.saturating_duration_since(due_at).as_secs_f64() * 1000.0;
-                let timing = SentTiming {
-                    sent_late_ms,
-                    harness_late_ms,
-                    queued_ms: (sent_late_ms - harness_late_ms).max(0.0),
-                    data_written_through_ms,
-                    data_behind_ms: (target_of(written_through, request.send_ms)
-                        - data_written_through_ms)
-                        .max(0),
-                };
+                let timing = paced.map(|(due_at, harness_late_ms)| {
+                    let sent_late_ms =
+                        picked.saturating_duration_since(due_at).as_secs_f64() * 1000.0;
+                    SentTiming {
+                        sent_late_ms,
+                        harness_late_ms,
+                        queued_ms: (sent_late_ms - harness_late_ms).max(0.0),
+                        data_written_through_ms,
+                        data_behind_ms: (target_of(written_through, request.send_ms)
+                            - data_written_through_ms)
+                            .max(0),
+                    }
+                });
                 let outcome = sender(&request.request);
                 let wall_ns = picked.elapsed().as_nanos() as u64;
                 let finished = Finished {
@@ -965,6 +1057,14 @@ fn concurrent(
         scope.spawn(move || {
             let mut queue_freed_at: Option<Instant> = None;
             'requests: for (position, request) in requests.iter().enumerate() {
+                let Some(pace) = pace else {
+                    if dispatcher_stop.load(Ordering::SeqCst)
+                        || work_tx.send((position, None)).is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                };
                 let due_at = pace.wall_at(request.send_ms);
                 loop {
                     if dispatcher_stop.load(Ordering::SeqCst) {
@@ -981,7 +1081,10 @@ fn concurrent(
                     .saturating_duration_since(ready)
                     .as_secs_f64()
                     * 1000.0;
-                if work_tx.send((position, due_at, harness_late_ms)).is_err() {
+                if work_tx
+                    .send((position, Some((due_at, harness_late_ms))))
+                    .is_err()
+                {
                     break;
                 }
                 queue_freed_at = Some(Instant::now());
@@ -1031,27 +1134,25 @@ fn concurrent(
             result
         });
         let written = (|| -> Result<(), ScheduledRunError> {
+            let Some(pace) = pace else {
+                return Ok(());
+            };
             loop {
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
                 let now = Instant::now();
                 let target = pace.data_due_ms(now).min(final_target);
-                writer.write_through(install, target, cgroup, false)?;
-                let next_ms = writer
-                    .cursor
-                    .next_ms()
-                    .map_err(|error| ScheduledRunError::Write {
-                        through_ms: target,
-                        message: format!("{error:#}"),
-                    })?
-                    .filter(|next| *next <= final_target);
-                if target >= final_target && next_ms.is_none() {
+                if target >= final_target || writer.batch_due(target, now)? {
+                    writer.write_through(install, target, cgroup, false)?;
+                }
+                let next_batch_at = writer.next_batch_at(final_target)?;
+                if target >= final_target && next_batch_at.is_none() {
                     return Ok(());
                 }
                 let mut wake = now + Duration::from_millis(20);
-                if let Some(next) = next_ms {
-                    wake = wake.min(pace.data_due_at(next));
+                if let Some(at) = next_batch_at {
+                    wake = wake.min(at);
                 }
                 let now = Instant::now();
                 if wake > now {

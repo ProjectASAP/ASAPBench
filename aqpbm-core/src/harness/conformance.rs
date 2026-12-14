@@ -185,6 +185,7 @@ fn run_probe(
             break;
         }
         arm.ingest(&chunk)
+            .and_then(|_| arm.flush())
             .map_err(|error| engine_failed(check, "ingest", error))?;
         let (at_end, _) = arm
             .evaluate(chunk.end_ms)
@@ -344,7 +345,7 @@ fn check_work_on_calling_thread(
         Some(Err(error)) => Err(EngineError(error.to_string())),
         Some(Ok(chunk)) => {
             last_end_ms = Some(chunk.end_ms);
-            arm.ingest(&chunk).map(|_| true)
+            arm.ingest(&chunk).and_then(|_| arm.flush()).map(|_| true)
         }
     });
     match ingest {

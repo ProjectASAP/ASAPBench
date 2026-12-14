@@ -274,6 +274,7 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     assert!(engine.install(&workload(), &with_plan).is_err());
     let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
     arm.ingest(&chunk()).unwrap();
+    arm.flush().unwrap();
     let (answers, report) = arm.evaluate(60_000).unwrap();
     check_answers(&answers);
     assert_eq!(
@@ -485,6 +486,7 @@ fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
     let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
     assert!(engine.install(&workload(), &query_text_arm()).is_err());
     arm.ingest(&chunk()).unwrap();
+    arm.flush().unwrap();
     let (answers, _) = arm.evaluate(60_000).unwrap();
     check_answers(&answers);
     drop(arm);

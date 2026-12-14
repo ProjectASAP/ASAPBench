@@ -155,6 +155,7 @@ fn run(
     let mut out = Vec::new();
     for chunk in chunks {
         arm.ingest(chunk)
+            .and_then(|_| arm.flush())
             .unwrap_or_else(|e| panic!("ingest {}: {e}", chunk.end_ms));
         let t = chunk.end_ms;
         if t >= first_eval_ms && (t - first_eval_ms) % interval_ms == 0 {
