@@ -18,7 +18,7 @@ def arguments(directory):
     return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", raw_out=directory,
                               data=directory, keep_data=True, approxbench="approxbench", data_root=directory,
                               written_through="send-time", reference_requests=None,
-                              query_data_age_bounds_ms=None)
+                              query_data_age_bounds_ms=None, victoriametrics_deployment=None)
 
 
 class RunScopeTest(unittest.TestCase):
@@ -45,7 +45,10 @@ class RunScopeTest(unittest.TestCase):
                     references.append(cmd[cmd.index("--reference") + 1])
                 return "{}"
 
+            self.engine_flags = []
+
             def run_engine(args, engine, server, flags, workload, path, env):
+                self.engine_flags.append((engine, flags))
                 if engine == "asapquery-backend":
                     backend_workloads.append(workload)
                     if workload["name"] in (engine_results or {}):
@@ -165,12 +168,31 @@ class RunScopeTest(unittest.TestCase):
         self.assertEqual(self.records_appended, 1)
 
 
+    def test_a_cluster_answers_the_reference_and_the_backend_arms_are_recorded_as_not_run(self):
+        started = mock.Mock(side_effect=AssertionError("no single-node server on a cluster"))
+        workloads, compares = self.run_scope([("plan.json", ["q1"])], {}, {}, start_victoriametrics=started,
+                                             victoriametrics_deployment="cluster.json")
+        self.assertEqual(workloads, [])
+        self.assertEqual(self.engine_flags, [("victoriametrics", ["--victoriametrics-deployment", "cluster.json",
+                                                                  "--victoriametrics-scope", "r"])])
+        arm = self.result["arms"]["noraw-eps0.01"]
+        self.assertEqual(arm["candidate"]["summary"],
+                         {"NotRun": {"reason": "ASAPQuery-backend has no distributed mode"}})
+        self.assertFalse(arm["planning"]["planned"])
+        self.assertEqual(self.result["reference"]["summary"], {"requests": 1})
+        self.assertTrue(self.result_written)
+        self.assertEqual(self.records_appended, 1)
+        record, = scheduled.records_of({"name": "w"}, {**self.result, "reference": {"summary": None}}, "now")
+        self.assertEqual(record["totals"][1]["stopped_because"],
+                         "did not run: ASAPQuery-backend has no distributed mode")
+
+
 class ScheduledFlagsTest(unittest.TestCase):
     def flags(self, **given):
         settings = dict(written_through="send-time", written_through_lag_ms=0, senders=4,
                         idle_check_interval_ms=1000, speed=None, request_timeout_seconds=None,
                         harness_late_limit_ms=None, flush_each_write=None, write_batch_samples=None,
-                        write_flush_interval_ms=None, write_connections=None)
+                        write_flush_interval_ms=None, write_connections=None, network_interface=[])
         settings.update(given)
         return [str(flag) for flag in scheduled.scheduled_flags(argparse.Namespace(**settings))]
 
@@ -180,6 +202,11 @@ class ScheduledFlagsTest(unittest.TestCase):
                            write_connections=8)
         self.assertEqual(flags[-8:], ["--flush-each-write", "false", "--write-batch-samples", "10000",
                                       "--write-flush-interval-ms", "1000", "--write-connections", "8"])
+
+    def test_each_network_interface_is_passed(self):
+        self.assertNotIn("--network-interface", self.flags())
+        self.assertEqual(self.flags(network_interface=["lo", "eth1"])[-4:],
+                         ["--network-interface", "lo", "--network-interface", "eth1"])
 
 
 class RecordsTest(unittest.TestCase):
@@ -217,6 +244,24 @@ class RecordsTest(unittest.TestCase):
                          [f"{backend} part 3"] * 2)
         self.assertEqual(record["totals"][2], {"system": f"{backend} part 2",
                                                "stopped_because": "did not run: the plan was refused"})
+
+
+    def test_network_rows_carry_each_interface_and_the_harness_bytes(self):
+        writes = {"writes": 1, "samples": 10, "wall_ns": 1e9, "sent_bytes": 400, "received_bytes": 0}
+        summary = {"requests": 2, "answered": 2, "failed": 0, "wall_seconds": 2.0, "samples_not_written": 0,
+                   "by_class_and_kind": [], "writes_before_first_request": writes,
+                   "writes_after_first_request": {"writes": 0, "samples": 0, "wall_ns": 0},
+                   "request_bytes": {"sent_bytes": 100, "received_bytes": 300},
+                   "network": [{"machine": "a", "interface": "eth1", "received_bytes": 10, "sent_bytes": 20,
+                                "seconds": 2.0, "received_bytes_per_second": 5.0, "sent_bytes_per_second": 10.0}]}
+        result = {"scope": "r", "settings": {}, "requests": 2, "reference": {"summary": summary},
+                  "arms": {"noraw-eps0.01": {"planning": {}, "not_planned": 0,
+                                             "candidate": {"summary": None, "parts": None}}}}
+        record, = scheduled.records_of({"name": "w"}, result, "now")
+        rows = [(r["machine"], r["interface"], r["received_bytes"], r["sent_bytes"], r["sent_bytes_per_second"])
+                for r in record["network"]]
+        self.assertEqual(rows, [("a", "eth1", 10, 20, 10.0), ("harness", "query requests", 300, 100, 50.0),
+                                ("harness", "writes before first request", 0, 400, 200.0)])
 
 
 class PredictabilityTest(unittest.TestCase):

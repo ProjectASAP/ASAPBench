@@ -1687,6 +1687,15 @@ def scheduled_dashboard():
                     [("system", "string"), ("phase", "string"), ("writes", "number"), ("samples", "number"),
                      ("wall_s", "number"), ("server_cpu_s", "number")], 12, 27, 12, 6,
                     units={"wall_s": "s", "server_cpu_s": "s"})
+    scheduled_table(b, "Network", "Received and sent bytes of each machine's named network interface over the "
+                    "run, read from /proc/net/dev at its start and end, and their mean per second; machine harness: "
+                    "the request targets and bodies the harness sent and the answer bodies it read, per kind of "
+                    "exchange. Empty when the run named no interface.", "network",
+                    [("system", "string"), ("machine", "string"), ("interface", "string"),
+                     ("received_bytes", "number"), ("sent_bytes", "number"),
+                     ("received_bytes_per_second", "number"), ("sent_bytes_per_second", "number")], 0, 33, 24, 6,
+                    units={"received_bytes": "bytes", "sent_bytes": "bytes", "received_bytes_per_second": "Bps",
+                           "sent_bytes_per_second": "Bps"})
     variables = [variable("workload", SCHEDULED_RECORDS, '$[benchmark="scheduled"]', "workload"),
                  variable("scope", SCHEDULED_RECORDS, '$[benchmark="scheduled" and workload="${workload}"]', "scope"),
                  variable("arm", SCHEDULED_RECORDS,

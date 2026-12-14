@@ -784,6 +784,33 @@ def start_victoriametrics(args, workdir, name, slice_=None):
     return server, ["--victoriametrics-url", url], data
 
 
+class ClusterTarget:
+    cgroup_directory = None
+
+    def stop(self):
+        pass
+
+
+def cluster_select_base(path, scope=None):
+    deployment = read_json(path)
+    entries = deployment["select_entry_points"]
+    entry = next((e for e in entries if scope is not None and scope in e.get("scopes", [])), None)
+    entry = entry or next((e for e in entries if not e.get("scopes")), None)
+    if entry is None and scope is None and len(entries) == 1:
+        entry = entries[0]
+    if entry is None:
+        raise SystemExit(f"{path}: no select entry point answers scope {scope}")
+    return f"{entry['url'].rstrip('/')}/select/{deployment.get('tenant', 0)}/prometheus"
+
+
+def victoriametrics_reference(args, workdir, name):
+    deployment = getattr(args, "victoriametrics_deployment", None)
+    if deployment:
+        return ClusterTarget(), ["--victoriametrics-deployment", deployment], None, cluster_select_base(deployment)
+    server, flags, data = start_victoriametrics(args, workdir, name)
+    return server, flags, data, flags[1]
+
+
 def start_backend(args, workdir, name, spec, plan, raw_store=False):
     port = free_port()
     url = f"http://127.0.0.1:{port}"
@@ -838,20 +865,21 @@ def refused_queries(url, queries, at_ms):
 def victoriametrics_cells(args, engine, workdir, name, spec, queries, alone=False):
     path = os.path.join(workdir, f"{name}-run")
     shutil.rmtree(path, ignore_errors=True)
-    server, flags, data = start_victoriametrics(args, workdir, name)
+    server, flags, data, query_base = victoriametrics_reference(args, workdir, name)
     try:
-        refused = {} if alone else refused_queries(flags[1], queries, spec.get("start_ms", 0))
+        refused = {} if alone else refused_queries(query_base, queries, spec.get("start_ms", 0))
         asked = [q for q in queries if q["id"] not in refused]
         groups = [(q["id"], [q]) for q in asked] if alone else interval_groups(name, asked)
         workloads = workloads_directory(path, spec, groups, "query-text") if asked else []
         if asked:
             benchmark_external(args, engine, path, flags, server)
-        disk = directory_bytes(data)
+        disk = directory_bytes(data) if data else None
     finally:
         server.stop()
-    disk = max(disk, directory_bytes(data))
-    if not args.keep_data:
-        shutil.rmtree(data, ignore_errors=True)
+    if data:
+        disk = max(disk, directory_bytes(data))
+        if not args.keep_data:
+            shutil.rmtree(data, ignore_errors=True)
     cells = [(members, cell_of(path, engine, workload_, "query-text")) for workload_, members in workloads]
     return refused, cells, disk, engine_run_record(path, engine)
 
@@ -875,7 +903,7 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
                                                              [q for members, _ in together for q in members],
                                                              alone=True)
         cells = [(members, outcome) for members, outcome in cells if not failed_together(members, outcome)] + alone
-        disk = max(disk, alone_disk)
+        disk = None if disk is None or alone_disk is None else max(disk, alone_disk)
     document = asked_cells(spec, NAMES[system], cells, args.speed, record)
     by_id = {q["id"]: q for q in document["queries"]}
     document["queries"] = [by_id[q["id"]] if q["id"] in by_id else unsupported_query(q, refused[q["id"]])
@@ -1197,6 +1225,11 @@ def main(argv=None):
                              "although scripts/extbench-up-asapquery-backend.sh pins another; the output records "
                              "both; default refuses any commit but the pinned one")
     parser.add_argument("--victoriametrics", default=shutil.which("victoria-metrics") or "victoria-metrics")
+    parser.add_argument("--victoriametrics-deployment", metavar="FILE",
+                        help=f"run {VICTORIAMETRICS} as the cluster this deployment file describes (as "
+                             "scripts/extbench-up-victoriametrics-cluster.sh writes it) instead of starting a "
+                             "single-node server; its select entry point that lists no scopes answers the queries; "
+                             "default a single-node server on this host")
     parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data", "phase3"))
     parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "systems"))
     parser.add_argument("--arm", action="append", help="repeatable; default every arm of the use case that keeps "
