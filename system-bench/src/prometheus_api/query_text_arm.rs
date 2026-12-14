@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use aqpbm_core::harness::engine::{
 };
 
 use super::query::ask_with_parameters;
-use super::remote_write::{encode, request_of, send_until_accepted};
+use super::remote_write::{send_until_accepted, RemoteWriteEncoder};
 
 pub const BATCH_SAMPLES: usize = 10_000;
 
@@ -107,13 +108,20 @@ pub fn is_bare_selector(text: &str) -> bool {
 pub fn write_chunk(
     agent: &ureq::Agent,
     base: &str,
+    encoder: &mut RemoteWriteEncoder,
     chunk: &SampleChunk,
     replay: Option<&mut Replay>,
 ) -> Result<(), EngineError> {
-    let mut samples = chunk.samples.clone();
-    samples.sort_by_key(|sample| sample.ts_ms);
-    let send = |batch: &[aqpbm_core::harness::data::Sample]| {
-        send_until_accepted(agent, base, &encode(&request_of(batch)))
+    let samples: Cow<[aqpbm_core::harness::data::Sample]> =
+        if chunk.samples.is_sorted_by_key(|sample| sample.ts_ms) {
+            Cow::Borrowed(&chunk.samples)
+        } else {
+            let mut samples = chunk.samples.clone();
+            samples.sort_by_key(|sample| sample.ts_ms);
+            Cow::Owned(samples)
+        };
+    let mut send = |batch: &[aqpbm_core::harness::data::Sample]| {
+        send_until_accepted(agent, base, &encoder.encode(batch))
             .map(|_| ())
             .map_err(|error| EngineError(format!("{error:#}")))
     };
@@ -177,4 +185,104 @@ pub fn ask_every_query(
             ..StepReport::default()
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use aqpbm_core::harness::data::{Sample, SeriesLabels};
+    use prost::Message;
+
+    use super::*;
+    use crate::prometheus_api::remote_write::WriteRequest;
+
+    fn receiver() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut header = String::new();
+                let mut length = 0;
+                while reader.read_line(&mut header).unwrap() > 0 && header.trim() != "" {
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    header.clear();
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                kept.lock().unwrap().push(body);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        (url, bodies)
+    }
+
+    fn written_points(bodies: &[Vec<u8>]) -> Vec<(String, i64, f64)> {
+        bodies
+            .iter()
+            .flat_map(|body| {
+                let bytes = snap::raw::Decoder::new().decompress_vec(body).unwrap();
+                WriteRequest::decode(bytes.as_slice()).unwrap().timeseries
+            })
+            .flat_map(|series| {
+                let name = series
+                    .labels
+                    .iter()
+                    .find(|l| l.name == "__name__")
+                    .unwrap()
+                    .value
+                    .clone();
+                series
+                    .samples
+                    .into_iter()
+                    .map(move |s| (name.clone(), s.timestamp, s.value))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writes_every_sample_in_time_order_whether_or_not_the_chunk_is_sorted() {
+        let labels = |name: &str| {
+            Arc::new(SeriesLabels::from([(
+                "__name__".to_string(),
+                name.to_string(),
+            )]))
+        };
+        let (a, b) = (labels("a"), labels("b"));
+        let sample = |labels: &Arc<SeriesLabels>, ts_ms, value| Sample {
+            labels: Arc::clone(labels),
+            ts_ms,
+            value,
+        };
+        let sorted = vec![sample(&a, 1, 1.0), sample(&b, 2, 2.0), sample(&a, 3, 3.0)];
+        let shuffled = vec![sample(&a, 3, 3.0), sample(&a, 1, 1.0), sample(&b, 2, 2.0)];
+        let agent = ureq::AgentBuilder::new().build();
+        let mut encoder = RemoteWriteEncoder::default();
+        for samples in [sorted, shuffled] {
+            let (url, bodies) = receiver();
+            let chunk = SampleChunk { end_ms: 3, samples };
+            write_chunk(&agent, &url, &mut encoder, &chunk, None).unwrap();
+            let mut points = written_points(&bodies.lock().unwrap());
+            points.sort_by(|x, y| x.0.cmp(&y.0));
+            assert_eq!(
+                points,
+                vec![
+                    ("a".to_string(), 1, 1.0),
+                    ("a".to_string(), 3, 3.0),
+                    ("b".to_string(), 2, 2.0)
+                ]
+            );
+        }
+    }
 }

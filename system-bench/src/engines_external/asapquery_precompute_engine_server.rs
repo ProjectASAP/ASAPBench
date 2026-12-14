@@ -157,6 +157,7 @@ impl EngineUnderTest for AsapqueryPrecomputeEngine {
             agent: agent(self.server.request_timeout),
             base: self.base.clone(),
             request_timeout: self.server.request_timeout,
+            encoder: RemoteWriteEncoder::default(),
         }))
     }
 }
@@ -165,6 +166,7 @@ struct AsapqueryPrecomputeEngineArm {
     agent: ureq::Agent,
     base: String,
     request_timeout: Duration,
+    encoder: RemoteWriteEncoder,
 }
 
 impl InstalledArm for AsapqueryPrecomputeEngineArm {
@@ -173,7 +175,7 @@ impl InstalledArm for AsapqueryPrecomputeEngineArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(&self.agent, &self.base, chunk, None)?;
+        write_chunk(&self.agent, &self.base, &mut self.encoder, chunk, None)?;
         Ok(StepReport::default())
     }
 

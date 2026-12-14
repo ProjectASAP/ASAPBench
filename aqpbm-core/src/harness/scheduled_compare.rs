@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::harness::benchmark_external::relative_error;
 use crate::harness::data::SeriesLabels;
@@ -26,7 +27,7 @@ struct RequestLine {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
-    response: Option<Response>,
+    response: Option<Box<RawValue>>,
 }
 
 struct Lines {
@@ -226,9 +227,16 @@ fn points_of(response: &Response) -> Option<BTreeMap<(SeriesLabels, i64), f64>> 
     }
 }
 
-fn compare(reference: &RequestLine, candidate: &RequestLine) -> Compared {
-    match (&reference.response, &candidate.response) {
+fn response_of(line: &RequestLine, raw: &RawValue) -> Result<Response> {
+    serde_json::from_str(raw.get())
+        .with_context(|| format!("parsing the response to request {}", line.index))
+}
+
+fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared> {
+    Ok(match (&reference.response, &candidate.response) {
         (Some(want), Some(got)) => {
+            let (want, got) = (response_of(reference, want)?, response_of(candidate, got)?);
+            let (want, got) = (&want, &got);
             let (errors, missing, extra) = match (points_of(want), points_of(got)) {
                 (Some(want), Some(got)) => compare_points(&want, &got),
                 _ => match (want, got) {
@@ -274,7 +282,7 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Compared {
             missing: 0,
             extra: 0,
         },
-    }
+    })
 }
 
 const LIMIT_WORDS: [&str; 7] = [
@@ -323,6 +331,8 @@ pub struct QueryAgreement {
 pub struct ScheduledComparison {
     pub reference: String,
     pub candidate: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_parts: Vec<String>,
     pub overall: Agreement,
     pub by_class_and_kind: BTreeMap<String, Agreement>,
     pub without_window_before_data: Agreement,
@@ -353,14 +363,117 @@ fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
+struct Parts<'a> {
+    parts: Vec<(Lines, Option<RequestLine>)>,
+    not_answered: &'a BTreeMap<String, String>,
+}
+
+impl Parts<'_> {
+    fn open<'a>(
+        paths: &[PathBuf],
+        not_answered: &'a BTreeMap<String, String>,
+    ) -> Result<Parts<'a>> {
+        let mut parts = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut lines = Lines::open(path)?;
+            let head = lines.next()?;
+            parts.push((lines, head));
+        }
+        Ok(Parts {
+            parts,
+            not_answered,
+        })
+    }
+
+    fn answer_to(&mut self, reference: &RequestLine) -> Result<RequestLine> {
+        for (lines, head) in &mut self.parts {
+            if head
+                .as_ref()
+                .is_some_and(|line| line.index == reference.index)
+            {
+                let next = lines.next()?;
+                return Ok(std::mem::replace(head, next).expect("a matching head"));
+            }
+        }
+        Ok(RequestLine {
+            index: reference.index,
+            send_ms: reference.send_ms,
+            query: reference.query.clone(),
+            class: reference.class.clone(),
+            kind: reference.kind.clone(),
+            window_before_data: false,
+            outcome: "failed".to_string(),
+            status: None,
+            error: Some(
+                self.not_answered
+                    .get(&reference.query)
+                    .cloned()
+                    .unwrap_or_else(|| "not planned: in no planned part".to_string()),
+            ),
+            response: None,
+        })
+    }
+
+    fn check_all_used(&self) -> Result<()> {
+        if let Some(line) = self.parts.iter().find_map(|(_, head)| head.as_ref()) {
+            bail!(
+                "a part answered request {}, which the reference does not have",
+                line.index
+            );
+        }
+        Ok(())
+    }
+}
+
+enum Candidate<'a> {
+    Whole(Lines),
+    Parts(Parts<'a>),
+}
+
 pub fn compare_scheduled(
     reference: &Path,
     candidate: &Path,
     out_directory: &Path,
     name: &str,
 ) -> Result<ScheduledComparison> {
+    let lines = Lines::open(candidate)?;
+    compare_with(
+        reference,
+        Candidate::Whole(lines),
+        candidate.display().to_string(),
+        Vec::new(),
+        out_directory,
+        name,
+    )
+}
+
+pub fn compare_scheduled_parts(
+    reference: &Path,
+    parts: &[PathBuf],
+    not_answered: &BTreeMap<String, String>,
+    out_directory: &Path,
+    name: &str,
+) -> Result<ScheduledComparison> {
+    let paths: Vec<String> = parts.iter().map(|p| p.display().to_string()).collect();
+    compare_with(
+        reference,
+        Candidate::Parts(Parts::open(parts, not_answered)?),
+        paths.first().cloned().unwrap_or_default(),
+        if paths.len() > 1 { paths } else { Vec::new() },
+        out_directory,
+        name,
+    )
+}
+
+fn compare_with(
+    reference: &Path,
+    mut candidate: Candidate,
+    candidate_name: String,
+    candidate_parts: Vec<String>,
+    out_directory: &Path,
+    name: &str,
+) -> Result<ScheduledComparison> {
     let mut want = Lines::open(reference)?;
-    let mut got = Lines::open(candidate)?;
     std::fs::create_dir_all(out_directory)?;
     let lines_name = format!("{name}.compared.jsonl.zst");
     let mut lines_out = zstd::stream::write::Encoder::new(
@@ -374,7 +487,19 @@ pub fn compare_scheduled(
     let mut failures: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let mut unpaired = 0u64;
     loop {
-        let (r, c) = (want.next()?, got.next()?);
+        let (r, c) = match &mut candidate {
+            Candidate::Whole(got) => (want.next()?, got.next()?),
+            Candidate::Parts(parts) => match want.next()? {
+                Some(r) => {
+                    let c = parts.answer_to(&r)?;
+                    (Some(r), Some(c))
+                }
+                None => {
+                    parts.check_all_used()?;
+                    (None, None)
+                }
+            },
+        };
         let (r, c) = match (r, c) {
             (Some(r), Some(c)) => (r, c),
             (None, None) => break,
@@ -392,7 +517,7 @@ pub fn compare_scheduled(
                 c.query
             );
         }
-        let compared = compare(&r, &c);
+        let compared = compare(&r, &c)?;
         overall.add(&compared, r.window_before_data);
         if !r.window_before_data {
             clean.add(&compared, false);
@@ -457,7 +582,8 @@ pub fn compare_scheduled(
     )?;
     let comparison = ScheduledComparison {
         reference: reference.display().to_string(),
-        candidate: candidate.display().to_string(),
+        candidate: candidate_name,
+        candidate_parts,
         overall: overall.finish(),
         by_class_and_kind: groups.into_iter().map(|(k, t)| (k, t.finish())).collect(),
         without_window_before_data: clean.finish(),
@@ -559,5 +685,121 @@ mod tests {
         assert_eq!(result.without_window_before_data.requests, 2);
         assert_eq!(result.failures["candidate"]["limit"], 1);
         assert!(directory.join("x.queries.json").exists());
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("scheduled-compare-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    const ANSWERED_1: &str = r#"{"index":1,"send_ms":1,"query":"a","kind":"instant","outcome":"answered","response":{"type":"scalar","value":"1"}}"#;
+    const ANSWERED_2: &str = r#"{"index":2,"send_ms":2,"query":"b","kind":"instant","outcome":"answered","response":{"type":"scalar","value":"2"}}"#;
+    const ANSWERED_3: &str = r#"{"index":3,"send_ms":3,"query":"a","kind":"instant","outcome":"answered","response":{"type":"scalar","value":"3"}}"#;
+    const ANSWERED_4: &str = r#"{"index":4,"send_ms":4,"query":"c","kind":"instant","outcome":"answered","response":{"type":"scalar","value":"4"}}"#;
+
+    #[test]
+    fn parts_compare_like_the_whole_run_they_split() {
+        let directory = scratch("parts");
+        let all = [ANSWERED_1, ANSWERED_2, ANSWERED_3, ANSWERED_4];
+        let reference = written(&directory, "r.zst", &all);
+        let whole = written(&directory, "whole.zst", &all);
+        let first = written(&directory, "p1.zst", &[ANSWERED_1, ANSWERED_3]);
+        let second = written(&directory, "p2.zst", &[ANSWERED_2, ANSWERED_4]);
+        let from_whole = compare_scheduled(&reference, &whole, &directory, "whole").unwrap();
+        let from_parts = compare_scheduled_parts(
+            &reference,
+            &[first, second],
+            &BTreeMap::new(),
+            &directory,
+            "parts",
+        )
+        .unwrap();
+        assert_eq!(from_parts.overall, from_whole.overall);
+        assert_eq!(from_parts.overall.identical_answers, 4);
+        assert_eq!(from_parts.candidate_parts.len(), 2);
+        let read = |name: &str| {
+            String::from_utf8(
+                zstd::decode_all(std::fs::File::open(directory.join(name)).unwrap()).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read("parts.compared.jsonl.zst"),
+            read("whole.compared.jsonl.zst")
+        );
+    }
+
+    #[test]
+    fn requests_no_part_answered_fail_with_their_query_reason() {
+        let directory = scratch("unanswered");
+        let reference = written(
+            &directory,
+            "r.zst",
+            &[ANSWERED_1, ANSWERED_2, ANSWERED_3, ANSWERED_4],
+        );
+        let part = written(&directory, "p1.zst", &[ANSWERED_1, ANSWERED_3]);
+        let not_answered = BTreeMap::from([("b".to_string(), "not planned: too wide".to_string())]);
+        let result =
+            compare_scheduled_parts(&reference, &[part], &not_answered, &directory, "x").unwrap();
+        assert_eq!(
+            (
+                result.overall.both_answered,
+                result.overall.candidate_failed
+            ),
+            (2, 2)
+        );
+        assert_eq!(result.failures["candidate"]["not_planned"], 2);
+        assert!(result.candidate_parts.is_empty());
+        let queries: Vec<QueryAgreement> = serde_json::from_str(
+            &std::fs::read_to_string(directory.join("x.queries.json")).unwrap(),
+        )
+        .unwrap();
+        let error_of = |query: &str| {
+            queries
+                .iter()
+                .find(|q| q.query == query)
+                .and_then(|q| q.first_candidate_error.clone())
+        };
+        assert_eq!(error_of("b").as_deref(), Some("not planned: too wide"));
+        assert_eq!(
+            error_of("c").as_deref(),
+            Some("not planned: in no planned part")
+        );
+    }
+
+    #[test]
+    fn refuses_a_part_request_the_reference_does_not_have() {
+        let directory = scratch("extra");
+        let reference = written(&directory, "r.zst", &[ANSWERED_1, ANSWERED_3]);
+        let part = written(&directory, "p1.zst", &[ANSWERED_1, ANSWERED_2, ANSWERED_3]);
+        let error = compare_scheduled_parts(&reference, &[part], &BTreeMap::new(), &directory, "x")
+            .unwrap_err();
+        assert!(error.to_string().contains("request 2"), "{error:#}");
+    }
+
+    #[test]
+    fn reads_a_reference_answer_only_when_the_candidate_answered_too() {
+        let directory = scratch("lazy");
+        let reference = written(
+            &directory,
+            "r.zst",
+            &[
+                r#"{"index":1,"send_ms":1,"query":"a","kind":"instant","outcome":"answered","response":{"type":"unknown"}}"#,
+            ],
+        );
+        let failed = written(
+            &directory,
+            "c.zst",
+            &[
+                r#"{"index":1,"send_ms":1,"query":"a","kind":"instant","outcome":"failed","status":500,"error":"x"}"#,
+            ],
+        );
+        let result = compare_scheduled(&reference, &failed, &directory, "failed").unwrap();
+        assert_eq!(result.overall.candidate_failed, 1);
+        let answered = written(&directory, "a.zst", &[ANSWERED_1]);
+        assert!(compare_scheduled(&reference, &answered, &directory, "answered").is_err());
     }
 }

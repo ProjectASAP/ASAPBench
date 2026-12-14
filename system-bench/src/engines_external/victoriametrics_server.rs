@@ -75,6 +75,7 @@ use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
     ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
 };
+use crate::prometheus_api::remote_write::RemoteWriteEncoder;
 use aqpbm_core::harness::protocol::Protocol;
 
 /// How to reach the server.
@@ -198,6 +199,7 @@ impl VictoriaMetricsEngine {
                 .server
                 .speed
                 .map(|speed| Replay::new(speed, data_start_ms(workload))),
+            encoder: RemoteWriteEncoder::default(),
         };
         installed.delete_series()?;
         installed.http.force_flush()?;
@@ -992,6 +994,7 @@ struct VictoriaMetricsQueryTextArm {
     metrics: Vec<String>,
     data_bytes_at_install: u64,
     replay: Option<Replay>,
+    encoder: RemoteWriteEncoder,
 }
 
 impl VictoriaMetricsQueryTextArm {
@@ -1029,6 +1032,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
         write_chunk(
             &self.http.agent,
             &self.http.url,
+            &mut self.encoder,
             chunk,
             self.replay.as_mut(),
         )?;
