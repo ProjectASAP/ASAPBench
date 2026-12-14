@@ -12,7 +12,8 @@ use aqpbm_core::harness::engine::{
 use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, check_speed, encoders_for, queries_to_ask, write_chunk, QueryToAsk, Replay,
+    ask_every_query, check_speed, encoders_for, queries_to_ask, request_senders, write_chunk,
+    QueryToAsk, Replay,
 };
 use crate::prometheus_api::remote_write::RemoteWriteEncoder;
 use aqpbm_core::harness::protocol::Protocol;
@@ -43,11 +44,16 @@ pub struct AsapqueryBackendConnection {
 }
 
 impl AsapqueryBackendConnection {
-    pub fn new(url: &str, request_timeout: Duration) -> AsapqueryBackendConnection {
+    pub fn new(
+        url: &str,
+        request_timeout: Duration,
+        idle_connections: usize,
+    ) -> AsapqueryBackendConnection {
         AsapqueryBackendConnection {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
-                .max_idle_connections_per_host(64)
+                .max_idle_connections(idle_connections)
+                .max_idle_connections_per_host(idle_connections)
                 .timeout(request_timeout)
                 .build(),
             base: url.trim_end_matches('/').to_string(),
@@ -107,7 +113,18 @@ impl AsapqueryBackendConnection {
 
 impl AsapqueryBackendEngine {
     pub fn new(server: AsapqueryBackendServer) -> Result<AsapqueryBackendEngine, EngineError> {
-        let connection = AsapqueryBackendConnection::new(&server.url, server.request_timeout);
+        AsapqueryBackendEngine::with_request_senders(server, 1)
+    }
+
+    pub fn with_request_senders(
+        server: AsapqueryBackendServer,
+        request_senders: usize,
+    ) -> Result<AsapqueryBackendEngine, EngineError> {
+        let connection = AsapqueryBackendConnection::new(
+            &server.url,
+            server.request_timeout,
+            server.write_connections + request_senders,
+        );
         connection.status().map_err(|error| {
             EngineError(format!("ASAPQuery-backend at {}: {error:#}", server.url))
         })?;
@@ -211,6 +228,10 @@ impl InstalledArm for AsapqueryBackendArm {
         Ok(StepReport::default())
     }
 
+    fn empty_writes_advance_visible_time(&self) -> bool {
+        true
+    }
+
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
         ask_every_query(
             &self.connection.agent,
@@ -299,13 +320,16 @@ pub fn periodic_queries(
     if options.write_connections == 0 {
         anyhow::bail!("--write-connections must be at least 1");
     }
-    let mut engine = AsapqueryBackendEngine::new(AsapqueryBackendServer {
-        url,
-        cgroup,
-        request_timeout: Duration::from_secs(options.request_timeout_seconds),
-        speed: options.speed,
-        write_connections: options.write_connections,
-    })?;
+    let mut engine = AsapqueryBackendEngine::with_request_senders(
+        AsapqueryBackendServer {
+            url,
+            cgroup,
+            request_timeout: Duration::from_secs(options.request_timeout_seconds),
+            speed: options.speed,
+            write_connections: options.write_connections,
+        },
+        request_senders(matches),
+    )?;
     engine.restart_command = options.asapquery_backend_restart_command;
     Ok(Box::new(engine))
 }

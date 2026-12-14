@@ -4,9 +4,7 @@ use std::sync::Arc;
 use aqpbm_core::harness::engine::{QueryLanguage, Request, RequestError, RequestSender, Response};
 use serde_json::Value;
 
-fn seconds_text(ms: i64) -> String {
-    format!("{}.{:03}", ms.div_euclid(1000), ms.rem_euclid(1000))
-}
+use super::query::seconds_text;
 
 fn step_text(ms: u64) -> String {
     format!("{}ms", ms)
@@ -93,7 +91,10 @@ pub fn parse_response(status: u16, text: &str) -> Result<Response, RequestError>
                 })
                 .collect::<Result<_, RequestError>>()?,
         }),
-        Some("scalar") | Some("string") => Ok(Response::Scalar {
+        Some("scalar") => Ok(Response::Scalar {
+            value: text_value(&data["result"][1])?,
+        }),
+        Some("string") => Ok(Response::String {
             value: text_value(&data["result"][1])?,
         }),
         other => Err(failure(
@@ -263,6 +264,13 @@ mod tests {
         assert_eq!(
             parse_response(200, scalar).unwrap(),
             Response::Scalar { value: "7".into() }
+        );
+        let string = r#"{"status":"success","data":{"resultType":"string","result":[3,"abc"]}}"#;
+        assert_eq!(
+            parse_response(200, string).unwrap(),
+            Response::String {
+                value: "abc".into()
+            }
         );
         let strings = r#"{"status":"success","data":["job","__name__"]}"#;
         assert_eq!(

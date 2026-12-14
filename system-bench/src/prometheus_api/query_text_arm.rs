@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aqpbm_core::harness::data::SampleChunk;
@@ -10,7 +11,7 @@ use aqpbm_core::harness::engine::{
 };
 
 use super::query::ask_with_parameters;
-use super::remote_write::{send_until_accepted, RemoteWriteEncoder};
+use super::remote_write::{send_until_accepted, RemoteWriteEncoder, BUSY_RETRY_LIMIT};
 
 pub const BATCH_SAMPLES: usize = 10_000;
 
@@ -107,6 +108,15 @@ pub fn is_bare_selector(text: &str) -> bool {
     name_ok && matchers_ok && (!name.is_empty() || matchers.is_some())
 }
 
+pub fn request_senders(matches: &clap::ArgMatches) -> usize {
+    matches
+        .try_get_one::<usize>("senders")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(1)
+}
+
 pub fn encoders_for(connections: usize) -> Vec<RemoteWriteEncoder> {
     (0..connections.max(1))
         .map(|_| RemoteWriteEncoder::default())
@@ -134,25 +144,40 @@ fn write_over_connections(
             .or_insert_with(|| connection_of(&sample.labels, connections));
         parts[connection].push(sample.clone());
     }
+    let stop = AtomicBool::new(false);
+    let first_error: Mutex<Option<EngineError>> = Mutex::new(None);
     std::thread::scope(|scope| {
-        let writes: Vec<_> = encoders
-            .iter_mut()
-            .zip(&parts)
-            .filter(|(_, part)| !part.is_empty())
-            .map(|(encoder, part)| {
-                scope.spawn(move || {
-                    for batch in part.chunks(BATCH_SAMPLES) {
-                        send_until_accepted(agent, base, &encoder.encode(batch))
-                            .map_err(|error| EngineError(format!("{error:#}")))?;
+        for (encoder, part) in encoders.iter_mut().zip(&parts) {
+            if part.is_empty() {
+                continue;
+            }
+            let (stop, first_error) = (&stop, &first_error);
+            scope.spawn(move || {
+                for batch in part.chunks(BATCH_SAMPLES) {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
                     }
-                    Ok(())
-                })
-            })
-            .collect();
-        writes
-            .into_iter()
-            .try_for_each(|write| write.join().expect("a write thread"))
-    })
+                    if let Err(error) = send_until_accepted(
+                        agent,
+                        base,
+                        &encoder.encode(batch),
+                        stop,
+                        BUSY_RETRY_LIMIT,
+                    ) {
+                        if !stop.swap(true, Ordering::SeqCst) {
+                            *first_error.lock().expect("first error lock") =
+                                Some(EngineError(format!("{error:#}")));
+                        }
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    match first_error.into_inner().expect("first error lock") {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub fn write_chunk(
@@ -174,10 +199,17 @@ pub fn write_chunk(
         return write_over_connections(agent, base, encoders, &samples);
     }
     let encoder = &mut encoders[0];
+    let never_stopped = AtomicBool::new(false);
     let mut send = |batch: &[aqpbm_core::harness::data::Sample]| {
-        send_until_accepted(agent, base, &encoder.encode(batch))
-            .map(|_| ())
-            .map_err(|error| EngineError(format!("{error:#}")))
+        send_until_accepted(
+            agent,
+            base,
+            &encoder.encode(batch),
+            &never_stopped,
+            BUSY_RETRY_LIMIT,
+        )
+        .map(|_| ())
+        .map_err(|error| EngineError(format!("{error:#}")))
     };
     let Some(replay) = replay else {
         for batch in samples.chunks(BATCH_SAMPLES) {
@@ -254,6 +286,12 @@ mod tests {
     use crate::prometheus_api::remote_write::WriteRequest;
 
     fn receiver() -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+        receiver_answering(|_| 204)
+    }
+
+    fn receiver_answering(
+        status_of_request: fn(usize) -> u16,
+    ) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -272,10 +310,14 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                kept.lock().unwrap().push(body);
+                let status = {
+                    let mut kept = kept.lock().unwrap();
+                    kept.push(body);
+                    status_of_request(kept.len() - 1)
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} Answer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
             }
         });
@@ -338,6 +380,77 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn request_senders_come_from_the_senders_option_or_are_one() {
+        let command = clap::Command::new("run").arg(
+            clap::Arg::new("senders")
+                .long("senders")
+                .value_parser(clap::value_parser!(usize)),
+        );
+        let given = command
+            .clone()
+            .try_get_matches_from(["run", "--senders", "8"])
+            .unwrap();
+        assert_eq!(request_senders(&given), 8);
+        let omitted = command.try_get_matches_from(["run"]).unwrap();
+        assert_eq!(request_senders(&omitted), 1);
+        let unknown = clap::Command::new("other")
+            .try_get_matches_from(["other"])
+            .unwrap();
+        assert_eq!(request_senders(&unknown), 1);
+    }
+
+    #[test]
+    fn a_busy_server_is_retried_only_until_the_limit_or_a_stop() {
+        let (url, bodies) = receiver_answering(|_| 429);
+        let agent = ureq::AgentBuilder::new().build();
+        let running = AtomicBool::new(false);
+        let started = Instant::now();
+        let error = send_until_accepted(&agent, &url, b"x", &running, Duration::from_millis(200))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("busy"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(bodies.lock().unwrap().len() > 1);
+        let sent = bodies.lock().unwrap().len();
+        let stopped = AtomicBool::new(true);
+        let error = send_until_accepted(&agent, &url, b"x", &stopped, BUSY_RETRY_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("stopped"), "{error}");
+        assert_eq!(bodies.lock().unwrap().len(), sent);
+    }
+
+    #[test]
+    fn the_first_failing_connection_stops_the_others() {
+        let series: Vec<Arc<SeriesLabels>> = (0..20)
+            .map(|n| {
+                Arc::new(SeriesLabels::from([(
+                    "__name__".to_string(),
+                    format!("m{n:02}"),
+                )]))
+            })
+            .collect();
+        let samples: Vec<Sample> = (0..2_000i64)
+            .map(|n| Sample {
+                labels: Arc::clone(&series[(n % 20) as usize]),
+                ts_ms: n,
+                value: n as f64,
+            })
+            .collect();
+        let (url, _) = receiver_answering(|request| if request == 0 { 500 } else { 429 });
+        let agent = ureq::AgentBuilder::new().build();
+        let mut encoders = encoders_for(4);
+        let chunk = SampleChunk {
+            end_ms: 2_000,
+            samples,
+        };
+        let started = Instant::now();
+        let error = write_chunk(&agent, &url, &mut encoders, &chunk, None).unwrap_err();
+        assert!(error.0.contains("answered 500"), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

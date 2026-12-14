@@ -181,6 +181,9 @@ pub enum Response {
     Scalar {
         value: String,
     },
+    String {
+        value: String,
+    },
     Strings {
         values: Vec<String>,
     },
@@ -567,6 +570,9 @@ pub trait InstalledArm {
     }
     fn request_sender(&self) -> Option<RequestSender> {
         None
+    }
+    fn empty_writes_advance_visible_time(&self) -> bool {
+        false
     }
     /// Bytes held after the run.
     fn footprint(&self) -> Result<Footprint, EngineError>;

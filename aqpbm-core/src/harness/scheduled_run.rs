@@ -27,6 +27,8 @@ pub const UNPACED_REQUESTS_AHEAD_PER_SENDER: usize = 256;
 
 const COMPRESSION_THREADS: u32 = 4;
 
+const EMPTY_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ScheduledRunError {
     #[error("{0}")]
@@ -164,6 +166,8 @@ struct WriteRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     harness_late_ms: Option<f64>,
     before_first_request: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    flush_only: bool,
 }
 
 #[derive(Serialize)]
@@ -319,6 +323,7 @@ struct DataWriter {
     flush_each_write: bool,
     batch_samples: usize,
     batch_wait: Duration,
+    empty_writes_advance_visible_time: bool,
     out: JsonLinesOut,
     before: WriteTotals,
     after: WriteTotals,
@@ -417,6 +422,7 @@ impl DataWriter {
                     server_cpu_ns,
                     harness_late_ms,
                     before_first_request,
+                    flush_only: false,
                 },
             )?;
             if before_first_request {
@@ -431,16 +437,71 @@ impl DataWriter {
     }
 
     fn flush_unless_each_write_was(
-        &self,
+        &mut self,
         install: &mut dyn InstalledArm,
+        cgroup: Option<&CgroupSource>,
     ) -> Result<(), ScheduledRunError> {
         if self.flush_each_write {
             return Ok(());
         }
+        let cpu_before = cgroup_cpu(cgroup);
+        let started = Instant::now();
         install.flush().map_err(|error| ScheduledRunError::Write {
             through_ms: self.written_through_ms,
             message: error.to_string(),
-        })
+        })?;
+        let wall_ns = started.elapsed().as_nanos() as u64;
+        let server_cpu_ns = cpu_before
+            .zip(cgroup_cpu(cgroup))
+            .map(|(a, b)| b.saturating_sub(a));
+        write_line(
+            &mut self.out,
+            &WriteRecord {
+                through_ms: self.written_through_ms,
+                samples: 0,
+                wall_ns,
+                server_cpu_ns,
+                harness_late_ms: None,
+                before_first_request: true,
+                flush_only: true,
+            },
+        )?;
+        self.before.add(0, wall_ns, server_cpu_ns);
+        Ok(())
+    }
+
+    fn samples_due(&mut self, target_ms: i64) -> Result<bool, ScheduledRunError> {
+        Ok(self
+            .cursor
+            .next_ms()
+            .map_err(|error| ScheduledRunError::Write {
+                through_ms: target_ms,
+                message: format!("{error:#}"),
+            })?
+            .is_some_and(|next| next <= target_ms))
+    }
+
+    fn advance_without_samples(
+        &mut self,
+        install: &mut dyn InstalledArm,
+        target_ms: i64,
+        cgroup: Option<&CgroupSource>,
+    ) -> Result<(), ScheduledRunError> {
+        if target_ms <= self.written_through_ms {
+            return Ok(());
+        }
+        if !self.empty_writes_advance_visible_time {
+            self.written_through_ms = target_ms;
+            self.acked_through_ms.store(target_ms, Ordering::SeqCst);
+            return Ok(());
+        }
+        if self
+            .last_acked_at
+            .is_some_and(|acked| acked.elapsed() < EMPTY_WRITE_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.write_through(install, target_ms, cgroup, false)
     }
 
     fn batch_due(&mut self, target_ms: i64, now: Instant) -> Result<bool, ScheduledRunError> {
@@ -704,6 +765,19 @@ fn sorted_stats(values: &mut [f64]) -> (Option<f64>, Option<f64>) {
     (Some(p99), values.last().copied())
 }
 
+pub fn check_write_batching(settings: &ScheduledRunSettings) -> Result<(), ScheduledRunError> {
+    if settings.write_batch_samples == 0 {
+        return Err(setup("a write batch holds at least 1 sample"));
+    }
+    if settings.write_batch_samples > 1 && settings.write_flush_interval_ms == 0 {
+        return Err(setup(format!(
+            "--write-batch-samples {} needs --write-flush-interval-ms above 0: with an interval of 0 every write goes out as soon as its first sample is due, so no batch ever fills",
+            settings.write_batch_samples
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_scheduled(
     engine: &dyn EngineUnderTest,
@@ -737,9 +811,7 @@ pub fn run_scheduled(
             "more than one sender sends at the schedule's times, so it needs a speed; only with all data written before the first request may they send as fast as they can",
         ));
     }
-    if settings.write_batch_samples == 0 {
-        return Err(setup("a write batch holds at least 1 sample"));
-    }
+    check_write_batching(settings)?;
     if settings
         .speed
         .is_some_and(|speed| speed <= 0.0 || !speed.is_finite())
@@ -779,6 +851,7 @@ pub fn run_scheduled(
         flush_each_write: settings.flush_each_write,
         batch_samples: settings.write_batch_samples,
         batch_wait: Duration::from_millis(settings.write_flush_interval_ms),
+        empty_writes_advance_visible_time: install.empty_writes_advance_visible_time(),
         out: create_json_lines(&out_directory.join(&writes_file))?,
         before: WriteTotals::default(),
         after: WriteTotals::default(),
@@ -824,7 +897,7 @@ pub fn run_scheduled(
                 true,
             )?;
         }
-        writer.flush_unless_each_write_was(install.as_mut())?;
+        writer.flush_unless_each_write_was(install.as_mut(), cgroup.as_ref())?;
         if settings.senders == 1 {
             let paced_from = Instant::now();
             let first_send = requests.first().map_or(0, |request| request.send_ms);
@@ -1039,11 +1112,15 @@ fn concurrent(
             let done_tx = done_tx.clone();
             let sender = Arc::clone(&sender);
             let acked_through_ms = Arc::clone(&acked_through_ms);
+            let sender_stop = Arc::clone(&stop);
             scope.spawn(move || loop {
                 let next = work_rx.lock().expect("work lock").recv();
                 let Ok((position, paced)) = next else {
                     break;
                 };
+                if sender_stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 let request = &requests[position];
                 let picked = Instant::now();
                 let data_written_through_ms = acked_through_ms.load(Ordering::SeqCst);
@@ -1075,6 +1152,7 @@ fn concurrent(
             });
         }
         drop(done_tx);
+        drop(work_rx);
         let dispatcher_stop = Arc::clone(&stop);
         let dispatcher_recorded = Arc::clone(&recorded);
         scope.spawn(move || {
@@ -1174,7 +1252,11 @@ fn concurrent(
                 let now = Instant::now();
                 let target = pace.data_due_ms(now).min(final_target);
                 if target >= final_target || writer.batch_due(target, now)? {
-                    writer.write_through(install, target, cgroup, false)?;
+                    if target < final_target && !writer.samples_due(target)? {
+                        writer.advance_without_samples(install, target, cgroup)?;
+                    } else {
+                        writer.write_through(install, target, cgroup, false)?;
+                    }
                 }
                 let next_batch_at = writer.next_batch_at(final_target)?;
                 if target >= final_target && next_batch_at.is_none() {
@@ -1200,4 +1282,300 @@ fn concurrent(
 
 pub fn summary_path(out_directory: &Path, base_name: &str) -> PathBuf {
     out_directory.join(format!("{base_name}.scheduled.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+    use crate::harness::engine::{
+        Answers, DataFile, DataFileFormat, EngineDescription, EngineError, PlanSummary, Request,
+        StepReport,
+    };
+    use crate::harness::protocol::NoIdleCheck;
+    use crate::harness::schedule::{ScheduleFiles, ScheduleFilter};
+
+    #[derive(Default)]
+    struct Seen {
+        written: Vec<(i64, usize)>,
+        flushes: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct Recorder {
+        seen: Arc<Mutex<Seen>>,
+        flush_takes: Duration,
+        empty_writes_advance_visible_time: bool,
+    }
+
+    impl EngineUnderTest for Recorder {
+        fn description(&self) -> EngineDescription {
+            EngineDescription {
+                id: "recorder".into(),
+                version: "test".into(),
+                version_dirty: false,
+                build_profile: "test".into(),
+            }
+        }
+
+        fn cpu_accounting(&self) -> CpuAccounting {
+            CpuAccounting::NotMeasured
+        }
+
+        fn install(
+            &self,
+            _workload: &WorkloadSpec,
+            _arm: &ArmSpec,
+        ) -> Result<Box<dyn InstalledArm>, EngineError> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl InstalledArm for Recorder {
+        fn plan_summary(&self) -> PlanSummary {
+            PlanSummary::default()
+        }
+
+        fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .written
+                .push((chunk.end_ms, chunk.samples.len()));
+            Ok(StepReport::default())
+        }
+
+        fn flush(&mut self) -> Result<(), EngineError> {
+            std::thread::sleep(self.flush_takes);
+            self.seen.lock().unwrap().flushes += 1;
+            Ok(())
+        }
+
+        fn evaluate(&mut self, _at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
+            Err(EngineError("not used".into()))
+        }
+
+        fn request_sender(&self) -> Option<RequestSender> {
+            Some(Arc::new(|request: &Request| {
+                Ok(Response::Scalar {
+                    value: request.query_end_ms().to_string(),
+                })
+            }))
+        }
+
+        fn empty_writes_advance_visible_time(&self) -> bool {
+            self.empty_writes_advance_visible_time
+        }
+
+        fn footprint(&self) -> Result<Footprint, EngineError> {
+            Ok(Footprint {
+                view_bytes: 0,
+                raw_retained_bytes: 0,
+                peak_bytes: None,
+            })
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("scheduled-run-unit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn workload(root: &Path, timestamps: &[i64], send_times: &[i64]) -> WorkloadSpec {
+        std::env::set_var(
+            "ASAPBENCH_PREPARED_ROOT",
+            std::env::temp_dir().join(format!(
+                "scheduled-run-unit-prepared-{}",
+                std::process::id()
+            )),
+        );
+        let values: Vec<String> = timestamps.iter().map(|_| "1".to_string()).collect();
+        let times: Vec<String> = timestamps.iter().map(i64::to_string).collect();
+        std::fs::write(
+            root.join("data.jsonl"),
+            format!(
+                "{{\"metric\":{{\"__name__\":\"m\"}},\"values\":[{}],\"timestamps\":[{}]}}\n",
+                values.join(","),
+                times.join(",")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("queries.jsonl"),
+            "{\"id\":\"q\",\"kind\":\"instant\",\"texts\":[{\"language\":\"PromQl\",\"text\":\"m\"}],\"lookback_ms\":1000}\n",
+        )
+        .unwrap();
+        let requests: String = send_times
+            .iter()
+            .map(|ms| format!("{{\"send_ms\":{ms},\"query\":\"q\",\"time_ms\":{ms}}}\n"))
+            .collect();
+        std::fs::write(root.join("requests.jsonl"), requests).unwrap();
+        WorkloadSpec {
+            start_ms: Some(0),
+            duration_ms: timestamps.last().copied(),
+            data_files: vec![DataFile {
+                format: DataFileFormat::VictoriaMetricsJsonLines,
+                path: "data.jsonl".into(),
+                region: None,
+                sha256: None,
+            }],
+            schedule: Some(ScheduleFiles {
+                queries: Some("queries.jsonl".into()),
+                requests: Some("requests.jsonl".into()),
+                query_schedule: None,
+                filter: ScheduleFilter::default(),
+            }),
+            ..WorkloadSpec::periodic("w".into(), Vec::new(), Vec::new())
+        }
+    }
+
+    fn run(
+        engine: &Recorder,
+        root: &Path,
+        workload: &WorkloadSpec,
+        settings: &ScheduledRunSettings,
+    ) -> Result<ScheduledSummary, ScheduledRunError> {
+        let arm = ArmSpec {
+            name: "text".into(),
+            raw_data_retained: true,
+            engine_options: serde_json::json!({}),
+        };
+        let protocol = Protocol {
+            warmup_runs: 0,
+            measured_runs: 1,
+            ..Protocol::default()
+        };
+        run_scheduled(
+            engine,
+            workload,
+            root,
+            &arm,
+            settings,
+            &protocol,
+            0,
+            &mut NoIdleCheck,
+            &root.join("out"),
+            "w__text",
+        )
+    }
+
+    fn lines(path: &Path) -> Vec<serde_json::Value> {
+        let mut text = String::new();
+        zstd::stream::read::Decoder::new(File::open(path).unwrap())
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_flush_after_the_first_writes_is_timed_and_recorded_as_its_own_write() {
+        let root = scratch("flush");
+        let workload = workload(&root, &[1000, 2000, 3000], &[2000, 3000]);
+        let engine = Recorder {
+            flush_takes: Duration::from_millis(50),
+            ..Recorder::default()
+        };
+        let settings = ScheduledRunSettings {
+            flush_each_write: false,
+            ..ScheduledRunSettings::default()
+        };
+        let summary = run(&engine, &root, &workload, &settings).unwrap();
+        assert_eq!(engine.seen.lock().unwrap().flushes, 1);
+        let before = &summary.writes_before_first_request;
+        assert_eq!((before.writes, before.samples), (2, 2));
+        assert!(before.wall_ns >= 50_000_000, "{before:?}");
+        let writes = lines(&root.join("out").join(&summary.writes_file));
+        let flushes: Vec<_> = writes
+            .iter()
+            .filter(|w| w.get("flush_only") == Some(&serde_json::Value::Bool(true)))
+            .collect();
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0]["samples"], 0);
+        assert_eq!(flushes[0]["before_first_request"], true);
+        assert_eq!(flushes[0]["through_ms"], 2000);
+        assert!(flushes[0]["wall_ns"].as_u64().unwrap() >= 50_000_000);
+    }
+
+    fn empty_writes_during_a_gap(empty_writes_advance_visible_time: bool) -> Vec<(i64, usize)> {
+        let name = format!("gap-{empty_writes_advance_visible_time}");
+        let root = scratch(&name);
+        let workload = workload(&root, &[1000, 2000, 6000], &[2000, 6000]);
+        let engine = Recorder {
+            empty_writes_advance_visible_time,
+            ..Recorder::default()
+        };
+        let settings = ScheduledRunSettings {
+            speed: Some(2.0),
+            senders: 2,
+            ..ScheduledRunSettings::default()
+        };
+        run(&engine, &root, &workload, &settings).unwrap();
+        let written = std::mem::take(&mut engine.seen.lock().unwrap().written);
+        written[1..].to_vec()
+    }
+
+    #[test]
+    fn a_data_gap_sends_no_empty_writes_unless_the_engine_needs_time_to_advance() {
+        let written = empty_writes_during_a_gap(false);
+        assert_eq!(written, vec![(6000, 1)]);
+        let written = empty_writes_during_a_gap(true);
+        let empty = written.iter().filter(|(_, samples)| *samples == 0).count();
+        assert!((1..=3).contains(&empty), "{written:?}");
+        assert_eq!(written.last(), Some(&(6000, 1)));
+    }
+
+    #[test]
+    fn write_batches_without_a_flush_interval_are_refused() {
+        let root = scratch("batching");
+        let workload = workload(&root, &[1000, 2000], &[2000]);
+        let settings = ScheduledRunSettings {
+            write_batch_samples: 10,
+            ..ScheduledRunSettings::default()
+        };
+        let error = run(&Recorder::default(), &root, &workload, &settings)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--write-batch-samples") && error.contains("--write-flush-interval-ms"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_failing_collector_ends_the_run_with_its_error_while_the_queue_is_full() {
+        let root = scratch("collector");
+        let send_times: Vec<i64> = (0..2000).map(|n| 2000 + n).collect();
+        let workload = workload(&root, &[1000, 2000], &send_times);
+        std::fs::create_dir_all(
+            root.join("out")
+                .join("w__text.server-cpu-by-second.jsonl.zst"),
+        )
+        .unwrap();
+        let settings = ScheduledRunSettings {
+            written_through: WrittenThrough::DataEnd,
+            senders: 2,
+            ..ScheduledRunSettings::default()
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        let run_root = root.clone();
+        std::thread::spawn(move || {
+            let ran = run(&Recorder::default(), &run_root, &workload, &settings);
+            let _ = done_tx.send(ran);
+        });
+        let ran = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the run ends");
+        let error = ran.unwrap_err();
+        assert!(
+            matches!(&error, ScheduledRunError::Record(message) if message.contains("server-cpu-by-second")),
+            "{error}"
+        );
+    }
 }
