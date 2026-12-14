@@ -1616,7 +1616,7 @@ SCHEDULED_FOLDER = "Scheduled workloads"
 
 def scheduled_run():
     return ('( $r := $[benchmark="scheduled" and workload="${workload}" and scope="${scope}" and arm="${arm}"]; '
-            '$r[start = $max($r.start)] )')
+            '$s := $sort($r, function($a, $b) { $a.start < $b.start }); $s[0] )')
 
 
 def scheduled_table(board, title, description, list_name, fields, x, y, w, h, units=None):
