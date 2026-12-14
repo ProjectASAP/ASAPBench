@@ -1,5 +1,7 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aqpbm_core::harness::data::SampleChunk;
@@ -105,10 +107,58 @@ pub fn is_bare_selector(text: &str) -> bool {
     name_ok && matchers_ok && (!name.is_empty() || matchers.is_some())
 }
 
+pub fn encoders_for(connections: usize) -> Vec<RemoteWriteEncoder> {
+    (0..connections.max(1))
+        .map(|_| RemoteWriteEncoder::default())
+        .collect()
+}
+
+fn connection_of(labels: &SeriesLabels, connections: usize) -> usize {
+    let mut hasher = std::hash::DefaultHasher::new();
+    labels.hash(&mut hasher);
+    (hasher.finish() % connections as u64) as usize
+}
+
+fn write_over_connections(
+    agent: &ureq::Agent,
+    base: &str,
+    encoders: &mut [RemoteWriteEncoder],
+    samples: &[aqpbm_core::harness::data::Sample],
+) -> Result<(), EngineError> {
+    let connections = encoders.len();
+    let mut parts: Vec<Vec<aqpbm_core::harness::data::Sample>> = vec![Vec::new(); connections];
+    let mut connection_of_series: HashMap<usize, usize> = HashMap::new();
+    for sample in samples {
+        let connection = *connection_of_series
+            .entry(Arc::as_ptr(&sample.labels) as usize)
+            .or_insert_with(|| connection_of(&sample.labels, connections));
+        parts[connection].push(sample.clone());
+    }
+    std::thread::scope(|scope| {
+        let writes: Vec<_> = encoders
+            .iter_mut()
+            .zip(&parts)
+            .filter(|(_, part)| !part.is_empty())
+            .map(|(encoder, part)| {
+                scope.spawn(move || {
+                    for batch in part.chunks(BATCH_SAMPLES) {
+                        send_until_accepted(agent, base, &encoder.encode(batch))
+                            .map_err(|error| EngineError(format!("{error:#}")))?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        writes
+            .into_iter()
+            .try_for_each(|write| write.join().expect("a write thread"))
+    })
+}
+
 pub fn write_chunk(
     agent: &ureq::Agent,
     base: &str,
-    encoder: &mut RemoteWriteEncoder,
+    encoders: &mut [RemoteWriteEncoder],
     chunk: &SampleChunk,
     replay: Option<&mut Replay>,
 ) -> Result<(), EngineError> {
@@ -120,6 +170,10 @@ pub fn write_chunk(
             samples.sort_by_key(|sample| sample.ts_ms);
             Cow::Owned(samples)
         };
+    if replay.is_none() && encoders.len() > 1 {
+        return write_over_connections(agent, base, encoders, &samples);
+    }
+    let encoder = &mut encoders[0];
     let mut send = |batch: &[aqpbm_core::harness::data::Sample]| {
         send_until_accepted(agent, base, &encoder.encode(batch))
             .map(|_| ())
@@ -268,11 +322,11 @@ mod tests {
         let sorted = vec![sample(&a, 1, 1.0), sample(&b, 2, 2.0), sample(&a, 3, 3.0)];
         let shuffled = vec![sample(&a, 3, 3.0), sample(&a, 1, 1.0), sample(&b, 2, 2.0)];
         let agent = ureq::AgentBuilder::new().build();
-        let mut encoder = RemoteWriteEncoder::default();
+        let mut encoders = encoders_for(1);
         for samples in [sorted, shuffled] {
             let (url, bodies) = receiver();
             let chunk = SampleChunk { end_ms: 3, samples };
-            write_chunk(&agent, &url, &mut encoder, &chunk, None).unwrap();
+            write_chunk(&agent, &url, &mut encoders, &chunk, None).unwrap();
             let mut points = written_points(&bodies.lock().unwrap());
             points.sort_by(|x, y| x.0.cmp(&y.0));
             assert_eq!(
@@ -282,6 +336,60 @@ mod tests {
                     ("a".to_string(), 3, 3.0),
                     ("b".to_string(), 2, 2.0)
                 ]
+            );
+        }
+    }
+
+    #[test]
+    fn several_connections_write_every_sample_once_and_each_series_in_time_order() {
+        let series: Vec<Arc<SeriesLabels>> = (0..20)
+            .map(|n| {
+                Arc::new(SeriesLabels::from([(
+                    "__name__".to_string(),
+                    format!("m{n:02}"),
+                )]))
+            })
+            .collect();
+        let samples: Vec<Sample> = (0..25_000i64)
+            .map(|n| Sample {
+                labels: Arc::clone(&series[(n % 20) as usize]),
+                ts_ms: n,
+                value: n as f64,
+            })
+            .collect();
+        let (url, bodies) = receiver();
+        let agent = ureq::AgentBuilder::new().build();
+        let mut encoders = encoders_for(4);
+        let chunk = SampleChunk {
+            end_ms: 25_000,
+            samples,
+        };
+        write_chunk(&agent, &url, &mut encoders, &chunk, None).unwrap();
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies.len() >= 4, "{}", bodies.len());
+        let mut times_of_series: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for body in bodies.iter() {
+            for (name, ts, _) in written_points(std::slice::from_ref(body)) {
+                times_of_series.entry(name).or_default().push(ts);
+            }
+        }
+        assert_eq!(times_of_series.len(), 20);
+        assert_eq!(
+            times_of_series.values().map(Vec::len).sum::<usize>(),
+            25_000
+        );
+        assert!(times_of_series
+            .values()
+            .all(|times| times.windows(2).all(|pair| pair[0] < pair[1])));
+        let connections: std::collections::BTreeSet<usize> = series
+            .iter()
+            .map(|labels| connection_of(labels, 4))
+            .collect();
+        assert!(connections.len() > 1);
+        for labels in &series {
+            assert_eq!(
+                connection_of(labels, 4),
+                connection_of(&(**labels).clone(), 4)
             );
         }
     }

@@ -12,7 +12,7 @@ use aqpbm_core::harness::engine::{
 use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
+    ask_every_query, check_speed, encoders_for, queries_to_ask, write_chunk, QueryToAsk, Replay,
 };
 use crate::prometheus_api::remote_write::RemoteWriteEncoder;
 use aqpbm_core::harness::protocol::Protocol;
@@ -23,6 +23,7 @@ pub struct AsapqueryBackendServer {
     pub cgroup: Option<CgroupSource>,
     pub request_timeout: Duration,
     pub speed: Option<f64>,
+    pub write_connections: usize,
 }
 
 pub struct AsapqueryBackendEngine {
@@ -46,6 +47,7 @@ impl AsapqueryBackendConnection {
         AsapqueryBackendConnection {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
+                .max_idle_connections_per_host(64)
                 .timeout(request_timeout)
                 .build(),
             base: url.trim_end_matches('/').to_string(),
@@ -175,7 +177,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
                 .server
                 .speed
                 .map(|speed| Replay::new(speed, workload.data_start_ms().unwrap_or(0))),
-            encoder: RemoteWriteEncoder::default(),
+            encoders: encoders_for(self.server.write_connections),
         }))
     }
 }
@@ -184,7 +186,7 @@ struct AsapqueryBackendArm {
     connection: AsapqueryBackendConnection,
     queries: Vec<QueryToAsk>,
     replay: Option<Replay>,
-    encoder: RemoteWriteEncoder,
+    encoders: Vec<RemoteWriteEncoder>,
 }
 
 impl InstalledArm for AsapqueryBackendArm {
@@ -196,7 +198,7 @@ impl InstalledArm for AsapqueryBackendArm {
         write_chunk(
             &self.connection.agent,
             &self.connection.base,
-            &mut self.encoder,
+            &mut self.encoders,
             chunk,
             self.replay.as_mut(),
         )?;
@@ -269,6 +271,12 @@ pub struct AsapqueryBackendOptions {
         help = "How long one HTTP request to the server may take, in seconds: a write, a mark that data is written through a time, or a query"
     )]
     pub request_timeout_seconds: u64,
+    #[arg(
+        long,
+        default_value_t = 1,
+        help = "Write each chunk over this many connections at once; a series always goes over the same one, so its samples stay in time order (arms without a plan file, written without --speed)"
+    )]
+    pub write_connections: usize,
 }
 
 pub fn periodic_queries(
@@ -288,11 +296,15 @@ pub fn periodic_queries(
         );
     }
     check_speed(options.speed)?;
+    if options.write_connections == 0 {
+        anyhow::bail!("--write-connections must be at least 1");
+    }
     let mut engine = AsapqueryBackendEngine::new(AsapqueryBackendServer {
         url,
         cgroup,
         request_timeout: Duration::from_secs(options.request_timeout_seconds),
         speed: options.speed,
+        write_connections: options.write_connections,
     })?;
     engine.restart_command = options.asapquery_backend_restart_command;
     Ok(Box::new(engine))

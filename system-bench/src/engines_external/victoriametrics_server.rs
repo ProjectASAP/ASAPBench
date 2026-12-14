@@ -73,7 +73,7 @@ use super::victoriametrics::{
 };
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, check_speed, queries_to_ask, write_chunk, QueryToAsk, Replay,
+    ask_every_query, check_speed, encoders_for, queries_to_ask, write_chunk, QueryToAsk, Replay,
 };
 use crate::prometheus_api::remote_write::RemoteWriteEncoder;
 use aqpbm_core::harness::protocol::Protocol;
@@ -93,6 +93,7 @@ pub struct VictoriaMetricsServer {
     /// How long one request may take, e.g. 600 s.
     pub request_timeout: Duration,
     pub speed: Option<f64>,
+    pub write_connections: usize,
 }
 
 /// A VictoriaMetrics server; see the module docs.
@@ -199,7 +200,7 @@ impl VictoriaMetricsEngine {
                 .server
                 .speed
                 .map(|speed| Replay::new(speed, data_start_ms(workload))),
-            encoder: RemoteWriteEncoder::default(),
+            encoders: encoders_for(self.server.write_connections),
         };
         installed.delete_series()?;
         installed.http.force_flush()?;
@@ -996,7 +997,7 @@ struct VictoriaMetricsQueryTextArm {
     metrics: Vec<String>,
     data_bytes_at_install: u64,
     replay: Option<Replay>,
-    encoder: RemoteWriteEncoder,
+    encoders: Vec<RemoteWriteEncoder>,
 }
 
 impl VictoriaMetricsQueryTextArm {
@@ -1034,7 +1035,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
         write_chunk(
             &self.http.agent,
             &self.http.url,
-            &mut self.encoder,
+            &mut self.encoders,
             chunk,
             self.replay.as_mut(),
         )?;
@@ -1127,6 +1128,7 @@ impl VictoriaMetricsConnection {
         VictoriaMetricsConnection {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
+                .max_idle_connections_per_host(64)
                 .timeout(timeout)
                 .build(),
             url: url.trim_end_matches('/').to_string(),
@@ -1202,6 +1204,12 @@ pub struct VictoriaMetricsOptions {
         help = "How long one HTTP request to the server may take, in seconds: a write, a mark that data is written through a time, or a query"
     )]
     pub request_timeout_seconds: u64,
+    #[arg(
+        long,
+        default_value_t = 1,
+        help = "Write each chunk over this many connections at once; a series always goes over the same one, so its samples stay in time order (arms without a plan file, written without --speed)"
+    )]
+    pub write_connections: usize,
 }
 
 pub fn periodic_queries(
@@ -1221,12 +1229,16 @@ pub fn periodic_queries(
         );
     }
     check_speed(options.speed)?;
+    if options.write_connections == 0 {
+        anyhow::bail!("--write-connections must be at least 1");
+    }
     let mut engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
         url,
         cgroup,
         stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
         request_timeout: Duration::from_secs(options.request_timeout_seconds),
         speed: options.speed,
+        write_connections: options.write_connections,
     })?;
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
     engine.restart_command = options.victoriametrics_restart_command;

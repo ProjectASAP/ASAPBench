@@ -115,15 +115,16 @@ class ScheduledFlagsTest(unittest.TestCase):
         settings = dict(written_through="send-time", written_through_lag_ms=0, senders=4,
                         idle_check_interval_ms=1000, speed=None, request_timeout_seconds=None,
                         harness_late_limit_ms=None, flush_each_write=None, write_batch_samples=None,
-                        write_flush_interval_ms=None)
+                        write_flush_interval_ms=None, write_connections=None)
         settings.update(given)
         return [str(flag) for flag in scheduled.scheduled_flags(argparse.Namespace(**settings))]
 
     def test_write_settings_are_passed_only_when_given(self):
         self.assertFalse(any(flag.startswith("--write-") or flag == "--flush-each-write" for flag in self.flags()))
-        flags = self.flags(flush_each_write="false", write_batch_samples=10000, write_flush_interval_ms=1000)
-        self.assertEqual(flags[-6:], ["--flush-each-write", "false", "--write-batch-samples", "10000",
-                                      "--write-flush-interval-ms", "1000"])
+        flags = self.flags(flush_each_write="false", write_batch_samples=10000, write_flush_interval_ms=1000,
+                           write_connections=8)
+        self.assertEqual(flags[-8:], ["--flush-each-write", "false", "--write-batch-samples", "10000",
+                                      "--write-flush-interval-ms", "1000", "--write-connections", "8"])
 
 
 class RecordsTest(unittest.TestCase):

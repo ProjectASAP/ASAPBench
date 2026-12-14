@@ -284,6 +284,8 @@ def scheduled_flags(args):
         flags += ["--write-batch-samples", args.write_batch_samples]
     if args.write_flush_interval_ms is not None:
         flags += ["--write-flush-interval-ms", args.write_flush_interval_ms]
+    if args.write_connections is not None:
+        flags += ["--write-connections", args.write_connections]
     return flags
 
 
@@ -528,6 +530,7 @@ def settings_of(args):
             "backend_flags": args.backend_flag, "request_timeout_seconds": args.request_timeout_seconds,
             "harness_late_limit_ms": args.harness_late_limit_ms, "flush_each_write": args.flush_each_write,
             "write_batch_samples": args.write_batch_samples, "write_flush_interval_ms": args.write_flush_interval_ms,
+            "write_connections": args.write_connections,
             "reference_requests": args.reference_requests, "victoriametrics_only": args.victoriametrics_only}
 
 
@@ -575,6 +578,9 @@ def main(argv=None):
     parser.add_argument("--write-flush-interval-ms", type=int,
                         help="with more than one sender: after the first request, write at the latest this many ms "
                              "after the earliest unwritten data came due; default 0")
+    parser.add_argument("--write-connections", type=int,
+                        help="write each chunk to both systems over this many connections at once, a series always "
+                             "over the same one; default 1")
     parser.add_argument("--reference-requests",
                         help="a requests.jsonl.zst of an earlier run of the same schedule, such as one with "
                              "--written-through data-end, that both systems' answers are compared against; "

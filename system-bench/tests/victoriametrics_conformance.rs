@@ -57,6 +57,7 @@ fn engine() -> VictoriaMetricsEngine {
         ),
         request_timeout: Duration::from_secs(60),
         speed: None,
+        write_connections: 1,
     })
     .expect("the server answers")
 }

@@ -265,6 +265,7 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
         cgroup: Some(cgroup()),
         request_timeout: Duration::from_secs(5),
         speed: None,
+        write_connections: 1,
     })
     .unwrap();
     let with_plan = ArmSpec {
@@ -418,6 +419,7 @@ fn two_answers_for_one_series_are_refused() {
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
         speed: None,
+        write_connections: 1,
     })
     .unwrap();
     let mut arm = engine
@@ -436,6 +438,7 @@ fn a_query_is_asked_only_from_its_own_window_when_the_workload_says_so() {
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
         speed: None,
+        write_connections: 1,
     })
     .unwrap();
     let mut spec = workload();
@@ -475,6 +478,7 @@ fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
         speed: None,
+        write_connections: 1,
     })
     .unwrap();
     let with_plan = ArmSpec {
@@ -647,6 +651,7 @@ fn a_server_without_a_cgroup_is_run_with_cpu_and_memory_not_measured() {
         stream_aggregation_config: Some(std::env::temp_dir().join("stream-aggregation.yaml")),
         request_timeout: Duration::from_secs(5),
         speed: None,
+        write_connections: 1,
     })
     .unwrap();
     assert_eq!(victoriametrics.cpu_accounting(), CpuAccounting::NotMeasured);
@@ -669,6 +674,7 @@ fn a_server_without_a_cgroup_is_run_with_cpu_and_memory_not_measured() {
         cgroup: None,
         request_timeout: Duration::from_secs(5),
         speed: None,
+        write_connections: 1,
     })
     .unwrap();
     assert_eq!(backend.cpu_accounting(), CpuAccounting::NotMeasured);
