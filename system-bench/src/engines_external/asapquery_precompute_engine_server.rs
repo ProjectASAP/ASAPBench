@@ -175,7 +175,13 @@ impl InstalledArm for AsapqueryPrecomputeEngineArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(&self.agent, &self.base, &mut self.encoder, chunk, None)?;
+        write_chunk(
+            &self.agent,
+            &self.base,
+            std::slice::from_mut(&mut self.encoder),
+            chunk,
+            None,
+        )?;
         Ok(StepReport::default())
     }
 
