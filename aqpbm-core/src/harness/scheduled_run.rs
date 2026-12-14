@@ -9,16 +9,19 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::harness::cgroup::{CgroupMemory, CgroupSource};
+use crate::harness::cgroup::CgroupMemory;
 use crate::harness::data::SampleChunk;
 use crate::harness::engine::{
-    ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestError, RequestSender,
-    Response, WorkloadSpec,
+    ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestError,
+    RequestExchange, RequestSender, TransferredBytes, WorkloadSpec,
 };
 use crate::harness::prepared_data::{PrepareOptions, PreparedSet, ReadAhead};
 use crate::harness::protocol::{LoadProbe, Protocol};
 use crate::harness::schedule::{
     read_schedule, ScheduledRequest, ScheduledRunSettings, WrittenThrough,
+};
+use crate::harness::server_machines::{
+    HostAccess, InterfaceCounters, NetworkInterface, NetworkSampler, ServerCgroups, ServerComponent,
 };
 
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -55,15 +58,29 @@ pub struct WriteTotals {
     pub wall_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cpu_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_bytes: Option<u64>,
 }
 
 impl WriteTotals {
-    fn add(&mut self, samples: u64, wall_ns: u64, server_cpu_ns: Option<u64>) {
+    fn add(
+        &mut self,
+        samples: u64,
+        wall_ns: u64,
+        server_cpu_ns: Option<u64>,
+        transferred: Option<TransferredBytes>,
+    ) {
         self.writes += 1;
         self.samples += samples;
         self.wall_ns += wall_ns;
         if let Some(cpu) = server_cpu_ns {
             *self.server_cpu_ns.get_or_insert(0) += cpu;
+        }
+        if let Some(bytes) = transferred {
+            *self.sent_bytes.get_or_insert(0) += bytes.sent_bytes;
+            *self.received_bytes.get_or_insert(0) += bytes.received_bytes;
         }
     }
 }
@@ -83,6 +100,35 @@ pub struct RequestTotals {
     pub wall_ms_sum: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cpu_ms_sum: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_bytes_sum: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_bytes_sum: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkTotals {
+    pub machine: String,
+    pub interface: String,
+    pub received_bytes: u64,
+    pub sent_bytes: u64,
+    pub seconds: f64,
+    pub received_bytes_per_second: f64,
+    pub sent_bytes_per_second: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentTotals {
+    pub component: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cpu_ns_whole_run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_memory_before: Option<CgroupMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_memory_after: Option<CgroupMemory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +193,14 @@ pub struct ScheduledSummary {
     pub server_memory_before: Option<CgroupMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_memory_after: Option<CgroupMemory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_components: Vec<ComponentTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_bytes: Option<TransferredBytes>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network: Vec<NetworkTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footprint: Option<Footprint>,
     pub wall_seconds: f64,
@@ -165,6 +219,10 @@ struct WriteRecord {
     server_cpu_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     harness_late_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sent_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received_bytes: Option<u64>,
     before_first_request: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     flush_only: bool,
@@ -179,13 +237,14 @@ enum Outcome<'a> {
 
 type Answer = Result<Box<RawValue>, RequestError>;
 
-fn answer_of(outcome: Result<Response, RequestError>) -> Answer {
-    outcome.and_then(|response| {
+fn answer_of(exchange: RequestExchange) -> (Answer, Option<TransferredBytes>) {
+    let answer = exchange.outcome.and_then(|response| {
         serde_json::value::to_raw_value(&response).map_err(|error| RequestError {
             status: None,
             message: format!("writing the answer as JSON: {error}"),
         })
-    })
+    });
+    (answer, exchange.transferred_bytes)
 }
 
 #[derive(Serialize)]
@@ -210,6 +269,10 @@ struct RequestRecord<'a> {
     wall_ns: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     server_cpu_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sent_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received_bytes: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     core_busy: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -241,10 +304,8 @@ fn finish_json_lines(out: JsonLinesOut) -> Result<(), ScheduledRunError> {
         .map_err(record_error)
 }
 
-fn cgroup_cpu(source: Option<&CgroupSource>) -> Option<u64> {
-    source
-        .and_then(|source| source.cpu().ok())
-        .map(|cpu| cpu.usage_ns)
+fn cgroup_cpu(cgroups: Option<&ServerCgroups>) -> Option<u64> {
+    cgroups.and_then(ServerCgroups::cpu_ns)
 }
 
 #[derive(Default)]
@@ -254,6 +315,7 @@ struct Group {
     failed: u64,
     wall_ns: Vec<u64>,
     server_cpu_ns: Option<u64>,
+    transferred: Option<TransferredBytes>,
 }
 
 fn percentile(sorted: &[u64], fraction: f64) -> f64 {
@@ -281,6 +343,8 @@ fn group_totals(groups: BTreeMap<(String, &'static str), Group>) -> Vec<RequestT
                 wall_ms_max: percentile(&group.wall_ns, 1.0),
                 wall_ms_sum: group.wall_ns.iter().sum::<u64>() as f64 / 1e6,
                 server_cpu_ms_sum: group.server_cpu_ns.map(|ns| ns as f64 / 1e6),
+                sent_bytes_sum: group.transferred.map(|bytes| bytes.sent_bytes),
+                received_bytes_sum: group.transferred.map(|bytes| bytes.received_bytes),
             }
         })
         .collect()
@@ -338,7 +402,7 @@ impl DataWriter {
         &mut self,
         install: &mut dyn InstalledArm,
         target_ms: i64,
-        cgroup: Option<&CgroupSource>,
+        cgroup: Option<&ServerCgroups>,
         before_first_request: bool,
     ) -> Result<(), ScheduledRunError> {
         let write_error = |error: anyhow::Error| ScheduledRunError::Write {
@@ -388,14 +452,13 @@ impl DataWriter {
                     .map_or(batch_ready, |acked| acked.max(batch_ready));
                 started.saturating_duration_since(ready).as_secs_f64() * 1000.0
             });
-            install
+            let transferred = install
                 .ingest(&chunk)
-                .and_then(|_| {
+                .and_then(|report| {
                     if self.flush_each_write {
-                        install.flush()
-                    } else {
-                        Ok(())
+                        install.flush()?;
                     }
+                    Ok(report.transferred_bytes)
                 })
                 .map_err(|error| ScheduledRunError::Write {
                     through_ms: end_ms,
@@ -421,14 +484,16 @@ impl DataWriter {
                     wall_ns,
                     server_cpu_ns,
                     harness_late_ms,
+                    sent_bytes: transferred.map(|bytes| bytes.sent_bytes),
+                    received_bytes: transferred.map(|bytes| bytes.received_bytes),
                     before_first_request,
                     flush_only: false,
                 },
             )?;
             if before_first_request {
-                self.before.add(count, wall_ns, server_cpu_ns);
+                self.before.add(count, wall_ns, server_cpu_ns, transferred);
             } else {
-                self.after.add(count, wall_ns, server_cpu_ns);
+                self.after.add(count, wall_ns, server_cpu_ns, transferred);
             }
             if !more {
                 return Ok(());
@@ -439,7 +504,7 @@ impl DataWriter {
     fn flush_unless_each_write_was(
         &mut self,
         install: &mut dyn InstalledArm,
-        cgroup: Option<&CgroupSource>,
+        cgroup: Option<&ServerCgroups>,
     ) -> Result<(), ScheduledRunError> {
         if self.flush_each_write {
             return Ok(());
@@ -462,11 +527,13 @@ impl DataWriter {
                 wall_ns,
                 server_cpu_ns,
                 harness_late_ms: None,
+                sent_bytes: None,
+                received_bytes: None,
                 before_first_request: true,
                 flush_only: true,
             },
         )?;
-        self.before.add(0, wall_ns, server_cpu_ns);
+        self.before.add(0, wall_ns, server_cpu_ns, None);
         Ok(())
     }
 
@@ -485,7 +552,7 @@ impl DataWriter {
         &mut self,
         install: &mut dyn InstalledArm,
         target_ms: i64,
-        cgroup: Option<&CgroupSource>,
+        cgroup: Option<&ServerCgroups>,
     ) -> Result<(), ScheduledRunError> {
         if target_ms <= self.written_through_ms {
             return Ok(());
@@ -577,6 +644,7 @@ struct RequestLog {
     harness_late: Vec<f64>,
     queued: Vec<f64>,
     data_behind: Vec<f64>,
+    transferred: Option<TransferredBytes>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -591,6 +659,7 @@ struct SentTiming {
 struct Finished {
     position: usize,
     outcome: Answer,
+    transferred: Option<TransferredBytes>,
     wall_ns: u64,
     timing: Option<SentTiming>,
 }
@@ -610,6 +679,7 @@ impl RequestLog {
             self.record(
                 request,
                 &held.outcome,
+                held.transferred,
                 held.wall_ns,
                 None,
                 None,
@@ -646,6 +716,8 @@ impl RequestLog {
                 data_behind_ms: None,
                 wall_ns: 0,
                 server_cpu_ns: None,
+                sent_bytes: None,
+                received_bytes: None,
                 core_busy: false,
                 window_before_data,
                 outcome: Outcome::Failed {
@@ -661,6 +733,7 @@ impl RequestLog {
         &mut self,
         request: &ScheduledRequest,
         outcome: &Answer,
+        transferred: Option<TransferredBytes>,
         wall_ns: u64,
         server_cpu_ns: Option<u64>,
         sent_late_ms: Option<f64>,
@@ -685,6 +758,10 @@ impl RequestLog {
         group.wall_ns.push(wall_ns);
         if let Some(cpu) = server_cpu_ns {
             *group.server_cpu_ns.get_or_insert(0) += cpu;
+        }
+        if let Some(bytes) = transferred {
+            group.transferred.get_or_insert_default().add(bytes);
+            self.transferred.get_or_insert_default().add(bytes);
         }
         let outcome = match outcome {
             Ok(response) => {
@@ -723,6 +800,8 @@ impl RequestLog {
                 data_behind_ms: sent.map(|timing| timing.data_behind_ms),
                 wall_ns,
                 server_cpu_ns,
+                sent_bytes: transferred.map(|bytes| bytes.sent_bytes),
+                received_bytes: transferred.map(|bytes| bytes.received_bytes),
                 core_busy,
                 window_before_data,
                 outcome,
@@ -836,14 +915,41 @@ pub fn run_scheduled(
     std::fs::create_dir_all(out_directory).map_err(record_error)?;
     let requests_file = format!("{base_name}.requests.jsonl.zst");
     let writes_file = format!("{base_name}.writes.jsonl.zst");
-    let cgroup = match engine.cpu_accounting() {
-        CpuAccounting::Cgroup(source) => Some(source),
-        _ => None,
+    let named_components = engine.server_components();
+    let cgroup = if named_components.is_empty() {
+        match engine.cpu_accounting() {
+            CpuAccounting::Cgroup(source) => Some(ServerCgroups {
+                components: vec![ServerComponent {
+                    name: "server".into(),
+                    machine: "server".into(),
+                    cgroup: source,
+                }],
+            }),
+            _ => None,
+        }
+    } else {
+        Some(ServerCgroups {
+            components: named_components.clone(),
+        })
     };
-    let memory_before = cgroup.as_ref().and_then(|source| source.memory().ok());
+    let mut network = open_network_sampler(engine, settings)?;
+    let memory_before = cgroup.as_ref().and_then(ServerCgroups::memory);
+    let components_before: Vec<(Option<u64>, Option<CgroupMemory>)> =
+        named_components.iter().map(component_reading).collect();
     let cpu_at_start = cgroup_cpu(cgroup.as_ref());
+    let mut network_error = None;
+    let network_at_start = network.as_mut().and_then(|sampler| match sampler.read() {
+        Ok(counters) => Some((Instant::now(), counters)),
+        Err(error) => {
+            network_error = Some(error.to_string());
+            None
+        }
+    });
     let started = Instant::now();
     let mut install = engine.install(workload, arm).map_err(setup)?;
+    install
+        .route_series_by_region(&|| set.series_regions())
+        .map_err(setup)?;
     let mut writer = DataWriter {
         cursor: ReadAhead::new(cursor, settings.samples_per_write.max(1).saturating_mul(2)),
         written_through_ms: after_ms,
@@ -873,6 +979,7 @@ pub fn run_scheduled(
         harness_late: Vec::new(),
         queued: Vec::new(),
         data_behind: Vec::new(),
+        transferred: None,
         window_before_data: 0,
         core_busy: 0,
     };
@@ -922,15 +1029,16 @@ pub fn run_scheduled(
                 let busy = idle.check(probe, core)?;
                 let cpu_before = cgroup_cpu(cgroup.as_ref());
                 let asked = Instant::now();
-                let outcome = install.execute(&request.request);
+                let exchange = install.execute(&request.request);
                 let wall_ns = asked.elapsed().as_nanos() as u64;
-                let outcome = answer_of(outcome);
+                let (outcome, transferred) = answer_of(exchange);
                 let server_cpu_ns = cpu_before
                     .zip(cgroup_cpu(cgroup.as_ref()))
                     .map(|(a, b)| b.saturating_sub(a));
                 log.record(
                     request,
                     &outcome,
+                    transferred,
                     wall_ns,
                     server_cpu_ns,
                     sent_late_ms,
@@ -952,6 +1060,7 @@ pub fn run_scheduled(
                 settings,
                 sender,
                 cgroup.as_ref(),
+                network.as_mut(),
                 &window_before,
                 &out_directory.join(&by_second),
             )?;
@@ -973,6 +1082,7 @@ pub fn run_scheduled(
                 Some(held) => log.record(
                     request,
                     &held.outcome,
+                    held.transferred,
                     held.wall_ns,
                     None,
                     None,
@@ -993,10 +1103,37 @@ pub fn run_scheduled(
         Some(_) => None,
         None => Some(install.footprint().map_err(setup)?),
     };
-    let memory_after = cgroup.as_ref().and_then(|source| source.memory().ok());
+    let memory_after = cgroup.as_ref().and_then(ServerCgroups::memory);
     let server_cpu_ns_whole_run = cpu_at_start
         .zip(cgroup_cpu(cgroup.as_ref()))
         .map(|(a, b)| b.saturating_sub(a));
+    let server_components = named_components
+        .iter()
+        .zip(components_before)
+        .map(|(component, (cpu_before, memory_before))| {
+            let (cpu_after, memory_after) = component_reading(component);
+            ComponentTotals {
+                component: component.name.clone(),
+                machine: component.machine.clone(),
+                server_cpu_ns_whole_run: cpu_before
+                    .zip(cpu_after)
+                    .map(|(a, b)| b.saturating_sub(a)),
+                server_memory_before: memory_before,
+                server_memory_after: memory_after,
+            }
+        })
+        .collect();
+    let network_totals = match (network.as_mut(), network_at_start) {
+        (Some(sampler), Some((start_at, start))) => match sampler.read() {
+            Ok(end) => network_totals_of(sampler, &start, &end, start_at.elapsed()),
+            Err(error) => {
+                network_error.get_or_insert(error.to_string());
+                Vec::new()
+            }
+        },
+        _ => Vec::new(),
+    };
+    drop(network);
     drop(install);
     finish_json_lines(writer.out)?;
     finish_json_lines(log.out)?;
@@ -1050,6 +1187,10 @@ pub fn run_scheduled(
         server_cpu_ns_whole_run,
         server_memory_before: memory_before,
         server_memory_after: memory_after,
+        server_components,
+        request_bytes: log.transferred,
+        network: network_totals,
+        network_error,
         footprint,
         wall_seconds: started.elapsed().as_secs_f64(),
         requests_file,
@@ -1071,6 +1212,78 @@ struct SecondRecord {
     server_cpu_ns: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     server_memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    network: Vec<InterfaceSecond>,
+}
+
+#[derive(Serialize)]
+struct InterfaceSecond {
+    machine: String,
+    interface: String,
+    received_bytes: u64,
+    sent_bytes: u64,
+}
+
+fn component_reading(component: &ServerComponent) -> (Option<u64>, Option<CgroupMemory>) {
+    (
+        component.cgroup.cpu().ok().map(|cpu| cpu.usage_ns),
+        component.cgroup.memory().ok(),
+    )
+}
+
+fn open_network_sampler(
+    engine: &dyn EngineUnderTest,
+    settings: &ScheduledRunSettings,
+) -> Result<Option<NetworkSampler>, ScheduledRunError> {
+    let mut interfaces = engine.network_interfaces();
+    interfaces.extend(
+        settings
+            .network_interfaces
+            .iter()
+            .map(|interface| NetworkInterface {
+                machine: "local".into(),
+                access: HostAccess::Local,
+                interface: interface.clone(),
+            }),
+    );
+    if interfaces.is_empty() {
+        return Ok(None);
+    }
+    NetworkSampler::open(interfaces)
+        .map(Some)
+        .map_err(|error| setup(format!("network sampling: {error}")))
+}
+
+fn network_totals_of(
+    sampler: &NetworkSampler,
+    start: &[InterfaceCounters],
+    end: &[InterfaceCounters],
+    elapsed: Duration,
+) -> Vec<NetworkTotals> {
+    let seconds = elapsed.as_secs_f64();
+    sampler
+        .interfaces()
+        .zip(start.iter().zip(end))
+        .map(|(interface, (start, end))| {
+            let moved = end.since(start);
+            let per_second = |bytes: u64| {
+                if seconds > 0.0 {
+                    bytes as f64 / seconds
+                } else {
+                    0.0
+                }
+            };
+            NetworkTotals {
+                machine: interface.machine.clone(),
+                interface: interface.interface.clone(),
+                received_bytes: moved.received_bytes,
+                sent_bytes: moved.sent_bytes,
+                seconds,
+                received_bytes_per_second: per_second(moved.received_bytes),
+                sent_bytes_per_second: per_second(moved.sent_bytes),
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1081,7 +1294,8 @@ fn concurrent(
     requests: &[ScheduledRequest],
     settings: &ScheduledRunSettings,
     sender: RequestSender,
-    cgroup: Option<&CgroupSource>,
+    cgroup: Option<&ServerCgroups>,
+    mut network: Option<&mut NetworkSampler>,
     window_before: &(dyn Fn(&ScheduledRequest) -> bool + Sync),
     by_second_path: &Path,
 ) -> Result<(), ScheduledRunError> {
@@ -1137,12 +1351,13 @@ fn concurrent(
                             .max(0),
                     }
                 });
-                let outcome = sender(&request.request);
+                let exchange = sender(&request.request);
                 let wall_ns = picked.elapsed().as_nanos() as u64;
-                let outcome = answer_of(outcome);
+                let (outcome, transferred) = answer_of(exchange);
                 let finished = Finished {
                     position,
                     outcome,
+                    transferred,
                     wall_ns,
                     timing,
                 };
@@ -1204,6 +1419,7 @@ fn concurrent(
                 let mut next_second = Instant::now() + Duration::from_secs(1);
                 let mut second = 0u64;
                 let mut cpu_mark = cgroup_cpu(cgroup);
+                let mut network_mark = network.as_mut().and_then(|sampler| sampler.read().ok());
                 loop {
                     match done_rx.recv_timeout(Duration::from_millis(20)) {
                         Ok(finished) => {
@@ -1216,6 +1432,28 @@ fn concurrent(
                     }
                     if Instant::now() >= next_second {
                         let now_cpu = cgroup_cpu(cgroup);
+                        let mut interfaces = Vec::new();
+                        if let Some(sampler) = network.as_mut() {
+                            let now_network = sampler.read().ok();
+                            if let (Some(before), Some(after)) = (&network_mark, &now_network) {
+                                interfaces = sampler
+                                    .interfaces()
+                                    .zip(before.iter().zip(after))
+                                    .map(|(interface, (before, after))| {
+                                        let moved = after.since(before);
+                                        InterfaceSecond {
+                                            machine: interface.machine.clone(),
+                                            interface: interface.interface.clone(),
+                                            received_bytes: moved.received_bytes,
+                                            sent_bytes: moved.sent_bytes,
+                                        }
+                                    })
+                                    .collect();
+                            }
+                            if now_network.is_some() {
+                                network_mark = now_network;
+                            }
+                        }
                         write_line(
                             &mut by_second,
                             &SecondRecord {
@@ -1224,8 +1462,9 @@ fn concurrent(
                                     .zip(now_cpu)
                                     .map_or(0, |(a, b)| b.saturating_sub(a)),
                                 server_memory_bytes: cgroup
-                                    .and_then(|source| source.memory().ok())
+                                    .and_then(ServerCgroups::memory)
                                     .map(|m| m.current_bytes),
+                                network: interfaces,
                             },
                         )?;
                         cpu_mark = now_cpu;
@@ -1291,7 +1530,7 @@ mod tests {
     use super::*;
     use crate::harness::engine::{
         Answers, DataFile, DataFileFormat, EngineDescription, EngineError, PlanSummary, Request,
-        StepReport,
+        Response, StepReport,
     };
     use crate::harness::protocol::NoIdleCheck;
     use crate::harness::schedule::{ScheduleFiles, ScheduleFilter};
@@ -1307,6 +1546,7 @@ mod tests {
         seen: Arc<Mutex<Seen>>,
         flush_takes: Duration,
         empty_writes_advance_visible_time: bool,
+        components: Vec<ServerComponent>,
     }
 
     impl EngineUnderTest for Recorder {
@@ -1321,6 +1561,10 @@ mod tests {
 
         fn cpu_accounting(&self) -> CpuAccounting {
             CpuAccounting::NotMeasured
+        }
+
+        fn server_components(&self) -> Vec<ServerComponent> {
+            self.components.clone()
         }
 
         fn install(
@@ -1343,7 +1587,13 @@ mod tests {
                 .unwrap()
                 .written
                 .push((chunk.end_ms, chunk.samples.len()));
-            Ok(StepReport::default())
+            Ok(StepReport {
+                transferred_bytes: Some(TransferredBytes {
+                    sent_bytes: 8 * chunk.samples.len() as u64,
+                    received_bytes: 0,
+                }),
+                ..StepReport::default()
+            })
         }
 
         fn flush(&mut self) -> Result<(), EngineError> {
@@ -1357,10 +1607,14 @@ mod tests {
         }
 
         fn request_sender(&self) -> Option<RequestSender> {
-            Some(Arc::new(|request: &Request| {
-                Ok(Response::Scalar {
+            Some(Arc::new(|request: &Request| RequestExchange {
+                outcome: Ok(Response::Scalar {
                     value: request.query_end_ms().to_string(),
-                })
+                }),
+                transferred_bytes: Some(TransferredBytes {
+                    sent_bytes: 10,
+                    received_bytes: 20,
+                }),
             }))
         }
 
@@ -1529,6 +1783,110 @@ mod tests {
         let empty = written.iter().filter(|(_, samples)| *samples == 0).count();
         assert!((1..=3).contains(&empty), "{written:?}");
         assert_eq!(written.last(), Some(&(6000, 1)));
+    }
+
+    #[test]
+    fn requests_and_writes_record_their_bytes_and_named_components_their_own_totals() {
+        let root = scratch("bytes");
+        let workload = workload(&root, &[1000, 2000, 3000], &[2000, 3000]);
+        let component = |name: &str, current: u64| {
+            let directory = root.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("cpu.stat"), "usage_usec 5\n").unwrap();
+            std::fs::write(directory.join("memory.current"), format!("{current}\n")).unwrap();
+            std::fs::write(directory.join("memory.stat"), "anon 1\nfile 2\n").unwrap();
+            ServerComponent {
+                name: name.into(),
+                machine: "a".into(),
+                cgroup: crate::harness::cgroup::CgroupSource::Local(directory),
+            }
+        };
+        let engine = Recorder {
+            components: vec![component("storage", 100), component("select", 50)],
+            ..Recorder::default()
+        };
+        let settings = ScheduledRunSettings {
+            written_through: WrittenThrough::DataEnd,
+            senders: 2,
+            ..ScheduledRunSettings::default()
+        };
+        let summary = run(&engine, &root, &workload, &settings).unwrap();
+        assert_eq!(
+            summary.request_bytes,
+            Some(TransferredBytes {
+                sent_bytes: 20,
+                received_bytes: 40
+            })
+        );
+        assert_eq!(summary.writes_before_first_request.sent_bytes, Some(24));
+        let requests = lines(&root.join("out").join(&summary.requests_file));
+        assert!(requests
+            .iter()
+            .all(|r| r["sent_bytes"] == 10 && r["received_bytes"] == 20));
+        let writes = lines(&root.join("out").join(&summary.writes_file));
+        assert_eq!(writes[0]["sent_bytes"], 24);
+        assert_eq!(
+            summary.server_memory_before.map(|m| m.current_bytes),
+            Some(150)
+        );
+        let named: Vec<(&str, Option<u64>)> = summary
+            .server_components
+            .iter()
+            .map(|c| {
+                (
+                    c.component.as_str(),
+                    c.server_memory_after.map(|m| m.current_bytes),
+                )
+            })
+            .collect();
+        assert_eq!(named, vec![("storage", Some(100)), ("select", Some(50))]);
+        assert_eq!(summary.server_cpu_ns_whole_run, Some(0));
+        assert!(summary.network.is_empty());
+    }
+
+    #[test]
+    fn a_named_interface_of_this_host_gets_totals_and_a_reading_each_second() {
+        if !Path::new("/proc/net/dev").exists() {
+            return;
+        }
+        let root = scratch("network");
+        let send_times: Vec<i64> = (0..6).map(|n| 2000 + n * 500).collect();
+        let workload = workload(&root, &[1000, 2000, 3000, 4500], &send_times);
+        let settings = ScheduledRunSettings {
+            speed: Some(1.0),
+            senders: 2,
+            network_interfaces: vec!["lo".into()],
+            ..ScheduledRunSettings::default()
+        };
+        let summary = run(&Recorder::default(), &root, &workload, &settings).unwrap();
+        assert_eq!(summary.network.len(), 1, "{summary:?}");
+        let lo = &summary.network[0];
+        assert_eq!(
+            (lo.machine.as_str(), lo.interface.as_str()),
+            ("local", "lo")
+        );
+        assert!(lo.seconds > 2.0, "{lo:?}");
+        let seconds = lines(
+            &root
+                .join("out")
+                .join(summary.server_cpu_by_second_file.as_ref().unwrap()),
+        );
+        assert!(!seconds.is_empty());
+        assert!(seconds
+            .iter()
+            .all(|second| second["network"][0]["interface"] == "lo"));
+        let error = run(
+            &Recorder::default(),
+            &root,
+            &workload,
+            &ScheduledRunSettings {
+                network_interfaces: vec!["no-such-interface-0".into()],
+                ..ScheduledRunSettings::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no-such-interface-0"), "{error}");
     }
 
     #[test]

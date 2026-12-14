@@ -5,8 +5,8 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestSender, Response,
-    StepReport, WorkloadSpec,
+    InstalledArm, PlanSummary, QueryLanguage, Request, RequestExchange, RequestSender, StepReport,
+    WorkloadSpec,
 };
 
 use super::restart_command::restart_and_wait;
@@ -212,7 +212,7 @@ impl InstalledArm for AsapqueryBackendArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(
+        let transferred = write_chunk(
             &self.connection.agent,
             &self.connection.base,
             &mut self.encoders,
@@ -225,7 +225,10 @@ impl InstalledArm for AsapqueryBackendArm {
         self.connection
             .make_visible(chunk.end_ms)
             .map_err(|error| EngineError(format!("{error:#}")))?;
-        Ok(StepReport::default())
+        Ok(StepReport {
+            transferred_bytes: Some(transferred),
+            ..StepReport::default()
+        })
     }
 
     fn empty_writes_advance_visible_time(&self) -> bool {
@@ -242,7 +245,7 @@ impl InstalledArm for AsapqueryBackendArm {
         )
     }
 
-    fn execute(&mut self, request: &Request) -> Result<Response, RequestError> {
+    fn execute(&mut self, request: &Request) -> RequestExchange {
         crate::prometheus_api::request::send(
             &self.connection.agent,
             &self.connection.base,

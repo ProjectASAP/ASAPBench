@@ -217,7 +217,7 @@ fn stat_field(file: &str, text: &str, field: &str) -> Result<u64, CgroupError> {
 /// `~/.ssh`, so no other local user can reach or pre-create it; `%C` (a
 /// hash of the hosts, port and remote user) keeps the path under the
 /// 104 bytes macOS allows for a socket.
-const SSH_OPTIONS: [&str; 12] = [
+pub(crate) const SSH_OPTIONS: [&str; 12] = [
     "-o",
     "BatchMode=yes",
     "-o",

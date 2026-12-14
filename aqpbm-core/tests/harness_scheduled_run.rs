@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, DataFile, DataFileFormat, EngineDescription, EngineError,
-    EngineUnderTest, Footprint, InstalledArm, PlanSummary, Request, RequestError, RequestSender,
-    Response, StepReport, WorkloadSpec,
+    EngineUnderTest, Footprint, InstalledArm, PlanSummary, Request, RequestError, RequestExchange,
+    RequestSender, Response, StepReport, WorkloadSpec,
 };
 use aqpbm_core::harness::protocol::{NoIdleCheck, Protocol};
 use aqpbm_core::harness::schedule::{
@@ -101,57 +101,66 @@ impl InstalledArm for RecorderArm {
         Err(EngineError("periodic evaluation is not used here".into()))
     }
 
-    fn execute(&mut self, request: &Request) -> Result<Response, RequestError> {
-        let Request::Instant { time_ms, .. } = request else {
-            return Err(RequestError {
-                status: Some(400),
-                message: "only instant requests".into(),
-            });
-        };
-        self.seen
-            .lock()
-            .unwrap()
-            .asked
-            .push((*time_ms, self.through_ms));
-        Ok(Response::Scalar {
-            value: self.through_ms.to_string(),
-        })
-    }
-
-    fn request_sender(&self) -> Option<RequestSender> {
-        if let Some(slow) = self.slow_first.clone() {
-            return Some(Arc::new(move |request: &Request| {
-                let Request::Instant { time_ms, .. } = request else {
-                    return Err(RequestError {
-                        status: Some(400),
-                        message: "only instant requests".into(),
-                    });
-                };
-                if *time_ms == slow.first_ms {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    slow.first_answered.store(true, Ordering::SeqCst);
-                } else if !slow.first_answered.load(Ordering::SeqCst) {
-                    slow.latest_started_meanwhile_ms
-                        .fetch_max(*time_ms, Ordering::SeqCst);
-                }
-                Ok(Response::Scalar {
-                    value: time_ms.to_string(),
-                })
-            }));
-        }
-        Some(Arc::new(|request: &Request| {
+    fn execute(&mut self, request: &Request) -> RequestExchange {
+        let answer = || -> Result<Response, RequestError> {
             let Request::Instant { time_ms, .. } = request else {
                 return Err(RequestError {
                     status: Some(400),
                     message: "only instant requests".into(),
                 });
             };
-            std::thread::sleep(std::time::Duration::from_millis(
-                (6000 - *time_ms as u64) / 20,
-            ));
+            self.seen
+                .lock()
+                .unwrap()
+                .asked
+                .push((*time_ms, self.through_ms));
             Ok(Response::Scalar {
-                value: time_ms.to_string(),
+                value: self.through_ms.to_string(),
             })
+        };
+        RequestExchange::without_byte_counts(answer())
+    }
+
+    fn request_sender(&self) -> Option<RequestSender> {
+        if let Some(slow) = self.slow_first.clone() {
+            return Some(Arc::new(move |request: &Request| {
+                let answer = || -> Result<Response, RequestError> {
+                    let Request::Instant { time_ms, .. } = request else {
+                        return Err(RequestError {
+                            status: Some(400),
+                            message: "only instant requests".into(),
+                        });
+                    };
+                    if *time_ms == slow.first_ms {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        slow.first_answered.store(true, Ordering::SeqCst);
+                    } else if !slow.first_answered.load(Ordering::SeqCst) {
+                        slow.latest_started_meanwhile_ms
+                            .fetch_max(*time_ms, Ordering::SeqCst);
+                    }
+                    Ok(Response::Scalar {
+                        value: time_ms.to_string(),
+                    })
+                };
+                RequestExchange::without_byte_counts(answer())
+            }));
+        }
+        Some(Arc::new(|request: &Request| {
+            let answer = || -> Result<Response, RequestError> {
+                let Request::Instant { time_ms, .. } = request else {
+                    return Err(RequestError {
+                        status: Some(400),
+                        message: "only instant requests".into(),
+                    });
+                };
+                std::thread::sleep(std::time::Duration::from_millis(
+                    (6000 - *time_ms as u64) / 20,
+                ));
+                Ok(Response::Scalar {
+                    value: time_ms.to_string(),
+                })
+            };
+            RequestExchange::without_byte_counts(answer())
         }))
     }
 

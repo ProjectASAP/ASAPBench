@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::harness::data::{Sample, SeriesLabels};
-use crate::harness::engine::{DataFile, DataFileFormat};
+use crate::harness::engine::{DataFile, DataFileFormat, SeriesRegions};
 
 pub const PREPARED_FORMAT_VERSION: u32 = 1;
 const RECORD_BYTES: usize = 20;
@@ -634,6 +634,31 @@ impl PreparedSet {
         Some((first, last))
     }
 
+    pub fn series_regions(&self) -> std::result::Result<SeriesRegions, String> {
+        let mut regions: HashMap<&SeriesLabels, (Option<&str>, &str)> = HashMap::new();
+        for file in &self.files {
+            let region = file.data_file.region.as_deref();
+            for entry in &file.series {
+                let (held, held_in) = *regions
+                    .entry(&entry.labels)
+                    .or_insert((region, file.data_file.path.as_str()));
+                if held != region {
+                    return Err(format!(
+                        "the series {:?} is in {held_in} (region {}) and in {} (region {}): each series is written to the insert entry point of one region",
+                        entry.labels,
+                        held.unwrap_or("none"),
+                        file.data_file.path,
+                        region.unwrap_or("none")
+                    ));
+                }
+            }
+        }
+        Ok(regions
+            .into_iter()
+            .filter_map(|(labels, (region, _))| Some((labels.clone(), region?.to_string())))
+            .collect())
+    }
+
     pub fn samples(&self) -> u64 {
         self.files.iter().map(|file| file.manifest.samples).sum()
     }
@@ -1250,6 +1275,37 @@ mod tests {
             &options
         )
         .is_err());
+    }
+
+    #[test]
+    fn each_series_takes_the_region_of_its_files_and_one_series_in_two_regions_is_refused() {
+        let root = scratch("series-regions");
+        fs::write(root.join("day.jsonl"), DAY).unwrap();
+        fs::write(root.join("history.jsonl"), HISTORY).unwrap();
+        let files = [
+            data_file("day.jsonl", Some("east")),
+            data_file("history.jsonl", Some("east")),
+        ];
+        let set =
+            PreparedSet::prepare(&files, &root, &root.join("prepared"), &small_options()).unwrap();
+        let regions = set.series_regions().unwrap();
+        assert_eq!(regions.len(), 2);
+        assert!(regions.values().all(|region| region == "east"));
+        let untagged = [data_file("day.jsonl", None)];
+        let set = PreparedSet::prepare(&untagged, &root, &root.join("prepared"), &small_options())
+            .unwrap();
+        assert!(set.series_regions().unwrap().is_empty());
+        let split = [
+            data_file("day.jsonl", Some("east")),
+            data_file("history.jsonl", Some("west")),
+        ];
+        let set =
+            PreparedSet::prepare(&split, &root, &root.join("prepared"), &small_options()).unwrap();
+        let error = set.series_regions().unwrap_err();
+        assert!(
+            error.contains("east") && error.contains("west") && error.contains("history.jsonl"),
+            "{error}"
+        );
     }
 
     #[test]

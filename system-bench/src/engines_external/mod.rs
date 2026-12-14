@@ -28,6 +28,7 @@ pub mod postgresql_command_line;
 mod restart_command;
 pub mod server_cgroup;
 pub mod victoriametrics;
+pub mod victoriametrics_cluster;
 pub mod victoriametrics_server;
 
 use plan_file::{PlanFile, Timing};

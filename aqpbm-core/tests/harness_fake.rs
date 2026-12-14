@@ -235,8 +235,10 @@ fn step_costs_come_from_the_harness_clock() {
         scanned_bytes: _,
         engine_reported_cpu_ns,
         query_wall_ns,
+        transferred_bytes,
     } = &evaluate.median.report;
     assert_eq!(*engine_reported_cpu_ns, None);
+    assert_eq!(*transferred_bytes, None);
     assert_eq!(
         query_wall_ns.iter().collect::<Vec<_>>(),
         [(&"q".to_string(), &600)]

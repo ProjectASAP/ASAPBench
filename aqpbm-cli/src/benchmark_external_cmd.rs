@@ -192,6 +192,11 @@ pub struct RunArgs {
         help = "A workload with a schedule and more than one sender: after the first request, write at the latest this many ms after the earliest unwritten data came due"
     )]
     pub write_flush_interval_ms: u64,
+    #[arg(
+        long = "network-interface",
+        help = "A workload with a schedule: a network interface of this host, such as eth1, whose received and sent bytes are read from /proc/net/dev at the run's start and end, and every second with more than one sender (repeatable); omitted reads none"
+    )]
+    pub network_interfaces: Vec<String>,
     #[command(flatten)]
     pub systems: SystemOptions<PeriodicQueries>,
 }
@@ -559,6 +564,7 @@ fn scheduled_settings(args: &RunArgs) -> Result<ScheduledRunSettings> {
         flush_each_write: args.flush_each_write,
         write_batch_samples: args.write_batch_samples,
         write_flush_interval_ms: args.write_flush_interval_ms,
+        network_interfaces: args.network_interfaces.clone(),
     };
     check_write_batching(&settings)?;
     Ok(settings)
@@ -697,5 +703,21 @@ mod tests {
         ]))
         .is_ok());
         assert!(scheduled_settings(&run_args(&[])).is_ok());
+    }
+
+    #[test]
+    fn network_interfaces_are_repeatable_and_none_by_default() {
+        assert!(scheduled_settings(&run_args(&[]))
+            .unwrap()
+            .network_interfaces
+            .is_empty());
+        let settings = scheduled_settings(&run_args(&[
+            "--network-interface",
+            "lo",
+            "--network-interface",
+            "eth1",
+        ]))
+        .unwrap();
+        assert_eq!(settings.network_interfaces, vec!["lo", "eth1"]);
     }
 }

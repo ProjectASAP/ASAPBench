@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use aqpbm_core::harness::data::{Sample as HarnessSample, SeriesLabels};
+use aqpbm_core::harness::engine::TransferredBytes;
 use prost::Message;
 
 #[derive(Clone, PartialEq, Message)]
@@ -52,11 +53,19 @@ pub fn write_url(base: &str) -> String {
     format!("{base}/api/v1/write")
 }
 
-pub fn send(agent: &ureq::Agent, base: &str, body: &[u8]) -> Result<Sent> {
-    send_to(agent, &write_url(base), body)
+pub fn send(agent: &ureq::Agent, base: &str, body: &[u8]) -> Result<(Sent, u64)> {
+    send_counted(agent, &write_url(base), body)
 }
 
 pub fn send_to(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<Sent> {
+    send_counted(agent, url, body).map(|(sent, _)| sent)
+}
+
+fn body_bytes(response: ureq::Response) -> u64 {
+    std::io::copy(&mut response.into_reader(), &mut std::io::sink()).unwrap_or(0)
+}
+
+pub fn send_counted(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<(Sent, u64)> {
     let response = agent
         .post(url)
         .set("Content-Encoding", "snappy")
@@ -64,8 +73,8 @@ pub fn send_to(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<Sent> {
         .set("X-Prometheus-Remote-Write-Version", "0.1.0")
         .send_bytes(body);
     match response {
-        Ok(_) => Ok(Sent::Accepted),
-        Err(ureq::Error::Status(429 | 503, _)) => Ok(Sent::Busy),
+        Ok(response) => Ok((Sent::Accepted, body_bytes(response))),
+        Err(ureq::Error::Status(429 | 503, response)) => Ok((Sent::Busy, body_bytes(response))),
         Err(ureq::Error::Status(code, response)) => {
             let text = response.into_string().unwrap_or_default();
             bail!("{url} answered {code}: {text}");
@@ -84,15 +93,20 @@ pub fn send_until_accepted(
     body: &[u8],
     stop: &AtomicBool,
     busy_limit: Duration,
-) -> Result<u64> {
+) -> Result<TransferredBytes> {
     let started = Instant::now();
-    let mut retries = 0;
+    let mut transferred = TransferredBytes::default();
     loop {
         if stop.load(Ordering::SeqCst) {
             bail!("stopped: a write over another connection failed");
         }
-        if let Sent::Accepted = send(agent, base, body)? {
-            return Ok(retries);
+        let (sent, received_bytes) = send(agent, base, body)?;
+        transferred.add(TransferredBytes {
+            sent_bytes: body.len() as u64,
+            received_bytes,
+        });
+        if let Sent::Accepted = sent {
+            return Ok(transferred);
         }
         if started.elapsed() >= busy_limit {
             bail!(
@@ -101,7 +115,6 @@ pub fn send_until_accepted(
                 busy_limit.as_secs_f64()
             );
         }
-        retries += 1;
         std::thread::sleep(BUSY_RETRY_INTERVAL);
     }
 }
