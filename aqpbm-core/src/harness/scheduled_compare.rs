@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -34,7 +36,7 @@ struct RequestLine {
 
 struct Lines {
     path: String,
-    input: Box<dyn BufRead>,
+    input: Box<dyn BufRead + Send>,
     buffer: String,
 }
 
@@ -183,7 +185,9 @@ struct Compared {
 
 static NO_LABELS: SeriesLabels = SeriesLabels::new();
 
-type Points = BTreeMap<(SeriesLabels, i64), Option<f64>>;
+type Points = BTreeMap<(u32, i64), Option<f64>>;
+
+type SeriesIds<'a> = HashMap<Vec<(&'a str, &'a str)>, u32>;
 
 fn number(text: &str) -> Option<f64> {
     text.parse::<f64>().ok()
@@ -228,15 +232,30 @@ fn series_points(response: &Response) -> Option<Vec<(&SeriesLabels, i64, &str)>>
     }
 }
 
-fn keyed_points(points: &[(&SeriesLabels, i64, &str)], keep_name: bool) -> (Points, u64) {
+fn keyed_points<'a>(
+    points: &[(&'a SeriesLabels, i64, &'a str)],
+    keep_name: bool,
+    ids: &mut SeriesIds<'a>,
+) -> (Points, u64) {
     let mut keyed = Points::new();
     let mut duplicates = 0;
+    let mut last: Option<(&SeriesLabels, u32)> = None;
     for (labels, time, value) in points {
-        let mut labels = (*labels).clone();
-        if !keep_name {
-            labels.remove("__name__");
-        }
-        match keyed.entry((labels, *time)) {
+        let id = match last {
+            Some((series, id)) if std::ptr::eq(series, *labels) => id,
+            _ => {
+                let key: Vec<(&str, &str)> = labels
+                    .iter()
+                    .filter(|(name, _)| keep_name || name.as_str() != "__name__")
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect();
+                let next = ids.len() as u32;
+                let id = *ids.entry(key).or_insert(next);
+                last = Some((*labels, id));
+                id
+            }
+        };
+        match keyed.entry((id, *time)) {
             std::collections::btree_map::Entry::Occupied(_) => duplicates += 1,
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(number(value));
@@ -246,15 +265,17 @@ fn keyed_points(points: &[(&SeriesLabels, i64, &str)], keep_name: bool) -> (Poin
     (keyed, duplicates)
 }
 
-fn compare_series(
-    want: &[(&SeriesLabels, i64, &str)],
-    got: &[(&SeriesLabels, i64, &str)],
+fn compare_series<'a>(
+    want: &[(&'a SeriesLabels, i64, &'a str)],
+    got: &[(&'a SeriesLabels, i64, &'a str)],
 ) -> (Vec<f64>, u64, u64, u64) {
-    let (mut want_points, mut want_duplicates) = keyed_points(want, false);
-    let (mut got_points, mut got_duplicates) = keyed_points(got, false);
+    let mut ids = SeriesIds::new();
+    let (mut want_points, mut want_duplicates) = keyed_points(want, false, &mut ids);
+    let (mut got_points, mut got_duplicates) = keyed_points(got, false, &mut ids);
     if want_duplicates + got_duplicates > 0 {
-        let (want_named, want_named_duplicates) = keyed_points(want, true);
-        let (got_named, got_named_duplicates) = keyed_points(got, true);
+        let mut named_ids = SeriesIds::new();
+        let (want_named, want_named_duplicates) = keyed_points(want, true, &mut named_ids);
+        let (got_named, got_named_duplicates) = keyed_points(got, true, &mut named_ids);
         if want_named_duplicates + got_named_duplicates < want_duplicates + got_duplicates {
             (want_points, want_duplicates) = (want_named, want_named_duplicates);
             (got_points, got_duplicates) = (got_named, got_named_duplicates);
@@ -507,6 +528,48 @@ enum Candidate<'a> {
     Parts(Parts<'a>),
 }
 
+fn next_pair(
+    want: &mut Lines,
+    candidate: &mut Candidate,
+    unpaired: &mut u64,
+) -> Result<Option<(RequestLine, RequestLine)>> {
+    loop {
+        let (r, c) = match candidate {
+            Candidate::Whole(got) => (want.next()?, got.next()?),
+            Candidate::Parts(parts) => match want.next()? {
+                Some(r) => {
+                    let c = parts.answer_to(&r)?;
+                    (Some(r), Some(c))
+                }
+                None => {
+                    parts.check_all_used()?;
+                    (None, None)
+                }
+            },
+        };
+        match (r, c) {
+            (Some(r), Some(c)) => {
+                if r.index != c.index || r.query != c.query {
+                    bail!(
+                        "the two runs answered different schedules: request {} ({}) against {} ({})",
+                        r.index,
+                        r.query,
+                        c.index,
+                        c.query
+                    );
+                }
+                return Ok(Some((r, c)));
+            }
+            (None, None) => return Ok(None),
+            (Some(_), None) | (None, Some(_)) => *unpaired += 1,
+        }
+    }
+}
+
+fn comparison_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |threads| threads.get())
+}
+
 pub fn compare_scheduled(
     reference: &Path,
     candidate: &Path,
@@ -523,6 +586,7 @@ pub fn compare_scheduled(
         age_bounds_ms,
         out_directory,
         name,
+        comparison_threads(),
     )
 }
 
@@ -543,9 +607,11 @@ pub fn compare_scheduled_parts(
         age_bounds_ms,
         out_directory,
         name,
+        comparison_threads(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare_with(
     reference: &Path,
     mut candidate: Candidate,
@@ -554,7 +620,9 @@ fn compare_with(
     age_bounds_ms: &[i64],
     out_directory: &Path,
     name: &str,
+    workers: usize,
 ) -> Result<ScheduledComparison> {
+    let workers = workers.max(1);
     if !age_bounds_ms.is_sorted_by(|a, b| a < b) {
         bail!("the query data age bounds must increase: {age_bounds_ms:?}");
     }
@@ -571,93 +639,125 @@ fn compare_with(
     let mut ages: BTreeMap<String, Tally> = BTreeMap::new();
     let mut queries: HashMap<String, (Tally, BTreeSet<String>, Option<String>)> = HashMap::new();
     let mut failures: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
-    let mut unpaired = 0u64;
-    loop {
-        let (r, c) = match &mut candidate {
-            Candidate::Whole(got) => (want.next()?, got.next()?),
-            Candidate::Parts(parts) => match want.next()? {
-                Some(r) => {
-                    let c = parts.answer_to(&r)?;
-                    (Some(r), Some(c))
+    let stop = AtomicBool::new(false);
+    let (work_tx, work_rx) = mpsc::sync_channel::<(u64, RequestLine, RequestLine)>(2 * workers);
+    let work_rx = Mutex::new(work_rx);
+    let (done_tx, done_rx) =
+        mpsc::sync_channel::<(u64, RequestLine, RequestLine, Result<Compared>)>(2 * workers);
+    let unpaired = std::thread::scope(|scope| -> Result<u64> {
+        let stop = &stop;
+        let reader = scope.spawn(move || -> Result<u64> {
+            let mut unpaired = 0u64;
+            let mut sequence = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                let Some((r, c)) = next_pair(&mut want, &mut candidate, &mut unpaired)? else {
+                    break;
+                };
+                if work_tx.send((sequence, r, c)).is_err() {
+                    break;
                 }
-                None => {
-                    parts.check_all_used()?;
-                    (None, None)
+                sequence += 1;
+            }
+            Ok(unpaired)
+        });
+        for _ in 0..workers {
+            let work_rx = &work_rx;
+            let done_tx = done_tx.clone();
+            scope.spawn(move || loop {
+                let next = work_rx.lock().expect("comparison work lock").recv();
+                let Ok((sequence, r, c)) = next else {
+                    break;
+                };
+                let compared = compare(&r, &c);
+                if done_tx.send((sequence, r, c, compared)).is_err() {
+                    break;
                 }
-            },
-        };
-        let (r, c) = match (r, c) {
-            (Some(r), Some(c)) => (r, c),
-            (None, None) => break,
-            (Some(_), None) | (None, Some(_)) => {
-                unpaired += 1;
+            });
+        }
+        drop(done_tx);
+        let mut held = BTreeMap::new();
+        let mut next = 0u64;
+        let mut failed: Option<anyhow::Error> = None;
+        for (sequence, r, c, compared) in done_rx {
+            if failed.is_some() {
                 continue;
             }
-        };
-        if r.index != c.index || r.query != c.query {
-            bail!(
-                "the two runs answered different schedules: request {} ({}) against {} ({})",
-                r.index,
-                r.query,
-                c.index,
-                c.query
-            );
-        }
-        let compared = compare(&r, &c)?;
-        overall.add(&compared, r.window_before_data);
-        if !r.window_before_data {
-            clean.add(&compared, false);
-        }
-        groups
-            .entry(format!("{}/{}", r.class.as_deref().unwrap_or(""), r.kind))
-            .or_default()
-            .add(&compared, r.window_before_data);
-        let query_data_age_ms = r.query_data_age_ms.or(c.query_data_age_ms);
-        if let Some(age_ms) = query_data_age_ms {
-            ages.entry(age_group(age_bounds_ms, age_ms))
-                .or_default()
-                .add(&compared, r.window_before_data);
-        }
-        let entry = queries.entry(r.query.clone()).or_default();
-        entry.0.add(&compared, r.window_before_data);
-        entry.1.insert(r.kind.clone());
-        for (side, line) in [("reference", &r), ("candidate", &c)] {
-            if line.outcome == "failed" {
-                *failures
-                    .entry(side.to_string())
-                    .or_default()
-                    .entry(failure_kind(line).to_string())
-                    .or_default() += 1;
+            held.insert(sequence, (r, c, compared));
+            while let Some((r, c, compared)) = held.remove(&next) {
+                next += 1;
+                let result = compared.and_then(|compared| -> Result<()> {
+                    overall.add(&compared, r.window_before_data);
+                    if !r.window_before_data {
+                        clean.add(&compared, false);
+                    }
+                    groups
+                        .entry(format!("{}/{}", r.class.as_deref().unwrap_or(""), r.kind))
+                        .or_default()
+                        .add(&compared, r.window_before_data);
+                    let query_data_age_ms = r.query_data_age_ms.or(c.query_data_age_ms);
+                    if let Some(age_ms) = query_data_age_ms {
+                        ages.entry(age_group(age_bounds_ms, age_ms))
+                            .or_default()
+                            .add(&compared, r.window_before_data);
+                    }
+                    let entry = queries.entry(r.query.clone()).or_default();
+                    entry.0.add(&compared, r.window_before_data);
+                    entry.1.insert(r.kind.clone());
+                    for (side, line) in [("reference", &r), ("candidate", &c)] {
+                        if line.outcome == "failed" {
+                            *failures
+                                .entry(side.to_string())
+                                .or_default()
+                                .entry(failure_kind(line).to_string())
+                                .or_default() += 1;
+                        }
+                    }
+                    if c.outcome == "failed" && entry.2.is_none() {
+                        entry.2 = c.error.clone();
+                    }
+                    serde_json::to_writer(
+                        &mut lines_out,
+                        &ComparedLine {
+                            index: r.index,
+                            send_ms: r.send_ms,
+                            query: &r.query,
+                            status: compared.status,
+                            identical: compared.identical,
+                            points: compared.errors.len(),
+                            missing: compared.missing,
+                            extra: compared.extra,
+                            duplicates: compared.duplicates,
+                            max_relative_error: compared
+                                .errors
+                                .iter()
+                                .copied()
+                                .filter(|e| e.is_finite())
+                                .max_by(f64::total_cmp),
+                            unbounded_errors: compared
+                                .errors
+                                .iter()
+                                .filter(|e| e.is_infinite())
+                                .count(),
+                            candidate_error: c.error.as_deref(),
+                            query_data_age_ms,
+                        },
+                    )?;
+                    lines_out.write_all(b"\n")?;
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    stop.store(true, Ordering::SeqCst);
+                    failed = Some(error);
+                    break;
+                }
             }
         }
-        if c.outcome == "failed" && entry.2.is_none() {
-            entry.2 = c.error.clone();
+        let unpaired = reader.join().expect("the comparison reader")?;
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(unpaired),
         }
-        serde_json::to_writer(
-            &mut lines_out,
-            &ComparedLine {
-                index: r.index,
-                send_ms: r.send_ms,
-                query: &r.query,
-                status: compared.status,
-                identical: compared.identical,
-                points: compared.errors.len(),
-                missing: compared.missing,
-                extra: compared.extra,
-                duplicates: compared.duplicates,
-                max_relative_error: compared
-                    .errors
-                    .iter()
-                    .copied()
-                    .filter(|e| e.is_finite())
-                    .max_by(f64::total_cmp),
-                unbounded_errors: compared.errors.iter().filter(|e| e.is_infinite()).count(),
-                candidate_error: c.error.as_deref(),
-                query_data_age_ms,
-            },
-        )?;
-        lines_out.write_all(b"\n")?;
-    }
+    })?;
     lines_out.finish()?.flush()?;
     let mut per_query: Vec<QueryAgreement> = queries
         .into_iter()
@@ -787,6 +887,83 @@ mod tests {
         assert_eq!(result.without_window_before_data.requests, 2);
         assert_eq!(result.failures["candidate"]["limit"], 1);
         assert!(directory.join("x.queries.json").exists());
+    }
+
+    #[test]
+    fn many_threads_compare_like_one() {
+        let directory = scratch("threads");
+        let mut reference = Vec::new();
+        let mut candidate = Vec::new();
+        for index in 0..300 {
+            let query = format!("q{}", index % 7);
+            let (want, got) = match index % 5 {
+                0 => (
+                    format!(r#"{{"type":"vector","series":[[{{"__name__":"m","job":"x{index}"}},"{index}"]]}}"#),
+                    format!(r#"{{"type":"vector","series":[[{{"job":"x{index}"}},"{}"]]}}"#, index + index % 3),
+                ),
+                1 => (
+                    format!(r#"{{"type":"matrix","series":[[{{"job":"a"}},[[1000,"1"],[2000,"{index}"]]],[{{"job":"b"}},[[1000,"2"]]]]}}"#),
+                    format!(r#"{{"type":"matrix","series":[[{{"job":"a"}},[[1000,"1"],[3000,"{index}"]]],[{{"job":"b"}},[[1000,"2"]]]]}}"#),
+                ),
+                2 => (
+                    r#"{"type":"vector","series":[[{"__name__":"m","job":"x"},"1"],[{"__name__":"n","job":"x"},"2"]]}"#.to_string(),
+                    r#"{"type":"vector","series":[[{"__name__":"m","job":"x"},"1"],[{"__name__":"n","job":"x"},"3"]]}"#.to_string(),
+                ),
+                3 => (
+                    r#"{"type":"strings","values":["job","instance"]}"#.to_string(),
+                    r#"{"type":"strings","values":["job"]}"#.to_string(),
+                ),
+                _ => (r#"{"type":"scalar","value":"4"}"#.to_string(), String::new()),
+            };
+            let line = |response: &str| {
+                if response.is_empty() {
+                    format!(
+                        r#"{{"index":{index},"send_ms":{index},"query":"{query}","kind":"instant","outcome":"failed","status":422,"error":"too many points {index}"}}"#
+                    )
+                } else {
+                    format!(
+                        r#"{{"index":{index},"send_ms":{index},"query":"{query}","kind":"instant","outcome":"answered","query_data_age_ms":{},"response":{response}}}"#,
+                        index * 37 % 40_000
+                    )
+                }
+            };
+            reference.push(line(&want));
+            candidate.push(line(&got));
+        }
+        let reference: Vec<&str> = reference.iter().map(String::as_str).collect();
+        let candidate: Vec<&str> = candidate.iter().map(String::as_str).collect();
+        let reference = written(&directory, "r.zst", &reference);
+        let candidate = written(&directory, "c.zst", &candidate);
+        let run = |name: &str, workers: usize| {
+            let comparison = compare_with(
+                &reference,
+                Candidate::Whole(Lines::open(&candidate).unwrap()),
+                "c".into(),
+                Vec::new(),
+                &QUERY_DATA_AGE_BOUNDS_MS,
+                &directory,
+                name,
+                workers,
+            )
+            .unwrap();
+            let lines = zstd::decode_all(
+                File::open(directory.join(format!("{name}.compared.jsonl.zst"))).unwrap(),
+            )
+            .unwrap();
+            let queries = std::fs::read(directory.join(format!("{name}.queries.json"))).unwrap();
+            (
+                serde_json::to_string(&ScheduledComparison {
+                    queries_file: String::new(),
+                    ..comparison
+                })
+                .unwrap(),
+                lines,
+                queries,
+            )
+        };
+        let one = run("one", 1);
+        assert!(one.0.contains("\"requests\":300"), "{}", one.0);
+        assert_eq!(run("many", 8), one);
     }
 
     fn compared_once(reference: &str, candidate: &str) -> Agreement {

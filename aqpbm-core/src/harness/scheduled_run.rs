@@ -7,12 +7,11 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 
 use crate::harness::cgroup::CgroupMemory;
 use crate::harness::data::SampleChunk;
 use crate::harness::engine::{
-    ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestError,
+    ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestAnswer, RequestError,
     RequestExchange, RequestSender, TransferredBytes, WorkloadSpec,
 };
 use crate::harness::prepared_data::{PrepareOptions, PreparedSet, ReadAhead};
@@ -232,11 +231,11 @@ struct WriteRecord {
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 enum Outcome<'a> {
-    Answered { response: &'a RawValue },
+    Answered {},
     Failed { status: Option<u16>, error: &'a str },
 }
 
-type Answer = Result<Box<RawValue>, RequestError>;
+type Answer = Result<String, RequestError>;
 
 fn wall_ns_until_answer_read(started: Instant, exchange: &RequestExchange) -> u64 {
     exchange
@@ -247,11 +246,14 @@ fn wall_ns_until_answer_read(started: Instant, exchange: &RequestExchange) -> u6
 }
 
 fn answer_of(exchange: RequestExchange) -> (Answer, Option<TransferredBytes>) {
-    let answer = exchange.outcome.and_then(|response| {
-        serde_json::value::to_raw_value(&response).map_err(|error| RequestError {
-            status: None,
-            message: format!("writing the answer as JSON: {error}"),
-        })
+    let answer = exchange.outcome.and_then(|answer| match answer {
+        RequestAnswer::Recorded(text) => Ok(text),
+        RequestAnswer::Parsed(response) => {
+            serde_json::to_string(&response).map_err(|error| RequestError {
+                status: None,
+                message: format!("writing the answer as JSON: {error}"),
+            })
+        }
     });
     (answer, exchange.transferred_bytes)
 }
@@ -304,6 +306,24 @@ fn create_json_lines(path: &Path) -> Result<JsonLinesOut, ScheduledRunError> {
 fn write_line(out: &mut JsonLinesOut, value: &impl Serialize) -> Result<(), ScheduledRunError> {
     serde_json::to_writer(&mut *out, value).map_err(record_error)?;
     out.write_all(b"\n").map_err(record_error)
+}
+
+fn write_request_line(
+    out: &mut JsonLinesOut,
+    record: &RequestRecord,
+    response: Option<&str>,
+) -> Result<(), ScheduledRunError> {
+    let Some(response) = response else {
+        return write_line(out, record);
+    };
+    let line = serde_json::to_vec(record).map_err(record_error)?;
+    let head = line
+        .strip_suffix(b"}")
+        .ok_or_else(|| record_error("a record is a JSON object"))?;
+    out.write_all(head).map_err(record_error)?;
+    out.write_all(b",\"response\":").map_err(record_error)?;
+    out.write_all(response.as_bytes()).map_err(record_error)?;
+    out.write_all(b"}\n").map_err(record_error)
 }
 
 fn finish_json_lines(out: JsonLinesOut) -> Result<(), ScheduledRunError> {
@@ -789,19 +809,22 @@ impl RequestLog {
             group.transferred.get_or_insert_default().add(bytes);
             self.transferred.get_or_insert_default().add(bytes);
         }
-        let outcome = match outcome {
+        let (outcome, response) = match outcome {
             Ok(response) => {
                 group.answered += 1;
                 self.answered += 1;
-                Outcome::Answered { response }
+                (Outcome::Answered {}, Some(response.as_str()))
             }
             Err(error) => {
                 group.failed += 1;
                 self.failed += 1;
-                Outcome::Failed {
-                    status: error.status,
-                    error: &error.message,
-                }
+                (
+                    Outcome::Failed {
+                        status: error.status,
+                        error: &error.message,
+                    },
+                    None,
+                )
             }
         };
         if let Some(late) = sent_late_ms {
@@ -810,7 +833,7 @@ impl RequestLog {
         self.window_before_data += window_before_data as u64;
         self.core_busy += core_busy as u64;
         self.recorded.insert(request.index);
-        write_line(
+        write_request_line(
             &mut self.out,
             &RequestRecord {
                 index: request.index,
@@ -832,6 +855,7 @@ impl RequestLog {
                 window_before_data,
                 outcome,
             },
+            response,
         )
     }
 }
@@ -1571,7 +1595,9 @@ mod tests {
     fn a_request_is_timed_until_its_answer_is_read_not_until_it_is_parsed() {
         let started = Instant::now();
         let exchange = RequestExchange {
-            outcome: Ok(Response::Scalar { value: "1".into() }),
+            outcome: Ok(RequestAnswer::Parsed(Response::Scalar {
+                value: "1".into(),
+            })),
             transferred_bytes: None,
             answer_read_at: Some(started + Duration::from_millis(5)),
         };
@@ -1655,9 +1681,9 @@ mod tests {
 
         fn request_sender(&self) -> Option<RequestSender> {
             Some(Arc::new(|request: &Request| RequestExchange {
-                outcome: Ok(Response::Scalar {
+                outcome: Ok(RequestAnswer::Parsed(Response::Scalar {
                     value: request.query_end_ms().to_string(),
-                }),
+                })),
                 transferred_bytes: Some(TransferredBytes {
                     sent_bytes: 10,
                     received_bytes: 20,

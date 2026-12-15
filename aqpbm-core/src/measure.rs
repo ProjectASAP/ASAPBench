@@ -105,9 +105,10 @@ pub struct RunOutcome {
 pub fn measure(cfg: &MeasureConfig, passes: Measurement) -> Result<Vec<RunMetrics>, ProtocolError> {
     warmup_cpu_once();
     let mut probe = OsLoadProbe::default();
-    if let Some(core) = cfg.core {
-        pin_current_thread(core)?;
-    }
+    let _pinned = match cfg.core {
+        Some(core) => Some(pin_current_thread(core)?),
+        None => None,
+    };
     let mut busy_after_last: Option<f64> = None;
     let mut out = Vec::with_capacity(cfg.runs);
     for (i, pass) in passes.into_iter().enumerate() {

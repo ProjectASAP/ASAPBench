@@ -31,8 +31,10 @@ use clap::Parser;
 fn main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(feature = "heap-track")]
-    if matches!(cli.command, Cmd::Sketchbench(_)) {
-        aqpbm_core::metrics::heap_track::enable();
+    if let Cmd::Sketchbench(args) = &cli.command {
+        if args.workers <= 1 {
+            aqpbm_core::metrics::heap_track::enable();
+        }
     }
     match cli.command {
         Cmd::Sketchbench(args) => sketchbench::run_sketchbench(args),
