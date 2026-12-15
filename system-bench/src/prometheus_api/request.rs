@@ -5,6 +5,8 @@ use aqpbm_core::harness::engine::{
     QueryLanguage, Request, RequestError, RequestExchange, RequestSender, Response,
     TransferredBytes,
 };
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use super::query::seconds_text;
@@ -38,7 +40,77 @@ fn time_ms(value: &Value) -> Result<i64, RequestError> {
         .ok_or_else(|| failure(None, format!("a sample time is not a number: {value}")))
 }
 
+#[derive(Deserialize)]
+struct SuccessBody<'a> {
+    status: &'a str,
+    #[serde(borrow)]
+    data: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct SeriesData<'a> {
+    #[serde(rename = "resultType")]
+    result_type: &'a str,
+    #[serde(borrow)]
+    result: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct VectorSample {
+    metric: BTreeMap<String, String>,
+    value: (f64, String),
+}
+
+#[derive(Deserialize)]
+struct MatrixSeries {
+    metric: BTreeMap<String, String>,
+    values: Vec<(f64, String)>,
+}
+
+fn parse_series(text: &str) -> Option<Response> {
+    let body: SuccessBody = serde_json::from_str(text).ok()?;
+    if body.status != "success" {
+        return None;
+    }
+    let data: SeriesData = serde_json::from_str(body.data.get()).ok()?;
+    match data.result_type {
+        "vector" => {
+            let samples: Vec<VectorSample> = serde_json::from_str(data.result.get()).ok()?;
+            Some(Response::Vector {
+                series: samples
+                    .into_iter()
+                    .map(|sample| (sample.metric, sample.value.1))
+                    .collect(),
+            })
+        }
+        "matrix" => {
+            let series: Vec<MatrixSeries> = serde_json::from_str(data.result.get()).ok()?;
+            Some(Response::Matrix {
+                series: series
+                    .into_iter()
+                    .map(|series| {
+                        let points = series
+                            .values
+                            .into_iter()
+                            .map(|(seconds, value)| ((seconds * 1000.0).round() as i64, value))
+                            .collect();
+                        (series.metric, points)
+                    })
+                    .collect(),
+            })
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_response(status: u16, text: &str) -> Result<Response, RequestError> {
+    match parse_series(text) {
+        Some(response) => Ok(response),
+        None => parse_any_response(status, text),
+    }
+}
+
+fn parse_any_response(status: u16, text: &str) -> Result<Response, RequestError> {
     let body: Value = serde_json::from_str(text).map_err(|error| {
         let shown: String = text.chars().take(500).collect();
         failure(Some(status), format!("{error}: {shown}"))
@@ -225,10 +297,13 @@ pub fn send(
         Ok(response) => {
             let status = response.status();
             let mut text = String::new();
-            match std::io::Read::read_to_string(&mut response.into_reader(), &mut text) {
+            let read = std::io::Read::read_to_string(&mut response.into_reader(), &mut text);
+            let answer_read_at = Some(std::time::Instant::now());
+            match read {
                 Ok(_) => RequestExchange {
                     outcome: parse_response(status, &text),
                     transferred_bytes: counted(text.len()),
+                    answer_read_at,
                 },
                 Err(error) => RequestExchange {
                     outcome: Err(failure(
@@ -236,11 +311,13 @@ pub fn send(
                         format!("reading the answer: {error}"),
                     )),
                     transferred_bytes: counted(text.len()),
+                    answer_read_at,
                 },
             }
         }
         Err(ureq::Error::Status(status, response)) => {
             let text = response.into_string().unwrap_or_default();
+            let answer_read_at = Some(std::time::Instant::now());
             let outcome = match parse_response(status, &text) {
                 Ok(_) => Err(failure(Some(status), text.clone())),
                 Err(error) => Err(error),
@@ -248,11 +325,13 @@ pub fn send(
             RequestExchange {
                 outcome,
                 transferred_bytes: counted(text.len()),
+                answer_read_at,
             }
         }
         Err(error) => RequestExchange {
             outcome: Err(failure(None, error.to_string())),
             transferred_bytes: None,
+            answer_read_at: None,
         },
     }
 }
@@ -318,8 +397,12 @@ mod tests {
             step_ms: None,
         };
         let agent = ureq::AgentBuilder::new().build();
+        let before = std::time::Instant::now();
         let exchange = send(&agent, &base, &request, &[QueryLanguage::PromQl], &[]);
+        let after = std::time::Instant::now();
         let request_line = served.join().unwrap();
+        let read_at = exchange.answer_read_at.unwrap();
+        assert!(before <= read_at && read_at <= after);
         let target = request_line.split_whitespace().nth(1).unwrap();
         assert_eq!(
             exchange.outcome.unwrap(),
@@ -332,6 +415,38 @@ mod tests {
                 received_bytes: body.len() as u64
             })
         );
+    }
+
+    #[test]
+    fn vector_and_matrix_answers_read_the_same_as_through_a_json_value() {
+        for body in [
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"m","job":"a\"b\u00e9"},"value":[1700000000.25,"1.5"]},{"metric":{},"value":[2,"NaN"]}]},"stats":{"seriesFetched":"2"}}"#,
+            r#"{"status":"success","isPartial":false,"data":{"resultType":"matrix","result":[{"metric":{"job":"a"},"values":[[1.0005,"1"],[2.5,"+Inf"]]},{"metric":{"job":"b"},"values":[]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#,
+        ] {
+            let fast = parse_series(body).expect("read without a JSON value");
+            assert_eq!(fast, parse_any_response(200, body).unwrap(), "{body}");
+            assert_eq!(parse_response(200, body).unwrap(), fast);
+        }
+    }
+
+    #[test]
+    fn answers_of_another_shape_are_read_as_before() {
+        for body in [
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":1},"value":[2,"1"]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":["x","1"]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{}}]}}"#,
+            r#"{"status":"error","errorType":"422","error":"too many points"}"#,
+            r#"{"status":"success","data":["job"]}"#,
+            "not json",
+        ] {
+            assert!(parse_series(body).is_none(), "{body}");
+            assert_eq!(
+                parse_response(422, body),
+                parse_any_response(422, body),
+                "{body}"
+            );
+        }
     }
 
     #[test]

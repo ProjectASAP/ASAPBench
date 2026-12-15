@@ -238,6 +238,14 @@ enum Outcome<'a> {
 
 type Answer = Result<Box<RawValue>, RequestError>;
 
+fn wall_ns_until_answer_read(started: Instant, exchange: &RequestExchange) -> u64 {
+    exchange
+        .answer_read_at
+        .unwrap_or_else(Instant::now)
+        .saturating_duration_since(started)
+        .as_nanos() as u64
+}
+
 fn answer_of(exchange: RequestExchange) -> (Answer, Option<TransferredBytes>) {
     let answer = exchange.outcome.and_then(|response| {
         serde_json::value::to_raw_value(&response).map_err(|error| RequestError {
@@ -1043,7 +1051,7 @@ pub fn run_scheduled(
                 let cpu_before = cgroup_cpu(cgroup.as_ref());
                 let asked = Instant::now();
                 let exchange = install.execute(&request.request);
-                let wall_ns = asked.elapsed().as_nanos() as u64;
+                let wall_ns = wall_ns_until_answer_read(asked, &exchange);
                 let (outcome, transferred) = answer_of(exchange);
                 let server_cpu_ns = cpu_before
                     .zip(cgroup_cpu(cgroup.as_ref()))
@@ -1368,7 +1376,7 @@ fn concurrent(
                     }
                 });
                 let exchange = sender(&request.request);
-                let wall_ns = picked.elapsed().as_nanos() as u64;
+                let wall_ns = wall_ns_until_answer_read(picked, &exchange);
                 let (outcome, transferred) = answer_of(exchange);
                 let finished = Finished {
                     position,
@@ -1559,6 +1567,21 @@ mod tests {
     use crate::harness::protocol::NoIdleCheck;
     use crate::harness::schedule::{ScheduleFiles, ScheduleFilter};
 
+    #[test]
+    fn a_request_is_timed_until_its_answer_is_read_not_until_it_is_parsed() {
+        let started = Instant::now();
+        let exchange = RequestExchange {
+            outcome: Ok(Response::Scalar { value: "1".into() }),
+            transferred_bytes: None,
+            answer_read_at: Some(started + Duration::from_millis(5)),
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(wall_ns_until_answer_read(started, &exchange), 5_000_000);
+        let unread =
+            RequestExchange::without_byte_counts(Ok(Response::Scalar { value: "1".into() }));
+        assert!(wall_ns_until_answer_read(started, &unread) >= 30_000_000);
+    }
+
     #[derive(Default)]
     struct Seen {
         written: Vec<(i64, usize)>,
@@ -1639,6 +1662,7 @@ mod tests {
                     sent_bytes: 10,
                     received_bytes: 20,
                 }),
+                answer_read_at: None,
             }))
         }
 

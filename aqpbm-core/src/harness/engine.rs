@@ -192,6 +192,7 @@ impl TransferredBytes {
 pub struct RequestExchange {
     pub outcome: Result<Response, RequestError>,
     pub transferred_bytes: Option<TransferredBytes>,
+    pub answer_read_at: Option<std::time::Instant>,
 }
 
 impl RequestExchange {
@@ -199,6 +200,7 @@ impl RequestExchange {
         RequestExchange {
             outcome,
             transferred_bytes: None,
+            answer_read_at: None,
         }
     }
 }

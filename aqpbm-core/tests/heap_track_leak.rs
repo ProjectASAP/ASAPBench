@@ -6,7 +6,7 @@
 
 #![cfg(feature = "heap-track")]
 
-use aqpbm_core::metrics::heap_track::{reset_peak, snapshot, TrackingAllocator};
+use aqpbm_core::metrics::heap_track::{enable, reset_peak, snapshot, TrackingAllocator};
 
 #[global_allocator]
 static A: TrackingAllocator<std::alloc::System> = TrackingAllocator(std::alloc::System);
@@ -15,6 +15,7 @@ const OTHER_THREADS_SLACK: i64 = 1024;
 
 #[test]
 fn alloc_then_drop_releases_bytes() {
+    enable();
     reset_peak();
     let before = snapshot();
 
@@ -39,6 +40,7 @@ fn alloc_then_drop_releases_bytes() {
 
 #[test]
 fn realloc_grow_accounts_delta() {
+    enable();
     reset_peak();
     let small_start = snapshot();
 

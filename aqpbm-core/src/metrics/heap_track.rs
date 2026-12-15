@@ -1,11 +1,12 @@
 //! Per-sketch heap tracking via a counting `GlobalAlloc` shim: wraps an inner
 //! allocator and records `IN_USE` / `PEAK`, which the runner snapshots around
 //! the insert phase. Counters are process-global atomics, so they are precise
-//! only under a single-threaded driver. Costs two relaxed atomics per alloc;
-//! off unless the linking binary enables `heap-track` and installs the shim.
+//! only under a single-threaded driver. Counts nothing until `enable()`; then
+//! costs two relaxed atomics per alloc. Off unless the linking binary enables
+//! `heap-track` and installs the shim.
 
 use std::alloc::{GlobalAlloc, Layout};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// Currently-allocated bytes attributed to this process by the shim. Signed so
 /// transient drift is visible rather than silently wrapping.
@@ -13,6 +14,12 @@ pub static IN_USE: AtomicI64 = AtomicI64::new(0);
 
 /// High-water mark of `IN_USE` since the last `reset_peak()`.
 pub static PEAK: AtomicI64 = AtomicI64::new(0);
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn enable() {
+    ENABLED.store(true, Ordering::SeqCst);
+}
 
 /// Wraps any `GlobalAlloc`, forwarding every call while updating `IN_USE` /
 /// `PEAK`. Install in the bin crate as
@@ -22,18 +29,20 @@ pub struct TrackingAllocator<A>(pub A);
 unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { self.0.alloc(layout) };
-        if !p.is_null() {
+        if !p.is_null() && ENABLED.load(Ordering::Relaxed) {
             account(layout.size() as i64);
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         unsafe { self.0.dealloc(p, layout) };
-        IN_USE.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        if ENABLED.load(Ordering::Relaxed) {
+            IN_USE.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { self.0.alloc_zeroed(layout) };
-        if !p.is_null() {
+        if !p.is_null() && ENABLED.load(Ordering::Relaxed) {
             account(layout.size() as i64);
         }
         p
@@ -42,7 +51,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
         // Delegate to the inner allocator's realloc so any in-place
         // expansion fast path is preserved; account only the delta.
         let p = unsafe { self.0.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
+        if !p.is_null() && ENABLED.load(Ordering::Relaxed) {
             account(new_size as i64 - layout.size() as i64);
         }
         p
