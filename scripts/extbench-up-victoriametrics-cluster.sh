@@ -83,9 +83,9 @@ sha256_of() {
 on() {
   local access=$1; shift
   if [ "$access" = local ]; then
-    bash -c "$*"
+    bash -c "$*" < /dev/null
   else
-    "$ssh_program" "${ssh_options[@]}" -- "$access" "$*"
+    "$ssh_program" "${ssh_options[@]}" -- "$access" "$*" < /dev/null
   fi
 }
 
@@ -202,6 +202,12 @@ for machine in "${machines[@]}"; do
 done
 
 for machine in "${used_machines[@]}"; do
+  if [ "$(on "${machine_access[$machine]}" "loginctl show-user \"\$(id -un)\" -p Linger --value 2>/dev/null || true")" != yes ]; then
+    echo "warning: machine $machine does not keep this user's services after the last login session ends (Linger is not yes), so its components stop then: keep a login session open on it while the cluster runs, or enable lingering (loginctl enable-linger)" >&2
+  fi
+done
+
+for machine in "${used_machines[@]}"; do
   access=${machine_access[$machine]}
   q=$(printf %q "$state_dir")
   on "$access" "if [ -e $q ]; then [ -f $q/$marker ] || { echo 'refused: $state_dir exists on $machine and was not made by this script' >&2; exit 1; }; [ ! -s $q/started.txt ] || { echo 'refused: $state_dir on $machine still lists started units; run down first' >&2; exit 1; }; rm -rf $q; fi; mkdir -p $q/bin $q/data $q/logs && touch $q/$marker"
@@ -246,12 +252,12 @@ start_component() {
   local machine=${component_machine[$name]} access unit command
   access=${machine_access[$machine]}
   unit=extbench-victoriametrics-$name-$run_id
-  command="cd $(printf %q "$state_dir") && nohup systemd-run --user --scope --quiet --collect --unit=$(printf %q "$unit")"
+  command="cd $(printf %q "$state_dir") || exit 1; nohup systemd-run --user --scope --quiet --collect --unit=$(printf %q "$unit")"
   command+=" -- $(printf %q "$state_dir/bin/$binary")"
   for flag in "$@"; do command+=" $(printf %q "$flag")"; done
   command+=" > $(printf %q "$state_dir/logs/$name.log") 2>&1 < /dev/null &"
-  on "$access" "$command"
   echo "$access $unit" >> "$started"
+  on "$access" "$command"
   local group=""
   for _ in $(seq 1 50); do
     group=$(on "$access" "systemctl --user show -p ControlGroup --value $(printf %q "$unit.scope") 2>/dev/null" || true)
