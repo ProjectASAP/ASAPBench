@@ -23,8 +23,8 @@ use serde_json::json;
 use system_bench::engines_external::victoriametrics::{StreamAggregation, StreamOutput};
 use system_bench::engines_external::victoriametrics_server::{
     answer_metric_name, import_body, lead_ms, parse_answer, previous_arm_gap_ms, slices,
-    stored_rows, wall_offset_ms, ServerMetrics, VictoriaMetricsAddress, VictoriaMetricsEngine,
-    VictoriaMetricsServer, SLICE_MS,
+    stored_rows, wall_offset_ms, InsertRows, ServerMetrics, VictoriaMetricsAddress,
+    VictoriaMetricsEngine, VictoriaMetricsServer, SLICE_MS,
 };
 
 fn aggregation(interval_ms: u64) -> StreamAggregation {
@@ -516,4 +516,36 @@ fn stored_rows_are_the_rows_a_storage_node_added_or_ignored() {
                    vm_pending_rows{type=\"storage\"} 40\n";
     assert_eq!(stored_rows(metrics), 7300);
     assert_eq!(stored_rows(""), 0);
+}
+
+#[test]
+fn insert_rows_are_its_replication_factor_ignored_rows_and_whether_it_still_holds_rows() {
+    let metrics = "flag{name=\"replicationFactor\", value=\"2\", is_set=\"true\"} 1\n\
+                   flag{name=\"maxLabelsPerTimeseries\", value=\"40\", is_set=\"false\"} 1\n\
+                   vm_rows_ignored_total{reason=\"too_many_labels\"} 5\n\
+                   vm_rows_ignored_total{reason=\"nan_value\"} 3\n\
+                   vm_rpc_rows_pending{name=\"vminsert\", addr=\"10.0.0.1:8400\", rpc_call=\"metric_rows\"} 0\n\
+                   vm_rpc_buf_pending_bytes{name=\"vminsert\", addr=\"10.0.0.1:8400\", rpc_call=\"metric_rows\"} 0\n\
+                   vm_rpc_buf_pending_bytes{name=\"vminsert\", addr=\"10.0.0.1:8400\", rpc_call=\"metricmetadata_rows\"} 9\n";
+    assert_eq!(
+        InsertRows::parse(metrics),
+        InsertRows {
+            replication_factor: 2,
+            ignored_rows: 8,
+            idle: true
+        }
+    );
+    let holding = metrics.replace(
+        "rpc_call=\"metric_rows\"} 0\nvm_rpc_buf",
+        "rpc_call=\"metric_rows\"} 12\nvm_rpc_buf",
+    );
+    assert!(!InsertRows::parse(&holding).idle);
+    assert_eq!(
+        InsertRows::parse(""),
+        InsertRows {
+            replication_factor: 1,
+            ignored_rows: 0,
+            idle: true
+        }
+    );
 }

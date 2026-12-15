@@ -30,6 +30,7 @@ struct Request {
     method: String,
     target: String,
     body: Vec<u8>,
+    at: std::time::Instant,
 }
 
 fn recording_server() -> (String, Arc<Mutex<Vec<Request>>>) {
@@ -110,6 +111,7 @@ fn recording_storage_server(
                 method,
                 target,
                 body,
+                at: std::time::Instant::now(),
             });
             let _ = write!(
                 stream,
@@ -680,6 +682,117 @@ fn a_cluster_refuses_a_series_whose_region_no_insert_entry_point_receives() {
         .err()
         .unwrap();
     assert!(error.0.contains("north"), "{}", error.0);
+    let error = arm.ingest(&chunk()).err().unwrap();
+    assert!(error.0.contains("no region"), "{}", error.0);
+}
+
+fn two_region_cluster(
+    insert_east: &str,
+    insert_west: &str,
+    other: &str,
+    speed: Option<f64>,
+) -> VictoriaMetricsEngine {
+    let deployment: ClusterDeployment = serde_json::from_value(json!({
+        "storage_nodes": [{"name": "storage", "url": other}],
+        "insert_entry_points": [
+            {"name": "insert-east", "url": insert_east, "routing_groups": ["east"]},
+            {"name": "insert-west", "url": insert_west, "routing_groups": ["west"]}
+        ],
+        "select_entry_points": [{"name": "select", "url": other}]
+    }))
+    .unwrap();
+    VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::Cluster {
+            deployment,
+            scope: None,
+            ssh_program: "ssh".into(),
+        },
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed,
+        write_connections: 1,
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_replayed_cluster_write_reaches_each_insert_entry_point_in_time_order() {
+    let (insert_east, insert_east_seen) = recording_server();
+    let (insert_west, insert_west_seen) = recording_server();
+    let (other, _) = recording_server();
+    let engine = two_region_cluster(&insert_east, &insert_west, &other, Some(4.0));
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    let mut regions = SeriesRegions::new();
+    regions.insert((*labels("m")).clone(), "east".into());
+    regions.insert((*labels("n")).clone(), "west".into());
+    arm.route_series_by_region(&|| Ok(regions.clone())).unwrap();
+    let (east, west) = (labels("m"), labels("n"));
+    let samples: Vec<Sample> = (0..40)
+        .flat_map(|i| {
+            [&east, &west].map(|labels| Sample {
+                labels: Arc::clone(labels),
+                ts_ms: i * 100,
+                value: 1.0,
+            })
+        })
+        .collect();
+    arm.ingest(&SampleChunk {
+        end_ms: 4000,
+        samples,
+    })
+    .unwrap();
+    let write_times = |seen: &Arc<Mutex<Vec<Request>>>| -> Vec<std::time::Instant> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST" && r.target.ends_with("/api/v1/write"))
+            .map(|r| r.at)
+            .collect()
+    };
+    let (east_writes, west_writes) = (
+        write_times(&insert_east_seen),
+        write_times(&insert_west_seen),
+    );
+    assert!(east_writes.len() > 1 && west_writes.len() > 1);
+    assert!(
+        west_writes[0] < *east_writes.last().unwrap(),
+        "every write to insert-west came after the last write to insert-east"
+    );
+}
+
+#[test]
+fn a_single_insert_entry_point_that_lists_routing_groups_refuses_other_regions() {
+    let (url, _) = recording_server();
+    let deployment: ClusterDeployment = serde_json::from_value(json!({
+        "storage_nodes": [{"name": "storage", "url": url}],
+        "insert_entry_points": [
+            {"name": "insert-east", "url": url, "routing_groups": ["east"]}
+        ],
+        "select_entry_points": [{"name": "select", "url": url}]
+    }))
+    .unwrap();
+    let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::Cluster {
+            deployment,
+            scope: None,
+            ssh_program: "ssh".into(),
+        },
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+        write_connections: 1,
+    })
+    .unwrap();
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    let mut regions = SeriesRegions::new();
+    regions.insert((*labels("m")).clone(), "west".into());
+    let error = arm
+        .route_series_by_region(&|| Ok(regions.clone()))
+        .err()
+        .unwrap();
+    assert!(error.0.contains("west"), "{}", error.0);
     let error = arm.ingest(&chunk()).err().unwrap();
     assert!(error.0.contains("no region"), "{}", error.0);
 }

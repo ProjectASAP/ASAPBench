@@ -184,6 +184,35 @@ fn write_over_connections(
     }
 }
 
+pub fn samples_in_time_order(
+    samples: &[aqpbm_core::harness::data::Sample],
+) -> Cow<'_, [aqpbm_core::harness::data::Sample]> {
+    if samples.is_sorted_by_key(|sample| sample.ts_ms) {
+        Cow::Borrowed(samples)
+    } else {
+        let mut samples = samples.to_vec();
+        samples.sort_by_key(|sample| sample.ts_ms);
+        Cow::Owned(samples)
+    }
+}
+
+pub fn replay_batches(
+    samples: &[aqpbm_core::harness::data::Sample],
+) -> impl Iterator<Item = &[aqpbm_core::harness::data::Sample]> {
+    let mut rest = samples;
+    std::iter::from_fn(move || {
+        let first = rest.first()?;
+        let count = rest
+            .iter()
+            .take(BATCH_SAMPLES)
+            .take_while(|sample| sample.ts_ms - first.ts_ms < REPLAY_REQUEST_SPAN_MS)
+            .count();
+        let (batch, after) = rest.split_at(count);
+        rest = after;
+        Some(batch)
+    })
+}
+
 pub fn write_chunk(
     agent: &ureq::Agent,
     base: &str,
@@ -191,14 +220,7 @@ pub fn write_chunk(
     chunk: &SampleChunk,
     replay: Option<&mut Replay>,
 ) -> Result<TransferredBytes, EngineError> {
-    let samples: Cow<[aqpbm_core::harness::data::Sample]> =
-        if chunk.samples.is_sorted_by_key(|sample| sample.ts_ms) {
-            Cow::Borrowed(&chunk.samples)
-        } else {
-            let mut samples = chunk.samples.clone();
-            samples.sort_by_key(|sample| sample.ts_ms);
-            Cow::Owned(samples)
-        };
+    let samples = samples_in_time_order(&chunk.samples);
     if replay.is_none() && encoders.len() > 1 {
         return write_over_connections(agent, base, encoders, &samples);
     }
@@ -222,17 +244,9 @@ pub fn write_chunk(
         }
         return Ok(transferred);
     };
-    let mut rest = &samples[..];
-    while let Some(first) = rest.first() {
-        let count = rest
-            .iter()
-            .take(BATCH_SAMPLES)
-            .take_while(|sample| sample.ts_ms - first.ts_ms < REPLAY_REQUEST_SPAN_MS)
-            .count();
-        let (batch, after) = rest.split_at(count);
-        replay.wait_until(batch[count - 1].ts_ms);
+    for batch in replay_batches(&samples) {
+        replay.wait_until(batch[batch.len() - 1].ts_ms);
         send(batch)?;
-        rest = after;
     }
     Ok(transferred)
 }

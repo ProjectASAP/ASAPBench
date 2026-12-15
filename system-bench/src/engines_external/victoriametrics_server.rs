@@ -75,8 +75,8 @@ use super::victoriametrics::{
 use super::victoriametrics_cluster::ClusterDeployment;
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, check_speed, encoders_for, queries_to_ask, request_senders, write_chunk,
-    QueryToAsk, Replay,
+    ask_every_query, check_speed, encoders_for, queries_to_ask, replay_batches, request_senders,
+    samples_in_time_order, write_chunk, QueryToAsk, Replay,
 };
 use crate::prometheus_api::remote_write::RemoteWriteEncoder;
 use aqpbm_core::harness::protocol::Protocol;
@@ -130,6 +130,7 @@ static INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub const CLUSTER_REFUSES_PLAN_FILES: &str = "an arm with a plan file loads stream aggregation into the server, which a single-node VictoriaMetrics server runs but the cluster's vminsert does not (it has no -streamAggr.config): run it on a single-node server";
 
 const STORED_ROWS_TIMEOUT: Duration = Duration::from_secs(60);
+const STORED_ROWS_SETTLED: Duration = Duration::from_secs(1);
 const STORED_ROWS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How long to wait for the server to apply a reloaded config.
@@ -216,7 +217,12 @@ impl VictoriaMetricsEngine {
             "VictoriaMetrics",
             Some(command),
             RESTART_READY_TIMEOUT,
-            || self.http.get("/metrics", &[]).is_ok(),
+            || {
+                self.endpoints
+                    .component_metrics_urls
+                    .iter()
+                    .all(|url| self.http.agent.get(url).call().is_ok())
+            },
         )
         .inspect_err(|_| self.arm_installed.store(false, Ordering::SeqCst))
     }
@@ -256,11 +262,11 @@ impl VictoriaMetricsEngine {
                 .map(|_| encoders_for(self.server.write_connections))
                 .collect(),
             routing: None,
-            rows_expected_stored: None,
+            stored_rows_target: None,
         };
         installed.delete_series()?;
         installed.endpoints.force_flush(&installed.agent)?;
-        installed.rows_expected_stored = installed.endpoints.stored_rows(&installed.agent)?;
+        installed.stored_rows_target = installed.endpoints.stored_rows_target(&installed.agent)?;
         installed.data_bytes_at_install = installed.endpoints.data_size_bytes(&installed.agent)?;
         Ok(Box::new(installed))
     }
@@ -1075,6 +1081,101 @@ struct Endpoints {
     delete_series_urls: Vec<String>,
     force_flush_urls: Vec<String>,
     storage_metrics_urls: Vec<String>,
+    insert_metrics_urls: Vec<String>,
+    component_metrics_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InsertRows {
+    pub replication_factor: u64,
+    pub ignored_rows: u64,
+    pub idle: bool,
+}
+
+impl InsertRows {
+    pub fn parse(insert_metrics: &str) -> InsertRows {
+        let mut replication_factor = 1;
+        let mut ignored_rows = 0;
+        let mut pending = 0.0;
+        for (name, labels, value) in metric_lines(insert_metrics) {
+            match name {
+                "flag" if labels.contains("name=\"replicationFactor\"") => {
+                    if let Some(factor) = label_value(labels, "value").and_then(|v| v.parse().ok())
+                    {
+                        replication_factor = factor;
+                    }
+                }
+                "vm_rows_ignored_total" => ignored_rows += value as u64,
+                "vm_rpc_rows_pending" | "vm_rpc_buf_pending_bytes"
+                    if labels.contains("rpc_call=\"metric_rows\"") =>
+                {
+                    pending += value
+                }
+                _ => {}
+            }
+        }
+        InsertRows {
+            replication_factor,
+            ignored_rows,
+            idle: pending == 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredRowsTarget {
+    stored_at_install: u64,
+    inserts: Vec<WrittenThroughInsert>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WrittenThroughInsert {
+    replication_factor: u64,
+    ignored_at_install: u64,
+    written: u64,
+}
+
+impl StoredRowsTarget {
+    fn most_rows(&self) -> u64 {
+        self.stored_at_install
+            + self
+                .inserts
+                .iter()
+                .map(|insert| insert.written * insert.replication_factor)
+                .sum::<u64>()
+    }
+
+    fn expected_rows(&self, now: &[InsertRows]) -> u64 {
+        self.stored_at_install
+            + self
+                .inserts
+                .iter()
+                .zip(now)
+                .map(|(insert, now)| {
+                    let ignored = now.ignored_rows.saturating_sub(insert.ignored_at_install);
+                    insert.written.saturating_sub(ignored) * insert.replication_factor
+                })
+                .sum::<u64>()
+    }
+}
+
+fn metric_lines(metrics: &str) -> impl Iterator<Item = (&str, &str, f64)> {
+    metrics
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let (name_and_labels, value) = line.rsplit_once(' ')?;
+            let (name, labels) = name_and_labels
+                .split_once('{')
+                .unwrap_or((name_and_labels, ""));
+            Some((name, labels, value.parse::<f64>().unwrap_or(0.0)))
+        })
+}
+
+fn label_value<'a>(labels: &'a str, label: &str) -> Option<&'a str> {
+    let start = labels.find(&format!("{label}=\""))? + label.len() + 2;
+    let rest = &labels[start..];
+    Some(&rest[..rest.find('"')?])
 }
 
 impl Endpoints {
@@ -1087,6 +1188,8 @@ impl Endpoints {
             delete_series_urls: vec![format!("{url}/api/v1/admin/tsdb/delete_series")],
             force_flush_urls: vec![format!("{url}/internal/force_flush")],
             storage_metrics_urls: vec![format!("{url}/metrics")],
+            insert_metrics_urls: Vec::new(),
+            component_metrics_urls: vec![format!("{url}/metrics")],
         }
     }
 
@@ -1116,7 +1219,47 @@ impl Endpoints {
                 .collect(),
             force_flush_urls: storage("/internal/force_flush"),
             storage_metrics_urls: storage("/metrics"),
+            insert_metrics_urls: deployment
+                .insert_entry_points
+                .iter()
+                .map(|entry| format!("{}/metrics", entry.url.trim_end_matches('/')))
+                .collect(),
+            component_metrics_urls: deployment
+                .component_urls()
+                .map(|(_, url)| format!("{}/metrics", url.trim_end_matches('/')))
+                .collect(),
         }
+    }
+
+    fn insert_rows(&self, agent: &ureq::Agent) -> Result<Vec<InsertRows>, EngineError> {
+        self.insert_metrics_urls
+            .iter()
+            .map(|url| {
+                VictoriaMetricsConnection::text(agent.get(url).call(), url)
+                    .map(|text| InsertRows::parse(&text))
+            })
+            .collect()
+    }
+
+    fn stored_rows_target(
+        &self,
+        agent: &ureq::Agent,
+    ) -> Result<Option<StoredRowsTarget>, EngineError> {
+        let Some(stored_at_install) = self.stored_rows(agent)? else {
+            return Ok(None);
+        };
+        Ok(Some(StoredRowsTarget {
+            stored_at_install,
+            inserts: self
+                .insert_rows(agent)?
+                .into_iter()
+                .map(|insert| WrittenThroughInsert {
+                    replication_factor: insert.replication_factor,
+                    ignored_at_install: insert.ignored_rows,
+                    written: 0,
+                })
+                .collect(),
+        }))
     }
 
     fn stored_rows(&self, agent: &ureq::Agent) -> Result<Option<u64>, EngineError> {
@@ -1134,20 +1277,38 @@ impl Endpoints {
     fn wait_until_stored(
         &self,
         agent: &ureq::Agent,
-        expected_rows: Option<u64>,
+        target: Option<&StoredRowsTarget>,
     ) -> Result<(), EngineError> {
-        let Some(expected_rows) = expected_rows else {
+        let Some(target) = target else {
             return Ok(());
         };
         let deadline = Instant::now() + STORED_ROWS_TIMEOUT;
+        let mut last_change: Option<(u64, Instant)> = None;
         loop {
-            let stored = self.stored_rows(agent)?.unwrap_or(expected_rows);
-            if stored >= expected_rows {
+            let Some(stored) = self.stored_rows(agent)? else {
                 return Ok(());
+            };
+            if stored >= target.most_rows() {
+                return Ok(());
+            }
+            let inserts = self.insert_rows(agent)?;
+            let expected = target.expected_rows(&inserts);
+            if stored >= expected {
+                return Ok(());
+            }
+            match last_change {
+                Some((rows, since)) if rows == stored => {
+                    if inserts.iter().all(|insert| insert.idle)
+                        && since.elapsed() >= STORED_ROWS_SETTLED
+                    {
+                        return Ok(());
+                    }
+                }
+                _ => last_change = Some((stored, Instant::now())),
             }
             if Instant::now() > deadline {
                 return Err(EngineError(format!(
-                    "the storage nodes stored {stored} of the {expected_rows} rows expected within {} s of the last write",
+                    "the storage nodes stored {stored} of the {expected} rows expected within {} s of the last write",
                     STORED_ROWS_TIMEOUT.as_secs()
                 )));
             }
@@ -1267,14 +1428,50 @@ struct VictoriaMetricsQueryTextArm {
     replay: Option<Replay>,
     encoders: Vec<Vec<RemoteWriteEncoder>>,
     routing: Option<SeriesRouting>,
-    rows_expected_stored: Option<u64>,
+    stored_rows_target: Option<StoredRowsTarget>,
 }
 
 impl VictoriaMetricsQueryTextArm {
     fn flush_written_rows(&self) -> Result<(), EngineError> {
         self.endpoints
-            .wait_until_stored(&self.agent, self.rows_expected_stored)?;
+            .wait_until_stored(&self.agent, self.stored_rows_target.as_ref())?;
         self.endpoints.force_flush(&self.agent)
+    }
+
+    fn routes_series(&self) -> bool {
+        self.endpoints.inserts.len() > 1
+            || self.endpoints.cluster.as_ref().is_some_and(|deployment| {
+                deployment
+                    .insert_entry_points
+                    .iter()
+                    .any(|entry| !entry.routing_groups.is_empty())
+            })
+    }
+
+    fn count_written(&mut self, insert: usize, rows: usize) {
+        if let Some(target) = &mut self.stored_rows_target {
+            if let Some(written) = target.inserts.get_mut(insert) {
+                written.written += rows as u64;
+            }
+        }
+    }
+
+    fn write_routed(&mut self, chunk: &SampleChunk) -> Result<TransferredBytes, EngineError> {
+        let mut transferred = TransferredBytes::default();
+        for (insert, part) in self.chunks_by_insert(chunk)?.into_iter().enumerate() {
+            if part.samples.is_empty() {
+                continue;
+            }
+            transferred.add(write_chunk(
+                &self.agent,
+                &self.endpoints.inserts[insert],
+                &mut self.encoders[insert],
+                &part,
+                None,
+            )?);
+            self.count_written(insert, part.samples.len());
+        }
+        Ok(transferred)
     }
 
     fn delete_series(&self) -> Result<(), EngineError> {
@@ -1299,7 +1496,7 @@ impl VictoriaMetricsQueryTextArm {
                 .endpoints
                 .cluster
                 .as_ref()
-                .expect("several insert entry points come from a cluster");
+                .expect("routed insert entry points come from a cluster");
             self.routing = Some(SeriesRouting::new(deployment, SeriesRegions::new())?);
         }
         let routing = self.routing.as_mut().expect("set above");
@@ -1325,32 +1522,32 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        let mut transferred = TransferredBytes::default();
-        if self.endpoints.inserts.len() == 1 {
-            transferred = write_chunk(
+        let transferred = if !self.routes_series() {
+            let transferred = write_chunk(
                 &self.agent,
                 &self.endpoints.inserts[0],
                 &mut self.encoders[0],
                 chunk,
                 self.replay.as_mut(),
             )?;
+            self.count_written(0, chunk.samples.len());
+            transferred
+        } else if self.replay.is_none() {
+            self.write_routed(chunk)?
         } else {
-            for (insert, part) in self.chunks_by_insert(chunk)?.into_iter().enumerate() {
-                if part.samples.is_empty() {
-                    continue;
+            let samples = samples_in_time_order(&chunk.samples);
+            let mut transferred = TransferredBytes::default();
+            for batch in replay_batches(&samples) {
+                if let (Some(replay), Some(last)) = (&mut self.replay, batch.last()) {
+                    replay.wait_until(last.ts_ms);
                 }
-                transferred.add(write_chunk(
-                    &self.agent,
-                    &self.endpoints.inserts[insert],
-                    &mut self.encoders[insert],
-                    &part,
-                    self.replay.as_mut(),
-                )?);
+                transferred.add(self.write_routed(&SampleChunk {
+                    end_ms: chunk.end_ms,
+                    samples: batch.to_vec(),
+                })?);
             }
-        }
-        if let Some(expected) = &mut self.rows_expected_stored {
-            *expected += chunk.samples.len() as u64;
-        }
+            transferred
+        };
         if let Some(replay) = &mut self.replay {
             replay.wait_until(chunk.end_ms);
         }
@@ -1367,7 +1564,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
         let Some(deployment) = &self.endpoints.cluster else {
             return Ok(());
         };
-        if self.endpoints.inserts.len() < 2 {
+        if !self.routes_series() {
             return Ok(());
         }
         self.routing = Some(SeriesRouting::new(

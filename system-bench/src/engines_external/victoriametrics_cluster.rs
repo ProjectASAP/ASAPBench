@@ -148,7 +148,7 @@ impl ClusterDeployment {
         Ok(())
     }
 
-    fn component_urls(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub fn component_urls(&self) -> impl Iterator<Item = (&str, &str)> {
         self.storage_nodes
             .iter()
             .map(|node| (node.name.as_str(), node.url.as_str()))
