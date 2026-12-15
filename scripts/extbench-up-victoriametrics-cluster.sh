@@ -19,9 +19,13 @@ Layout file, one item per line, fields separated by spaces, `#` starts a comment
   storage <name> <machine> <address> <http port> <vminsert port> <vmselect port> <routing group | ->
   insert  <name> <machine> <address> <http port> <routing groups, comma-separated | ->
   select  <name> <machine> <address> <http port> <routing groups it reads, comma-separated | *> <scopes | ->
+  flag    <storage | insert | select> <-name or -name=value>
 An insert with routing groups writes to the storage nodes of those groups and receives their data; one with
 `-` writes to every storage node and receives the data of every other group. A select reads the storage nodes
 of its groups (`*`: every one) and answers the scopes it lists (`-`: every scope no other select lists).
+A flag line gives every component of that kind one more command-line flag, such as the query limits a
+single-node server is started with (`flag select -search.maxPointsPerTimeseries=1000000`). The flags the
+script sets itself and every flag that names an address are refused.
 
 Example:
   machine a local eth1
@@ -125,6 +129,8 @@ layout=${2:?layout file}; state_dir=$(realpath -m "${3:?state dir}")
 declare -A machine_access machine_interface component_machine component_address component_kind
 machines=(); storages=(); inserts=(); selects=()
 declare -A storage_ports storage_group insert_port insert_groups select_port select_groups select_scopes
+storage_flags=(); insert_flags=(); select_flags=()
+script_flags=" storageDataPath retentionPeriod loggerLevel httpListenAddr vminsertAddr vmselectAddr storageNode cacheDataPath search.latencyOffset search.disableCache "
 line_number=0
 while IFS= read -r line || [ -n "$line" ]; do
   line_number=$((line_number + 1))
@@ -157,6 +163,18 @@ while IFS= read -r line || [ -n "$line" ]; do
         select)
           port_number "${f[4]}" || { echo "$where: ${f[4]} is not a port" >&2; exit 1; }
           select_port[$name]=${f[4]}; select_groups[$name]=${f[5]}; select_scopes[$name]=${f[6]}; selects+=("$name") ;;
+      esac ;;
+    flag)
+      [ "${#f[@]}" = 3 ] || { echo "$where: flag <storage | insert | select> <-name or -name=value>" >&2; exit 1; }
+      flag=${f[2]}; flag_name=${flag#-}; flag_name=${flag_name%%=*}
+      [[ "$flag" =~ ^-[A-Za-z][A-Za-z0-9._-]*(=.*)?$ ]] || { echo "$where: $flag is not -name or -name=value" >&2; exit 1; }
+      [[ "$script_flags" != *" $flag_name "* ]] || { echo "refused: $where: the script sets -$flag_name itself" >&2; exit 1; }
+      [[ "$flag_name" != *Addr* ]] || { echo "refused: $where: -$flag_name names an address; addresses come from the component lines" >&2; exit 1; }
+      case "${f[1]}" in
+        storage) storage_flags+=("$flag") ;;
+        insert) insert_flags+=("$flag") ;;
+        select) select_flags+=("$flag") ;;
+        *) echo "$where: flag ${f[1]}: storage, insert or select" >&2; exit 1 ;;
       esac ;;
     *) echo "$where: unknown item ${f[0]}" >&2; exit 1 ;;
   esac
@@ -295,7 +313,8 @@ for name in "${storages[@]}"; do
   address=${component_address[$name]}
   start_component "$name" vmstorage-prod \
     "-storageDataPath=$state_dir/data/$name" -retentionPeriod=100y -loggerLevel=WARN \
-    "-httpListenAddr=$address:${ports[0]}" "-vminsertAddr=$address:${ports[1]}" "-vmselectAddr=$address:${ports[2]}"
+    "-httpListenAddr=$address:${ports[0]}" "-vminsertAddr=$address:${ports[1]}" "-vmselectAddr=$address:${ports[2]}" \
+    ${storage_flags[@]+"${storage_flags[@]}"}
 done
 for name in "${storages[@]}"; do
   read -r -a ports <<<"${storage_ports[$name]}"
@@ -304,14 +323,14 @@ done
 for name in "${inserts[@]}"; do
   start_component "$name" vminsert-prod -loggerLevel=WARN \
     "-httpListenAddr=${component_address[$name]}:${insert_port[$name]}" \
-    "-storageNode=$(storage_nodes_for "${insert_groups[$name]}" 1)"
+    "-storageNode=$(storage_nodes_for "${insert_groups[$name]}" 1)" ${insert_flags[@]+"${insert_flags[@]}"}
 done
 for name in "${selects[@]}"; do
   groups=${select_groups[$name]}; [ "$groups" = "*" ] && groups=-
   start_component "$name" vmselect-prod -loggerLevel=WARN -search.latencyOffset=0 -search.disableCache=true \
     "-cacheDataPath=$state_dir/data/$name-cache" \
     "-httpListenAddr=${component_address[$name]}:${select_port[$name]}" \
-    "-storageNode=$(storage_nodes_for "$groups" 2)"
+    "-storageNode=$(storage_nodes_for "$groups" 2)" ${select_flags[@]+"${select_flags[@]}"}
 done
 for name in "${inserts[@]}"; do wait_healthy "$name" "http://${component_address[$name]}:${insert_port[$name]}"; done
 for name in "${selects[@]}"; do wait_healthy "$name" "http://${component_address[$name]}:${select_port[$name]}"; done

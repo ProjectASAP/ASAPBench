@@ -689,8 +689,9 @@ def main(argv=None):
                         help="when the queries that plan alone do not plan together: queries per part, each part "
                              "on a backend instance of its own")
     parser.add_argument("--victoriametrics-flag", action="append", default=[],
-                        help="repeatable; one more VictoriaMetrics flag, such as -search.maxQueryDuration=5m; "
-                             "default the server's own limits")
+                        help="repeatable; one more flag for the single-node VictoriaMetrics server, such as "
+                             "-search.maxQueryDuration=5m; default the server's own limits; a cluster's components "
+                             "take theirs from the layout file's flag lines")
     parser.add_argument("--backend-flag", action="append", default=[],
                         help="repeatable; one more data_plane argument")
     parser.add_argument("--request-timeout-seconds", type=int,
@@ -711,6 +712,9 @@ def main(argv=None):
                              "none")
     parser.add_argument("--keep-data", action="store_true")
     args = parser.parse_args(argv)
+    if args.victoriametrics_deployment and args.victoriametrics_flag:
+        parser.error("--victoriametrics-flag is for the single-node server and would do nothing on a cluster: give "
+                     "the cluster's components their flags in the layout file's flag lines")
     if args.deployment == "shared-storage":
         parser.error("shared-storage needs VictoriaMetrics cluster binaries and is not implemented yet")
     args.arm = [] if args.victoriametrics_only else args.arm or ["noraw-eps0.01"]
