@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -185,6 +187,15 @@ class RunScopeTest(unittest.TestCase):
         record, = scheduled.records_of({"name": "w"}, {**self.result, "reference": {"summary": None}}, "now")
         self.assertEqual(record["totals"][1]["stopped_because"],
                          "did not run: ASAPQuery-backend has no distributed mode")
+
+
+class ScheduledArgumentsTest(unittest.TestCase):
+    def test_victoriametrics_flags_are_refused_with_a_cluster(self):
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
+            scheduled.main(["--spec", "s.json", "--data-root", "d", "--victoriametrics-deployment", "c.json",
+                            "--victoriametrics-flag=-search.maxQueryDuration=10m"])
+        self.assertIn("layout file's flag lines", stderr.getvalue())
 
 
 class ScheduledFlagsTest(unittest.TestCase):
