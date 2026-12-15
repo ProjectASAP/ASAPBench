@@ -253,8 +253,12 @@ fn compare_series(
     let (mut want_points, mut want_duplicates) = keyed_points(want, false);
     let (mut got_points, mut got_duplicates) = keyed_points(got, false);
     if want_duplicates + got_duplicates > 0 {
-        (want_points, want_duplicates) = keyed_points(want, true);
-        (got_points, got_duplicates) = keyed_points(got, true);
+        let (want_named, want_named_duplicates) = keyed_points(want, true);
+        let (got_named, got_named_duplicates) = keyed_points(got, true);
+        if want_named_duplicates + got_named_duplicates < want_duplicates + got_duplicates {
+            (want_points, want_duplicates) = (want_named, want_named_duplicates);
+            (got_points, got_duplicates) = (got_named, got_named_duplicates);
+        }
     }
     let (errors, missing, extra) = compare_points(&want_points, &got_points);
     (errors, missing, extra, want_duplicates + got_duplicates)
@@ -824,6 +828,17 @@ mod tests {
         let duplicated = compared_once(named, unnamed);
         assert_eq!(duplicated.duplicate_points, 1);
         assert_eq!(duplicated.identical_answers, 0);
+    }
+
+    #[test]
+    fn a_repeated_point_keeps_names_dropped_when_names_would_not_separate_it() {
+        let named = r#"{"type":"vector","series":[[{"__name__":"a","job":"x"},"1"],[{"__name__":"a","job":"y"},"2"],[{"__name__":"a","job":"x"},"1"]]}"#;
+        let unnamed =
+            r#"{"type":"vector","series":[[{"job":"x"},"1"],[{"job":"y"},"2"],[{"job":"x"},"1"]]}"#;
+        let compared = compared_once(named, unnamed);
+        assert_eq!(compared.duplicate_points, 2);
+        assert_eq!((compared.points, compared.exact_points), (2, 2));
+        assert_eq!((compared.missing_points, compared.extra_points), (0, 0));
     }
 
     #[test]

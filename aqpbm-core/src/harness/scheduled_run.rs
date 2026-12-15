@@ -21,7 +21,8 @@ use crate::harness::schedule::{
     read_schedule, ScheduledRequest, ScheduledRunSettings, WrittenThrough,
 };
 use crate::harness::server_machines::{
-    HostAccess, InterfaceCounters, NetworkInterface, NetworkSampler, ServerCgroups, ServerComponent,
+    HostAccess, InterfaceCounters, InterfaceReading, NetworkInterface, NetworkSampler,
+    ServerCgroups, ServerComponent,
 };
 
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -399,6 +400,23 @@ struct DataWriter {
 
 impl DataWriter {
     fn write_through(
+        &mut self,
+        install: &mut dyn InstalledArm,
+        target_ms: i64,
+        cgroup: Option<&ServerCgroups>,
+        before_first_request: bool,
+    ) -> Result<(), ScheduledRunError> {
+        if !self.empty_writes_advance_visible_time && !self.samples_due(target_ms)? {
+            if target_ms > self.written_through_ms {
+                self.written_through_ms = target_ms;
+                self.acked_through_ms.store(target_ms, Ordering::SeqCst);
+            }
+            return Ok(());
+        }
+        self.write_samples_through(install, target_ms, cgroup, before_first_request)
+    }
+
+    fn write_samples_through(
         &mut self,
         install: &mut dyn InstalledArm,
         target_ms: i64,
@@ -937,14 +955,9 @@ pub fn run_scheduled(
     let components_before: Vec<(Option<u64>, Option<CgroupMemory>)> =
         named_components.iter().map(component_reading).collect();
     let cpu_at_start = cgroup_cpu(cgroup.as_ref());
-    let mut network_error = None;
-    let network_at_start = network.as_mut().and_then(|sampler| match sampler.read() {
-        Ok(counters) => Some((Instant::now(), counters)),
-        Err(error) => {
-            network_error = Some(error.to_string());
-            None
-        }
-    });
+    let network_at_start = network
+        .as_mut()
+        .map(|sampler| (Instant::now(), sampler.read()));
     let started = Instant::now();
     let mut install = engine.install(workload, arm).map_err(setup)?;
     install
@@ -1124,15 +1137,16 @@ pub fn run_scheduled(
         })
         .collect();
     let network_totals = match (network.as_mut(), network_at_start) {
-        (Some(sampler), Some((start_at, start))) => match sampler.read() {
-            Ok(end) => network_totals_of(sampler, &start, &end, start_at.elapsed()),
-            Err(error) => {
-                network_error.get_or_insert(error.to_string());
-                Vec::new()
-            }
-        },
+        (Some(sampler), Some((start_at, start))) => {
+            let end = sampler.read_reopening_failed_hosts();
+            network_totals_of(sampler, &start, &end, start_at.elapsed())
+        }
         _ => Vec::new(),
     };
+    let network_error = network
+        .as_ref()
+        .and_then(NetworkSampler::first_error)
+        .map(ToString::to_string);
     drop(network);
     drop(install);
     finish_json_lines(writer.out)?;
@@ -1209,7 +1223,9 @@ pub fn run_scheduled(
 #[derive(Serialize)]
 struct SecondRecord {
     wall_second: u64,
-    server_cpu_ns: u64,
+    interval_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_cpu_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server_memory_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1256,16 +1272,16 @@ fn open_network_sampler(
 
 fn network_totals_of(
     sampler: &NetworkSampler,
-    start: &[InterfaceCounters],
-    end: &[InterfaceCounters],
+    start: &[InterfaceReading],
+    end: &[InterfaceReading],
     elapsed: Duration,
 ) -> Vec<NetworkTotals> {
     let seconds = elapsed.as_secs_f64();
     sampler
         .interfaces()
         .zip(start.iter().zip(end))
-        .map(|(interface, (start, end))| {
-            let moved = end.since(start);
+        .filter_map(|(interface, (start, end))| {
+            let moved = end.as_ref().ok()?.since(start.as_ref().ok()?);
             let per_second = |bytes: u64| {
                 if seconds > 0.0 {
                     bytes as f64 / seconds
@@ -1273,7 +1289,7 @@ fn network_totals_of(
                     0.0
                 }
             };
-            NetworkTotals {
+            Some(NetworkTotals {
                 machine: interface.machine.clone(),
                 interface: interface.interface.clone(),
                 received_bytes: moved.received_bytes,
@@ -1281,7 +1297,7 @@ fn network_totals_of(
                 seconds,
                 received_bytes_per_second: per_second(moved.received_bytes),
                 sent_bytes_per_second: per_second(moved.sent_bytes),
-            }
+            })
         })
         .collect()
 }
@@ -1416,10 +1432,14 @@ fn concurrent(
         let collector = scope.spawn(move || -> Result<(), ScheduledRunError> {
             let result = (|| -> Result<(), ScheduledRunError> {
                 let mut by_second = create_json_lines(by_second_path)?;
-                let mut next_second = Instant::now() + Duration::from_secs(1);
-                let mut second = 0u64;
+                let collector_started = Instant::now();
+                let mut interval_started = collector_started;
+                let mut next_second = collector_started + Duration::from_secs(1);
                 let mut cpu_mark = cgroup_cpu(cgroup);
-                let mut network_mark = network.as_mut().and_then(|sampler| sampler.read().ok());
+                let mut network_mark: Vec<Option<InterfaceCounters>> = network
+                    .as_mut()
+                    .map(|sampler| sampler.read().into_iter().map(Result::ok).collect())
+                    .unwrap_or_default();
                 loop {
                     match done_rx.recv_timeout(Duration::from_millis(20)) {
                         Ok(finished) => {
@@ -1434,42 +1454,46 @@ fn concurrent(
                         let now_cpu = cgroup_cpu(cgroup);
                         let mut interfaces = Vec::new();
                         if let Some(sampler) = network.as_mut() {
-                            let now_network = sampler.read().ok();
-                            if let (Some(before), Some(after)) = (&network_mark, &now_network) {
-                                interfaces = sampler
-                                    .interfaces()
-                                    .zip(before.iter().zip(after))
-                                    .map(|(interface, (before, after))| {
-                                        let moved = after.since(before);
-                                        InterfaceSecond {
-                                            machine: interface.machine.clone(),
-                                            interface: interface.interface.clone(),
-                                            received_bytes: moved.received_bytes,
-                                            sent_bytes: moved.sent_bytes,
-                                        }
+                            let now_network: Vec<Option<InterfaceCounters>> =
+                                sampler.read().into_iter().map(Result::ok).collect();
+                            interfaces = sampler
+                                .interfaces()
+                                .zip(network_mark.iter().zip(&now_network))
+                                .filter_map(|(interface, (before, after))| {
+                                    let moved = after.as_ref()?.since(before.as_ref()?);
+                                    Some(InterfaceSecond {
+                                        machine: interface.machine.clone(),
+                                        interface: interface.interface.clone(),
+                                        received_bytes: moved.received_bytes,
+                                        sent_bytes: moved.sent_bytes,
                                     })
-                                    .collect();
-                            }
-                            if now_network.is_some() {
-                                network_mark = now_network;
-                            }
+                                })
+                                .collect();
+                            network_mark = now_network;
                         }
+                        let now = Instant::now();
                         write_line(
                             &mut by_second,
                             &SecondRecord {
-                                wall_second: second,
+                                wall_second: interval_started
+                                    .duration_since(collector_started)
+                                    .as_secs(),
+                                interval_ms: now.duration_since(interval_started).as_secs_f64()
+                                    * 1000.0,
                                 server_cpu_ns: cpu_mark
                                     .zip(now_cpu)
-                                    .map_or(0, |(a, b)| b.saturating_sub(a)),
+                                    .map(|(a, b)| b.saturating_sub(a)),
                                 server_memory_bytes: cgroup
-                                    .and_then(ServerCgroups::memory)
-                                    .map(|m| m.current_bytes),
+                                    .and_then(ServerCgroups::memory_current_bytes),
                                 network: interfaces,
                             },
                         )?;
                         cpu_mark = now_cpu;
-                        second += 1;
+                        interval_started = now;
                         next_second += Duration::from_secs(1);
+                        if next_second <= now {
+                            next_second = now + Duration::from_secs(1);
+                        }
                     }
                 }
                 log.record_held_in_order(requests, window_before)?;
@@ -1783,6 +1807,26 @@ mod tests {
         let empty = written.iter().filter(|(_, samples)| *samples == 0).count();
         assert!((1..=3).contains(&empty), "{written:?}");
         assert_eq!(written.last(), Some(&(6000, 1)));
+    }
+
+    #[test]
+    fn requests_after_the_data_ends_send_no_empty_writes_unless_the_engine_needs_time_to_advance() {
+        for senders in [1, 2] {
+            let root = scratch(&format!("after-data-{senders}"));
+            let workload = workload(&root, &[1000, 2000], &[2000, 6000]);
+            let engine = Recorder::default();
+            let settings = ScheduledRunSettings {
+                speed: Some(4.0),
+                senders,
+                ..ScheduledRunSettings::default()
+            };
+            run(&engine, &root, &workload, &settings).unwrap();
+            let written = std::mem::take(&mut engine.seen.lock().unwrap().written);
+            assert!(
+                written.iter().all(|(_, samples)| *samples > 0),
+                "{senders} senders: {written:?}"
+            );
+        }
     }
 
     #[test]

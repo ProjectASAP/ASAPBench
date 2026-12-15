@@ -97,6 +97,10 @@ impl InstalledArm for RecorderArm {
         Ok(())
     }
 
+    fn empty_writes_advance_visible_time(&self) -> bool {
+        true
+    }
+
     fn evaluate(&mut self, _at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
         Err(EngineError("periodic evaluation is not used here".into()))
     }
