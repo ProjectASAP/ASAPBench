@@ -108,7 +108,7 @@ if [ "$action" = down ]; then
   status=0
   while read -r access unit; do
     [ -n "$unit" ] || continue
-    if on "$access" "systemctl --user stop $(printf %q "$unit.scope") 2>/dev/null || ! systemctl --user is-active --quiet $(printf %q "$unit.scope")"; then
+    if on "$access" "systemctl --user stop $(printf %q "$unit.scope") 2>/dev/null; case \$(systemctl --user is-active $(printf %q "$unit.scope") 2>/dev/null) in inactive|failed|unknown) exit 0;; *) exit 1;; esac"; then
       echo "stopped $unit on $access"
     else
       echo "could not stop $unit on $access" >&2; status=1
@@ -207,10 +207,16 @@ for machine in "${used_machines[@]}"; do
   fi
 done
 
+if [ -e "$state_dir" ] && [ ! -f "$state_dir/$marker" ]; then
+  echo "refused: $state_dir exists and was not made by this script" >&2; exit 1
+fi
+[ ! -s "$state_dir/started.txt" ] || { echo "refused: $state_dir still lists started units; run down first" >&2; exit 1; }
+q=$(printf %q "$state_dir")
 for machine in "${used_machines[@]}"; do
-  access=${machine_access[$machine]}
-  q=$(printf %q "$state_dir")
-  on "$access" "if [ -e $q ]; then [ -f $q/$marker ] || { echo 'refused: $state_dir exists on $machine and was not made by this script' >&2; exit 1; }; [ ! -s $q/started.txt ] || { echo 'refused: $state_dir on $machine still lists started units; run down first' >&2; exit 1; }; rm -rf $q; fi; mkdir -p $q/bin $q/data $q/logs && touch $q/$marker"
+  on "${machine_access[$machine]}" "if [ -e $q ]; then [ -f $q/$marker ] || { echo 'refused: $state_dir exists on $machine and was not made by this script' >&2; exit 1; }; [ ! -s $q/started.txt ] || { echo 'refused: $state_dir on $machine still lists started units; run down first' >&2; exit 1; }; fi"
+done
+for machine in "${used_machines[@]}"; do
+  on "${machine_access[$machine]}" "rm -rf $q; mkdir -p $q/bin $q/data $q/logs && touch $q/$marker"
 done
 [ -f "$state_dir/$marker" ] || { mkdir -p "$state_dir"; touch "$state_dir/$marker"; }
 
