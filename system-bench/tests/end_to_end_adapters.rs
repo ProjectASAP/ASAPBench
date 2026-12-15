@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use aqpbm_core::harness::data::Sample;
 use aqpbm_core::harness::engine::{
-    ArmSpec, EngineUnderTest, QueryLanguage, QueryText, SampleChunk, SeriesLabels, WorkloadQuery,
-    WorkloadSpec,
+    ArmSpec, EngineUnderTest, QueryLanguage, QueryText, SampleChunk, SeriesLabels, SeriesRegions,
+    WorkloadQuery, WorkloadSpec,
 };
 use aqpbm_core::harness::protocol::Protocol;
 use aqpbm_datagen::{DataDistribution, SeriesLabelSpec, TimeSeriesDescription, UniformParameter};
@@ -19,8 +19,10 @@ use system_bench::engines_external::asapquery_backend_server::{
 use system_bench::engines_external::asapquery_precompute_engine_server::{
     AsapqueryPrecomputeEngine, AsapqueryPrecomputeEngineServer,
 };
+use system_bench::engines_external::victoriametrics_cluster::ClusterDeployment;
 use system_bench::engines_external::victoriametrics_server::{
-    self, VictoriaMetricsEngine, VictoriaMetricsOptions, VictoriaMetricsServer,
+    self, VictoriaMetricsAddress, VictoriaMetricsEngine, VictoriaMetricsOptions,
+    VictoriaMetricsServer,
 };
 use system_bench::prometheus_api::remote_write::WriteRequest;
 
@@ -28,9 +30,17 @@ struct Request {
     method: String,
     target: String,
     body: Vec<u8>,
+    at: std::time::Instant,
 }
 
 fn recording_server() -> (String, Arc<Mutex<Vec<Request>>>) {
+    recording_storage_server(0)
+}
+
+fn recording_storage_server(
+    stored_rows_per_metrics_read: u64,
+) -> (String, Arc<Mutex<Vec<Request>>>) {
+    let metrics_reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -82,13 +92,17 @@ fn recording_server() -> (String, Arc<Mutex<Vec<Request>>>) {
             } else if target.starts_with("/api/v1/status/asap") {
                 (200, "{\"engine_running\":true}".to_string())
             } else if target.starts_with("/metrics") {
+                let reads = metrics_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 (
                     200,
-                    "vm_app_version{version=\"victoria-metrics-fake-v1.154.1\"} 1\n\
-                     vm_data_size_bytes{type=\"storage/small\"} 0\n\
-                     asap_raw_data_bytes 100\n\
-                     asap_view_bytes 40\n"
-                        .to_string(),
+                    format!(
+                        "vm_app_version{{version=\"victoria-metrics-fake-v1.154.1\"}} 1\n\
+                         vm_data_size_bytes{{type=\"storage/small\"}} 0\n\
+                         vm_rows_added_to_storage_total {}\n\
+                         asap_raw_data_bytes 100\n\
+                         asap_view_bytes 40\n",
+                        reads * stored_rows_per_metrics_read
+                    ),
                 )
             } else {
                 (200, String::new())
@@ -97,6 +111,7 @@ fn recording_server() -> (String, Arc<Mutex<Vec<Request>>>) {
                 method,
                 target,
                 body,
+                at: std::time::Instant::now(),
             });
             let _ = write!(
                 stream,
@@ -414,7 +429,7 @@ fn repeated_runs_install_one_after_another_and_a_plan_file_runs_once() {
 fn two_answers_for_one_series_are_refused() {
     let (url, _) = recording_server();
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
-        url,
+        address: VictoriaMetricsAddress::SingleNode(url),
         cgroup: Some(cgroup()),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
@@ -433,7 +448,7 @@ fn two_answers_for_one_series_are_refused() {
 fn a_query_is_asked_only_from_its_own_window_when_the_workload_says_so() {
     let (url, seen) = recording_server();
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
-        url,
+        address: VictoriaMetricsAddress::SingleNode(url),
         cgroup: Some(cgroup()),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
@@ -473,7 +488,7 @@ fn a_query_is_asked_only_from_its_own_window_when_the_workload_says_so() {
 fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
     let (url, seen) = recording_server();
     let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
-        url,
+        address: VictoriaMetricsAddress::SingleNode(url),
         cgroup: Some(cgroup()),
         stream_aggregation_config: None,
         request_timeout: Duration::from_secs(5),
@@ -509,6 +524,381 @@ fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
         .iter()
         .any(|r| r.target.starts_with("/api/v1/query?") && r.target.contains("nocache=1")));
     assert!(requests.iter().any(|r| r.target == "/internal/force_flush"));
+}
+
+#[test]
+fn a_victoriametrics_cluster_routes_writes_by_region_and_asks_the_select_of_its_scope() {
+    let (storage_east, storage_east_seen) = recording_storage_server(10_000);
+    let (storage_west, storage_west_seen) = recording_storage_server(10_000);
+    let (insert_east, insert_east_seen) = recording_server();
+    let (insert_west, insert_west_seen) = recording_server();
+    let (select_east, select_east_seen) = recording_server();
+    let (select_all, select_all_seen) = recording_server();
+    let deployment: ClusterDeployment = serde_json::from_value(json!({
+        "tenant": 3,
+        "storage_nodes": [
+            {"name": "storage-east", "url": storage_east, "routing_group": "east"},
+            {"name": "storage-west", "url": storage_west, "routing_group": "west"}
+        ],
+        "insert_entry_points": [
+            {"name": "insert-east", "url": insert_east, "routing_groups": ["east"]},
+            {"name": "insert-west", "url": insert_west, "routing_groups": ["west"]}
+        ],
+        "select_entry_points": [
+            {"name": "select-east", "url": select_east, "scopes": ["east"]},
+            {"name": "select-all", "url": select_all}
+        ]
+    }))
+    .unwrap();
+    deployment.check().unwrap();
+    let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::Cluster {
+            deployment,
+            scope: Some("east".into()),
+            ssh_program: "ssh".into(),
+        },
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+        write_connections: 1,
+    })
+    .unwrap();
+    assert_eq!(engine.description().build_profile, "cluster");
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    let mut regions = SeriesRegions::new();
+    regions.insert((*labels("m")).clone(), "east".into());
+    regions.insert((*labels("n")).clone(), "west".into());
+    arm.route_series_by_region(&|| Ok(regions.clone())).unwrap();
+    let report = arm.ingest(&chunk()).unwrap();
+    arm.flush().unwrap();
+    let request = aqpbm_core::harness::engine::Request::Instant {
+        texts: Arc::from(vec![QueryText {
+            language: QueryLanguage::PromQl,
+            text: "up".into(),
+            dialect: None,
+        }]),
+        time_ms: 60_000,
+        step_ms: None,
+    };
+    let exchange = arm.execute(&request);
+    assert!(exchange.transferred_bytes.is_some());
+    drop(arm);
+    let with_plan = ArmSpec {
+        engine_options: json!({ "plan_file": "p.plan.json" }),
+        ..query_text_arm()
+    };
+    let refused = engine.install(&workload(), &with_plan).err().unwrap();
+    assert_eq!(
+        refused.0,
+        victoriametrics_server::CLUSTER_REFUSES_PLAN_FILES
+    );
+    let names_written = |seen: &Arc<Mutex<Vec<Request>>>| -> Vec<String> {
+        let mut names: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST" && r.target == "/insert/3/prometheus/api/v1/write")
+            .flat_map(|r| {
+                let raw = snap::raw::Decoder::new().decompress_vec(&r.body).unwrap();
+                WriteRequest::decode(raw.as_slice()).unwrap().timeseries
+            })
+            .flat_map(|series| series.labels)
+            .filter(|label| label.name == "__name__")
+            .map(|label| label.value)
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    assert_eq!(names_written(&insert_east_seen), vec!["m"]);
+    assert_eq!(names_written(&insert_west_seen), vec!["n"]);
+    let written: u64 = [&insert_east_seen, &insert_west_seen]
+        .iter()
+        .flat_map(|seen| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.target.starts_with("/insert/"))
+                .map(|r| r.body.len() as u64)
+                .collect::<Vec<_>>()
+        })
+        .sum();
+    assert_eq!(report.transferred_bytes.unwrap().sent_bytes, written);
+    for seen in [&storage_east_seen, &storage_west_seen] {
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.target == "/internal/force_flush"));
+    }
+    for seen in [&select_east_seen, &select_all_seen] {
+        assert!(seen.lock().unwrap().iter().any(|r| r.method == "POST"
+            && r.target
+                .starts_with("/delete/3/prometheus/api/v1/admin/tsdb/delete_series?")));
+    }
+    assert!(select_east_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.target.starts_with("/select/3/prometheus/api/v1/query?")));
+    assert!(!select_all_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.target.starts_with("/select/")));
+}
+
+#[test]
+fn a_cluster_refuses_a_series_whose_region_no_insert_entry_point_receives() {
+    let (url, _) = recording_server();
+    let deployment: ClusterDeployment = serde_json::from_value(json!({
+        "storage_nodes": [{"name": "storage", "url": url}],
+        "insert_entry_points": [
+            {"name": "insert-east", "url": url, "routing_groups": ["east"]},
+            {"name": "insert-west", "url": url, "routing_groups": ["west"]}
+        ],
+        "select_entry_points": [{"name": "select", "url": url}]
+    }))
+    .unwrap();
+    let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::Cluster {
+            deployment,
+            scope: None,
+            ssh_program: "ssh".into(),
+        },
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+        write_connections: 1,
+    })
+    .unwrap();
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    let mut regions = SeriesRegions::new();
+    regions.insert((*labels("m")).clone(), "north".into());
+    let error = arm
+        .route_series_by_region(&|| Ok(regions.clone()))
+        .err()
+        .unwrap();
+    assert!(error.0.contains("north"), "{}", error.0);
+    let error = arm.ingest(&chunk()).err().unwrap();
+    assert!(error.0.contains("no region"), "{}", error.0);
+}
+
+fn two_region_cluster(
+    insert_east: &str,
+    insert_west: &str,
+    other: &str,
+    speed: Option<f64>,
+) -> VictoriaMetricsEngine {
+    let deployment: ClusterDeployment = serde_json::from_value(json!({
+        "storage_nodes": [{"name": "storage", "url": other}],
+        "insert_entry_points": [
+            {"name": "insert-east", "url": insert_east, "routing_groups": ["east"]},
+            {"name": "insert-west", "url": insert_west, "routing_groups": ["west"]}
+        ],
+        "select_entry_points": [{"name": "select", "url": other}]
+    }))
+    .unwrap();
+    VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::Cluster {
+            deployment,
+            scope: None,
+            ssh_program: "ssh".into(),
+        },
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed,
+        write_connections: 1,
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_replayed_cluster_write_reaches_each_insert_entry_point_in_time_order() {
+    let (insert_east, insert_east_seen) = recording_server();
+    let (insert_west, insert_west_seen) = recording_server();
+    let (other, _) = recording_server();
+    let engine = two_region_cluster(&insert_east, &insert_west, &other, Some(4.0));
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    let mut regions = SeriesRegions::new();
+    regions.insert((*labels("m")).clone(), "east".into());
+    regions.insert((*labels("n")).clone(), "west".into());
+    arm.route_series_by_region(&|| Ok(regions.clone())).unwrap();
+    let (east, west) = (labels("m"), labels("n"));
+    let samples: Vec<Sample> = (0..40)
+        .flat_map(|i| {
+            [&east, &west].map(|labels| Sample {
+                labels: Arc::clone(labels),
+                ts_ms: i * 100,
+                value: 1.0,
+            })
+        })
+        .collect();
+    arm.ingest(&SampleChunk {
+        end_ms: 4000,
+        samples,
+    })
+    .unwrap();
+    let write_times = |seen: &Arc<Mutex<Vec<Request>>>| -> Vec<std::time::Instant> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST" && r.target.ends_with("/api/v1/write"))
+            .map(|r| r.at)
+            .collect()
+    };
+    let (east_writes, west_writes) = (
+        write_times(&insert_east_seen),
+        write_times(&insert_west_seen),
+    );
+    assert!(east_writes.len() > 1 && west_writes.len() > 1);
+    assert!(
+        west_writes[0] < *east_writes.last().unwrap(),
+        "every write to insert-west came after the last write to insert-east"
+    );
+}
+
+#[test]
+fn a_single_insert_entry_point_that_lists_routing_groups_refuses_other_regions() {
+    let (url, _) = recording_server();
+    let deployment: ClusterDeployment = serde_json::from_value(json!({
+        "storage_nodes": [{"name": "storage", "url": url}],
+        "insert_entry_points": [
+            {"name": "insert-east", "url": url, "routing_groups": ["east"]}
+        ],
+        "select_entry_points": [{"name": "select", "url": url}]
+    }))
+    .unwrap();
+    let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::Cluster {
+            deployment,
+            scope: None,
+            ssh_program: "ssh".into(),
+        },
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+        write_connections: 1,
+    })
+    .unwrap();
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    let mut regions = SeriesRegions::new();
+    regions.insert((*labels("m")).clone(), "west".into());
+    let error = arm
+        .route_series_by_region(&|| Ok(regions.clone()))
+        .err()
+        .unwrap();
+    assert!(error.0.contains("west"), "{}", error.0);
+    let error = arm.ingest(&chunk()).err().unwrap();
+    assert!(error.0.contains("no region"), "{}", error.0);
+}
+
+fn metrics_server(metrics: impl Fn() -> String + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut length = 0;
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap() > 0 && header.trim() != "" {
+                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                header.clear();
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let target = line.split_whitespace().nth(1).unwrap_or("");
+            let answer = if target.starts_with("/metrics") {
+                format!(
+                    "vm_app_version{{version=\"victoria-metrics-fake-v1.154.1\"}} 1\n{}",
+                    metrics()
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    url
+}
+
+fn cluster_whose_storage_never_counts_rows(
+    insert_holds_rows_until: Arc<Mutex<std::time::Instant>>,
+) -> VictoriaMetricsEngine {
+    let storage = metrics_server(|| "vm_rows_added_to_storage_total 0\n".to_string());
+    let insert = metrics_server(move || {
+        let held = u64::from(std::time::Instant::now() < *insert_holds_rows_until.lock().unwrap());
+        format!(
+            "vm_rpc_rows_pending{{name=\"vminsert\",addr=\"storage\",rpc_call=\"metric_rows\"}} {held}\n"
+        )
+    });
+    let (select, _) = recording_server();
+    let deployment: ClusterDeployment = serde_json::from_value(json!({
+        "storage_nodes": [{"name": "storage", "url": storage}],
+        "insert_entry_points": [{"name": "insert", "url": insert}],
+        "select_entry_points": [{"name": "select", "url": select}]
+    }))
+    .unwrap();
+    VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::Cluster {
+            deployment,
+            scope: None,
+            ssh_program: "ssh".into(),
+        },
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+        write_connections: 1,
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_cluster_flush_waits_a_settled_second_after_the_inserts_stop_holding_rows() {
+    let holds_until = Arc::new(Mutex::new(std::time::Instant::now()));
+    let engine = cluster_whose_storage_never_counts_rows(Arc::clone(&holds_until));
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    arm.ingest(&chunk()).unwrap();
+    let started = std::time::Instant::now();
+    *holds_until.lock().unwrap() = started + Duration::from_millis(1500);
+    arm.flush().unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn rows_the_storage_nodes_never_count_delay_only_the_flush_after_their_write() {
+    let engine =
+        cluster_whose_storage_never_counts_rows(Arc::new(Mutex::new(std::time::Instant::now())));
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    arm.ingest(&chunk()).unwrap();
+    let started = std::time::Instant::now();
+    arm.flush().unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    arm.flush().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 fn streaming_config(test: &str, metric: &str) -> std::path::PathBuf {
@@ -646,7 +1036,7 @@ fn a_server_without_a_cgroup_is_run_with_cpu_and_memory_not_measured() {
     use aqpbm_core::harness::engine::CpuAccounting;
     let (url, _) = recording_server();
     let victoriametrics = VictoriaMetricsEngine::new(VictoriaMetricsServer {
-        url: url.clone(),
+        address: VictoriaMetricsAddress::SingleNode(url.clone()),
         cgroup: None,
         stream_aggregation_config: Some(std::env::temp_dir().join("stream-aggregation.yaml")),
         request_timeout: Duration::from_secs(5),

@@ -18,6 +18,7 @@ REPO = in_process.REPO
 VARIANT = "query-text"
 REGULAR_SHARE = 0.9
 REGULAR_TOLERANCE_MS = 1000
+NO_DISTRIBUTED_MODE = f"{systems.BACKEND} has no distributed mode"
 
 
 def read_json(path):
@@ -286,6 +287,8 @@ def scheduled_flags(args):
         flags += ["--write-flush-interval-ms", args.write_flush_interval_ms]
     if args.write_connections is not None:
         flags += ["--write-connections", args.write_connections]
+    for interface in args.network_interface:
+        flags += ["--network-interface", interface]
     return flags
 
 
@@ -317,6 +320,43 @@ def run_engine(args, engine, server, flags, workload, path, env):
     return None, read_json(os.path.join(results, f"{base}.cell.json"))["outcome"]
 
 
+def not_run(error):
+    return {"NotRun": {"error": str(error)}}
+
+
+def start_and_run(args, engine, start, workload, path, env):
+    try:
+        server, flags, data = start()
+    except Exception as error:
+        return None, not_run(f"{engine} did not start: {error}")
+    try:
+        loopback_only(server)
+        return run_engine(args, engine, server, flags, workload, path, env)
+    except Exception as error:
+        return None, not_run(error)
+    finally:
+        server.stop()
+        if not args.keep_data:
+            shutil.rmtree(data, ignore_errors=True)
+
+
+def run_on_cluster(args, scope, workload, path, env):
+    flags = ["--victoriametrics-deployment", args.victoriametrics_deployment,
+             "--victoriametrics-scope", scope["name"]]
+    try:
+        return run_engine(args, "victoriametrics", systems.ClusterTarget(), flags, workload, path, env)
+    except Exception as error:
+        return None, not_run(error)
+
+
+def not_run_on_cluster():
+    return {"planning": {"planned": False, "instances": 0, "attempts": [], "planned_queries": 0,
+                         "why": NO_DISTRIBUTED_MODE},
+            "descriptions": None, "not_planned": 0,
+            "candidate": {"system": systems.BACKEND, "summary": {"NotRun": {"reason": NO_DISTRIBUTED_MODE}},
+                          "parts": None}}
+
+
 def run_scope(args, spec, scope, env):
     workdir = os.path.join(args.raw_out, f"{spec['name']}-{scope['name']}")
     os.makedirs(workdir, exist_ok=True)
@@ -333,8 +373,7 @@ def run_scope(args, spec, scope, env):
          "--out", described_path], env=env)
     described = read_json(described_path)
     if workload["schedule"].get("filter") and described["queries"]:
-        needed_from = min(min(q["evaluation_times_ms"]) - (q["query"].get("lookback_ms") or 0)
-                          for q in described["queries"])
+        needed_from = min(q["earliest_read_ms"] for q in described["queries"])
         needed_through = described["last_send_ms"]
         if args.written_through == "data-end":
             needed_through = max(max(q["evaluation_times_ms"]) for q in described["queries"])
@@ -345,15 +384,13 @@ def run_scope(args, spec, scope, env):
     facts = read_json(facts_path)
     result = {"scope": scope["name"], "workload": workload, "settings": settings_of(args), "facts": facts_path,
               "facts_window": window, "prepared": prepared, "requests": described["requests"], "arms": {}}
-    reference, (vm_server, vm_flags, vm_data) = None, systems.start_victoriametrics(args, workdir, "victoriametrics")
-    try:
-        loopback_only(vm_server)
-        reference = run_engine(args, "victoriametrics", vm_server, vm_flags, workload,
-                               os.path.join(workdir, "victoriametrics-run"), env)
-    finally:
-        vm_server.stop()
-        if not args.keep_data:
-            shutil.rmtree(vm_data, ignore_errors=True)
+    reference_path = os.path.join(workdir, "victoriametrics-run")
+    if args.victoriametrics_deployment:
+        reference = run_on_cluster(args, scope, workload, reference_path, env)
+    else:
+        reference = start_and_run(args, "victoriametrics",
+                                  lambda: systems.start_victoriametrics(args, workdir, "victoriametrics"), workload,
+                                  reference_path, env)
     result["reference"] = {"system": systems.VICTORIAMETRICS, "summary": reference[1]}
     reference_requests = reference[0] and reference[0] + ".requests.jsonl.zst"
     if args.reference_requests:
@@ -363,6 +400,10 @@ def run_scope(args, spec, scope, env):
             result["victoriametrics_comparison"] = compare_scheduled(args, reference_requests, [reference[0]],
                                                                      workdir, "victoriametrics")
     for arm in args.arm:
+        if args.victoriametrics_deployment:
+            print(f"{arm}: not run: {NO_DISTRIBUTED_MODE}", file=sys.stderr)
+            result["arms"][arm] = not_run_on_cluster()
+            continue
         max_error = in_process.max_error_of(arm)
         planner_input, chosen, skipped, ids = planner_workload(described, facts, args.describe, max_error, 0.01,
                                                                scope.get("ad_hoc_classes", []))
@@ -394,18 +435,16 @@ def run_scope(args, spec, scope, env):
                 if len(parts) > 1:
                     part_workload["name"] = f"{workload['name']}-part{number:03d}"
                 part_workload["schedule"].setdefault("filter", {})["queries"] = members
-            server, flags, views = systems.start_backend(args, workdir, f"backend-{arm}-{number}", part_workload,
-                                                         plan_path, raw_store=False)
-            try:
-                loopback_only(server)
-                output, summary = run_engine(args, "asapquery-backend", server, flags, part_workload,
-                                             os.path.join(workdir, f"backend-{arm}-run-{number}"), env)
-            finally:
-                server.stop()
-                if not args.keep_data:
-                    shutil.rmtree(views, ignore_errors=True)
+            output, summary = start_and_run(
+                args, "asapquery-backend",
+                lambda: systems.start_backend(args, workdir, f"backend-{arm}-{number}", part_workload, plan_path,
+                                              raw_store=False),
+                part_workload, os.path.join(workdir, f"backend-{arm}-run-{number}"), env)
             if output:
                 outputs.append(output)
+            else:
+                why = f"not sent: part {number} did not run: {why_not_run(summary)}"
+                absent.update({q: why for q in members})
             summaries.append(summary)
             if isinstance(summary, dict) and summary.get("stopped"):
                 stopped_part = (number, summary["stopped"])
@@ -448,9 +487,41 @@ def write_rows(system, summary):
                                   ("after the first request", summary["writes_after_first_request"]))]
 
 
+def network_rows(system, summary):
+    if not is_summary(summary):
+        return []
+    rows = [{"system": system, "machine": n["machine"], "interface": n["interface"],
+             "received_bytes": n["received_bytes"], "sent_bytes": n["sent_bytes"],
+             "received_bytes_per_second": n["received_bytes_per_second"],
+             "sent_bytes_per_second": n["sent_bytes_per_second"]} for n in summary.get("network", [])]
+    seconds = summary["wall_seconds"]
+    per_second = (lambda b: None if b is None or not seconds else b / seconds)
+    harness = [("query requests", summary.get("request_bytes") or {})]
+    for phase in ("writes_before_first_request", "writes_after_first_request"):
+        totals = summary[phase]
+        harness.append((phase.replace("_", " "), {"sent_bytes": totals.get("sent_bytes"),
+                                                   "received_bytes": totals.get("received_bytes")}))
+    for name, moved in harness:
+        if moved.get("sent_bytes") is None and moved.get("received_bytes") is None:
+            continue
+        rows.append({"system": system, "machine": "harness", "interface": name,
+                     "received_bytes": moved.get("received_bytes"), "sent_bytes": moved.get("sent_bytes"),
+                     "received_bytes_per_second": per_second(moved.get("received_bytes")),
+                     "sent_bytes_per_second": per_second(moved.get("sent_bytes"))})
+    return rows
+
+
+def why_not_run(summary):
+    if isinstance(summary, dict) and len(summary) == 1:
+        detail = next(iter(summary.values()))
+        if isinstance(detail, dict) and ("error" in detail or "reason" in detail):
+            return detail.get("error", detail.get("reason"))
+    return summary
+
+
 def total_row(system, summary):
     if not is_summary(summary):
-        return {"system": system, "stopped_because": f"did not run: {summary}"}
+        return {"system": system, "stopped_because": f"did not run: {why_not_run(summary)}"}
     memory = (summary.get("server_memory_after") or {}).get("current_bytes")
     cpu = summary.get("server_cpu_ns_whole_run")
     footprint = summary.get("footprint")
@@ -478,10 +549,14 @@ def agreement_row(group, a):
             "max_relative_error": a["relative_error_max"], "window_before_data": a["window_before_data"]}
 
 
+def part_system(number):
+    return f"{systems.BACKEND} part {number}"
+
+
 def part_rows(parts):
     rows = []
     for number, summary in enumerate(parts or [], start=1):
-        system = f"{systems.BACKEND} part {number}"
+        system = part_system(number)
         if isinstance(summary, dict) and "skipped" in summary:
             rows.append({"system": system, "stopped_because": summary["skipped"]})
         else:
@@ -494,16 +569,19 @@ def records_of(spec, result, started):
     reference = result["reference"]["summary"]
     for arm, arm_result in result["arms"].items():
         candidate = (arm_result.get("candidate") or {}).get("summary")
+        parts = (arm_result.get("candidate") or {}).get("parts") or []
+        systems_run = ([(systems.VICTORIAMETRICS, reference), (systems.BACKEND, candidate)] +
+                       [(part_system(number), summary) for number, summary in enumerate(parts, start=1)])
         comparison = arm_result.get("comparison") or {}
         record = {"benchmark": "scheduled", "workload": spec["name"], "scope": result["scope"], "arm": arm,
                   "run_id": f"{spec['name']}-{result['scope']}-{arm}-{started}", "start": started,
                   "settings": result["settings"], "requests": result["requests"], "planning": arm_result["planning"],
                   "not_planned": arm_result["not_planned"],
-                  "latency": latency_rows(systems.VICTORIAMETRICS, reference) + latency_rows(systems.BACKEND, candidate),
-                  "writes": write_rows(systems.VICTORIAMETRICS, reference) + write_rows(systems.BACKEND, candidate),
+                  "latency": [row for system, summary in systems_run for row in latency_rows(system, summary)],
+                  "writes": [row for system, summary in systems_run for row in write_rows(system, summary)],
+                  "network": [row for system, summary in systems_run for row in network_rows(system, summary)],
                   "totals": [total_row(systems.VICTORIAMETRICS, reference)] +
-                            ([total_row(systems.BACKEND, candidate)] if candidate else []) +
-                            part_rows((arm_result.get("candidate") or {}).get("parts")),
+                            ([total_row(systems.BACKEND, candidate)] if candidate else []) + part_rows(parts),
                   "agreement": ([agreement_row("all", comparison["overall"]),
                                  agreement_row("windows inside the data", comparison["without_window_before_data"])] +
                                 [agreement_row(group, a) for group, a in comparison["by_class_and_kind"].items()])
@@ -531,7 +609,9 @@ def settings_of(args):
             "harness_late_limit_ms": args.harness_late_limit_ms, "flush_each_write": args.flush_each_write,
             "write_batch_samples": args.write_batch_samples, "write_flush_interval_ms": args.write_flush_interval_ms,
             "write_connections": args.write_connections,
-            "reference_requests": args.reference_requests, "victoriametrics_only": args.victoriametrics_only}
+            "reference_requests": args.reference_requests, "victoriametrics_only": args.victoriametrics_only,
+            "victoriametrics_deployment": args.victoriametrics_deployment,
+            "network_interfaces": args.network_interface}
 
 
 def main(argv=None):
@@ -619,13 +699,23 @@ def main(argv=None):
     parser.add_argument("--harness-late-limit-ms", type=float,
                         help="with more than one sender: the run kept its own time when the 99th percentile of how "
                              "late the harness itself sent its writes, and that of its requests, are each at most this; default 100")
+    parser.add_argument("--victoriametrics-deployment", metavar="FILE",
+                        help="run VictoriaMetrics as the cluster this deployment file describes (as "
+                             "scripts/extbench-up-victoriametrics-cluster.sh writes it) instead of starting a "
+                             "single-node server: each schedule's requests go to the select entry point that lists "
+                             "its name; ASAPQuery-backend has no distributed mode, so its arms are recorded as not "
+                             "run; default a single-node server on this host")
+    parser.add_argument("--network-interface", action="append", default=[],
+                        help="repeatable; a network interface of this host, such as eth1, whose received and sent "
+                             "bytes each run records; a cluster's deployment file names its machines' own; default "
+                             "none")
     parser.add_argument("--keep-data", action="store_true")
     args = parser.parse_args(argv)
     if args.deployment == "shared-storage":
         parser.error("shared-storage needs VictoriaMetrics cluster binaries and is not implemented yet")
     args.arm = [] if args.victoriametrics_only else args.arm or ["noraw-eps0.01"]
     args.reference, args.candidate = "victoriametrics", "asapquery-backend"
-    if not args.victoriametrics_only:
+    if not args.victoriametrics_only and not args.victoriametrics_deployment:
         systems.check_backend_pin(parser, args)
     args.own_cgroup = systems.own_cgroup_available()
     if not args.own_cgroup:
@@ -637,6 +727,9 @@ def main(argv=None):
     unknown = set(wanted) - {s["name"] for s in spec["schedules"]}
     if unknown:
         parser.error(f"the spec has no schedules {sorted(unknown)}")
+    if args.victoriametrics_deployment and len(wanted) > 1:
+        parser.error("a VictoriaMetrics cluster keeps the data of an earlier schedule's run: run one schedule per "
+                     "cluster start (--schedule)")
     env = prepared_environment(args)
     results = [run_scope(args, spec, scope, env) for scope in spec["schedules"] if scope["name"] in wanted]
     print(json.dumps([{"scope": r["scope"], "requests": r["requests"],

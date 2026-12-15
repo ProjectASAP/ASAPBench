@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aqpbm_core::harness::engine::{QueryLanguage, Request, RequestError, RequestSender, Response};
+use aqpbm_core::harness::engine::{
+    QueryLanguage, Request, RequestError, RequestExchange, RequestSender, Response,
+    TransferredBytes,
+};
 use serde_json::Value;
 
-fn seconds_text(ms: i64) -> String {
-    format!("{}.{:03}", ms.div_euclid(1000), ms.rem_euclid(1000))
-}
+use super::query::seconds_text;
 
 fn step_text(ms: u64) -> String {
     format!("{}ms", ms)
@@ -93,7 +94,10 @@ pub fn parse_response(status: u16, text: &str) -> Result<Response, RequestError>
                 })
                 .collect::<Result<_, RequestError>>()?,
         }),
-        Some("scalar") | Some("string") => Ok(Response::Scalar {
+        Some("scalar") => Ok(Response::Scalar {
+            value: text_value(&data["result"][1])?,
+        }),
+        Some("string") => Ok(Response::String {
             value: text_value(&data["result"][1])?,
         }),
         other => Err(failure(
@@ -130,14 +134,25 @@ pub fn pick_text<'a>(
         })
 }
 
+pub fn request_target_bytes(url: &str) -> u64 {
+    url.split_once("://")
+        .map_or(url, |(_, rest)| {
+            rest.find('/').map_or("", |path| &rest[path..])
+        })
+        .len() as u64
+}
+
 pub fn send(
     agent: &ureq::Agent,
     base: &str,
     request: &Request,
     languages: &[QueryLanguage],
     parameters: &[(&str, &str)],
-) -> Result<Response, RequestError> {
-    let text = pick_text(request, languages)?;
+) -> RequestExchange {
+    let text = match pick_text(request, languages) {
+        Ok(text) => text,
+        Err(error) => return RequestExchange::without_byte_counts(Err(error)),
+    };
     let mut call = match request {
         Request::Instant {
             time_ms, step_ms, ..
@@ -199,22 +214,46 @@ pub fn send(
     for (name, value) in parameters {
         call = call.query(name, value);
     }
+    let sent_bytes = request_target_bytes(call.url());
+    let counted = |received_bytes: usize| {
+        Some(TransferredBytes {
+            sent_bytes,
+            received_bytes: received_bytes as u64,
+        })
+    };
     match call.call() {
         Ok(response) => {
             let status = response.status();
             let mut text = String::new();
-            std::io::Read::read_to_string(&mut response.into_reader(), &mut text)
-                .map_err(|error| failure(Some(status), format!("reading the answer: {error}")))?;
-            parse_response(status, &text)
+            match std::io::Read::read_to_string(&mut response.into_reader(), &mut text) {
+                Ok(_) => RequestExchange {
+                    outcome: parse_response(status, &text),
+                    transferred_bytes: counted(text.len()),
+                },
+                Err(error) => RequestExchange {
+                    outcome: Err(failure(
+                        Some(status),
+                        format!("reading the answer: {error}"),
+                    )),
+                    transferred_bytes: counted(text.len()),
+                },
+            }
         }
         Err(ureq::Error::Status(status, response)) => {
             let text = response.into_string().unwrap_or_default();
-            match parse_response(status, &text) {
-                Ok(_) => Err(failure(Some(status), text)),
+            let outcome = match parse_response(status, &text) {
+                Ok(_) => Err(failure(Some(status), text.clone())),
                 Err(error) => Err(error),
+            };
+            RequestExchange {
+                outcome,
+                transferred_bytes: counted(text.len()),
             }
         }
-        Err(error) => Err(failure(None, error.to_string())),
+        Err(error) => RequestExchange {
+            outcome: Err(failure(None, error.to_string())),
+            transferred_bytes: None,
+        },
     }
 }
 
@@ -236,6 +275,64 @@ pub fn sender(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_target_is_the_path_and_query_without_scheme_and_host() {
+        assert_eq!(
+            request_target_bytes("http://10.0.0.1:8481/select/0/prometheus/api/v1/query?query=up"),
+            "/select/0/prometheus/api/v1/query?query=up".len() as u64
+        );
+        assert_eq!(request_target_bytes("http://10.0.0.1:8428"), 0);
+    }
+
+    #[test]
+    fn a_request_counts_its_target_sent_and_its_answer_body_received() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let body = r#"{"status":"success","data":{"resultType":"scalar","result":[3,"7"]}}"#;
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap() > 0 && header.trim() != "" {
+                header.clear();
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            request_line
+        });
+        let request = Request::Instant {
+            texts: Arc::from(vec![aqpbm_core::harness::engine::QueryText {
+                language: QueryLanguage::PromQl,
+                text: "up".into(),
+                dialect: None,
+            }]),
+            time_ms: 3000,
+            step_ms: None,
+        };
+        let agent = ureq::AgentBuilder::new().build();
+        let exchange = send(&agent, &base, &request, &[QueryLanguage::PromQl], &[]);
+        let request_line = served.join().unwrap();
+        let target = request_line.split_whitespace().nth(1).unwrap();
+        assert_eq!(
+            exchange.outcome.unwrap(),
+            Response::Scalar { value: "7".into() }
+        );
+        assert_eq!(
+            exchange.transferred_bytes,
+            Some(TransferredBytes {
+                sent_bytes: target.len() as u64,
+                received_bytes: body.len() as u64
+            })
+        );
+    }
 
     #[test]
     fn parses_each_result_type() {
@@ -263,6 +360,13 @@ mod tests {
         assert_eq!(
             parse_response(200, scalar).unwrap(),
             Response::Scalar { value: "7".into() }
+        );
+        let string = r#"{"status":"success","data":{"resultType":"string","result":[3,"abc"]}}"#;
+        assert_eq!(
+            parse_response(200, string).unwrap(),
+            Response::String {
+                value: "abc".into()
+            }
         );
         let strings = r#"{"status":"success","data":["job","__name__"]}"#;
         assert_eq!(

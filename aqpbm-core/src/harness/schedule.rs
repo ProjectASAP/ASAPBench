@@ -31,6 +31,8 @@ pub struct ScheduledRunSettings {
     pub write_batch_samples: usize,
     #[serde(default)]
     pub write_flush_interval_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_interfaces: Vec<String>,
 }
 
 fn default_harness_late_limit_ms() -> f64 {
@@ -57,6 +59,7 @@ impl Default for ScheduledRunSettings {
             flush_each_write: default_flush_each_write(),
             write_batch_samples: default_write_batch_samples(),
             write_flush_interval_ms: 0,
+            network_interfaces: Vec::new(),
         }
     }
 }
@@ -374,7 +377,8 @@ pub fn read_schedule(
         (Some(queries_file), Some(requests_file), None) => {
             let queries = read_queries(&root.join(queries_file))?;
             let mut previous = i64::MIN;
-            json_lines(&root.join(requests_file), |line, entry: ScheduleEntry| {
+            let mut requests_read = 0u64;
+            json_lines(&root.join(requests_file), |_, entry: ScheduleEntry| {
                 if entry.send_ms < previous {
                     return Err(format!(
                         "send_ms {} is before the previous request's {previous}",
@@ -382,11 +386,12 @@ pub fn read_schedule(
                     ));
                 }
                 previous = entry.send_ms;
+                requests_read += 1;
                 accept(
                     &queries,
                     queries_file,
                     &files.filter,
-                    line,
+                    requests_read,
                     &entry,
                     &mut out,
                 )
@@ -560,6 +565,43 @@ mod tests {
             ..Default::default()
         })
         .is_empty());
+    }
+
+    #[test]
+    fn blank_lines_do_not_count_as_requests() {
+        let spaced: String = REQUESTS
+            .lines()
+            .map(|line| format!("\n{line}\n   \n"))
+            .collect();
+        let plain = scratch("plain", QUERIES, REQUESTS);
+        let blank = scratch("blank", QUERIES, &spaced);
+        let half = ScheduleFilter {
+            sample_fraction: Some(0.5),
+            sample_seed: 3,
+            ..Default::default()
+        };
+        for filter in [ScheduleFilter::default(), half] {
+            let expected = read_schedule(&files(filter.clone()), &plain).unwrap();
+            let read = read_schedule(&files(filter), &blank).unwrap();
+            assert_eq!(read, expected);
+        }
+        let indexes: Vec<u64> = read_schedule(&files(ScheduleFilter::default()), &blank)
+            .unwrap()
+            .iter()
+            .map(|r| r.index)
+            .collect();
+        assert_eq!(indexes, vec![1, 2, 3, 4, 5]);
+        let unordered = scratch(
+            "blank-unordered",
+            QUERIES,
+            concat!(
+                r#"{"send_ms":5,"query":"a","time_ms":5}"#,
+                "\n\n",
+                r#"{"send_ms":4,"query":"a","time_ms":4}"#
+            ),
+        );
+        let error = read_schedule(&files(ScheduleFilter::default()), &unordered).unwrap_err();
+        assert_eq!(error.line, 3);
     }
 
     #[test]

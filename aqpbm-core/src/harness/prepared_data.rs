@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::harness::data::{Sample, SeriesLabels};
-use crate::harness::engine::{DataFile, DataFileFormat};
+use crate::harness::engine::{DataFile, DataFileFormat, SeriesRegions};
 
 pub const PREPARED_FORMAT_VERSION: u32 = 1;
 const RECORD_BYTES: usize = 20;
@@ -107,24 +107,68 @@ impl Record {
     }
 }
 
-type RecordInput = BufReader<zstd::stream::read::Decoder<'static, BufReader<File>>>;
+struct RecordInput {
+    input: BufReader<zstd::stream::read::Decoder<'static, BufReader<File>>>,
+    path: PathBuf,
+    records: u64,
+}
 
 fn open_records(path: &Path) -> Result<RecordInput> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    Ok(BufReader::with_capacity(
-        1 << 20,
-        zstd::stream::read::Decoder::new(file)
-            .with_context(|| format!("reading {}", path.display()))?,
-    ))
+    Ok(RecordInput {
+        input: BufReader::with_capacity(
+            1 << 20,
+            zstd::stream::read::Decoder::new(file)
+                .with_context(|| format!("reading {}", path.display()))?,
+        ),
+        path: path.to_path_buf(),
+        records: 0,
+    })
 }
 
 fn read_record(input: &mut RecordInput) -> Result<Option<Record>> {
     let mut bytes = [0u8; RECORD_BYTES];
-    match input.read_exact(&mut bytes) {
-        Ok(()) => Ok(Some(Record::decode(&bytes))),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
-        Err(error) => Err(error.into()),
+    let mut filled = 0;
+    while filled < RECORD_BYTES {
+        match input.input.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "reading {} after {} records",
+                        input.path.display(),
+                        input.records
+                    )
+                })
+            }
+        }
     }
+    match filled {
+        0 => Ok(None),
+        RECORD_BYTES => {
+            input.records += 1;
+            Ok(Some(Record::decode(&bytes)))
+        }
+        partial => bail!(
+            "{} ends inside a record: {partial} of its {RECORD_BYTES} bytes after {} records",
+            input.path.display(),
+            input.records
+        ),
+    }
+}
+
+fn check_block_samples(input: &RecordInput, block: &BlockRecord) -> Result<()> {
+    if input.records != block.samples {
+        bail!(
+            "{} holds {} samples, but its manifest says {}",
+            input.path.display(),
+            input.records,
+            block.samples
+        );
+    }
+    Ok(())
 }
 
 type RecordOutput = zstd::stream::write::Encoder<'static, BufWriter<File>>;
@@ -590,6 +634,31 @@ impl PreparedSet {
         Some((first, last))
     }
 
+    pub fn series_regions(&self) -> std::result::Result<SeriesRegions, String> {
+        let mut regions: HashMap<&SeriesLabels, (Option<&str>, &str)> = HashMap::new();
+        for file in &self.files {
+            let region = file.data_file.region.as_deref();
+            for entry in &file.series {
+                let (held, held_in) = *regions
+                    .entry(&entry.labels)
+                    .or_insert((region, file.data_file.path.as_str()));
+                if held != region {
+                    return Err(format!(
+                        "the series {:?} is in {held_in} (region {}) and in {} (region {}): each series is written to the insert entry point of one region",
+                        entry.labels,
+                        held.unwrap_or("none"),
+                        file.data_file.path,
+                        region.unwrap_or("none")
+                    ));
+                }
+            }
+        }
+        Ok(regions
+            .into_iter()
+            .filter_map(|(labels, (region, _))| Some((labels.clone(), region?.to_string())))
+            .collect())
+    }
+
     pub fn samples(&self) -> u64 {
         self.files.iter().map(|file| file.manifest.samples).sum()
     }
@@ -610,6 +679,7 @@ impl PreparedSet {
                 while let Some(record) = read_record(&mut input)? {
                     total += (record.ts > after_ms && record.ts <= through_ms) as u64;
                 }
+                check_block_samples(&input, block)?;
             }
         }
         Ok(total)
@@ -839,8 +909,12 @@ impl FileStream {
                 self.input = Some(open_records(&self.directory.join(&block.file))?);
                 self.next_block += 1;
             }
-            match read_record(self.input.as_mut().expect("opened above"))? {
-                None => self.input = None,
+            let input = self.input.as_mut().expect("opened above");
+            match read_record(input)? {
+                None => {
+                    check_block_samples(input, &self.blocks[self.next_block - 1])?;
+                    self.input = None;
+                }
                 Some(record) if record.ts <= self.after_ms => {}
                 Some(record) if record.ts > self.through_ms => {
                     self.blocks.truncate(self.next_block);
@@ -1115,6 +1189,62 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_short_block_is_an_error_naming_its_file() {
+        let root = scratch("cut-short");
+        fs::write(root.join("day.jsonl"), DAY).unwrap();
+        let set = PreparedSet::prepare(
+            &[data_file("day.jsonl", None)],
+            &root,
+            &root.join("prepared"),
+            &small_options(),
+        )
+        .unwrap();
+        let block = &set.files[0].manifest.blocks[1];
+        let samples = block.samples as usize;
+        assert!(samples > 1);
+        let (after_ms, through_ms) = (block.first_ms, block.last_ms);
+        let counted_before = set.samples_in(after_ms, through_ms).unwrap();
+        let path = set.files[0].directory.join("blocks").join(&block.file);
+        let compressed = fs::read(&path).unwrap();
+        let records = zstd::decode_all(compressed.as_slice()).unwrap();
+        assert_eq!(records.len(), samples * RECORD_BYTES);
+        let short = format!(
+            "holds {} samples, but its manifest says {samples}",
+            samples - 1
+        );
+        let variants = [
+            (
+                compressed[..compressed.len() - 3].to_vec(),
+                "incomplete frame",
+            ),
+            (
+                zstd::encode_all(&records[..(samples - 1) * RECORD_BYTES], 1).unwrap(),
+                short.as_str(),
+            ),
+            (
+                zstd::encode_all(&records[..(samples - 1) * RECORD_BYTES + 10], 1).unwrap(),
+                "ends inside a record",
+            ),
+        ];
+        for (bytes, expected) in variants {
+            fs::write(&path, bytes).unwrap();
+            let read = set
+                .cursor(i64::MIN, i64::MAX)
+                .and_then(|mut cursor| cursor.take_through(i64::MAX, usize::MAX));
+            let error = format!("{:#}", read.unwrap_err());
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains(expected), "{error}");
+            let counted = format!("{:#}", set.samples_in(after_ms, through_ms).unwrap_err());
+            assert!(counted.contains(expected), "{counted}");
+        }
+        fs::write(&path, compressed).unwrap();
+        assert_eq!(
+            set.samples_in(after_ms, through_ms).unwrap(),
+            counted_before
+        );
+    }
+
+    #[test]
     fn reuses_a_finished_preparation_and_checks_the_expected_checksum() {
         let root = scratch("reuse");
         fs::write(root.join("day.jsonl"), DAY).unwrap();
@@ -1145,6 +1275,37 @@ mod tests {
             &options
         )
         .is_err());
+    }
+
+    #[test]
+    fn each_series_takes_the_region_of_its_files_and_one_series_in_two_regions_is_refused() {
+        let root = scratch("series-regions");
+        fs::write(root.join("day.jsonl"), DAY).unwrap();
+        fs::write(root.join("history.jsonl"), HISTORY).unwrap();
+        let files = [
+            data_file("day.jsonl", Some("east")),
+            data_file("history.jsonl", Some("east")),
+        ];
+        let set =
+            PreparedSet::prepare(&files, &root, &root.join("prepared"), &small_options()).unwrap();
+        let regions = set.series_regions().unwrap();
+        assert_eq!(regions.len(), 2);
+        assert!(regions.values().all(|region| region == "east"));
+        let untagged = [data_file("day.jsonl", None)];
+        let set = PreparedSet::prepare(&untagged, &root, &root.join("prepared"), &small_options())
+            .unwrap();
+        assert!(set.series_regions().unwrap().is_empty());
+        let split = [
+            data_file("day.jsonl", Some("east")),
+            data_file("history.jsonl", Some("west")),
+        ];
+        let set =
+            PreparedSet::prepare(&split, &root, &root.join("prepared"), &small_options()).unwrap();
+        let error = set.series_regions().unwrap_err();
+        assert!(
+            error.contains("east") && error.contains("west") && error.contains("history.jsonl"),
+            "{error}"
+        );
     }
 
     #[test]

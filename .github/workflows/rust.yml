@@ -28,7 +28,14 @@ jobs:
   format-and-lint:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
     steps:
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+
     - uses: actions/checkout@v4
 
     - name: Read the pinned Rust version
@@ -51,7 +58,7 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}
+        key: ${{ runner.os }}-cargo-lint-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}
 
     - name: Check formatting
       run: cargo fmt --all -- --check
@@ -94,7 +101,7 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}
+        key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', 'rust-toolchain.toml') }}
 
     - name: Run all workspace tests
       run: cargo test --workspace --locked
@@ -113,3 +120,19 @@ jobs:
       run: cargo clippy -p system-bench --no-default-features --all-targets --locked -- -D warnings
       env:
         RUSTC_WRAPPER: sccache
+
+  python-tests:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Run the Python unit tests
+      run: |
+        for directory in scripts scripts/use_cases scripts/studies scripts/dataset_tools; do
+          python -m unittest discover -s "$directory" -p 'test_*.py'
+        done

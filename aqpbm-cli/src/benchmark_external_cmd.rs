@@ -26,6 +26,7 @@ use aqpbm_core::harness::protocol::{
 };
 use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
+use aqpbm_core::harness::scheduled_run::check_write_batching;
 use aqpbm_core::harness::write_throughput::{run_write_throughput, WriteLoad};
 use clap::{Parser, Subcommand};
 use system_bench::registry::{
@@ -84,6 +85,7 @@ pub struct CompareScheduledArgs {
     #[arg(
         long,
         value_delimiter = ',',
+        allow_hyphen_values = true,
         default_values_t = aqpbm_core::harness::scheduled_compare::QUERY_DATA_AGE_BOUNDS_MS,
         help = "Increasing bounds, in ms, that split requests by how far their query's end is behind their send time; each group gets its own agreement in by_query_data_age"
     )]
@@ -138,6 +140,7 @@ pub struct RunArgs {
     #[arg(
         long,
         default_value_t = 0,
+        allow_negative_numbers = true,
         help = "A workload with a schedule and --written-through send-time: data is written through this many ms before each send time"
     )]
     pub written_through_lag_ms: i64,
@@ -189,6 +192,11 @@ pub struct RunArgs {
         help = "A workload with a schedule and more than one sender: after the first request, write at the latest this many ms after the earliest unwritten data came due"
     )]
     pub write_flush_interval_ms: u64,
+    #[arg(
+        long = "network-interface",
+        help = "A workload with a schedule: a network interface of this host, such as eth1, whose received and sent bytes are read from /proc/net/dev at the run's start and end, and every second with more than one sender (repeatable); omitted reads none"
+    )]
+    pub network_interfaces: Vec<String>,
     #[command(flatten)]
     pub systems: SystemOptions<PeriodicQueries>,
 }
@@ -540,7 +548,30 @@ fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
     Ok(())
 }
 
+fn scheduled_settings(args: &RunArgs) -> Result<ScheduledRunSettings> {
+    let settings = ScheduledRunSettings {
+        written_through: match args.written_through {
+            WrittenThroughChoice::SendTime => WrittenThrough::SendTime {
+                lag_ms: args.written_through_lag_ms,
+            },
+            WrittenThroughChoice::DataEnd => WrittenThrough::DataEnd,
+        },
+        speed: args.schedule_speed,
+        senders: args.senders,
+        idle_check_interval_ms: args.idle_check_interval_ms,
+        samples_per_write: args.samples_per_write,
+        harness_late_limit_ms: args.harness_late_limit_ms,
+        flush_each_write: args.flush_each_write,
+        write_batch_samples: args.write_batch_samples,
+        write_flush_interval_ms: args.write_flush_interval_ms,
+        network_interfaces: args.network_interfaces.clone(),
+    };
+    check_write_batching(&settings)?;
+    Ok(settings)
+}
+
 fn run_engine_cmd(args: RunArgs) -> Result<()> {
+    let scheduled = scheduled_settings(&args)?;
     let protocol = Protocol {
         warmup_runs: args.warmup,
         measured_runs: args.runs,
@@ -574,22 +605,7 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
             args: std::env::args().collect(),
             harness_version: system_bench::HARNESS_VERSION.to_string(),
             machine: this_machine(),
-            scheduled: ScheduledRunSettings {
-                written_through: match args.written_through {
-                    WrittenThroughChoice::SendTime => WrittenThrough::SendTime {
-                        lag_ms: args.written_through_lag_ms,
-                    },
-                    WrittenThroughChoice::DataEnd => WrittenThrough::DataEnd,
-                },
-                speed: args.schedule_speed,
-                senders: args.senders,
-                idle_check_interval_ms: args.idle_check_interval_ms,
-                samples_per_write: args.samples_per_write,
-                harness_late_limit_ms: args.harness_late_limit_ms,
-                flush_each_write: args.flush_each_write,
-                write_batch_samples: args.write_batch_samples,
-                write_flush_interval_ms: args.write_flush_interval_ms,
-            },
+            scheduled,
         },
     )?;
     for cell in cells {
@@ -620,4 +636,88 @@ fn workloads(run_directory: &RunDirectory) -> Result<BTreeMap<String, WorkloadSp
     let workloads = read_workloads(run_directory)?;
     check_dialects(run_directory, &workloads, &registry::dialects())?;
     Ok(workloads)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(arguments: &[&str]) -> Result<BenchmarkExternalArgs, clap::Error> {
+        BenchmarkExternalArgs::try_parse_from(
+            ["benchmark-external"].iter().chain(arguments).copied(),
+        )
+    }
+
+    fn run_args(arguments: &[&str]) -> RunArgs {
+        let mut all = vec!["run", "--run-directory", "r", "--engine", "fake"];
+        all.extend_from_slice(arguments);
+        match parsed(&all).unwrap().command {
+            BenchmarkExternalCmd::Run(args) => *args,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn negative_milliseconds_parse_as_values() {
+        let command = parsed(&[
+            "compare-scheduled",
+            "--reference",
+            "r",
+            "--candidate",
+            "c",
+            "--out-directory",
+            "o",
+            "--name",
+            "n",
+            "--query-data-age-bounds-ms",
+            "-1000,0,1000",
+        ])
+        .unwrap()
+        .command;
+        let BenchmarkExternalCmd::CompareScheduled(args) = command else {
+            panic!("{command:?}");
+        };
+        assert_eq!(args.query_data_age_bounds_ms, vec![-1000, 0, 1000]);
+        let args = run_args(&["--written-through-lag-ms", "-1000"]);
+        assert_eq!(args.written_through_lag_ms, -1000);
+        assert_eq!(
+            scheduled_settings(&args).unwrap().written_through,
+            WrittenThrough::SendTime { lag_ms: -1000 }
+        );
+    }
+
+    #[test]
+    fn write_batches_need_a_flush_interval() {
+        let error = scheduled_settings(&run_args(&["--write-batch-samples", "100"])).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("--write-batch-samples")
+                && message.contains("--write-flush-interval-ms"),
+            "{message}"
+        );
+        assert!(scheduled_settings(&run_args(&[
+            "--write-batch-samples",
+            "100",
+            "--write-flush-interval-ms",
+            "50"
+        ]))
+        .is_ok());
+        assert!(scheduled_settings(&run_args(&[])).is_ok());
+    }
+
+    #[test]
+    fn network_interfaces_are_repeatable_and_none_by_default() {
+        assert!(scheduled_settings(&run_args(&[]))
+            .unwrap()
+            .network_interfaces
+            .is_empty());
+        let settings = scheduled_settings(&run_args(&[
+            "--network-interface",
+            "lo",
+            "--network-interface",
+            "eth1",
+        ]))
+        .unwrap();
+        assert_eq!(settings.network_interfaces, vec!["lo", "eth1"]);
+    }
 }

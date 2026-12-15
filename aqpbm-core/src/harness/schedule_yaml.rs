@@ -11,6 +11,18 @@ use crate::harness::schedule::{
 
 pub const QUERY_SCHEDULE_VERSION: u32 = 1;
 
+pub const MAX_EXPANDED_REQUESTS: usize = 100_000_000;
+
+fn sum_ms(a: i64, b: i64) -> Result<i64, String> {
+    a.checked_add(b)
+        .ok_or_else(|| format!("{a} + {b} is outside the range of a 64-bit integer"))
+}
+
+fn difference_ms(a: i64, b: i64) -> Result<i64, String> {
+    a.checked_sub(b)
+        .ok_or_else(|| format!("{a} - {b} is outside the range of a 64-bit integer"))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySchedule {
@@ -162,10 +174,10 @@ fn entry_at(
     timing: &Timing,
 ) -> Result<ScheduleEntry, String> {
     let kind = kind_of(query, requested)?;
-    let end_ms = timing
-        .end_ms
-        .map(|end| base_ms + end)
-        .unwrap_or(send_ms - timing.query_data_age_ms);
+    let end_ms = match timing.end_ms {
+        Some(end) => sum_ms(base_ms, end)?,
+        None => difference_ms(send_ms, timing.query_data_age_ms)?,
+    };
     let mut entry = ScheduleEntry {
         send_ms,
         query: query.id.clone(),
@@ -178,17 +190,15 @@ fn entry_at(
     };
     match kind {
         RequestKind::Instant => {
-            entry.time_ms = Some(
-                timing
-                    .time_ms
-                    .map(|time| base_ms + time)
-                    .unwrap_or(send_ms - timing.query_data_age_ms),
-            );
+            entry.time_ms = Some(match timing.time_ms {
+                Some(time) => sum_ms(base_ms, time)?,
+                None => difference_ms(send_ms, timing.query_data_age_ms)?,
+            });
         }
         RequestKind::Range | RequestKind::Labels | RequestKind::LabelValues => {
             let start_ms = match (timing.start_ms, timing.range_span_ms) {
-                (Some(start), _) => base_ms + start,
-                (None, Some(span)) => end_ms - span,
+                (Some(start), _) => sum_ms(base_ms, start)?,
+                (None, Some(span)) => difference_ms(end_ms, span)?,
                 (None, None) => {
                     return Err(format!(
                         "a {} request of query {} needs range_span_ms or start_ms",
@@ -222,7 +232,7 @@ fn non_repetitive_entry(
         query,
         request.kind,
         &request.class,
-        base_ms + request.offset_ms,
+        sum_ms(base_ms, request.offset_ms)?,
         base_ms,
         &Timing {
             query_data_age_ms: request.query_data_age_ms.unwrap_or(0),
@@ -295,24 +305,45 @@ impl QuerySchedule {
             entry_at(query, rule.kind, &rule.class, base_ms, base_ms, &timing).map_err(at)?;
             let mut lower_ms = base_ms;
             if let Some(after) = rule.active_after_ms {
-                lower_ms = lower_ms.max(base_ms + after + 1);
+                lower_ms = lower_ms.max(
+                    sum_ms(base_ms, after)
+                        .and_then(|ms| sum_ms(ms, 1))
+                        .map_err(at)?,
+                );
             }
-            let mut upper_ms = base_ms + span.duration_ms;
+            let mut upper_ms = sum_ms(base_ms, span.duration_ms).map_err(at)?;
             if let Some(through) = rule.active_through_ms {
-                upper_ms = upper_ms.min(base_ms + through + 1);
+                upper_ms = upper_ms.min(
+                    sum_ms(base_ms, through)
+                        .and_then(|ms| sum_ms(ms, 1))
+                        .map_err(at)?,
+                );
             }
-            let first_ms = base_ms + rule.phase_ms;
+            let first_ms = sum_ms(base_ms, rule.phase_ms).map_err(at)? as i128;
+            let (lower_ms, upper_ms) = (lower_ms as i128, upper_ms as i128);
+            let period_ms = rule.period_ms as i128;
             let skipped = if first_ms >= lower_ms {
                 0
             } else {
-                (lower_ms - first_ms + rule.period_ms - 1) / rule.period_ms
+                (lower_ms - first_ms + period_ms - 1) / period_ms
             };
-            let mut send_ms = first_ms + skipped * rule.period_ms;
-            while send_ms < upper_ms {
+            let start_ms = first_ms + skipped * period_ms;
+            let count = if start_ms < upper_ms {
+                (upper_ms - start_ms + period_ms - 1) / period_ms
+            } else {
+                0
+            };
+            if keyed.len() as i128 + count > MAX_EXPANDED_REQUESTS as i128 {
+                return Err(at(format!(
+                    "expands the schedule to more than {MAX_EXPANDED_REQUESTS} requests; shorten the span or lengthen period_ms"
+                )));
+            }
+            let mut send_ms = start_ms as i64;
+            for _ in 0..count {
                 let entry = entry_at(query, rule.kind, &rule.class, send_ms, base_ms, &timing)
                     .map_err(at)?;
                 keyed.push(((send_ms, 0, position), entry));
-                send_ms += rule.period_ms;
+                send_ms = send_ms.saturating_add(rule.period_ms);
             }
         }
         let repetitive_requests = keyed.len();
@@ -386,45 +417,51 @@ fn shape_of(query: &ScheduledQuery, entry: &ScheduleEntry) -> Result<Shape, Stri
         RequestKind::Instant => (need(entry.time_ms, "time_ms")?, None),
         _ => {
             let end_ms = need(entry.end_ms, "end_ms")?;
-            (end_ms, Some(end_ms - need(entry.start_ms, "start_ms")?))
+            (
+                end_ms,
+                Some(difference_ms(end_ms, need(entry.start_ms, "start_ms")?)?),
+            )
         }
     };
     Ok(Shape {
         kind,
         class: entry.class.clone(),
-        query_data_age_ms: entry.send_ms - end_ms,
+        query_data_age_ms: difference_ms(entry.send_ms, end_ms)?,
         range_span_ms,
         step_ms: entry.step_ms,
     })
 }
 
 fn period_of(sends: &[i64], regularity: Regularity) -> Option<i64> {
-    let gaps: Vec<i64> = sends.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let mut gaps: Vec<i64> = sends
+        .windows(2)
+        .map(|pair| pair[1].checked_sub(pair[0]))
+        .collect::<Option<_>>()?;
+    let first = *gaps.first()?;
+    if gaps.iter().any(|gap| *gap <= 0) {
+        return None;
+    }
+    if gaps.iter().all(|gap| *gap == first) {
+        return Some(first);
+    }
     match regularity {
-        Regularity::Exact => {
-            let first = *gaps.first()?;
-            (first > 0 && gaps.iter().all(|gap| *gap == first)).then_some(first)
-        }
+        Regularity::Exact => None,
         Regularity::Tolerant {
             share,
             tolerance_ms,
         } => {
-            let mut positive: Vec<i64> = gaps.into_iter().filter(|gap| *gap > 0).collect();
-            if positive.len() < 2 {
-                return None;
-            }
-            positive.sort_unstable();
-            let middle = positive.len() / 2;
-            let median = if positive.len().is_multiple_of(2) {
-                (positive[middle - 1] + positive[middle]) as f64 / 2.0
+            gaps.sort_unstable();
+            let middle = gaps.len() / 2;
+            let median = if gaps.len().is_multiple_of(2) {
+                (gaps[middle - 1] as f64 + gaps[middle] as f64) / 2.0
             } else {
-                positive[middle] as f64
+                gaps[middle] as f64
             };
-            let close = positive
+            let close = gaps
                 .iter()
                 .filter(|gap| (**gap as f64 - median).abs() <= tolerance_ms as f64)
                 .count();
-            (close as f64 >= share * positive.len() as f64).then_some(median.round() as i64)
+            (close as f64 >= share * gaps.len() as f64).then_some(median.round() as i64)
         }
     }
 }
@@ -595,9 +632,10 @@ pub fn derive_query_schedule(
         shapes.push(shape_of(query, entry)?);
     }
     let start_ms = entries.first().map_or(0, |entry| entry.send_ms);
-    let duration_ms = entries
-        .last()
-        .map_or(0, |entry| entry.send_ms - start_ms + 1);
+    let duration_ms = match entries.last() {
+        Some(entry) => sum_ms(difference_ms(entry.send_ms, start_ms)?, 1)?,
+        None => 0,
+    };
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut group_of: HashMap<&str, usize> = HashMap::new();
     for (position, entry) in entries.iter().enumerate() {
@@ -652,8 +690,9 @@ pub fn derive_query_schedule(
                 range_span_ms: candidate.shape.range_span_ms,
                 step_ms: candidate.shape.step_ms,
                 active_after_ms: None,
-                active_through_ms: (last_ms + candidate.period_ms < start_ms + duration_ms)
-                    .then_some(last_ms - start_ms),
+                active_through_ms: (last_ms.saturating_add(candidate.period_ms)
+                    < start_ms.saturating_add(duration_ms))
+                .then_some(last_ms - start_ms),
             }
         })
         .collect();
@@ -1127,6 +1166,129 @@ non_repetitive:
         let derived = derive_query_schedule("t", queries, &entries, Regularity::Exact).unwrap();
         assert!(derived.schedule.repetitive.is_empty());
         assert_eq!(derived.non_repetitive.len(), 6);
+    }
+
+    fn instant_queries(ids: &[&str]) -> Vec<ScheduledQuery> {
+        ids.iter()
+            .map(|id| {
+                serde_json::from_str(&format!(
+                    r#"{{"id":"{id}","kind":"instant","texts":[{{"language":"PromQl","text":"up"}}]}}"#
+                ))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn instant_entries(sends: &[(i64, &str)]) -> Vec<ScheduleEntry> {
+        sends
+            .iter()
+            .map(|(send_ms, query)| ScheduleEntry {
+                send_ms: *send_ms,
+                query: (*query).into(),
+                kind: None,
+                class: None,
+                time_ms: Some(*send_ms),
+                start_ms: None,
+                end_ms: None,
+                step_ms: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn requests_sent_in_the_same_millisecond_are_never_folded_into_a_rule() {
+        let entries = instant_entries(&[
+            (0, "burst"),
+            (0, "burst"),
+            (1000, "burst"),
+            (2000, "burst"),
+            (3000, "burst"),
+            (4000, "burst"),
+            (5000, "burst"),
+        ]);
+        let tolerant = Regularity::Tolerant {
+            share: 0.5,
+            tolerance_ms: 1000,
+        };
+        for regularity in [Regularity::Exact, tolerant] {
+            let derived =
+                derive_query_schedule("t", instant_queries(&["burst"]), &entries, regularity)
+                    .unwrap();
+            assert!(derived.schedule.repetitive.is_empty(), "{regularity:?}");
+            assert_eq!(
+                derived.non_repetitive.len(),
+                entries.len(),
+                "{regularity:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tolerant_derivation_folds_whatever_exact_derivation_folds() {
+        let entries =
+            instant_entries(&[(0, "pair"), (0, "steady"), (700, "pair"), (1000, "steady")]);
+        let tolerant = Regularity::Tolerant {
+            share: 0.9,
+            tolerance_ms: 10,
+        };
+        for regularity in [Regularity::Exact, tolerant] {
+            let derived = derive_query_schedule(
+                "t",
+                instant_queries(&["pair", "steady"]),
+                &entries,
+                regularity,
+            )
+            .unwrap();
+            let periods: Vec<(&str, i64)> = derived
+                .schedule
+                .repetitive
+                .iter()
+                .map(|rule| (rule.query.as_str(), rule.period_ms))
+                .collect();
+            assert_eq!(
+                periods,
+                vec![("pair", 700), ("steady", 1000)],
+                "{regularity:?}"
+            );
+            assert!(derived.non_repetitive.is_empty());
+        }
+    }
+
+    #[test]
+    fn refuses_times_outside_64_bit_integers_and_too_many_requests() {
+        let error = |name: &str, body: &str| expand_yaml(name, body).unwrap_err().to_string();
+        let near_end = i64::MAX - 10;
+        assert!(error(
+            "duration-overflow",
+            &format!("span: {{start_ms: {near_end}, duration_ms: 100}}\nrepetitive:\n  - {{query: up, period_ms: 10}}\n")
+        )
+        .contains("repetitive[0]: "));
+        assert!(error(
+            "phase-overflow",
+            &format!("span: {{start_ms: 1, duration_ms: 100}}\nrepetitive:\n  - {{query: up, period_ms: 10, phase_ms: {}}}\n", i64::MAX)
+        )
+        .contains("outside the range of a 64-bit integer"));
+        assert!(error(
+            "age-overflow",
+            &format!("span: {{start_ms: {}, duration_ms: 100}}\nrepetitive:\n  - {{query: up, period_ms: 10, query_data_age_ms: 10}}\n", i64::MIN)
+        )
+        .contains("outside the range of a 64-bit integer"));
+        assert!(error(
+            "offset-overflow",
+            &format!("span: {{start_ms: {near_end}, duration_ms: 1}}\nnon_repetitive:\n  - {{query: up, offset_ms: 100}}\n")
+        )
+        .contains("non_repetitive[0]: "));
+        assert!(error(
+            "too-many",
+            "span: {start_ms: 0, duration_ms: 1000000000000}\nrepetitive:\n  - {query: up, period_ms: 1}\n"
+        )
+        .contains(&format!("more than {MAX_EXPANDED_REQUESTS} requests")));
+        let last = expand_yaml(
+            "last-period",
+            &format!("span: {{start_ms: {}, duration_ms: 10}}\nrepetitive:\n  - {{query: up, period_ms: 4}}\n", i64::MAX - 10),
+        )
+        .unwrap();
+        assert_eq!(last.len(), 3);
     }
 
     #[test]

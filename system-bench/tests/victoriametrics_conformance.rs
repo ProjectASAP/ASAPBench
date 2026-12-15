@@ -28,7 +28,7 @@ use aqpbm_core::harness::engine::{
 use common::{fixture_value_public, payload_body};
 use serde_json::{json, Value};
 use system_bench::engines_external::victoriametrics_server::{
-    VictoriaMetricsEngine, VictoriaMetricsServer,
+    VictoriaMetricsAddress, VictoriaMetricsEngine, VictoriaMetricsServer,
 };
 
 const EQUIVALENT_ONLY: &str = "victoriametrics.equivalent-only";
@@ -36,7 +36,9 @@ const WITH_SUBSTITUTES: &str = "victoriametrics.with-substitutes";
 
 fn engine() -> VictoriaMetricsEngine {
     VictoriaMetricsEngine::new(VictoriaMetricsServer {
-        url: std::env::var("AQPBM_VICTORIAMETRICS_URL").expect("AQPBM_VICTORIAMETRICS_URL"),
+        address: VictoriaMetricsAddress::SingleNode(
+            std::env::var("AQPBM_VICTORIAMETRICS_URL").expect("AQPBM_VICTORIAMETRICS_URL"),
+        ),
         cgroup: Some({
             let cgroup_directory = std::env::var("AQPBM_SERVER_CGROUP_DIRECTORY")
                 .expect("AQPBM_SERVER_CGROUP_DIRECTORY")

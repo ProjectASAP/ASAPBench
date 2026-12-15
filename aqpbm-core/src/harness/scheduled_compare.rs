@@ -75,6 +75,8 @@ pub struct Agreement {
     pub exact_points: u64,
     pub missing_points: u64,
     pub extra_points: u64,
+    #[serde(default)]
+    pub duplicate_points: u64,
     pub unbounded_error_points: u64,
     pub relative_error_median: Option<f64>,
     pub relative_error_p90: Option<f64>,
@@ -153,6 +155,7 @@ impl Tally {
         a.exact_points += compared.errors.iter().filter(|e| **e == 0.0).count() as u64;
         a.missing_points += compared.missing;
         a.extra_points += compared.extra;
+        a.duplicate_points += compared.duplicates;
         a.unbounded_error_points +=
             compared.errors.iter().filter(|e| e.is_infinite()).count() as u64;
         for error in compared.errors.iter().copied().filter(|e| e.is_finite()) {
@@ -175,27 +178,26 @@ struct Compared {
     errors: Vec<f64>,
     missing: u64,
     extra: u64,
+    duplicates: u64,
 }
 
-fn without_name(labels: &SeriesLabels) -> SeriesLabels {
-    let mut labels = labels.clone();
-    labels.remove("__name__");
-    labels
+static NO_LABELS: SeriesLabels = SeriesLabels::new();
+
+type Points = BTreeMap<(SeriesLabels, i64), Option<f64>>;
+
+fn number(text: &str) -> Option<f64> {
+    text.parse::<f64>().ok()
 }
 
-fn number(text: &str) -> f64 {
-    text.parse::<f64>().unwrap_or(f64::NAN)
-}
-
-fn compare_points(
-    want: &BTreeMap<(SeriesLabels, i64), f64>,
-    got: &BTreeMap<(SeriesLabels, i64), f64>,
-) -> (Vec<f64>, u64, u64) {
+fn compare_points(want: &Points, got: &Points) -> (Vec<f64>, u64, u64) {
     let mut errors = Vec::with_capacity(want.len());
     let mut missing = 0;
     for (key, truth) in want {
         match got.get(key) {
-            Some(value) => errors.push(relative_error(*value, *truth)),
+            Some(value) => errors.push(match (value, truth) {
+                (Some(value), Some(truth)) => relative_error(*value, *truth),
+                _ => f64::INFINITY,
+            }),
             None => missing += 1,
         }
     }
@@ -203,30 +205,63 @@ fn compare_points(
     (errors, missing, extra)
 }
 
-fn points_of(response: &Response) -> Option<BTreeMap<(SeriesLabels, i64), f64>> {
+fn series_points(response: &Response) -> Option<Vec<(&SeriesLabels, i64, &str)>> {
     match response {
         Response::Vector { series } => Some(
             series
                 .iter()
-                .map(|(labels, value)| ((without_name(labels), 0), number(value)))
+                .map(|(labels, value)| (labels, 0, value.as_str()))
                 .collect(),
         ),
         Response::Matrix { series } => Some(
             series
                 .iter()
                 .flat_map(|(labels, points)| {
-                    let labels = without_name(labels);
                     points
                         .iter()
-                        .map(move |(t, value)| ((labels.clone(), *t), number(value)))
+                        .map(move |(t, value)| (labels, *t, value.as_str()))
                 })
                 .collect(),
         ),
-        Response::Scalar { value } => {
-            Some(BTreeMap::from([((SeriesLabels::new(), 0), number(value))]))
-        }
-        Response::Strings { .. } => None,
+        Response::Scalar { value } => Some(vec![(&NO_LABELS, 0, value.as_str())]),
+        Response::String { .. } | Response::Strings { .. } => None,
     }
+}
+
+fn keyed_points(points: &[(&SeriesLabels, i64, &str)], keep_name: bool) -> (Points, u64) {
+    let mut keyed = Points::new();
+    let mut duplicates = 0;
+    for (labels, time, value) in points {
+        let mut labels = (*labels).clone();
+        if !keep_name {
+            labels.remove("__name__");
+        }
+        match keyed.entry((labels, *time)) {
+            std::collections::btree_map::Entry::Occupied(_) => duplicates += 1,
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(number(value));
+            }
+        }
+    }
+    (keyed, duplicates)
+}
+
+fn compare_series(
+    want: &[(&SeriesLabels, i64, &str)],
+    got: &[(&SeriesLabels, i64, &str)],
+) -> (Vec<f64>, u64, u64, u64) {
+    let (mut want_points, mut want_duplicates) = keyed_points(want, false);
+    let (mut got_points, mut got_duplicates) = keyed_points(got, false);
+    if want_duplicates + got_duplicates > 0 {
+        let (want_named, want_named_duplicates) = keyed_points(want, true);
+        let (got_named, got_named_duplicates) = keyed_points(got, true);
+        if want_named_duplicates + got_named_duplicates < want_duplicates + got_duplicates {
+            (want_points, want_duplicates) = (want_named, want_named_duplicates);
+            (got_points, got_duplicates) = (got_named, got_named_duplicates);
+        }
+    }
+    let (errors, missing, extra) = compare_points(&want_points, &got_points);
+    (errors, missing, extra, want_duplicates + got_duplicates)
 }
 
 fn response_of(line: &RequestLine, raw: &RawValue) -> Result<Response> {
@@ -239,28 +274,39 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
         (Some(want), Some(got)) => {
             let (want, got) = (response_of(reference, want)?, response_of(candidate, got)?);
             let (want, got) = (&want, &got);
-            let (errors, missing, extra) = match (points_of(want), points_of(got)) {
-                (Some(want), Some(got)) => compare_points(&want, &got),
-                _ => match (want, got) {
-                    (Response::Strings { values: want }, Response::Strings { values: got }) => {
-                        let want: BTreeSet<&String> = want.iter().collect();
-                        let got: BTreeSet<&String> = got.iter().collect();
-                        let common = want.intersection(&got).count();
-                        (
-                            vec![0.0; common],
-                            (want.len() - common) as u64,
-                            (got.len() - common) as u64,
-                        )
-                    }
-                    _ => (Vec::new(), 1, 1),
-                },
-            };
+            let (errors, missing, extra, duplicates) =
+                match (series_points(want), series_points(got)) {
+                    (Some(want), Some(got)) => compare_series(&want, &got),
+                    _ => match (want, got) {
+                        (Response::Strings { values: want }, Response::Strings { values: got }) => {
+                            let want: BTreeSet<&String> = want.iter().collect();
+                            let got: BTreeSet<&String> = got.iter().collect();
+                            let common = want.intersection(&got).count();
+                            (
+                                vec![0.0; common],
+                                (want.len() - common) as u64,
+                                (got.len() - common) as u64,
+                                0,
+                            )
+                        }
+                        (Response::String { value: want }, Response::String { value: got })
+                            if want == got =>
+                        {
+                            (vec![0.0], 0, 0, 0)
+                        }
+                        _ => (Vec::new(), 1, 1, 0),
+                    },
+                };
             Compared {
                 status: "both_answered",
-                identical: missing == 0 && extra == 0 && errors.iter().all(|e| *e == 0.0),
+                identical: missing == 0
+                    && extra == 0
+                    && duplicates == 0
+                    && errors.iter().all(|e| *e == 0.0),
                 errors,
                 missing,
                 extra,
+                duplicates,
             }
         }
         (None, Some(_)) => Compared {
@@ -269,6 +315,7 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
             errors: Vec::new(),
             missing: 0,
             extra: 0,
+            duplicates: 0,
         },
         (Some(_), None) => Compared {
             status: "candidate_failed",
@@ -276,6 +323,7 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
             errors: Vec::new(),
             missing: 0,
             extra: 0,
+            duplicates: 0,
         },
         (None, None) => Compared {
             status: "both_failed",
@@ -283,6 +331,7 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
             errors: Vec::new(),
             missing: 0,
             extra: 0,
+            duplicates: 0,
         },
     })
 }
@@ -355,6 +404,8 @@ struct ComparedLine<'a> {
     points: usize,
     missing: u64,
     extra: u64,
+    #[serde(skip_serializing_if = "is_zero_count")]
+    duplicates: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_relative_error: Option<f64>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -366,6 +417,10 @@ struct ComparedLine<'a> {
 }
 
 fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+fn is_zero_count(count: &u64) -> bool {
     *count == 0
 }
 
@@ -589,6 +644,7 @@ fn compare_with(
                 points: compared.errors.len(),
                 missing: compared.missing,
                 extra: compared.extra,
+                duplicates: compared.duplicates,
                 max_relative_error: compared
                     .errors
                     .iter()
@@ -731,6 +787,82 @@ mod tests {
         assert_eq!(result.without_window_before_data.requests, 2);
         assert_eq!(result.failures["candidate"]["limit"], 1);
         assert!(directory.join("x.queries.json").exists());
+    }
+
+    fn compared_once(reference: &str, candidate: &str) -> Agreement {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let directory = scratch(&format!("once-{call}"));
+        let line = |response: &str| {
+            format!(
+                r#"{{"index":1,"send_ms":1,"query":"a","kind":"instant","outcome":"answered","response":{response}}}"#
+            )
+        };
+        let reference = written(&directory, "r.zst", &[&line(reference)]);
+        let candidate = written(&directory, "c.zst", &[&line(candidate)]);
+        compare_scheduled(
+            &reference,
+            &candidate,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "once",
+        )
+        .unwrap()
+        .overall
+    }
+
+    #[test]
+    fn series_that_differ_only_in_their_name_are_compared_by_name() {
+        let named = r#"{"type":"vector","series":[[{"__name__":"a","job":"x"},"1"],[{"__name__":"b","job":"x"},"2"]]}"#;
+        let same = compared_once(named, named);
+        assert_eq!(
+            (same.points, same.exact_points, same.duplicate_points),
+            (2, 2, 0)
+        );
+        assert_eq!(same.identical_answers, 1);
+        let swapped = r#"{"type":"vector","series":[[{"__name__":"a","job":"x"},"2"],[{"__name__":"b","job":"x"},"1"]]}"#;
+        let different = compared_once(named, swapped);
+        assert_eq!(different.identical_answers, 0);
+        assert_eq!(different.exact_points, 0);
+        let unnamed = r#"{"type":"vector","series":[[{"job":"x"},"1"],[{"job":"x"},"2"]]}"#;
+        let duplicated = compared_once(named, unnamed);
+        assert_eq!(duplicated.duplicate_points, 1);
+        assert_eq!(duplicated.identical_answers, 0);
+    }
+
+    #[test]
+    fn a_repeated_point_keeps_names_dropped_when_names_would_not_separate_it() {
+        let named = r#"{"type":"vector","series":[[{"__name__":"a","job":"x"},"1"],[{"__name__":"a","job":"y"},"2"],[{"__name__":"a","job":"x"},"1"]]}"#;
+        let unnamed =
+            r#"{"type":"vector","series":[[{"job":"x"},"1"],[{"job":"y"},"2"],[{"job":"x"},"1"]]}"#;
+        let compared = compared_once(named, unnamed);
+        assert_eq!(compared.duplicate_points, 2);
+        assert_eq!((compared.points, compared.exact_points), (2, 2));
+        assert_eq!((compared.missing_points, compared.extra_points), (0, 0));
+    }
+
+    #[test]
+    fn strings_compare_by_their_text_and_unreadable_numbers_never_match() {
+        let string = |text: &str| format!(r#"{{"type":"string","value":"{text}"}}"#);
+        assert_eq!(
+            compared_once(&string("abc"), &string("abc")).identical_answers,
+            1
+        );
+        let different = compared_once(&string("abc"), &string("abd"));
+        assert_eq!(different.identical_answers, 0);
+        assert_eq!((different.missing_points, different.extra_points), (1, 1));
+        let scalar = |text: &str| format!(r#"{{"type":"scalar","value":"{text}"}}"#);
+        assert_eq!(
+            compared_once(&scalar("NaN"), &scalar("NaN")).identical_answers,
+            1
+        );
+        let unreadable = compared_once(&scalar("abc"), &scalar("abd"));
+        assert_eq!(unreadable.identical_answers, 0);
+        assert_eq!(unreadable.unbounded_error_points, 1);
+        assert_eq!(
+            compared_once(&scalar("abc"), &scalar("abc")).identical_answers,
+            0
+        );
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

@@ -36,6 +36,12 @@ pub trait EngineUnderTest {
     fn holds_one_install_at_a_time(&self) -> bool {
         false
     }
+    fn server_components(&self) -> Vec<crate::harness::server_machines::ServerComponent> {
+        Vec::new()
+    }
+    fn network_interfaces(&self) -> Vec<crate::harness::server_machines::NetworkInterface> {
+        Vec::new()
+    }
 }
 
 /// Which engine and which build a measurement ran on.
@@ -166,8 +172,38 @@ impl Request {
     }
 }
 
-pub type RequestSender =
-    std::sync::Arc<dyn Fn(&Request) -> Result<Response, RequestError> + Send + Sync>;
+pub type RequestSender = std::sync::Arc<dyn Fn(&Request) -> RequestExchange + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferredBytes {
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
+}
+
+impl TransferredBytes {
+    pub fn add(&mut self, other: TransferredBytes) {
+        self.sent_bytes += other.sent_bytes;
+        self.received_bytes += other.received_bytes;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestExchange {
+    pub outcome: Result<Response, RequestError>,
+    pub transferred_bytes: Option<TransferredBytes>,
+}
+
+impl RequestExchange {
+    pub fn without_byte_counts(outcome: Result<Response, RequestError>) -> RequestExchange {
+        RequestExchange {
+            outcome,
+            transferred_bytes: None,
+        }
+    }
+}
+
+pub type SeriesRegions = std::collections::HashMap<SeriesLabels, String>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -179,6 +215,9 @@ pub enum Response {
         series: Vec<(SeriesLabels, Vec<(i64, String)>)>,
     },
     Scalar {
+        value: String,
+    },
+    String {
         value: String,
     },
     Strings {
@@ -559,14 +598,23 @@ pub trait InstalledArm {
     }
     /// Answers of every query at `at_ms`; the harness times the call.
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError>;
-    fn execute(&mut self, _request: &Request) -> Result<Response, RequestError> {
-        Err(RequestError {
+    fn execute(&mut self, _request: &Request) -> RequestExchange {
+        RequestExchange::without_byte_counts(Err(RequestError {
             status: None,
             message: "this engine does not answer scheduled requests".into(),
-        })
+        }))
     }
     fn request_sender(&self) -> Option<RequestSender> {
         None
+    }
+    fn empty_writes_advance_visible_time(&self) -> bool {
+        false
+    }
+    fn route_series_by_region(
+        &mut self,
+        _series_regions: &dyn Fn() -> Result<SeriesRegions, String>,
+    ) -> Result<(), EngineError> {
+        Ok(())
     }
     /// Bytes held after the run.
     fn footprint(&self) -> Result<Footprint, EngineError>;
@@ -605,6 +653,8 @@ pub struct StepReport {
     pub engine_reported_cpu_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub query_wall_ns: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferred_bytes: Option<TransferredBytes>,
 }
 
 /// What the harness measured for one step.

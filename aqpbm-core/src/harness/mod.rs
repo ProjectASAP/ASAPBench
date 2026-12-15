@@ -44,5 +44,6 @@ pub mod schedule_yaml;
 pub mod scheduled_compare;
 #[cfg(feature = "import")]
 pub mod scheduled_run;
+pub mod server_machines;
 pub mod sweep;
 pub mod write_throughput;

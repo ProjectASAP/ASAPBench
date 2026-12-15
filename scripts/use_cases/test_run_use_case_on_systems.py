@@ -905,5 +905,29 @@ class TrialsTest(unittest.TestCase):
             run_use_case_on_systems.main(["5", "--trials", "0"])
 
 
+
+class ClusterReferenceTest(unittest.TestCase):
+    def test_the_cluster_answers_through_its_select_entry_point_and_nothing_starts_here(self):
+        deployment = {"tenant": 2, "storage_nodes": [{"name": "s", "url": "http://10.0.0.1:8482"}],
+                      "insert_entry_points": [{"name": "i", "url": "http://10.0.0.2:8480"}],
+                      "select_entry_points": [{"name": "east", "url": "http://10.0.0.2:8481", "scopes": ["east"]},
+                                              {"name": "all", "url": "http://10.0.0.2:8491/"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "cluster.json")
+            with open(path, "w") as f:
+                json.dump(deployment, f)
+            self.assertEqual(run_use_case_on_systems.cluster_select_base(path, "east"),
+                             "http://10.0.0.2:8481/select/2/prometheus")
+            self.assertEqual(run_use_case_on_systems.cluster_select_base(path),
+                             "http://10.0.0.2:8491/select/2/prometheus")
+            args = argparse.Namespace(victoriametrics_deployment=path)
+            with mock.patch.object(run_use_case_on_systems, "start_victoriametrics",
+                                   side_effect=AssertionError("started a server")):
+                server, flags, data, base = run_use_case_on_systems.victoriametrics_reference(args, directory, "v")
+            self.assertEqual(flags, ["--victoriametrics-deployment", path])
+            self.assertIsNone(data)
+            self.assertIsNone(server.cgroup_directory)
+            self.assertEqual(base, "http://10.0.0.2:8491/select/2/prometheus")
+
 if __name__ == "__main__":
     unittest.main()

@@ -50,7 +50,7 @@
 //! refused. VictoriaMetrics keeps no per-query CPU counter, so [`StepReport`]
 //! carries none, only each query request's wall time as the client saw it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
@@ -60,9 +60,10 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::data::Sample;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestSender, Response,
-    SampleChunk, SeriesLabels, StepReport, WorkloadSpec,
+    InstalledArm, PlanSummary, QueryLanguage, Request, RequestExchange, RequestSender, SampleChunk,
+    SeriesLabels, SeriesRegions, StepReport, TransferredBytes, WorkloadSpec,
 };
+use aqpbm_core::harness::server_machines::{NetworkInterface, ServerComponent};
 use serde_json::Value;
 
 use super::plan_file::{PlanFile, PlanOperator, RangeKind, SummaryFamily};
@@ -71,18 +72,29 @@ use super::server_cgroup::ServerCgroupOptions;
 use super::victoriametrics::{
     translate, MetricsQlQuery, StreamAggregation, VictoriaMetricsDeployment,
 };
+use super::victoriametrics_cluster::ClusterDeployment;
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, check_speed, encoders_for, queries_to_ask, write_chunk, QueryToAsk, Replay,
+    ask_every_query, check_speed, encoders_for, queries_to_ask, replay_batches, request_senders,
+    samples_in_time_order, write_chunk, QueryToAsk, Replay,
 };
 use crate::prometheus_api::remote_write::RemoteWriteEncoder;
 use aqpbm_core::harness::protocol::Protocol;
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum VictoriaMetricsAddress {
+    SingleNode(String),
+    Cluster {
+        deployment: ClusterDeployment,
+        scope: Option<String>,
+        ssh_program: String,
+    },
+}
+
 /// How to reach the server.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VictoriaMetricsServer {
-    /// The HTTP interface, e.g. `http://10.0.0.1:8428`.
-    pub url: String,
+    pub address: VictoriaMetricsAddress,
     /// Where the server's cgroup is read, e.g. over SSH from `bench@10.0.0.1`;
     /// `None` when the harness reads no CPU or memory.
     pub cgroup: Option<CgroupSource>,
@@ -100,6 +112,7 @@ pub struct VictoriaMetricsServer {
 pub struct VictoriaMetricsEngine {
     server: VictoriaMetricsServer,
     http: VictoriaMetricsConnection,
+    endpoints: Endpoints,
     description: EngineDescription,
     /// Set while an arm is installed.
     arm_installed: Arc<AtomicBool>,
@@ -113,6 +126,12 @@ pub struct VictoriaMetricsEngine {
 
 /// Installs so far in this process, for each install's config nonce.
 static INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub const CLUSTER_REFUSES_PLAN_FILES: &str = "an arm with a plan file loads stream aggregation into the server, which a single-node VictoriaMetrics server runs but the cluster's vminsert does not (it has no -streamAggr.config): run it on a single-node server";
+
+const STORED_ROWS_TIMEOUT: Duration = Duration::from_secs(60);
+const STORED_ROWS_SETTLED: Duration = Duration::from_secs(1);
+const STORED_ROWS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How long to wait for the server to apply a reloaded config.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -135,7 +154,36 @@ const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
 impl VictoriaMetricsEngine {
     /// Connects to the server and reads its version.
     pub fn new(server: VictoriaMetricsServer) -> Result<VictoriaMetricsEngine, EngineError> {
-        let http = VictoriaMetricsConnection::new(&server.url, server.request_timeout);
+        VictoriaMetricsEngine::with_request_senders(server, 1)
+    }
+
+    pub fn with_request_senders(
+        server: VictoriaMetricsServer,
+        request_senders: usize,
+    ) -> Result<VictoriaMetricsEngine, EngineError> {
+        let (root_url, endpoints, build_profile) = match &server.address {
+            VictoriaMetricsAddress::SingleNode(url) => {
+                (url.clone(), Endpoints::single_node(url), "single-node")
+            }
+            VictoriaMetricsAddress::Cluster {
+                deployment, scope, ..
+            } => {
+                let select = deployment
+                    .select_for(scope.as_deref())
+                    .map_err(EngineError)?;
+                (
+                    select.url.clone(),
+                    Endpoints::cluster(deployment, select),
+                    "cluster",
+                )
+            }
+        };
+        let inserts = endpoints.inserts.len().max(1);
+        let http = VictoriaMetricsConnection::new(
+            &root_url,
+            server.request_timeout,
+            server.write_connections * inserts + request_senders,
+        );
         let metrics = ServerMetrics::parse(&http.get("/metrics", &[])?, "");
         let version = metrics
             .app_version
@@ -145,10 +193,11 @@ impl VictoriaMetricsEngine {
                 id: "victoriametrics".into(),
                 version,
                 version_dirty: false,
-                build_profile: "single-node".into(),
+                build_profile: build_profile.into(),
             },
             server,
             http,
+            endpoints,
             arm_installed: Arc::new(AtomicBool::new(false)),
             newest_sample_wall_ms: Arc::new(AtomicI64::new(0)),
             runs_per_arm: 1,
@@ -168,7 +217,12 @@ impl VictoriaMetricsEngine {
             "VictoriaMetrics",
             Some(command),
             RESTART_READY_TIMEOUT,
-            || self.http.get("/metrics", &[]).is_ok(),
+            || {
+                self.endpoints
+                    .component_metrics_urls
+                    .iter()
+                    .all(|url| self.http.agent.get(url).call().is_ok())
+            },
         )
         .inspect_err(|_| self.arm_installed.store(false, Ordering::SeqCst))
     }
@@ -191,7 +245,8 @@ impl VictoriaMetricsEngine {
         }
         self.restart_after_the_first_install()?;
         let mut installed = VictoriaMetricsQueryTextArm {
-            http: self.http.clone(),
+            agent: self.http.agent.clone(),
+            endpoints: self.endpoints.clone(),
             arm_installed: Arc::clone(&self.arm_installed),
             queries,
             metrics: workload.metric_names(),
@@ -200,12 +255,19 @@ impl VictoriaMetricsEngine {
                 .server
                 .speed
                 .map(|speed| Replay::new(speed, data_start_ms(workload))),
-            encoders: encoders_for(self.server.write_connections),
+            encoders: self
+                .endpoints
+                .inserts
+                .iter()
+                .map(|_| encoders_for(self.server.write_connections))
+                .collect(),
+            routing: None,
+            stored_rows_target: None,
         };
         installed.delete_series()?;
-        installed.http.force_flush()?;
-        installed.data_bytes_at_install =
-            ServerMetrics::parse(&installed.http.get("/metrics", &[])?, "").data_size_bytes;
+        installed.endpoints.force_flush(&installed.agent)?;
+        installed.stored_rows_target = installed.endpoints.stored_rows_target(&installed.agent)?;
+        installed.data_bytes_at_install = installed.endpoints.data_size_bytes(&installed.agent)?;
         Ok(Box::new(installed))
     }
 }
@@ -226,6 +288,28 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         true
     }
 
+    fn server_components(&self) -> Vec<ServerComponent> {
+        match &self.server.address {
+            VictoriaMetricsAddress::Cluster {
+                deployment,
+                ssh_program,
+                ..
+            } => deployment.server_components(ssh_program),
+            VictoriaMetricsAddress::SingleNode(_) => Vec::new(),
+        }
+    }
+
+    fn network_interfaces(&self) -> Vec<NetworkInterface> {
+        match &self.server.address {
+            VictoriaMetricsAddress::Cluster {
+                deployment,
+                ssh_program,
+                ..
+            } => deployment.network_interfaces(ssh_program),
+            VictoriaMetricsAddress::SingleNode(_) => Vec::new(),
+        }
+    }
+
     fn install(
         &self,
         workload: &WorkloadSpec,
@@ -234,6 +318,9 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         let Some(path) = arm.engine_options.get("plan_file").and_then(|p| p.as_str()) else {
             return self.install_query_text(workload);
         };
+        if self.endpoints.cluster.is_some() {
+            return Err(EngineError(CLUSTER_REFUSES_PLAN_FILES.into()));
+        }
         if self.runs_per_arm != 1 {
             return Err(EngineError(
                 "an arm with a plan file feeds its data on the wall clock, so it runs once: run \
@@ -945,11 +1032,7 @@ impl InstalledArm for VictoriaMetricsArm {
                 "evaluation at data time {at_ms} ms before its data was ingested"
             )));
         }
-        let time = format!(
-            "{}.{:03}",
-            wall_ms.div_euclid(1000),
-            wall_ms.rem_euclid(1000)
-        );
+        let time = crate::prometheus_api::query::seconds_text(wall_ms);
         let mut answers = BTreeMap::new();
         let mut query_wall_ns = BTreeMap::new();
         for query in &self.queries {
@@ -990,32 +1073,432 @@ impl InstalledArm for VictoriaMetricsArm {
     }
 }
 
+#[derive(Debug, Clone)]
+struct Endpoints {
+    cluster: Option<ClusterDeployment>,
+    inserts: Vec<String>,
+    select_base: String,
+    delete_series_urls: Vec<String>,
+    force_flush_urls: Vec<String>,
+    storage_metrics_urls: Vec<String>,
+    insert_metrics_urls: Vec<String>,
+    component_metrics_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InsertRows {
+    pub replication_factor: u64,
+    pub ignored_rows: u64,
+    pub idle: bool,
+}
+
+impl InsertRows {
+    pub fn parse(insert_metrics: &str) -> InsertRows {
+        let mut replication_factor = 1;
+        let mut ignored_rows = 0;
+        let mut pending = 0.0;
+        for (name, labels, value) in metric_lines(insert_metrics) {
+            match name {
+                "flag" if labels.contains("name=\"replicationFactor\"") => {
+                    if let Some(factor) = label_value(labels, "value").and_then(|v| v.parse().ok())
+                    {
+                        replication_factor = factor;
+                    }
+                }
+                "vm_rows_ignored_total" => ignored_rows += value as u64,
+                "vm_rpc_rows_pending" | "vm_rpc_buf_pending_bytes"
+                    if labels.contains("rpc_call=\"metric_rows\"") =>
+                {
+                    pending += value
+                }
+                _ => {}
+            }
+        }
+        InsertRows {
+            replication_factor,
+            ignored_rows,
+            idle: pending == 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredRowsTarget {
+    stored_at_start: u64,
+    inserts: Vec<WrittenThroughInsert>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WrittenThroughInsert {
+    replication_factor: u64,
+    ignored_at_start: u64,
+    written: u64,
+}
+
+impl StoredRowsTarget {
+    fn starting_at(stored: u64, inserts: &[InsertRows]) -> StoredRowsTarget {
+        StoredRowsTarget {
+            stored_at_start: stored,
+            inserts: inserts
+                .iter()
+                .map(|insert| WrittenThroughInsert {
+                    replication_factor: insert.replication_factor,
+                    ignored_at_start: insert.ignored_rows,
+                    written: 0,
+                })
+                .collect(),
+        }
+    }
+
+    fn expected_rows(&self, now: &[InsertRows]) -> u64 {
+        self.stored_at_start
+            + self
+                .inserts
+                .iter()
+                .zip(now)
+                .map(|(insert, now)| {
+                    let ignored = now.ignored_rows.saturating_sub(insert.ignored_at_start);
+                    insert.written.saturating_sub(ignored) * insert.replication_factor
+                })
+                .sum::<u64>()
+    }
+}
+
+fn metric_lines(metrics: &str) -> impl Iterator<Item = (&str, &str, f64)> {
+    metrics
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let (name_and_labels, value) = line.rsplit_once(' ')?;
+            let (name, labels) = name_and_labels
+                .split_once('{')
+                .unwrap_or((name_and_labels, ""));
+            Some((name, labels, value.parse::<f64>().unwrap_or(0.0)))
+        })
+}
+
+fn label_value<'a>(labels: &'a str, label: &str) -> Option<&'a str> {
+    let start = labels.find(&format!("{label}=\""))? + label.len() + 2;
+    let rest = &labels[start..];
+    Some(&rest[..rest.find('"')?])
+}
+
+impl Endpoints {
+    fn single_node(url: &str) -> Endpoints {
+        let url = url.trim_end_matches('/');
+        Endpoints {
+            cluster: None,
+            inserts: vec![url.to_string()],
+            select_base: url.to_string(),
+            delete_series_urls: vec![format!("{url}/api/v1/admin/tsdb/delete_series")],
+            force_flush_urls: vec![format!("{url}/internal/force_flush")],
+            storage_metrics_urls: vec![format!("{url}/metrics")],
+            insert_metrics_urls: Vec::new(),
+            component_metrics_urls: vec![format!("{url}/metrics")],
+        }
+    }
+
+    fn cluster(
+        deployment: &ClusterDeployment,
+        select: &super::victoriametrics_cluster::SelectEntryPoint,
+    ) -> Endpoints {
+        let storage = |path: &str| {
+            deployment
+                .storage_nodes
+                .iter()
+                .map(|node| format!("{}{path}", node.url.trim_end_matches('/')))
+                .collect()
+        };
+        Endpoints {
+            cluster: Some(deployment.clone()),
+            inserts: deployment
+                .insert_entry_points
+                .iter()
+                .map(|entry| deployment.insert_base(entry))
+                .collect(),
+            select_base: deployment.select_base(select),
+            delete_series_urls: deployment
+                .select_entry_points
+                .iter()
+                .map(|entry| deployment.delete_series_url(entry))
+                .collect(),
+            force_flush_urls: storage("/internal/force_flush"),
+            storage_metrics_urls: storage("/metrics"),
+            insert_metrics_urls: deployment
+                .insert_entry_points
+                .iter()
+                .map(|entry| format!("{}/metrics", entry.url.trim_end_matches('/')))
+                .collect(),
+            component_metrics_urls: deployment
+                .component_urls()
+                .map(|(_, url)| format!("{}/metrics", url.trim_end_matches('/')))
+                .collect(),
+        }
+    }
+
+    fn insert_rows(&self, agent: &ureq::Agent) -> Result<Vec<InsertRows>, EngineError> {
+        self.insert_metrics_urls
+            .iter()
+            .map(|url| {
+                VictoriaMetricsConnection::text(agent.get(url).call(), url)
+                    .map(|text| InsertRows::parse(&text))
+            })
+            .collect()
+    }
+
+    fn stored_rows_target(
+        &self,
+        agent: &ureq::Agent,
+    ) -> Result<Option<StoredRowsTarget>, EngineError> {
+        let Some(stored) = self.stored_rows(agent)? else {
+            return Ok(None);
+        };
+        Ok(Some(StoredRowsTarget::starting_at(
+            stored,
+            &self.insert_rows(agent)?,
+        )))
+    }
+
+    fn stored_rows(&self, agent: &ureq::Agent) -> Result<Option<u64>, EngineError> {
+        if self.cluster.is_none() {
+            return Ok(None);
+        }
+        let mut total = 0;
+        for url in &self.storage_metrics_urls {
+            let text = VictoriaMetricsConnection::text(agent.get(url).call(), url)?;
+            total += stored_rows(&text);
+        }
+        Ok(Some(total))
+    }
+
+    fn wait_until_stored(
+        &self,
+        agent: &ureq::Agent,
+        target: Option<&StoredRowsTarget>,
+    ) -> Result<Option<StoredRowsTarget>, EngineError> {
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let deadline = Instant::now() + STORED_ROWS_TIMEOUT;
+        let mut settled: Option<(u64, Instant)> = None;
+        loop {
+            let Some(stored) = self.stored_rows(agent)? else {
+                return Ok(None);
+            };
+            let inserts = self.insert_rows(agent)?;
+            let expected = target.expected_rows(&inserts);
+            settled = match settled {
+                _ if !inserts.iter().all(|insert| insert.idle) => None,
+                Some((rows, since)) if rows == stored => Some((rows, since)),
+                _ => Some((stored, Instant::now())),
+            };
+            if stored >= expected
+                || settled.is_some_and(|(_, since)| since.elapsed() >= STORED_ROWS_SETTLED)
+            {
+                return Ok(Some(StoredRowsTarget::starting_at(stored, &inserts)));
+            }
+            if Instant::now() > deadline {
+                return Err(EngineError(format!(
+                    "the storage nodes stored {stored} of the {expected} rows expected within {} s of the last write",
+                    STORED_ROWS_TIMEOUT.as_secs()
+                )));
+            }
+            std::thread::sleep(STORED_ROWS_POLL_INTERVAL);
+        }
+    }
+
+    fn force_flush(&self, agent: &ureq::Agent) -> Result<(), EngineError> {
+        for url in &self.force_flush_urls {
+            VictoriaMetricsConnection::text(agent.get(url).call(), url)?;
+        }
+        Ok(())
+    }
+
+    fn data_size_bytes(&self, agent: &ureq::Agent) -> Result<u64, EngineError> {
+        let mut total = 0;
+        for url in &self.storage_metrics_urls {
+            let text = VictoriaMetricsConnection::text(agent.get(url).call(), url)?;
+            total += ServerMetrics::parse(&text, "").data_size_bytes;
+        }
+        Ok(total)
+    }
+
+    fn delete_series(&self, agent: &ureq::Agent, metric: &str) -> Result<(), EngineError> {
+        for url in &self.delete_series_urls {
+            VictoriaMetricsConnection::text(
+                agent
+                    .post(url)
+                    .query("match[]", &format!("{{__name__={metric:?}}}"))
+                    .call(),
+                url,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub fn stored_rows(storage_metrics: &str) -> u64 {
+    storage_metrics
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let (name_and_labels, value) = line.rsplit_once(' ')?;
+            let name = name_and_labels
+                .split_once('{')
+                .map_or(name_and_labels, |(name, _)| name);
+            matches!(
+                name,
+                "vm_rows_added_to_storage_total" | "vm_rows_ignored_total"
+            )
+            .then(|| value.parse::<f64>().map_or(0, |v| v as u64))
+        })
+        .sum()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SeriesRouting {
+    insert_of_series: HashMap<SeriesLabels, usize>,
+    unrouted_insert: Option<usize>,
+    seen: HashMap<usize, (Arc<SeriesLabels>, Option<usize>)>,
+}
+
+impl SeriesRouting {
+    pub fn new(
+        deployment: &ClusterDeployment,
+        regions: SeriesRegions,
+    ) -> Result<SeriesRouting, EngineError> {
+        let mut insert_of_region: HashMap<String, usize> = HashMap::new();
+        let mut insert_of_series = HashMap::with_capacity(regions.len());
+        for (labels, region) in regions {
+            let insert = match insert_of_region.get(&region) {
+                Some(insert) => *insert,
+                None => {
+                    let insert = deployment.insert_for(Some(&region)).map_err(EngineError)?;
+                    insert_of_region.insert(region, insert);
+                    insert
+                }
+            };
+            insert_of_series.insert(labels, insert);
+        }
+        Ok(SeriesRouting {
+            insert_of_series,
+            unrouted_insert: deployment.insert_for(None).ok(),
+            seen: HashMap::new(),
+        })
+    }
+
+    pub fn insert_of(&mut self, labels: &Arc<SeriesLabels>) -> Result<usize, EngineError> {
+        let key = Arc::as_ptr(labels) as usize;
+        let found = match self.seen.get(&key) {
+            Some((held, insert)) if Arc::ptr_eq(held, labels) => *insert,
+            _ => {
+                let insert = self
+                    .insert_of_series
+                    .get(&**labels)
+                    .copied()
+                    .or(self.unrouted_insert);
+                self.seen.insert(key, (Arc::clone(labels), insert));
+                insert
+            }
+        };
+        found.ok_or_else(|| {
+            EngineError(format!(
+                "the series {labels:?} has no region, and no insert entry point receives data without a region"
+            ))
+        })
+    }
+}
+
 struct VictoriaMetricsQueryTextArm {
-    http: VictoriaMetricsConnection,
+    agent: ureq::Agent,
+    endpoints: Endpoints,
     arm_installed: Arc<AtomicBool>,
     queries: Vec<QueryToAsk>,
     metrics: Vec<String>,
     data_bytes_at_install: u64,
     replay: Option<Replay>,
-    encoders: Vec<RemoteWriteEncoder>,
+    encoders: Vec<Vec<RemoteWriteEncoder>>,
+    routing: Option<SeriesRouting>,
+    stored_rows_target: Option<StoredRowsTarget>,
 }
 
 impl VictoriaMetricsQueryTextArm {
+    fn flush_written_rows(&self) -> Result<Option<StoredRowsTarget>, EngineError> {
+        let target = self
+            .endpoints
+            .wait_until_stored(&self.agent, self.stored_rows_target.as_ref())?;
+        self.endpoints.force_flush(&self.agent)?;
+        Ok(target)
+    }
+
+    fn routes_series(&self) -> bool {
+        self.endpoints.inserts.len() > 1
+            || self.endpoints.cluster.as_ref().is_some_and(|deployment| {
+                deployment
+                    .insert_entry_points
+                    .iter()
+                    .any(|entry| !entry.routing_groups.is_empty())
+            })
+    }
+
+    fn count_written(&mut self, insert: usize, rows: usize) {
+        if let Some(target) = &mut self.stored_rows_target {
+            if let Some(written) = target.inserts.get_mut(insert) {
+                written.written += rows as u64;
+            }
+        }
+    }
+
+    fn write_routed(&mut self, chunk: &SampleChunk) -> Result<TransferredBytes, EngineError> {
+        let mut transferred = TransferredBytes::default();
+        for (insert, part) in self.chunks_by_insert(chunk)?.into_iter().enumerate() {
+            if part.samples.is_empty() {
+                continue;
+            }
+            transferred.add(write_chunk(
+                &self.agent,
+                &self.endpoints.inserts[insert],
+                &mut self.encoders[insert],
+                &part,
+                None,
+            )?);
+            self.count_written(insert, part.samples.len());
+        }
+        Ok(transferred)
+    }
+
     fn delete_series(&self) -> Result<(), EngineError> {
         for metric in &self.metrics {
-            VictoriaMetricsConnection::text(
-                self.http
-                    .agent
-                    .post(&format!(
-                        "{}/api/v1/admin/tsdb/delete_series",
-                        self.http.url
-                    ))
-                    .query("match[]", &format!("{{__name__={metric:?}}}"))
-                    .call(),
-                &self.http.url,
-            )?;
+            self.endpoints.delete_series(&self.agent, metric)?;
         }
         Ok(())
+    }
+
+    fn chunks_by_insert(&mut self, chunk: &SampleChunk) -> Result<Vec<SampleChunk>, EngineError> {
+        let mut parts: Vec<SampleChunk> = self
+            .endpoints
+            .inserts
+            .iter()
+            .map(|_| SampleChunk {
+                end_ms: chunk.end_ms,
+                samples: Vec::new(),
+            })
+            .collect();
+        if self.routing.is_none() {
+            let deployment = self
+                .endpoints
+                .cluster
+                .as_ref()
+                .expect("routed insert entry points come from a cluster");
+            self.routing = Some(SeriesRouting::new(deployment, SeriesRegions::new())?);
+        }
+        let routing = self.routing.as_mut().expect("set above");
+        for sample in &chunk.samples {
+            parts[routing.insert_of(&sample.labels)?]
+                .samples
+                .push(sample.clone());
+        }
+        Ok(parts)
     }
 }
 
@@ -1032,37 +1515,77 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(
-            &self.http.agent,
-            &self.http.url,
-            &mut self.encoders,
-            chunk,
-            self.replay.as_mut(),
-        )?;
+        let transferred = if !self.routes_series() {
+            let transferred = write_chunk(
+                &self.agent,
+                &self.endpoints.inserts[0],
+                &mut self.encoders[0],
+                chunk,
+                self.replay.as_mut(),
+            )?;
+            self.count_written(0, chunk.samples.len());
+            transferred
+        } else if self.replay.is_none() {
+            self.write_routed(chunk)?
+        } else {
+            let samples = samples_in_time_order(&chunk.samples);
+            let mut transferred = TransferredBytes::default();
+            for batch in replay_batches(&samples) {
+                if let (Some(replay), Some(last)) = (&mut self.replay, batch.last()) {
+                    replay.wait_until(last.ts_ms);
+                }
+                transferred.add(self.write_routed(&SampleChunk {
+                    end_ms: chunk.end_ms,
+                    samples: batch.to_vec(),
+                })?);
+            }
+            transferred
+        };
         if let Some(replay) = &mut self.replay {
             replay.wait_until(chunk.end_ms);
         }
-        Ok(StepReport::default())
+        Ok(StepReport {
+            transferred_bytes: Some(transferred),
+            ..StepReport::default()
+        })
+    }
+
+    fn route_series_by_region(
+        &mut self,
+        series_regions: &dyn Fn() -> Result<SeriesRegions, String>,
+    ) -> Result<(), EngineError> {
+        let Some(deployment) = &self.endpoints.cluster else {
+            return Ok(());
+        };
+        if !self.routes_series() {
+            return Ok(());
+        }
+        self.routing = Some(SeriesRouting::new(
+            deployment,
+            series_regions().map_err(EngineError)?,
+        )?);
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {
-        self.http.force_flush().map(|_| ())
+        self.stored_rows_target = self.flush_written_rows()?;
+        Ok(())
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
         ask_every_query(
-            &self.http.agent,
-            &self.http.url,
+            &self.agent,
+            &self.endpoints.select_base,
             &self.queries,
             at_ms,
             &[("nocache", "1")],
         )
     }
 
-    fn execute(&mut self, request: &Request) -> Result<Response, RequestError> {
+    fn execute(&mut self, request: &Request) -> RequestExchange {
         crate::prometheus_api::request::send(
-            &self.http.agent,
-            &self.http.url,
+            &self.agent,
+            &self.endpoints.select_base,
             request,
             &[QueryLanguage::MetricsQl, QueryLanguage::PromQl],
             &[("nocache", "1")],
@@ -1071,19 +1594,20 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
 
     fn request_sender(&self) -> Option<RequestSender> {
         Some(crate::prometheus_api::request::sender(
-            self.http.agent.clone(),
-            self.http.url.clone(),
+            self.agent.clone(),
+            self.endpoints.select_base.clone(),
             vec![QueryLanguage::MetricsQl, QueryLanguage::PromQl],
             vec![("nocache".into(), "1".into())],
         ))
     }
 
     fn footprint(&self) -> Result<Footprint, EngineError> {
-        self.http.force_flush()?;
+        self.flush_written_rows()?;
         Ok(Footprint {
             view_bytes: 0,
-            raw_retained_bytes: ServerMetrics::parse(&self.http.get("/metrics", &[])?, "")
-                .data_size_bytes
+            raw_retained_bytes: self
+                .endpoints
+                .data_size_bytes(&self.agent)?
                 .saturating_sub(self.data_bytes_at_install),
             peak_bytes: None,
         })
@@ -1124,11 +1648,12 @@ impl VictoriaMetricsConnection {
         self.get("/internal/force_flush", &[])
     }
 
-    pub fn new(url: &str, timeout: Duration) -> VictoriaMetricsConnection {
+    pub fn new(url: &str, timeout: Duration, idle_connections: usize) -> VictoriaMetricsConnection {
         VictoriaMetricsConnection {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
-                .max_idle_connections_per_host(64)
+                .max_idle_connections(idle_connections)
+                .max_idle_connections_per_host(idle_connections)
                 .timeout(timeout)
                 .build(),
             url: url.trim_end_matches('/').to_string(),
@@ -1159,7 +1684,10 @@ impl VictoriaMetricsConnection {
         )
     }
 
-    fn text(sent: Result<ureq::Response, ureq::Error>, url: &str) -> Result<String, EngineError> {
+    pub fn text(
+        sent: Result<ureq::Response, ureq::Error>,
+        url: &str,
+    ) -> Result<String, EngineError> {
         match sent {
             Ok(response) => {
                 let mut text = String::new();
@@ -1180,8 +1708,19 @@ impl VictoriaMetricsConnection {
 pub struct VictoriaMetricsOptions {
     /// The VictoriaMetrics server's HTTP interface, e.g. `http://10.0.0.1:8428`
     /// (engine `victoriametrics`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "victoriametrics_deployment")]
     pub victoriametrics_url: Option<String>,
+    #[arg(
+        long,
+        help = "A VictoriaMetrics cluster instead of a single-node server (engine victoriametrics): a JSON file of its storage nodes (vmstorage URL, optional routing group), insert entry points (vminsert URL, the routing groups whose data it receives; none for the data of every other group and of data without a region), select entry points (vmselect URL, the scopes it answers; none for every other scope), the tenant (default 0), and machines (name, ssh_destination or none for this host, network_interface, and the control group directory of each component on it). Writes go to <vminsert>/insert/<tenant>/prometheus, queries to <vmselect>/select/<tenant>/prometheus, and series deletion to <vmselect>/delete/<tenant>/prometheus; each storage node is flushed. scripts/extbench-up-victoriametrics-cluster.sh writes one"
+    )]
+    pub victoriametrics_deployment: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "victoriametrics_deployment",
+        help = "The scope the run's queries belong to, such as a region: they go to the cluster's select entry point that lists it, else to the one that lists no scopes"
+    )]
+    pub victoriametrics_scope: Option<String>,
     /// The server's `-streamAggr.config` file on the server host, replaced
     /// for each arm with a plan file (engine `victoriametrics`).
     #[arg(long)]
@@ -1217,10 +1756,25 @@ pub fn periodic_queries(
     protocol: &Protocol,
 ) -> anyhow::Result<Box<dyn EngineUnderTest>> {
     let options = <VictoriaMetricsOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
-    let Some(url) = options.victoriametrics_url else {
-        anyhow::bail!("engine victoriametrics needs --victoriametrics-url");
-    };
     let cgroup = options.cgroup.source();
+    let address = match (options.victoriametrics_url, &options.victoriametrics_deployment) {
+        (Some(url), None) => VictoriaMetricsAddress::SingleNode(url),
+        (None, Some(path)) => {
+            if cgroup.is_some() {
+                anyhow::bail!(
+                    "a VictoriaMetrics cluster reads each component's control group from its deployment file, not from --server-cgroup-directory"
+                );
+            }
+            VictoriaMetricsAddress::Cluster {
+                deployment: ClusterDeployment::read(path).map_err(anyhow::Error::msg)?,
+                scope: options.victoriametrics_scope.clone(),
+                ssh_program: options.cgroup.ssh_program.clone(),
+            }
+        }
+        _ => anyhow::bail!(
+            "engine victoriametrics needs --victoriametrics-url (a single-node server) or --victoriametrics-deployment (a cluster)"
+        ),
+    };
     if protocol.warmup_runs + protocol.measured_runs != 1
         && options.victoriametrics_restart_command.is_none()
     {
@@ -1232,14 +1786,17 @@ pub fn periodic_queries(
     if options.write_connections == 0 {
         anyhow::bail!("--write-connections must be at least 1");
     }
-    let mut engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
-        url,
-        cgroup,
-        stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
-        request_timeout: Duration::from_secs(options.request_timeout_seconds),
-        speed: options.speed,
-        write_connections: options.write_connections,
-    })?;
+    let mut engine = VictoriaMetricsEngine::with_request_senders(
+        VictoriaMetricsServer {
+            address,
+            cgroup,
+            stream_aggregation_config: options.victoriametrics_stream_aggregation_config,
+            request_timeout: Duration::from_secs(options.request_timeout_seconds),
+            speed: options.speed,
+            write_connections: options.write_connections,
+        },
+        request_senders(matches),
+    )?;
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
     engine.restart_command = options.victoriametrics_restart_command;
     Ok(Box::new(engine))
