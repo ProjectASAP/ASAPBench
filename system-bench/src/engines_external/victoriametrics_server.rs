@@ -1124,35 +1124,40 @@ impl InsertRows {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredRowsTarget {
-    stored_at_install: u64,
+    stored_at_start: u64,
     inserts: Vec<WrittenThroughInsert>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WrittenThroughInsert {
     replication_factor: u64,
-    ignored_at_install: u64,
+    ignored_at_start: u64,
     written: u64,
 }
 
 impl StoredRowsTarget {
-    fn most_rows(&self) -> u64 {
-        self.stored_at_install
-            + self
-                .inserts
+    fn starting_at(stored: u64, inserts: &[InsertRows]) -> StoredRowsTarget {
+        StoredRowsTarget {
+            stored_at_start: stored,
+            inserts: inserts
                 .iter()
-                .map(|insert| insert.written * insert.replication_factor)
-                .sum::<u64>()
+                .map(|insert| WrittenThroughInsert {
+                    replication_factor: insert.replication_factor,
+                    ignored_at_start: insert.ignored_rows,
+                    written: 0,
+                })
+                .collect(),
+        }
     }
 
     fn expected_rows(&self, now: &[InsertRows]) -> u64 {
-        self.stored_at_install
+        self.stored_at_start
             + self
                 .inserts
                 .iter()
                 .zip(now)
                 .map(|(insert, now)| {
-                    let ignored = now.ignored_rows.saturating_sub(insert.ignored_at_install);
+                    let ignored = now.ignored_rows.saturating_sub(insert.ignored_at_start);
                     insert.written.saturating_sub(ignored) * insert.replication_factor
                 })
                 .sum::<u64>()
@@ -1245,21 +1250,13 @@ impl Endpoints {
         &self,
         agent: &ureq::Agent,
     ) -> Result<Option<StoredRowsTarget>, EngineError> {
-        let Some(stored_at_install) = self.stored_rows(agent)? else {
+        let Some(stored) = self.stored_rows(agent)? else {
             return Ok(None);
         };
-        Ok(Some(StoredRowsTarget {
-            stored_at_install,
-            inserts: self
-                .insert_rows(agent)?
-                .into_iter()
-                .map(|insert| WrittenThroughInsert {
-                    replication_factor: insert.replication_factor,
-                    ignored_at_install: insert.ignored_rows,
-                    written: 0,
-                })
-                .collect(),
-        }))
+        Ok(Some(StoredRowsTarget::starting_at(
+            stored,
+            &self.insert_rows(agent)?,
+        )))
     }
 
     fn stored_rows(&self, agent: &ureq::Agent) -> Result<Option<u64>, EngineError> {
@@ -1278,33 +1275,27 @@ impl Endpoints {
         &self,
         agent: &ureq::Agent,
         target: Option<&StoredRowsTarget>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Option<StoredRowsTarget>, EngineError> {
         let Some(target) = target else {
-            return Ok(());
+            return Ok(None);
         };
         let deadline = Instant::now() + STORED_ROWS_TIMEOUT;
-        let mut last_change: Option<(u64, Instant)> = None;
+        let mut settled: Option<(u64, Instant)> = None;
         loop {
             let Some(stored) = self.stored_rows(agent)? else {
-                return Ok(());
+                return Ok(None);
             };
-            if stored >= target.most_rows() {
-                return Ok(());
-            }
             let inserts = self.insert_rows(agent)?;
             let expected = target.expected_rows(&inserts);
-            if stored >= expected {
-                return Ok(());
-            }
-            match last_change {
-                Some((rows, since)) if rows == stored => {
-                    if inserts.iter().all(|insert| insert.idle)
-                        && since.elapsed() >= STORED_ROWS_SETTLED
-                    {
-                        return Ok(());
-                    }
-                }
-                _ => last_change = Some((stored, Instant::now())),
+            settled = match settled {
+                _ if !inserts.iter().all(|insert| insert.idle) => None,
+                Some((rows, since)) if rows == stored => Some((rows, since)),
+                _ => Some((stored, Instant::now())),
+            };
+            if stored >= expected
+                || settled.is_some_and(|(_, since)| since.elapsed() >= STORED_ROWS_SETTLED)
+            {
+                return Ok(Some(StoredRowsTarget::starting_at(stored, &inserts)));
             }
             if Instant::now() > deadline {
                 return Err(EngineError(format!(
@@ -1432,10 +1423,12 @@ struct VictoriaMetricsQueryTextArm {
 }
 
 impl VictoriaMetricsQueryTextArm {
-    fn flush_written_rows(&self) -> Result<(), EngineError> {
-        self.endpoints
+    fn flush_written_rows(&self) -> Result<Option<StoredRowsTarget>, EngineError> {
+        let target = self
+            .endpoints
             .wait_until_stored(&self.agent, self.stored_rows_target.as_ref())?;
-        self.endpoints.force_flush(&self.agent)
+        self.endpoints.force_flush(&self.agent)?;
+        Ok(target)
     }
 
     fn routes_series(&self) -> bool {
@@ -1575,7 +1568,8 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {
-        self.flush_written_rows()
+        self.stored_rows_target = self.flush_written_rows()?;
+        Ok(())
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {

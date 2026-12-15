@@ -797,6 +797,110 @@ fn a_single_insert_entry_point_that_lists_routing_groups_refuses_other_regions()
     assert!(error.0.contains("no region"), "{}", error.0);
 }
 
+fn metrics_server(metrics: impl Fn() -> String + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut length = 0;
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap() > 0 && header.trim() != "" {
+                if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                header.clear();
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let target = line.split_whitespace().nth(1).unwrap_or("");
+            let answer = if target.starts_with("/metrics") {
+                format!(
+                    "vm_app_version{{version=\"victoria-metrics-fake-v1.154.1\"}} 1\n{}",
+                    metrics()
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    url
+}
+
+fn cluster_whose_storage_never_counts_rows(
+    insert_holds_rows_until: Arc<Mutex<std::time::Instant>>,
+) -> VictoriaMetricsEngine {
+    let storage = metrics_server(|| "vm_rows_added_to_storage_total 0\n".to_string());
+    let insert = metrics_server(move || {
+        let held = u64::from(std::time::Instant::now() < *insert_holds_rows_until.lock().unwrap());
+        format!(
+            "vm_rpc_rows_pending{{name=\"vminsert\",addr=\"storage\",rpc_call=\"metric_rows\"}} {held}\n"
+        )
+    });
+    let (select, _) = recording_server();
+    let deployment: ClusterDeployment = serde_json::from_value(json!({
+        "storage_nodes": [{"name": "storage", "url": storage}],
+        "insert_entry_points": [{"name": "insert", "url": insert}],
+        "select_entry_points": [{"name": "select", "url": select}]
+    }))
+    .unwrap();
+    VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::Cluster {
+            deployment,
+            scope: None,
+            ssh_program: "ssh".into(),
+        },
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+        write_connections: 1,
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_cluster_flush_waits_a_settled_second_after_the_inserts_stop_holding_rows() {
+    let holds_until = Arc::new(Mutex::new(std::time::Instant::now()));
+    let engine = cluster_whose_storage_never_counts_rows(Arc::clone(&holds_until));
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    arm.ingest(&chunk()).unwrap();
+    let started = std::time::Instant::now();
+    *holds_until.lock().unwrap() = started + Duration::from_millis(1500);
+    arm.flush().unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn rows_the_storage_nodes_never_count_delay_only_the_flush_after_their_write() {
+    let engine =
+        cluster_whose_storage_never_counts_rows(Arc::new(Mutex::new(std::time::Instant::now())));
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    arm.ingest(&chunk()).unwrap();
+    let started = std::time::Instant::now();
+    arm.flush().unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    arm.flush().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 fn streaming_config(test: &str, metric: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "system-bench-precompute-engine-{}-{test}.yaml",
