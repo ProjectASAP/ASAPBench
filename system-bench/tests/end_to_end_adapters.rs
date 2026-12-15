@@ -33,6 +33,13 @@ struct Request {
 }
 
 fn recording_server() -> (String, Arc<Mutex<Vec<Request>>>) {
+    recording_storage_server(0)
+}
+
+fn recording_storage_server(
+    stored_rows_per_metrics_read: u64,
+) -> (String, Arc<Mutex<Vec<Request>>>) {
+    let metrics_reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -84,13 +91,17 @@ fn recording_server() -> (String, Arc<Mutex<Vec<Request>>>) {
             } else if target.starts_with("/api/v1/status/asap") {
                 (200, "{\"engine_running\":true}".to_string())
             } else if target.starts_with("/metrics") {
+                let reads = metrics_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 (
                     200,
-                    "vm_app_version{version=\"victoria-metrics-fake-v1.154.1\"} 1\n\
-                     vm_data_size_bytes{type=\"storage/small\"} 0\n\
-                     asap_raw_data_bytes 100\n\
-                     asap_view_bytes 40\n"
-                        .to_string(),
+                    format!(
+                        "vm_app_version{{version=\"victoria-metrics-fake-v1.154.1\"}} 1\n\
+                         vm_data_size_bytes{{type=\"storage/small\"}} 0\n\
+                         vm_rows_added_to_storage_total {}\n\
+                         asap_raw_data_bytes 100\n\
+                         asap_view_bytes 40\n",
+                        reads * stored_rows_per_metrics_read
+                    ),
                 )
             } else {
                 (200, String::new())
@@ -515,8 +526,8 @@ fn victoriametrics_without_a_plan_writes_the_samples_and_asks_the_query_text() {
 
 #[test]
 fn a_victoriametrics_cluster_routes_writes_by_region_and_asks_the_select_of_its_scope() {
-    let (storage_east, storage_east_seen) = recording_server();
-    let (storage_west, storage_west_seen) = recording_server();
+    let (storage_east, storage_east_seen) = recording_storage_server(10_000);
+    let (storage_west, storage_west_seen) = recording_storage_server(10_000);
     let (insert_east, insert_east_seen) = recording_server();
     let (insert_west, insert_west_seen) = recording_server();
     let (select_east, select_east_seen) = recording_server();

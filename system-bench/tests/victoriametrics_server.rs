@@ -23,7 +23,7 @@ use serde_json::json;
 use system_bench::engines_external::victoriametrics::{StreamAggregation, StreamOutput};
 use system_bench::engines_external::victoriametrics_server::{
     answer_metric_name, import_body, lead_ms, parse_answer, previous_arm_gap_ms, slices,
-    wall_offset_ms, ServerMetrics, VictoriaMetricsAddress, VictoriaMetricsEngine,
+    stored_rows, wall_offset_ms, ServerMetrics, VictoriaMetricsAddress, VictoriaMetricsEngine,
     VictoriaMetricsServer, SLICE_MS,
 };
 
@@ -504,4 +504,16 @@ fn only_a_bare_selector_answer_keeps_the_metric_name() {
         answer_metric_name(&plan, plan.roots[0], &deployment.queries[0]).as_deref(),
         Some("latency")
     );
+}
+
+#[test]
+fn stored_rows_are_the_rows_a_storage_node_added_or_ignored() {
+    let metrics = "# HELP vm_rows_added_to_storage_total x\n\
+                   vm_rows_received_by_storage_total 7300\n\
+                   vm_rows_added_to_storage_total 7200\n\
+                   vm_rows_ignored_total{reason=\"big_timestamp\"} 100\n\
+                   vm_rows_ignored_total{reason=\"small_timestamp\"} 0\n\
+                   vm_pending_rows{type=\"storage\"} 40\n";
+    assert_eq!(stored_rows(metrics), 7300);
+    assert_eq!(stored_rows(""), 0);
 }

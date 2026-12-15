@@ -129,6 +129,9 @@ static INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 pub const CLUSTER_REFUSES_PLAN_FILES: &str = "an arm with a plan file loads stream aggregation into the server, which a single-node VictoriaMetrics server runs but the cluster's vminsert does not (it has no -streamAggr.config): run it on a single-node server";
 
+const STORED_ROWS_TIMEOUT: Duration = Duration::from_secs(60);
+const STORED_ROWS_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// How long to wait for the server to apply a reloaded config.
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a wait polls the server's `/metrics`.
@@ -253,9 +256,11 @@ impl VictoriaMetricsEngine {
                 .map(|_| encoders_for(self.server.write_connections))
                 .collect(),
             routing: None,
+            rows_expected_stored: None,
         };
         installed.delete_series()?;
         installed.endpoints.force_flush(&installed.agent)?;
+        installed.rows_expected_stored = installed.endpoints.stored_rows(&installed.agent)?;
         installed.data_bytes_at_install = installed.endpoints.data_size_bytes(&installed.agent)?;
         Ok(Box::new(installed))
     }
@@ -1114,6 +1119,42 @@ impl Endpoints {
         }
     }
 
+    fn stored_rows(&self, agent: &ureq::Agent) -> Result<Option<u64>, EngineError> {
+        if self.cluster.is_none() {
+            return Ok(None);
+        }
+        let mut total = 0;
+        for url in &self.storage_metrics_urls {
+            let text = VictoriaMetricsConnection::text(agent.get(url).call(), url)?;
+            total += stored_rows(&text);
+        }
+        Ok(Some(total))
+    }
+
+    fn wait_until_stored(
+        &self,
+        agent: &ureq::Agent,
+        expected_rows: Option<u64>,
+    ) -> Result<(), EngineError> {
+        let Some(expected_rows) = expected_rows else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + STORED_ROWS_TIMEOUT;
+        loop {
+            let stored = self.stored_rows(agent)?.unwrap_or(expected_rows);
+            if stored >= expected_rows {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(EngineError(format!(
+                    "the storage nodes stored {stored} of the {expected_rows} rows expected within {} s of the last write",
+                    STORED_ROWS_TIMEOUT.as_secs()
+                )));
+            }
+            std::thread::sleep(STORED_ROWS_POLL_INTERVAL);
+        }
+    }
+
     fn force_flush(&self, agent: &ureq::Agent) -> Result<(), EngineError> {
         for url in &self.force_flush_urls {
             VictoriaMetricsConnection::text(agent.get(url).call(), url)?;
@@ -1142,6 +1183,24 @@ impl Endpoints {
         }
         Ok(())
     }
+}
+
+pub fn stored_rows(storage_metrics: &str) -> u64 {
+    storage_metrics
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let (name_and_labels, value) = line.rsplit_once(' ')?;
+            let name = name_and_labels
+                .split_once('{')
+                .map_or(name_and_labels, |(name, _)| name);
+            matches!(
+                name,
+                "vm_rows_added_to_storage_total" | "vm_rows_ignored_total"
+            )
+            .then(|| value.parse::<f64>().map_or(0, |v| v as u64))
+        })
+        .sum()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1208,9 +1267,16 @@ struct VictoriaMetricsQueryTextArm {
     replay: Option<Replay>,
     encoders: Vec<Vec<RemoteWriteEncoder>>,
     routing: Option<SeriesRouting>,
+    rows_expected_stored: Option<u64>,
 }
 
 impl VictoriaMetricsQueryTextArm {
+    fn flush_written_rows(&self) -> Result<(), EngineError> {
+        self.endpoints
+            .wait_until_stored(&self.agent, self.rows_expected_stored)?;
+        self.endpoints.force_flush(&self.agent)
+    }
+
     fn delete_series(&self) -> Result<(), EngineError> {
         for metric in &self.metrics {
             self.endpoints.delete_series(&self.agent, metric)?;
@@ -1282,6 +1348,9 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
                 )?);
             }
         }
+        if let Some(expected) = &mut self.rows_expected_stored {
+            *expected += chunk.samples.len() as u64;
+        }
         if let Some(replay) = &mut self.replay {
             replay.wait_until(chunk.end_ms);
         }
@@ -1309,7 +1378,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn flush(&mut self) -> Result<(), EngineError> {
-        self.endpoints.force_flush(&self.agent)
+        self.flush_written_rows()
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
@@ -1342,7 +1411,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn footprint(&self) -> Result<Footprint, EngineError> {
-        self.endpoints.force_flush(&self.agent)?;
+        self.flush_written_rows()?;
         Ok(Footprint {
             view_bytes: 0,
             raw_retained_bytes: self
