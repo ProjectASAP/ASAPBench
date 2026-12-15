@@ -1450,19 +1450,33 @@ impl VictoriaMetricsQueryTextArm {
     }
 
     fn write_routed(&mut self, chunk: &SampleChunk) -> Result<TransferredBytes, EngineError> {
+        let parts = self.chunks_by_insert(chunk)?;
+        let agent = &self.agent;
+        let written: Vec<Result<TransferredBytes, EngineError>> = std::thread::scope(|scope| {
+            let writers: Vec<_> = self
+                .endpoints
+                .inserts
+                .iter()
+                .zip(self.encoders.iter_mut())
+                .zip(&parts)
+                .filter(|(_, part)| !part.samples.is_empty())
+                .map(|((insert, encoders), part)| {
+                    scope.spawn(move || write_chunk(agent, insert, encoders, part, None))
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().expect("an insert writer"))
+                .collect()
+        });
         let mut transferred = TransferredBytes::default();
-        for (insert, part) in self.chunks_by_insert(chunk)?.into_iter().enumerate() {
-            if part.samples.is_empty() {
-                continue;
+        for result in written {
+            transferred.add(result?);
+        }
+        for (insert, part) in parts.iter().enumerate() {
+            if !part.samples.is_empty() {
+                self.count_written(insert, part.samples.len());
             }
-            transferred.add(write_chunk(
-                &self.agent,
-                &self.endpoints.inserts[insert],
-                &mut self.encoders[insert],
-                &part,
-                None,
-            )?);
-            self.count_written(insert, part.samples.len());
         }
         Ok(transferred)
     }

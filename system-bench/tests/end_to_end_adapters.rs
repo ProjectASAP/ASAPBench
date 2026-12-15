@@ -835,6 +835,71 @@ fn metrics_server(metrics: impl Fn() -> String + Send + 'static) -> String {
     url
 }
 
+fn slow_write_server(delay: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0;
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap() > 0 && header.trim() != "" {
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    header.clear();
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                if line.contains("/api/v1/write") {
+                    std::thread::sleep(delay);
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            });
+        }
+    });
+    url
+}
+
+#[test]
+fn a_cluster_write_reaches_every_insert_entry_point_at_once() {
+    let delay = Duration::from_millis(500);
+    let (insert_east, insert_west) = (slow_write_server(delay), slow_write_server(delay));
+    let (other, _) = recording_server();
+    let engine = two_region_cluster(&insert_east, &insert_west, &other, None);
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    let mut regions = SeriesRegions::new();
+    regions.insert((*labels("m")).clone(), "east".into());
+    regions.insert((*labels("n")).clone(), "west".into());
+    arm.route_series_by_region(&|| Ok(regions.clone())).unwrap();
+    let samples: Vec<Sample> = [labels("m"), labels("n")]
+        .iter()
+        .map(|labels| Sample {
+            labels: Arc::clone(labels),
+            ts_ms: 1000,
+            value: 1.0,
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    arm.ingest(&SampleChunk {
+        end_ms: 2000,
+        samples,
+    })
+    .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 fn cluster_whose_storage_never_counts_rows(
     insert_holds_rows_until: Arc<Mutex<std::time::Instant>>,
 ) -> VictoriaMetricsEngine {
