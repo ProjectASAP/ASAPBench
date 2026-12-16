@@ -913,16 +913,21 @@ fn check_core_allowed(_core: usize) -> Result<(), ProtocolError> {
 /// Pins the calling thread to `core` with `sched_setaffinity`. A core outside
 /// the process's allowed set is refused, naming the set (for example `0-55`).
 #[cfg(target_os = "linux")]
-pub fn pin_current_thread(core: usize) -> Result<(), ProtocolError> {
+pub fn pin_current_thread(core: usize) -> Result<PinnedThread, ProtocolError> {
     check_core_allowed(core)?;
     let set_bytes = std::mem::size_of::<libc::cpu_set_t>();
     // SAFETY: `set` is a plain bit mask owned by this frame and `core` is
     // below its size (it is in the allowed set); `sched_setaffinity(0, ..)`
     // changes only the calling thread.
-    let status = unsafe {
+    let (previous, status) = unsafe {
+        let mut previous: libc::cpu_set_t = std::mem::zeroed();
+        let read = libc::sched_getaffinity(0, set_bytes, &mut previous);
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_SET(core, &mut set);
-        libc::sched_setaffinity(0, set_bytes, &set)
+        (
+            (read == 0).then_some(previous),
+            libc::sched_setaffinity(0, set_bytes, &set),
+        )
     };
     if status != 0 {
         return Err(ProtocolError::Pin {
@@ -930,14 +935,43 @@ pub fn pin_current_thread(core: usize) -> Result<(), ProtocolError> {
             message: std::io::Error::last_os_error().to_string(),
         });
     }
-    Ok(())
+    Ok(PinnedThread { previous })
 }
+
+#[cfg(target_os = "linux")]
+#[must_use]
+pub struct PinnedThread {
+    previous: Option<libc::cpu_set_t>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for PinnedThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedThread").finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PinnedThread {
+    fn drop(&mut self) {
+        if let Some(previous) = &self.previous {
+            unsafe {
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), previous);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+#[derive(Debug)]
+pub struct PinnedThread;
 
 /// Pinning needs Linux's `sched_setaffinity`; elsewhere the thread runs
 /// unpinned, and each job is marked [`JobMark::NotPinned`].
 #[cfg(not(target_os = "linux"))]
-pub fn pin_current_thread(core: usize) -> Result<(), ProtocolError> {
-    check_core_allowed(core)
+pub fn pin_current_thread(core: usize) -> Result<PinnedThread, ProtocolError> {
+    check_core_allowed(core).map(|()| PinnedThread)
 }
 
 pub const PINS_THREADS: bool = cfg!(target_os = "linux");
@@ -1417,7 +1451,7 @@ impl Protocol {
                 limit: self.max_core_busy_fraction,
             });
         }
-        pin_current_thread(core)?;
+        let _pinned = pin_current_thread(core)?;
         for _ in 0..self.warmup_runs {
             job()?;
         }

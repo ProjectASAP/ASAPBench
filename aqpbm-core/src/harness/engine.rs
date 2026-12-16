@@ -189,16 +189,24 @@ impl TransferredBytes {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum RequestAnswer {
+    Parsed(Response),
+    Recorded(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RequestExchange {
-    pub outcome: Result<Response, RequestError>,
+    pub outcome: Result<RequestAnswer, RequestError>,
     pub transferred_bytes: Option<TransferredBytes>,
+    pub answer_read_at: Option<std::time::Instant>,
 }
 
 impl RequestExchange {
     pub fn without_byte_counts(outcome: Result<Response, RequestError>) -> RequestExchange {
         RequestExchange {
-            outcome,
+            outcome: outcome.map(RequestAnswer::Parsed),
             transferred_bytes: None,
+            answer_read_at: None,
         }
     }
 }

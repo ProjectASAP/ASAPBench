@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aqpbm_core::harness::engine::{
-    QueryLanguage, Request, RequestError, RequestExchange, RequestSender, Response,
+    QueryLanguage, Request, RequestAnswer, RequestError, RequestExchange, RequestSender, Response,
     TransferredBytes,
 };
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use super::query::seconds_text;
@@ -38,7 +40,401 @@ fn time_ms(value: &Value) -> Result<i64, RequestError> {
         .ok_or_else(|| failure(None, format!("a sample time is not a number: {value}")))
 }
 
+#[derive(Deserialize)]
+struct SuccessBody<'a> {
+    status: &'a str,
+    #[serde(borrow)]
+    data: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct SeriesData<'a> {
+    #[serde(rename = "resultType")]
+    result_type: &'a str,
+    #[serde(borrow)]
+    result: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct VectorSample {
+    metric: BTreeMap<String, String>,
+    value: (f64, String),
+}
+
+#[derive(Deserialize)]
+struct MatrixSeries {
+    metric: BTreeMap<String, String>,
+    values: Vec<(f64, String)>,
+}
+
+fn parse_series(text: &str) -> Option<Response> {
+    let body: SuccessBody = serde_json::from_str(text).ok()?;
+    if body.status != "success" {
+        return None;
+    }
+    let data: SeriesData = serde_json::from_str(body.data.get()).ok()?;
+    match data.result_type {
+        "vector" => {
+            let samples: Vec<VectorSample> = serde_json::from_str(data.result.get()).ok()?;
+            Some(Response::Vector {
+                series: samples
+                    .into_iter()
+                    .map(|sample| (sample.metric, sample.value.1))
+                    .collect(),
+            })
+        }
+        "matrix" => {
+            let series: Vec<MatrixSeries> = serde_json::from_str(data.result.get()).ok()?;
+            Some(Response::Matrix {
+                series: series
+                    .into_iter()
+                    .map(|series| {
+                        let points = series
+                            .values
+                            .into_iter()
+                            .map(|(seconds, value)| ((seconds * 1000.0).round() as i64, value))
+                            .collect();
+                        (series.metric, points)
+                    })
+                    .collect(),
+            })
+        }
+        _ => None,
+    }
+}
+
+const SPECIAL_BYTE: [bool; 256] = {
+    let mut special = [false; 256];
+    let mut byte = 0;
+    while byte < 0x20 {
+        special[byte] = true;
+        byte += 1;
+    }
+    special[b'"' as usize] = true;
+    special[b'\\' as usize] = true;
+    special
+};
+
+const EVERY_BYTE: u64 = 0x0101_0101_0101_0101;
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+fn special_bytes_in(word: u64) -> u64 {
+    let control = word.wrapping_sub(EVERY_BYTE * 0x20) & !word;
+    let quote = word ^ (EVERY_BYTE * b'"' as u64);
+    let quote = quote.wrapping_sub(EVERY_BYTE) & !quote;
+    let backslash = word ^ (EVERY_BYTE * b'\\' as u64);
+    let backslash = backslash.wrapping_sub(EVERY_BYTE) & !backslash;
+    (control | quote | backslash) & HIGH_BITS
+}
+
+fn string_end(bytes: &[u8], mut at: usize) -> Option<(usize, bool)> {
+    let mut escaped = false;
+    loop {
+        let found = loop {
+            match bytes.get(at..at + 8) {
+                Some(chunk) => {
+                    let special = special_bytes_in(u64::from_le_bytes(chunk.try_into().ok()?));
+                    if special != 0 {
+                        at += (special.trailing_zeros() >> 3) as usize;
+                        break bytes[at];
+                    }
+                    at += 8;
+                }
+                None => {
+                    while !SPECIAL_BYTE[*bytes.get(at)? as usize] {
+                        at += 1;
+                    }
+                    break bytes[at];
+                }
+            }
+        };
+        match found {
+            b'"' => return Some((at, escaped)),
+            b'\\' => {
+                escaped = true;
+                at += 2;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn milliseconds_at(bytes: &[u8], mut at: usize) -> Option<(i64, usize)> {
+    let negative = bytes.get(at) == Some(&b'-');
+    if negative {
+        at += 1;
+    }
+    let whole_start = at;
+    let mut whole: i64 = 0;
+    while let Some(digit) = bytes.get(at).filter(|byte| byte.is_ascii_digit()) {
+        whole = whole * 10 + (digit - b'0') as i64;
+        at += 1;
+        if at - whole_start > 12 {
+            return None;
+        }
+    }
+    let digits = at - whole_start;
+    if digits == 0 || (digits > 1 && bytes[whole_start] == b'0') {
+        return None;
+    }
+    let mut milliseconds = whole * 1000;
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        let fraction_start = at;
+        let mut fraction: i64 = 0;
+        while let Some(digit) = bytes.get(at).filter(|byte| byte.is_ascii_digit()) {
+            fraction = fraction * 10 + (digit - b'0') as i64;
+            at += 1;
+            if at - fraction_start > 3 {
+                return None;
+            }
+        }
+        milliseconds += match at - fraction_start {
+            1 => fraction * 100,
+            2 => fraction * 10,
+            3 => fraction,
+            _ => return None,
+        };
+    }
+    Some((
+        if negative {
+            -milliseconds
+        } else {
+            milliseconds
+        },
+        at,
+    ))
+}
+
+fn push_string(
+    body: &str,
+    out: &mut Vec<u8>,
+    start: usize,
+    end: usize,
+    escaped: bool,
+) -> Option<()> {
+    if escaped {
+        let text: String = serde_json::from_str(&body[start..end]).ok()?;
+        serde_json::to_writer(&mut *out, &text).ok()?;
+    } else {
+        out.extend_from_slice(&body.as_bytes()[start..end]);
+    }
+    Some(())
+}
+
+type LabelSpans = ((usize, usize), (usize, usize, bool));
+
+fn push_sorted_labels(body: &str, start: usize, end: usize, out: &mut Vec<u8>) -> Option<()> {
+    let bytes = body.as_bytes();
+    let mut labels: Vec<LabelSpans> = Vec::new();
+    let mut at = start + 1;
+    if bytes[at] != b'}' {
+        loop {
+            let (name_end, _) = string_end(bytes, at + 1)?;
+            let (value_end, value_escaped) = string_end(bytes, name_end + 3)?;
+            labels.push((
+                (at, name_end + 1),
+                (name_end + 2, value_end + 1, value_escaped),
+            ));
+            at = value_end + 1;
+            if bytes[at] == b'}' {
+                break;
+            }
+            at += 1;
+        }
+    }
+    if at + 1 != end {
+        return None;
+    }
+    let name = |span: &(usize, usize)| &bytes[span.0 + 1..span.1 - 1];
+    labels.sort_by(|a, b| name(&a.0).cmp(name(&b.0)));
+    if labels
+        .windows(2)
+        .any(|pair| name(&pair[0].0) == name(&pair[1].0))
+    {
+        return None;
+    }
+    out.push(b'{');
+    for (position, (name_span, (value_start, value_end, value_escaped))) in
+        labels.iter().enumerate()
+    {
+        if position > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&bytes[name_span.0..name_span.1]);
+        out.push(b':');
+        push_string(body, out, *value_start, *value_end, *value_escaped)?;
+    }
+    out.push(b'}');
+    Some(())
+}
+
+fn write_recorded_series(body: &str, out: &mut Vec<u8>) -> Option<()> {
+    let bytes = body.as_bytes();
+    let mut at = 0usize;
+    let eat = |at: &mut usize, literal: &[u8]| -> bool {
+        if bytes.get(*at..*at + literal.len()) == Some(literal) {
+            *at += literal.len();
+            true
+        } else {
+            false
+        }
+    };
+    if !eat(&mut at, br#"{"status":"success","#) {
+        return None;
+    }
+    let _ = eat(&mut at, br#""isPartial":false,"#) || eat(&mut at, br#""isPartial":true,"#);
+    if !eat(&mut at, br#""data":{"resultType":""#) {
+        return None;
+    }
+    let vector = if eat(&mut at, br#"vector","result":["#) {
+        out.extend_from_slice(br#"{"type":"vector","series":["#);
+        true
+    } else if eat(&mut at, br#"matrix","result":["#) {
+        out.extend_from_slice(br#"{"type":"matrix","series":["#);
+        false
+    } else {
+        return None;
+    };
+    if !eat(&mut at, b"]") {
+        loop {
+            if !eat(&mut at, br#"{"metric":{"#) {
+                return None;
+            }
+            let labels_start = at - 1;
+            let mut in_order = true;
+            if !eat(&mut at, b"}") {
+                let mut previous: Option<&[u8]> = None;
+                loop {
+                    if bytes.get(at) != Some(&b'"') {
+                        return None;
+                    }
+                    let (name_end, name_escaped) = string_end(bytes, at + 1)?;
+                    if name_escaped
+                        || bytes.get(name_end + 1) != Some(&b':')
+                        || bytes.get(name_end + 2) != Some(&b'"')
+                    {
+                        return None;
+                    }
+                    let (value_end, value_escaped) = string_end(bytes, name_end + 3)?;
+                    let name = &bytes[at + 1..name_end];
+                    in_order &= !value_escaped && previous.is_none_or(|previous| previous < name);
+                    previous = Some(name);
+                    at = value_end + 1;
+                    match bytes.get(at) {
+                        Some(b',') => at += 1,
+                        Some(b'}') => {
+                            at += 1;
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            out.push(b'[');
+            if in_order {
+                out.extend_from_slice(&bytes[labels_start..at]);
+            } else {
+                push_sorted_labels(body, labels_start, at, out)?;
+            }
+            if vector {
+                if !eat(&mut at, br#","value":["#) {
+                    return None;
+                }
+                let comma = milliseconds_at(bytes, at)?.1;
+                if bytes.get(comma) != Some(&b',') || bytes.get(comma + 1) != Some(&b'"') {
+                    return None;
+                }
+                let (value_end, value_escaped) = string_end(bytes, comma + 2)?;
+                at = value_end + 1;
+                if !eat(&mut at, b"]}") {
+                    return None;
+                }
+                out.push(b',');
+                push_string(body, out, comma + 1, value_end + 1, value_escaped)?;
+                out.push(b']');
+            } else {
+                if !eat(&mut at, br#","values":["#) {
+                    return None;
+                }
+                out.extend_from_slice(b",[");
+                if !eat(&mut at, b"]") {
+                    loop {
+                        if !eat(&mut at, b"[") {
+                            return None;
+                        }
+                        let (milliseconds, comma) = milliseconds_at(bytes, at)?;
+                        if bytes.get(comma) != Some(&b',') || bytes.get(comma + 1) != Some(&b'"') {
+                            return None;
+                        }
+                        let (value_end, value_escaped) = string_end(bytes, comma + 2)?;
+                        if bytes.get(value_end + 1) != Some(&b']') {
+                            return None;
+                        }
+                        at = value_end + 2;
+                        out.push(b'[');
+                        std::io::Write::write_fmt(out, format_args!("{milliseconds},")).ok()?;
+                        push_string(body, out, comma + 1, value_end + 1, value_escaped)?;
+                        out.push(b']');
+                        match bytes.get(at) {
+                            Some(b',') => {
+                                at += 1;
+                                out.push(b',');
+                            }
+                            Some(b']') => {
+                                at += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                if !eat(&mut at, b"}") {
+                    return None;
+                }
+                out.extend_from_slice(b"]]");
+            }
+            match bytes.get(at) {
+                Some(b',') => {
+                    at += 1;
+                    out.push(b',');
+                }
+                Some(b']') => {
+                    at += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    out.extend_from_slice(b"]}");
+    if !eat(&mut at, b"}") {
+        return None;
+    }
+    let rest = &body[at..];
+    if rest == "}" {
+        return Some(());
+    }
+    let others = rest.strip_prefix(',')?;
+    let fields: BTreeMap<String, serde::de::IgnoredAny> =
+        serde_json::from_str(&format!("{{{others}")).ok()?;
+    (!fields.contains_key("status") && !fields.contains_key("data")).then_some(())
+}
+
+pub fn recorded_series(body: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(body.len() + body.len() / 8 + 64);
+    write_recorded_series(body, &mut out)?;
+    String::from_utf8(out).ok()
+}
+
 pub fn parse_response(status: u16, text: &str) -> Result<Response, RequestError> {
+    match parse_series(text) {
+        Some(response) => Ok(response),
+        None => parse_any_response(status, text),
+    }
+}
+
+fn parse_any_response(status: u16, text: &str) -> Result<Response, RequestError> {
     let body: Value = serde_json::from_str(text).map_err(|error| {
         let shown: String = text.chars().take(500).collect();
         failure(Some(status), format!("{error}: {shown}"))
@@ -225,10 +621,16 @@ pub fn send(
         Ok(response) => {
             let status = response.status();
             let mut text = String::new();
-            match std::io::Read::read_to_string(&mut response.into_reader(), &mut text) {
+            let read = std::io::Read::read_to_string(&mut response.into_reader(), &mut text);
+            let answer_read_at = Some(std::time::Instant::now());
+            match read {
                 Ok(_) => RequestExchange {
-                    outcome: parse_response(status, &text),
+                    outcome: match recorded_series(&text) {
+                        Some(recorded) => Ok(RequestAnswer::Recorded(recorded)),
+                        None => parse_response(status, &text).map(RequestAnswer::Parsed),
+                    },
                     transferred_bytes: counted(text.len()),
+                    answer_read_at,
                 },
                 Err(error) => RequestExchange {
                     outcome: Err(failure(
@@ -236,11 +638,13 @@ pub fn send(
                         format!("reading the answer: {error}"),
                     )),
                     transferred_bytes: counted(text.len()),
+                    answer_read_at,
                 },
             }
         }
         Err(ureq::Error::Status(status, response)) => {
             let text = response.into_string().unwrap_or_default();
+            let answer_read_at = Some(std::time::Instant::now());
             let outcome = match parse_response(status, &text) {
                 Ok(_) => Err(failure(Some(status), text.clone())),
                 Err(error) => Err(error),
@@ -248,11 +652,13 @@ pub fn send(
             RequestExchange {
                 outcome,
                 transferred_bytes: counted(text.len()),
+                answer_read_at,
             }
         }
         Err(error) => RequestExchange {
             outcome: Err(failure(None, error.to_string())),
             transferred_bytes: None,
+            answer_read_at: None,
         },
     }
 }
@@ -318,12 +724,16 @@ mod tests {
             step_ms: None,
         };
         let agent = ureq::AgentBuilder::new().build();
+        let before = std::time::Instant::now();
         let exchange = send(&agent, &base, &request, &[QueryLanguage::PromQl], &[]);
+        let after = std::time::Instant::now();
         let request_line = served.join().unwrap();
+        let read_at = exchange.answer_read_at.unwrap();
+        assert!(before <= read_at && read_at <= after);
         let target = request_line.split_whitespace().nth(1).unwrap();
         assert_eq!(
             exchange.outcome.unwrap(),
-            Response::Scalar { value: "7".into() }
+            RequestAnswer::Parsed(Response::Scalar { value: "7".into() })
         );
         assert_eq!(
             exchange.transferred_bytes,
@@ -332,6 +742,76 @@ mod tests {
                 received_bytes: body.len() as u64
             })
         );
+    }
+
+    fn as_recorded(body: &str) -> String {
+        serde_json::to_string(&parse_any_response(200, body).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn series_answers_are_written_as_recorded_without_parsing() {
+        for body in [
+            r#"{"status":"success","isPartial":false,"data":{"resultType":"vector","result":[{"metric":{"__name__":"m","job":"a"},"value":[1700000000.25,"1.5"]},{"metric":{},"value":[2,"NaN"]}]},"stats":{"seriesFetched":"2","executionTimeMsec":1}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":"a","Zone":"z","__name__":"m"},"value":[1.5,"+Inf"]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":"a\"b\u00e9\\c","k":"\u0001<"},"value":[-0.25,"x\ty"]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"job":"a"},"values":[[1.5,"1"],[2,"2"],[-0.004,"3"],[1700000000.123,"4"],[0.07,"5"]]},{"metric":{"b":"2","a":"1"},"values":[]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"matrix","result":[]}}"#,
+            r#"{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[]}}"#,
+            "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"job\":\"\u{e9}t\u{e9}\"},\"value\":[3,\"1e300\"]}]}}",
+        ] {
+            assert_eq!(recorded_series(body), Some(as_recorded(body)), "{body}");
+        }
+    }
+
+    #[test]
+    fn answers_the_scanner_does_not_take_are_left_to_the_parser() {
+        for body in [
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"jo\u0062":"a"},"value":[1,"1"]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":"a","job":"b"},"value":[1,"1"]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1.0005,"1"]]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{},"values":[[1e3,"1"]]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"1"],"metric":{}}]}}"#,
+            r#"{"status": "success","data":{"resultType":"vector","result":[]}}"#,
+            r#"{"status":"success","data":{"resultType":"scalar","result":[3,"7"]}}"#,
+            r#"{"status":"success","data":["job"]}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[]},"data":1}"#,
+            r#"{"status":"error","errorType":"422","error":"too many points"}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[]}"#,
+        ] {
+            assert_eq!(recorded_series(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn vector_and_matrix_answers_read_the_same_as_through_a_json_value() {
+        for body in [
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"m","job":"a\"b\u00e9"},"value":[1700000000.25,"1.5"]},{"metric":{},"value":[2,"NaN"]}]},"stats":{"seriesFetched":"2"}}"#,
+            r#"{"status":"success","isPartial":false,"data":{"resultType":"matrix","result":[{"metric":{"job":"a"},"values":[[1.0005,"1"],[2.5,"+Inf"]]},{"metric":{"job":"b"},"values":[]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#,
+        ] {
+            let fast = parse_series(body).expect("read without a JSON value");
+            assert_eq!(fast, parse_any_response(200, body).unwrap(), "{body}");
+            assert_eq!(parse_response(200, body).unwrap(), fast);
+        }
+    }
+
+    #[test]
+    fn answers_of_another_shape_are_read_as_before() {
+        for body in [
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{"job":1},"value":[2,"1"]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":["x","1"]}]}}"#,
+            r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{}}]}}"#,
+            r#"{"status":"error","errorType":"422","error":"too many points"}"#,
+            r#"{"status":"success","data":["job"]}"#,
+            "not json",
+        ] {
+            assert!(parse_series(body).is_none(), "{body}");
+            assert_eq!(
+                parse_response(422, body),
+                parse_any_response(422, body),
+                "{body}"
+            );
+        }
     }
 
     #[test]

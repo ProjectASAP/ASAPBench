@@ -81,12 +81,37 @@ fn counting_job(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn allowed_cores() -> Vec<usize> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) },
+        0
+    );
+    (0..libc::CPU_SETSIZE as usize)
+        .filter(|core| unsafe { libc::CPU_ISSET(*core, &set) })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thread_may_run_on_its_former_cores_again_once_its_pin_is_dropped() {
+    let before = allowed_cores();
+    let pinned = pin_current_thread(before[0]).unwrap();
+    assert_eq!(allowed_cores(), vec![before[0]]);
+    let spawned = std::thread::spawn(allowed_cores).join().unwrap();
+    assert_eq!(spawned, vec![before[0]]);
+    drop(pinned);
+    assert_eq!(allowed_cores(), before);
+    assert_eq!(std::thread::spawn(allowed_cores).join().unwrap(), before);
+}
+
 /// After `pin_current_thread(0)` the thread runs on core 0, and a job run
 /// through the protocol on core 0 runs there and records `core == 0`.
 #[cfg(target_os = "linux")]
 #[test]
 fn pinning_runs_the_job_on_the_requested_core() {
-    pin_current_thread(0).unwrap();
+    let _pinned = pin_current_thread(0).unwrap();
     // SAFETY: `sched_getcpu` has no preconditions.
     assert_eq!(unsafe { libc::sched_getcpu() }, 0);
 
