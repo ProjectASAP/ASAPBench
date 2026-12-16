@@ -1548,9 +1548,9 @@ fn concurrent(
                 let target = pace.data_due_ms(now).min(final_target);
                 if target >= final_target || writer.batch_due(target, now)? {
                     if target < final_target && !writer.samples_due(target)? {
-                        writer.advance_without_samples(install, target, cgroup)?;
+                        writer.advance_without_samples(install, target, None)?;
                     } else {
-                        writer.write_through(install, target, cgroup, false)?;
+                        writer.write_through(install, target, None, false)?;
                     }
                 }
                 let next_batch_at = writer.next_batch_at(final_target)?;

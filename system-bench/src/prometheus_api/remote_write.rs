@@ -146,8 +146,31 @@ pub fn request_of(samples: &[HarnessSample]) -> WriteRequest {
 
 const FIRST_PRUNE_AT: usize = 1024;
 
+#[derive(Default)]
+pub struct PointerHasher(u64);
+
+impl std::hash::Hasher for PointerHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ *byte as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.0 = (value as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(32);
+    }
+}
+
+pub type PointerMap<V> = HashMap<usize, V, std::hash::BuildHasherDefault<PointerHasher>>;
+
 pub struct RemoteWriteEncoder {
-    labels_of_series: HashMap<usize, (Arc<SeriesLabels>, Vec<Label>)>,
+    labels_of_series: PointerMap<(Arc<SeriesLabels>, Vec<Label>)>,
     snappy: snap::raw::Encoder,
     buffer: Vec<u8>,
     prune_at: usize,
@@ -156,7 +179,7 @@ pub struct RemoteWriteEncoder {
 impl Default for RemoteWriteEncoder {
     fn default() -> Self {
         RemoteWriteEncoder {
-            labels_of_series: HashMap::new(),
+            labels_of_series: PointerMap::default(),
             snappy: snap::raw::Encoder::new(),
             buffer: Vec::new(),
             prune_at: FIRST_PRUNE_AT,
@@ -165,11 +188,12 @@ impl Default for RemoteWriteEncoder {
 }
 
 impl RemoteWriteEncoder {
-    pub fn encode(&mut self, samples: &[HarnessSample]) -> Vec<u8> {
+    pub fn encode<S: std::borrow::Borrow<HarnessSample>>(&mut self, samples: &[S]) -> Vec<u8> {
         let mut request = WriteRequest::default();
         let mut keys: Vec<usize> = Vec::new();
-        let mut position_of_series: HashMap<usize, usize> = HashMap::new();
+        let mut position_of_series: PointerMap<usize> = PointerMap::default();
         for sample in samples {
+            let sample = sample.borrow();
             let key = Arc::as_ptr(&sample.labels) as usize;
             let position = *position_of_series.entry(key).or_insert_with(|| {
                 let (_, labels) = self.labels_of_series.entry(key).or_insert_with(|| {

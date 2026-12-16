@@ -75,10 +75,11 @@ use super::victoriametrics::{
 use super::victoriametrics_cluster::ClusterDeployment;
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, check_speed, encoders_for, queries_to_ask, replay_batches, request_senders,
-    samples_in_time_order, write_chunk, QueryToAsk, Replay,
+    ask_every_query, check_speed, connection_writers, queries_to_ask, replay_batches,
+    request_senders, samples_in_time_order, write_chunk, write_samples, ConnectionWriters,
+    QueryToAsk, Replay,
 };
-use crate::prometheus_api::remote_write::RemoteWriteEncoder;
+use crate::prometheus_api::remote_write::PointerMap;
 use aqpbm_core::harness::protocol::Protocol;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -259,7 +260,7 @@ impl VictoriaMetricsEngine {
                 .endpoints
                 .inserts
                 .iter()
-                .map(|_| encoders_for(self.server.write_connections))
+                .map(|_| connection_writers(self.server.write_connections))
                 .collect(),
             routing: None,
             stored_rows_target: None,
@@ -1359,7 +1360,7 @@ pub fn stored_rows(storage_metrics: &str) -> u64 {
 pub struct SeriesRouting {
     insert_of_series: HashMap<SeriesLabels, usize>,
     unrouted_insert: Option<usize>,
-    seen: HashMap<usize, (Arc<SeriesLabels>, Option<usize>)>,
+    seen: PointerMap<(Arc<SeriesLabels>, Option<usize>)>,
 }
 
 impl SeriesRouting {
@@ -1383,7 +1384,7 @@ impl SeriesRouting {
         Ok(SeriesRouting {
             insert_of_series,
             unrouted_insert: deployment.insert_for(None).ok(),
-            seen: HashMap::new(),
+            seen: PointerMap::default(),
         })
     }
 
@@ -1417,7 +1418,7 @@ struct VictoriaMetricsQueryTextArm {
     metrics: Vec<String>,
     data_bytes_at_install: u64,
     replay: Option<Replay>,
-    encoders: Vec<Vec<RemoteWriteEncoder>>,
+    encoders: Vec<ConnectionWriters>,
     routing: Option<SeriesRouting>,
     stored_rows_target: Option<StoredRowsTarget>,
 }
@@ -1449,8 +1450,12 @@ impl VictoriaMetricsQueryTextArm {
         }
     }
 
-    fn write_routed(&mut self, chunk: &SampleChunk) -> Result<TransferredBytes, EngineError> {
-        let parts = self.chunks_by_insert(chunk)?;
+    fn write_routed(
+        &mut self,
+        samples: &[aqpbm_core::harness::data::Sample],
+    ) -> Result<TransferredBytes, EngineError> {
+        let samples = samples_in_time_order(samples);
+        let parts = self.parts_by_insert(&samples)?;
         let agent = &self.agent;
         let written: Vec<Result<TransferredBytes, EngineError>> = std::thread::scope(|scope| {
             let writers: Vec<_> = self
@@ -1459,9 +1464,9 @@ impl VictoriaMetricsQueryTextArm {
                 .iter()
                 .zip(self.encoders.iter_mut())
                 .zip(&parts)
-                .filter(|(_, part)| !part.samples.is_empty())
-                .map(|((insert, encoders), part)| {
-                    scope.spawn(move || write_chunk(agent, insert, encoders, part, None))
+                .filter(|(_, part)| !part.is_empty())
+                .map(|((insert, writers), part)| {
+                    scope.spawn(move || write_samples(agent, insert, writers, part))
                 })
                 .collect();
             writers
@@ -1474,8 +1479,8 @@ impl VictoriaMetricsQueryTextArm {
             transferred.add(result?);
         }
         for (insert, part) in parts.iter().enumerate() {
-            if !part.samples.is_empty() {
-                self.count_written(insert, part.samples.len());
+            if !part.is_empty() {
+                self.count_written(insert, part.len());
             }
         }
         Ok(transferred)
@@ -1488,16 +1493,12 @@ impl VictoriaMetricsQueryTextArm {
         Ok(())
     }
 
-    fn chunks_by_insert(&mut self, chunk: &SampleChunk) -> Result<Vec<SampleChunk>, EngineError> {
-        let mut parts: Vec<SampleChunk> = self
-            .endpoints
-            .inserts
-            .iter()
-            .map(|_| SampleChunk {
-                end_ms: chunk.end_ms,
-                samples: Vec::new(),
-            })
-            .collect();
+    fn parts_by_insert<'a>(
+        &mut self,
+        samples: &'a [aqpbm_core::harness::data::Sample],
+    ) -> Result<Vec<Vec<&'a aqpbm_core::harness::data::Sample>>, EngineError> {
+        let mut parts: Vec<Vec<&aqpbm_core::harness::data::Sample>> =
+            vec![Vec::new(); self.endpoints.inserts.len()];
         if self.routing.is_none() {
             let deployment = self
                 .endpoints
@@ -1507,10 +1508,8 @@ impl VictoriaMetricsQueryTextArm {
             self.routing = Some(SeriesRouting::new(deployment, SeriesRegions::new())?);
         }
         let routing = self.routing.as_mut().expect("set above");
-        for sample in &chunk.samples {
-            parts[routing.insert_of(&sample.labels)?]
-                .samples
-                .push(sample.clone());
+        for sample in samples {
+            parts[routing.insert_of(&sample.labels)?].push(sample);
         }
         Ok(parts)
     }
@@ -1540,7 +1539,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
             self.count_written(0, chunk.samples.len());
             transferred
         } else if self.replay.is_none() {
-            self.write_routed(chunk)?
+            self.write_routed(&chunk.samples)?
         } else {
             let samples = samples_in_time_order(&chunk.samples);
             let mut transferred = TransferredBytes::default();
@@ -1548,10 +1547,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
                 if let (Some(replay), Some(last)) = (&mut self.replay, batch.last()) {
                     replay.wait_until(last.ts_ms);
                 }
-                transferred.add(self.write_routed(&SampleChunk {
-                    end_ms: chunk.end_ms,
-                    samples: batch.to_vec(),
-                })?);
+                transferred.add(self.write_routed(batch)?);
             }
             transferred
         };

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use aqpbm_core::harness::engine::{
 };
 
 use super::query::ask_with_parameters;
-use super::remote_write::{send_until_accepted, RemoteWriteEncoder, BUSY_RETRY_LIMIT};
+use super::remote_write::{send_until_accepted, PointerMap, RemoteWriteEncoder, BUSY_RETRY_LIMIT};
 
 pub const BATCH_SAMPLES: usize = 10_000;
 
@@ -117,10 +117,50 @@ pub fn request_senders(matches: &clap::ArgMatches) -> usize {
         .unwrap_or(1)
 }
 
-pub fn encoders_for(connections: usize) -> Vec<RemoteWriteEncoder> {
-    (0..connections.max(1))
-        .map(|_| RemoteWriteEncoder::default())
-        .collect()
+pub struct ConnectionWriters {
+    encoders: Vec<RemoteWriteEncoder>,
+    connection_of_series: PointerMap<(Arc<SeriesLabels>, usize)>,
+    prune_at: usize,
+}
+
+const FIRST_CONNECTION_PRUNE_AT: usize = 1024;
+
+impl ConnectionWriters {
+    pub fn new(connections: usize) -> ConnectionWriters {
+        ConnectionWriters {
+            encoders: (0..connections.max(1))
+                .map(|_| RemoteWriteEncoder::default())
+                .collect(),
+            connection_of_series: PointerMap::default(),
+            prune_at: FIRST_CONNECTION_PRUNE_AT,
+        }
+    }
+
+    fn connection_of(&mut self, labels: &Arc<SeriesLabels>) -> usize {
+        let connections = self.encoders.len();
+        let key = Arc::as_ptr(labels) as usize;
+        match self.connection_of_series.get(&key) {
+            Some((held, connection)) if Arc::ptr_eq(held, labels) => *connection,
+            _ => {
+                let connection = connection_of(labels, connections);
+                self.connection_of_series
+                    .insert(key, (Arc::clone(labels), connection));
+                connection
+            }
+        }
+    }
+
+    fn forget_series_no_one_else_holds(&mut self) {
+        if self.connection_of_series.len() >= self.prune_at {
+            self.connection_of_series
+                .retain(|_, (series, _)| Arc::strong_count(series) > 1);
+            self.prune_at = FIRST_CONNECTION_PRUNE_AT.max(2 * self.connection_of_series.len());
+        }
+    }
+}
+
+pub fn connection_writers(connections: usize) -> ConnectionWriters {
+    ConnectionWriters::new(connections)
 }
 
 fn connection_of(labels: &SeriesLabels, connections: usize) -> usize {
@@ -129,26 +169,27 @@ fn connection_of(labels: &SeriesLabels, connections: usize) -> usize {
     (hasher.finish() % connections as u64) as usize
 }
 
-fn write_over_connections(
+pub fn write_samples(
     agent: &ureq::Agent,
     base: &str,
-    encoders: &mut [RemoteWriteEncoder],
-    samples: &[aqpbm_core::harness::data::Sample],
+    writers: &mut ConnectionWriters,
+    samples: &[&aqpbm_core::harness::data::Sample],
 ) -> Result<TransferredBytes, EngineError> {
-    let connections = encoders.len();
-    let mut parts: Vec<Vec<aqpbm_core::harness::data::Sample>> = vec![Vec::new(); connections];
-    let mut connection_of_series: HashMap<usize, usize> = HashMap::new();
-    for sample in samples {
-        let connection = *connection_of_series
-            .entry(Arc::as_ptr(&sample.labels) as usize)
-            .or_insert_with(|| connection_of(&sample.labels, connections));
-        parts[connection].push(sample.clone());
+    let connections = writers.encoders.len();
+    let mut parts: Vec<Vec<&aqpbm_core::harness::data::Sample>> = vec![Vec::new(); connections];
+    if connections == 1 {
+        parts[0].extend_from_slice(samples);
+    } else {
+        for sample in samples {
+            parts[writers.connection_of(&sample.labels)].push(*sample);
+        }
+        writers.forget_series_no_one_else_holds();
     }
     let stop = AtomicBool::new(false);
     let first_error: Mutex<Option<EngineError>> = Mutex::new(None);
     let transferred: Mutex<TransferredBytes> = Mutex::new(TransferredBytes::default());
     std::thread::scope(|scope| {
-        for (encoder, part) in encoders.iter_mut().zip(&parts) {
+        for (encoder, part) in writers.encoders.iter_mut().zip(&parts) {
             if part.is_empty() {
                 continue;
             }
@@ -216,15 +257,16 @@ pub fn replay_batches(
 pub fn write_chunk(
     agent: &ureq::Agent,
     base: &str,
-    encoders: &mut [RemoteWriteEncoder],
+    writers: &mut ConnectionWriters,
     chunk: &SampleChunk,
     replay: Option<&mut Replay>,
 ) -> Result<TransferredBytes, EngineError> {
     let samples = samples_in_time_order(&chunk.samples);
-    if replay.is_none() && encoders.len() > 1 {
-        return write_over_connections(agent, base, encoders, &samples);
-    }
-    let encoder = &mut encoders[0];
+    let Some(replay) = replay else {
+        let samples: Vec<&aqpbm_core::harness::data::Sample> = samples.iter().collect();
+        return write_samples(agent, base, writers, &samples);
+    };
+    let encoder = &mut writers.encoders[0];
     let never_stopped = AtomicBool::new(false);
     let mut transferred = TransferredBytes::default();
     let mut send = |batch: &[aqpbm_core::harness::data::Sample]| {
@@ -237,12 +279,6 @@ pub fn write_chunk(
         )
         .map(|bytes| transferred.add(bytes))
         .map_err(|error| EngineError(format!("{error:#}")))
-    };
-    let Some(replay) = replay else {
-        for batch in samples.chunks(BATCH_SAMPLES) {
-            send(batch)?;
-        }
-        return Ok(transferred);
     };
     for batch in replay_batches(&samples) {
         replay.wait_until(batch[batch.len() - 1].ts_ms);
@@ -383,7 +419,7 @@ mod tests {
         let sorted = vec![sample(&a, 1, 1.0), sample(&b, 2, 2.0), sample(&a, 3, 3.0)];
         let shuffled = vec![sample(&a, 3, 3.0), sample(&a, 1, 1.0), sample(&b, 2, 2.0)];
         let agent = ureq::AgentBuilder::new().build();
-        let mut encoders = encoders_for(1);
+        let mut encoders = connection_writers(1);
         for samples in [sorted, shuffled] {
             let (url, bodies) = receiver();
             let chunk = SampleChunk { end_ms: 3, samples };
@@ -463,7 +499,7 @@ mod tests {
             .collect();
         let (url, _) = receiver_answering(|request| if request == 0 { 500 } else { 429 });
         let agent = ureq::AgentBuilder::new().build();
-        let mut encoders = encoders_for(4);
+        let mut encoders = connection_writers(4);
         let chunk = SampleChunk {
             end_ms: 2_000,
             samples,
@@ -493,7 +529,7 @@ mod tests {
             .collect();
         let (url, bodies) = receiver();
         let agent = ureq::AgentBuilder::new().build();
-        let mut encoders = encoders_for(4);
+        let mut encoders = connection_writers(4);
         let chunk = SampleChunk {
             end_ms: 25_000,
             samples,

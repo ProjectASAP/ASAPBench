@@ -10,7 +10,7 @@ use aqpbm_core::harness::engine::{
     InstalledArm, PlanSummary, SampleChunk, SampleWriter, StepReport, WorkloadSpec,
 };
 
-use crate::prometheus_api::query_text_arm::write_chunk;
+use crate::prometheus_api::query_text_arm::{connection_writers, write_chunk, ConnectionWriters};
 use crate::prometheus_api::remote_write::{send_to, write_url, RemoteWriteEncoder, Sent};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +157,7 @@ impl EngineUnderTest for AsapqueryPrecomputeEngine {
             agent: agent(self.server.request_timeout),
             base: self.base.clone(),
             request_timeout: self.server.request_timeout,
-            encoder: RemoteWriteEncoder::default(),
+            writers: connection_writers(1),
         }))
     }
 }
@@ -166,7 +166,7 @@ struct AsapqueryPrecomputeEngineArm {
     agent: ureq::Agent,
     base: String,
     request_timeout: Duration,
-    encoder: RemoteWriteEncoder,
+    writers: ConnectionWriters,
 }
 
 impl InstalledArm for AsapqueryPrecomputeEngineArm {
@@ -175,13 +175,7 @@ impl InstalledArm for AsapqueryPrecomputeEngineArm {
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        write_chunk(
-            &self.agent,
-            &self.base,
-            std::slice::from_mut(&mut self.encoder),
-            chunk,
-            None,
-        )?;
+        write_chunk(&self.agent, &self.base, &mut self.writers, chunk, None)?;
         Ok(StepReport::default())
     }
 
