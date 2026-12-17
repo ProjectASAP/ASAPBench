@@ -3,7 +3,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{mpsc, Mutex};
+use std::thread::{Scope, ScopedJoinHandle};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -47,7 +49,10 @@ impl Lines {
             path: path.display().to_string(),
             input: Box::new(BufReader::with_capacity(
                 1 << 20,
-                zstd::stream::read::Decoder::new(file)?,
+                zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(
+                    FILE_READ_BYTES,
+                    file,
+                ))?,
             )),
             buffer: String::new(),
         })
@@ -58,10 +63,105 @@ impl Lines {
         if self.input.read_line(&mut self.buffer)? == 0 {
             return Ok(None);
         }
-        Ok(Some(serde_json::from_str(&self.buffer).with_context(
-            || format!("parsing a line of {}", self.path),
-        )?))
+        Ok(Some(request_line(&self.path, &self.buffer)?))
     }
+
+    fn next_text(&mut self) -> Result<Option<String>> {
+        let mut text = String::new();
+        if self.input.read_line(&mut text)? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(text))
+    }
+}
+
+const FILE_READ_BYTES: usize = 16 << 20;
+const BATCH_BYTES: usize = 8 << 20;
+const BATCH_LINES: usize = 1024;
+
+fn request_line(path: &str, text: &str) -> Result<RequestLine> {
+    serde_json::from_str(text).with_context(|| format!("parsing a line of {path}"))
+}
+
+type TextBatch = Result<Vec<String>>;
+
+fn read_in_batches<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    mut lines: Lines,
+    stop: &'scope AtomicBool,
+) -> Receiver<TextBatch> {
+    let (tx, rx) = mpsc::sync_channel::<TextBatch>(4);
+    scope.spawn(move || {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while !stop.load(Ordering::SeqCst) {
+            match lines.next_text() {
+                Ok(Some(text)) => {
+                    bytes += text.len();
+                    batch.push(text);
+                    if bytes >= BATCH_BYTES || batch.len() >= BATCH_LINES {
+                        if tx.send(Ok(std::mem::take(&mut batch))).is_err() {
+                            return;
+                        }
+                        bytes = 0;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = tx.send(Err(error.context(format!("reading {}", lines.path))));
+                    return;
+                }
+            }
+        }
+        if !batch.is_empty() {
+            let _ = tx.send(Ok(batch));
+        }
+    });
+    rx
+}
+
+struct Batched {
+    rx: Receiver<TextBatch>,
+    batch: std::vec::IntoIter<String>,
+}
+
+impl Batched {
+    fn new(rx: Receiver<TextBatch>) -> Batched {
+        Batched {
+            rx,
+            batch: Vec::new().into_iter(),
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<String>> {
+        loop {
+            if let Some(text) = self.batch.next() {
+                return Ok(Some(text));
+            }
+            match self.rx.recv() {
+                Ok(batch) => self.batch = batch?.into_iter(),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+}
+
+enum Work {
+    Text(String, String),
+    Read(Box<(RequestLine, RequestLine)>),
+}
+
+fn same_request(r: RequestLine, c: RequestLine) -> Result<(RequestLine, RequestLine)> {
+    if r.index != c.index || r.query != c.query {
+        bail!(
+            "the two runs answered different schedules: request {} ({}) against {} ({})",
+            r.index,
+            r.query,
+            c.index,
+            c.query
+        );
+    }
+    Ok((r, c))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -528,42 +628,66 @@ enum Candidate<'a> {
     Parts(Parts<'a>),
 }
 
-fn next_pair(
+fn next_part_pair(
     want: &mut Lines,
-    candidate: &mut Candidate,
-    unpaired: &mut u64,
+    parts: &mut Parts,
 ) -> Result<Option<(RequestLine, RequestLine)>> {
-    loop {
-        let (r, c) = match candidate {
-            Candidate::Whole(got) => (want.next()?, got.next()?),
-            Candidate::Parts(parts) => match want.next()? {
-                Some(r) => {
-                    let c = parts.answer_to(&r)?;
-                    (Some(r), Some(c))
-                }
-                None => {
-                    parts.check_all_used()?;
-                    (None, None)
-                }
-            },
-        };
-        match (r, c) {
-            (Some(r), Some(c)) => {
-                if r.index != c.index || r.query != c.query {
-                    bail!(
-                        "the two runs answered different schedules: request {} ({}) against {} ({})",
-                        r.index,
-                        r.query,
-                        c.index,
-                        c.query
-                    );
-                }
-                return Ok(Some((r, c)));
-            }
-            (None, None) => return Ok(None),
-            (Some(_), None) | (None, Some(_)) => *unpaired += 1,
+    match want.next()? {
+        Some(r) => {
+            let c = parts.answer_to(&r)?;
+            same_request(r, c).map(Some)
+        }
+        None => {
+            parts.check_all_used()?;
+            Ok(None)
         }
     }
+}
+
+fn pair_texts(
+    want: Receiver<TextBatch>,
+    got: Receiver<TextBatch>,
+    work_tx: SyncSender<(u64, Work)>,
+    stop: &AtomicBool,
+) -> Result<u64> {
+    let (mut want, mut got) = (Batched::new(want), Batched::new(got));
+    let mut unpaired = 0u64;
+    let mut sequence = 0u64;
+    while !stop.load(Ordering::SeqCst) {
+        match (want.next()?, got.next()?) {
+            (Some(r), Some(c)) => {
+                if work_tx.send((sequence, Work::Text(r, c))).is_err() {
+                    break;
+                }
+                sequence += 1;
+            }
+            (None, None) => break,
+            (Some(_), None) | (None, Some(_)) => unpaired += 1,
+        }
+    }
+    Ok(unpaired)
+}
+
+fn pair_parts(
+    mut want: Lines,
+    mut parts: Parts,
+    work_tx: SyncSender<(u64, Work)>,
+    stop: &AtomicBool,
+) -> Result<u64> {
+    let mut sequence = 0u64;
+    while !stop.load(Ordering::SeqCst) {
+        let Some((r, c)) = next_part_pair(&mut want, &mut parts)? else {
+            break;
+        };
+        if work_tx
+            .send((sequence, Work::Read(Box::new((r, c)))))
+            .is_err()
+        {
+            break;
+        }
+        sequence += 1;
+    }
+    Ok(0)
 }
 
 fn comparison_threads() -> usize {
@@ -614,7 +738,7 @@ pub fn compare_scheduled_parts(
 #[allow(clippy::too_many_arguments)]
 fn compare_with(
     reference: &Path,
-    mut candidate: Candidate,
+    candidate: Candidate,
     candidate_name: String,
     candidate_parts: Vec<String>,
     age_bounds_ms: &[i64],
@@ -626,7 +750,9 @@ fn compare_with(
     if !age_bounds_ms.is_sorted_by(|a, b| a < b) {
         bail!("the query data age bounds must increase: {age_bounds_ms:?}");
     }
-    let mut want = Lines::open(reference)?;
+    let want = Lines::open(reference)?;
+    let want_path = want.path.clone();
+    let got_path = candidate_name.clone();
     std::fs::create_dir_all(out_directory)?;
     let lines_name = format!("{name}.compared.jsonl.zst");
     let mut lines_out = zstd::stream::write::Encoder::new(
@@ -640,36 +766,40 @@ fn compare_with(
     let mut queries: HashMap<String, (Tally, BTreeSet<String>, Option<String>)> = HashMap::new();
     let mut failures: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let stop = AtomicBool::new(false);
-    let (work_tx, work_rx) = mpsc::sync_channel::<(u64, RequestLine, RequestLine)>(2 * workers);
+    let (work_tx, work_rx) = mpsc::sync_channel::<(u64, Work)>(2 * workers);
     let work_rx = Mutex::new(work_rx);
-    let (done_tx, done_rx) =
-        mpsc::sync_channel::<(u64, RequestLine, RequestLine, Result<Compared>)>(2 * workers);
+    type Done = (u64, Result<(RequestLine, RequestLine, Compared)>);
+    let (done_tx, done_rx) = mpsc::sync_channel::<Done>(2 * workers);
     let unpaired = std::thread::scope(|scope| -> Result<u64> {
         let stop = &stop;
-        let reader = scope.spawn(move || -> Result<u64> {
-            let mut unpaired = 0u64;
-            let mut sequence = 0u64;
-            while !stop.load(Ordering::SeqCst) {
-                let Some((r, c)) = next_pair(&mut want, &mut candidate, &mut unpaired)? else {
-                    break;
-                };
-                if work_tx.send((sequence, r, c)).is_err() {
-                    break;
-                }
-                sequence += 1;
+        let reader: ScopedJoinHandle<'_, Result<u64>> = match candidate {
+            Candidate::Whole(got) => {
+                let want = read_in_batches(scope, want, stop);
+                let got = read_in_batches(scope, got, stop);
+                scope.spawn(move || pair_texts(want, got, work_tx, stop))
             }
-            Ok(unpaired)
-        });
+            Candidate::Parts(parts) => scope.spawn(move || pair_parts(want, parts, work_tx, stop)),
+        };
         for _ in 0..workers {
             let work_rx = &work_rx;
             let done_tx = done_tx.clone();
+            let (want_path, got_path) = (&want_path, &got_path);
             scope.spawn(move || loop {
                 let next = work_rx.lock().expect("comparison work lock").recv();
-                let Ok((sequence, r, c)) = next else {
+                let Ok((sequence, work)) = next else {
                     break;
                 };
-                let compared = compare(&r, &c);
-                if done_tx.send((sequence, r, c, compared)).is_err() {
+                let read = match work {
+                    Work::Read(pair) => Ok(*pair),
+                    Work::Text(r, c) => request_line(want_path, &r)
+                        .and_then(|r| Ok((r, request_line(got_path, &c)?)))
+                        .and_then(|(r, c)| same_request(r, c)),
+                };
+                let compared = read.and_then(|(r, c)| {
+                    let compared = compare(&r, &c)?;
+                    Ok((r, c, compared))
+                });
+                if done_tx.send((sequence, compared)).is_err() {
                     break;
                 }
             });
@@ -678,14 +808,14 @@ fn compare_with(
         let mut held = BTreeMap::new();
         let mut next = 0u64;
         let mut failed: Option<anyhow::Error> = None;
-        for (sequence, r, c, compared) in done_rx {
+        for (sequence, compared) in done_rx {
             if failed.is_some() {
                 continue;
             }
-            held.insert(sequence, (r, c, compared));
-            while let Some((r, c, compared)) = held.remove(&next) {
+            held.insert(sequence, compared);
+            while let Some(compared) = held.remove(&next) {
                 next += 1;
-                let result = compared.and_then(|compared| -> Result<()> {
+                let result = compared.and_then(|(r, c, compared)| -> Result<()> {
                     overall.add(&compared, r.window_before_data);
                     if !r.window_before_data {
                         clean.add(&compared, false);
@@ -894,7 +1024,7 @@ mod tests {
         let directory = scratch("threads");
         let mut reference = Vec::new();
         let mut candidate = Vec::new();
-        for index in 0..300 {
+        for index in 0..3000 {
             let query = format!("q{}", index % 7);
             let (want, got) = match index % 5 {
                 0 => (
@@ -962,8 +1092,44 @@ mod tests {
             )
         };
         let one = run("one", 1);
-        assert!(one.0.contains("\"requests\":300"), "{}", one.0);
+        assert!(one.0.contains("\"requests\":3000"), "{}", one.0);
         assert_eq!(run("many", 8), one);
+    }
+
+    #[test]
+    fn refuses_two_runs_of_different_schedules() {
+        let directory = scratch("schedules");
+        let reference = written(&directory, "r.zst", &[ANSWERED_1, ANSWERED_2]);
+        let candidate = written(&directory, "c.zst", &[ANSWERED_1, ANSWERED_3]);
+        let error = compare_scheduled(
+            &reference,
+            &candidate,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "x",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("different schedules"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn requests_only_one_run_has_are_counted_unpaired() {
+        let directory = scratch("unpaired");
+        let reference = written(&directory, "r.zst", &[ANSWERED_1]);
+        let candidate = written(&directory, "c.zst", &[ANSWERED_1, ANSWERED_2, ANSWERED_3]);
+        let comparison = compare_scheduled(
+            &reference,
+            &candidate,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "x",
+        )
+        .unwrap();
+        assert_eq!(comparison.overall.requests, 1);
+        assert_eq!(comparison.unpaired_requests, 2);
     }
 
     fn compared_once(reference: &str, candidate: &str) -> Agreement {
