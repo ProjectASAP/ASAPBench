@@ -92,7 +92,7 @@ It reads the use-case specs, scores the answers and writes its output through th
 It is the only part of `system-bench` that depends on ASAPPlanner or `usecase-study`, so it is built only with the `planeval` feature:
 
 ```sh
-cargo build --release -p system-bench --features planeval
+cargo build --release -p aqpbm-cli --features planeval
 ```
 
 Its design is in [planeval](./planeval.md).

@@ -359,8 +359,8 @@ def scored(args, spec_path, document, exact_path, out):
     answers = out.replace(".json", "-answers.json")
     with open(answers, "w") as f:
         json.dump(document, f)
-    cmd = [args.planeval, "--workload", spec_path, "--score-answers", answers, "--exact", exact_path, "--output", out,
-           "--data-root", args.data_root]
+    cmd = [args.approxbench, "system-bench", "score-answers", "--workload", spec_path, "--answers", answers, "--exact",
+           exact_path, "--output", out, "--data-root", args.data_root]
     print("$ " + " ".join(cmd), file=sys.stderr)
     subprocess.run(cmd, check=True)
     return read_json(out)
@@ -1215,9 +1215,9 @@ def main(argv=None):
                         help="the system whose answers are the exact arm")
     parser.add_argument("--candidate", choices=sorted(NAMES), default="asapquery-backend",
                         help="the system whose answers are the approx arm; asapquery-backend is planned per arm")
-    parser.add_argument("--planeval", default=os.path.join(REPO, "target", "release", "planeval"))
     parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
-                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
+                        help="the approxbench binary, built with --features planeval; default $APPROXBENCH, else "
+                             "approxbench on PATH")
     parser.add_argument("--backend-dir", default=default_backend_dir(),
                         help=f"directory with {BACKEND}'s control_plane and data_plane binaries, built from the "
                              "commit scripts/extbench-up-asapquery-backend.sh pins (its build action writes them to "
@@ -1304,7 +1304,7 @@ def main(argv=None):
     os.makedirs(workdir, exist_ok=True)
 
     truth_path = os.path.join(workdir, "truth.json")
-    truth = in_process.run_binary(args.planeval, spec_path, truth_path,
+    truth = in_process.run_binary(args.approxbench, spec_path, truth_path,
                                   case.get("planeval_flags", []) + ["--data-root", args.data_root]
                                   + in_process.ANSWERS_ONLY)
     for trial in range(1, args.trials + 1):

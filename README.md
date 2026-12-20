@@ -97,6 +97,7 @@ The use-case study has five use cases. In each one, an application makes decisio
 
 ```sh
 python3 scripts/use_cases/run_use_case_on_systems.py 5 \
+    --approxbench target/release/approxbench \
     --victoriametrics ~/victoriametrics/victoria-metrics-prod \
     --backend-dir ~/asapquery-backend/target/release
 ```
@@ -105,7 +106,7 @@ What to expect: one directory per arm under `target/grafana-data/on-systems/runs
 
 Before the run:
 
-- **Build planeval**: the script uses `planeval` to compute the exact answers and score both systems. `cargo build --release -p system-bench --features planeval`.
+- **Build planeval**: the script uses `planeval` to compute the exact answers and score both systems. `cargo build --release -p aqpbm-cli --features planeval`.
 - **Download VictoriaMetrics v1.154.1**:
   `mkdir -p ~/victoriametrics && curl -L https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.154.1/victoria-metrics-linux-amd64-v1.154.1.tar.gz | tar xz -C ~/victoriametrics`
 - **Build ASAPQuery-backend**: `scripts/extbench-up-asapquery-backend.sh build ~/asapquery-backend` clones it at the pinned commit and builds it.

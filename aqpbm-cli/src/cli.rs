@@ -45,7 +45,7 @@ pub enum Cmd {
 #[allow(clippy::large_enum_variant)]
 pub enum SketchBenchCmd {
     /// Measure one target of the sketch bundle.
-    Run(SketchbenchArgs),
+    Run(SketchBenchRunArgs),
     #[command(
         about = "Print every (variant, library) pair this bundle offers, grouped by the algorithm they share knobs with; measures nothing"
     )]
@@ -93,6 +93,31 @@ pub enum SystemBenchCmd {
         about = "Write a schedule's queries and requests files as one YAML query schedule: each query whose requests repeat at a fixed period as one rule, the rest one by one; then expand it and report whether it gives the same requests"
     )]
     DeriveSchedule(derive_schedule_cmd::DeriveScheduleArgs),
+    #[command(
+        about = "Plan each query of a workload with ASAPPlanner and run the plan with its executor in this process at every evaluation time; needs approxbench built with --features planeval"
+    )]
+    PlanInProcess(PlanInProcessArgs),
+    #[command(
+        about = "Score answers in plan-in-process's output layout, such as another system's, against an exact run's answers and each query's declared truth; plans and runs nothing"
+    )]
+    ScoreAnswers(system_bench::score_answers::ScoreAnswersArgs),
+}
+
+#[cfg(feature = "sketch-bench")]
+pub type SketchBenchRunArgs = SketchbenchArgs;
+#[cfg(not(feature = "sketch-bench"))]
+pub type SketchBenchRunArgs = NotInThisBuildArgs;
+
+#[cfg(feature = "planeval")]
+pub type PlanInProcessArgs = Box<system_bench::planeval::plan_in_process::PlanInProcessArgs>;
+#[cfg(not(feature = "planeval"))]
+pub type PlanInProcessArgs = NotInThisBuildArgs;
+
+#[cfg(any(not(feature = "planeval"), not(feature = "sketch-bench")))]
+#[derive(clap::Args, Debug)]
+pub struct NotInThisBuildArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    pub arguments: Vec<String>,
 }
 
 /// One target of the sketch bundle: one variant, one library, one construction

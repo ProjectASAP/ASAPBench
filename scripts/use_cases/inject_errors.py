@@ -281,7 +281,9 @@ def main(argv=None):
                     "and score each use case rule's decisions on them against the exact decisions"
     )
     parser.add_argument("use_case", choices=sorted(in_process.USE_CASES))
-    parser.add_argument("--planeval", default=os.path.join(REPO, "target", "release", "planeval"))
+    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
+                        help="the approxbench binary, built with --features planeval; default $APPROXBENCH, else "
+                             "approxbench on PATH")
     parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "injected"))
     parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "planeval"))
     parser.add_argument("--size", type=float, action="append",
@@ -292,10 +294,11 @@ def main(argv=None):
                              "drawn uniformly from minus to plus the size for each answer; default every shape")
     parser.add_argument("--seeds", type=int, default=SEEDS,
                         help="random shape: runs with seeds 1 to this, each drawing its own errors")
-    parser.add_argument("--exact", help="planeval output of the exact run to inject into, instead of running "
-                                        "planeval")
-    parser.add_argument("--samples", help="with --exact: samples of the same spec written by planeval "
-                                          "--samples-output; needed when the use case has quantile queries")
+    parser.add_argument("--exact", help="approxbench system-bench plan-in-process output of the exact run to inject "
+                                        "into, instead of running it")
+    parser.add_argument("--samples", help="with --exact: samples of the same spec written by approxbench system-bench "
+                                          "plan-in-process --samples-output; needed when the use case has quantile "
+                                          "queries")
     args = parser.parse_args(argv)
     sizes = args.size or list(SIZES)
     if any(s < 0 for s in sizes):
@@ -318,7 +321,7 @@ def main(argv=None):
         os.makedirs(args.runs_root, exist_ok=True)
         samples_path = os.path.join(args.runs_root, f"{prefix}-samples.jsonl") if ranked else None
         exact_out = os.path.join(args.runs_root, f"{prefix}-injected-exact.json")
-        exact = in_process.run_binary(args.planeval, spec_path, exact_out, case.get("planeval_flags", [])
+        exact = in_process.run_binary(args.approxbench, spec_path, exact_out, case.get("planeval_flags", [])
                                       + (["--samples-output", samples_path] if samples_path else [])
                                       + in_process.ANSWERS_ONLY)
     for q in exact["queries"]:

@@ -22,9 +22,11 @@ static GLOBAL: aqpbm_core::metrics::heap_track::TrackingAllocator<std::alloc::Sy
 
 use anyhow::Result;
 use aqpbm_cli::cli::{Cli, Cmd, SketchBenchCmd, SystemBenchCmd};
+#[cfg(feature = "sketch-bench")]
+use aqpbm_cli::sketchbench;
 use aqpbm_cli::{
     atomic_costs_cmd, benchmark_external_cmd, derive_schedule_cmd, describe_schedule_cmd,
-    flatten_cmd, prepare_data_cmd, sketchbench,
+    flatten_cmd, prepare_data_cmd,
 };
 use clap::Parser;
 
@@ -38,8 +40,14 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Cmd::SketchBench(command) => match command {
+            #[cfg(feature = "sketch-bench")]
             SketchBenchCmd::Run(args) => sketchbench::run_sketchbench(args),
+            #[cfg(feature = "sketch-bench")]
             SketchBenchCmd::List => sketchbench::list_impls(),
+            #[cfg(not(feature = "sketch-bench"))]
+            SketchBenchCmd::Run(_) | SketchBenchCmd::List => anyhow::bail!(
+                "this approxbench was built without the sketch libraries; build it with them: cargo build --release -p aqpbm-cli"
+            ),
             SketchBenchCmd::AtomicCosts(args) => atomic_costs_cmd::run(args),
             SketchBenchCmd::Flatten(args) => flatten_cmd::run(args),
         },
@@ -65,6 +73,15 @@ fn main() -> Result<()> {
             SystemBenchCmd::PrepareData(args) => prepare_data_cmd::run(args),
             SystemBenchCmd::DescribeSchedule(args) => describe_schedule_cmd::run(args),
             SystemBenchCmd::DeriveSchedule(args) => derive_schedule_cmd::run(args),
+            #[cfg(feature = "planeval")]
+            SystemBenchCmd::PlanInProcess(args) => {
+                system_bench::planeval::plan_in_process::plan_in_process(*args)
+            }
+            #[cfg(not(feature = "planeval"))]
+            SystemBenchCmd::PlanInProcess(_) => anyhow::bail!(
+                "this approxbench was built without ASAPPlanner; build it with the planeval feature: cargo build --release -p aqpbm-cli --features planeval"
+            ),
+            SystemBenchCmd::ScoreAnswers(args) => system_bench::score_answers::score_answers(args),
         },
     }
 }
