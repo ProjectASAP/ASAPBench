@@ -1,0 +1,45 @@
+name: clickbench-one-shot
+measurement: one-shot-queries
+workloads: [workloads/clickbench-hits.json]
+arms:
+  - system: duckdb
+    arm: exact
+    options:
+      duckdb_database: "{run_directory}/hits.duckdb"
+      duckdb_storage_version: latest
+  - system: clickhouse
+    arm: exact
+    options:
+      clickhouse_url: http://127.0.0.1:8123
+  - system: postgresql
+    arm: exact
+    options:
+      postgresql_connection: host=127.0.0.1 dbname=bench
+  - system: postgresql
+    arm: approximate
+    query_variant: approximate
+    options:
+      postgresql_connection: host=127.0.0.1 dbname=bench
+  - system: druid
+    arm: exact
+    options:
+      druid_url: http://127.0.0.1:8888
+      druid_context: [useApproximateCountDistinct=false, useApproximateTopN=false]
+  - system: druid
+    arm: defaults
+    options:
+      druid_url: http://127.0.0.1:8888
+  - system: pilotdb
+    arm: relative-error-0.05-failure-probability-0.05
+    queries: ["1", "2", "3", "4", "8", "21", "30"]
+    runs: 20
+    options:
+      duckdb_database: "{run_directory}/hits.duckdb"
+      pilotdb_python: python3
+      pilotdb_relative_error: 0.05
+      pilotdb_failure_probability: 0.05
+repetition:
+  runs: 3
+  cold_first_run: false
+truth: duckdb/exact
+baselines: [duckdb/exact, clickhouse/exact, postgresql/exact, druid/exact]

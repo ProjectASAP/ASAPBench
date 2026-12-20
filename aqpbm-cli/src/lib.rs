@@ -10,6 +10,7 @@ pub mod flatten_cmd;
 pub mod prepare_data_cmd;
 pub mod repeat;
 pub mod report_sink;
+pub mod run_cmd;
 #[cfg(feature = "sketch-bench")]
 pub mod sketchbench;
 #[cfg(feature = "sketch-bench")]

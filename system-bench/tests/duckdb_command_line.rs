@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use aqpbm_core::harness::one_shot::{OneShotQueryEngine, ResultValue};
 use system_bench::engines_external::duckdb_command_line::{
-    split_timer_lines, DuckDbCommandLine, DuckDbEngine, DuckDbTimer,
+    group_by_column_positions, group_by_column_positions_of_tree, split_timer_lines,
+    DuckDbCommandLine, DuckDbEngine, DuckDbTimer,
 };
 
 struct TempDirectory(PathBuf);
@@ -186,4 +187,104 @@ fn a_real_duckdb_loads_counts_and_answers() {
     assert!(run.engine_reported_seconds.is_some());
     let error = engine.run_query("SELECT * FROM missing").unwrap_err();
     assert!(error.0.contains("missing"), "{error}");
+}
+
+fn column(name: &str, location: u64, alias: &str) -> serde_json::Value {
+    serde_json::json!({"class": "COLUMN_REF", "type": "COLUMN_REF", "alias": alias,
+        "query_location": location, "column_names": [name]})
+}
+
+fn select(
+    items: Vec<serde_json::Value>,
+    groups: Vec<serde_json::Value>,
+    modifiers: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({"error": false, "statements": [{"node": {
+        "type": "SELECT_NODE", "modifiers": modifiers, "select_list": items,
+        "group_expressions": groups, "group_sets": [[0]],
+        "aggregate_handling": "STANDARD_HANDLING"}}]})
+}
+
+#[test]
+fn group_columns_are_read_by_expression_alias_and_position() {
+    let sum = serde_json::json!({"class": "FUNCTION", "type": "FUNCTION", "alias": "",
+        "query_location": 10, "function_name": "sum", "children": [column("v", 14, "")]});
+    let by_expression = select(
+        vec![column("k", 7, ""), sum.clone(), column("j", 20, "")],
+        vec![column("j", 40, ""), column("k", 43, "")],
+        vec![],
+    );
+    assert_eq!(
+        group_by_column_positions_of_tree(&by_expression),
+        Ok(vec![0, 2])
+    );
+    let by_alias = select(
+        vec![sum.clone(), column("k", 7, "Region")],
+        vec![column("region", 40, "")],
+        vec![],
+    );
+    assert_eq!(group_by_column_positions_of_tree(&by_alias), Ok(vec![1]));
+    let by_position = select(
+        vec![column("k", 7, ""), sum.clone()],
+        vec![
+            serde_json::json!({"class": "CONSTANT", "type": "VALUE_CONSTANT",
+            "value": {"type": {"id": "INTEGER"}, "value": 1}}),
+        ],
+        vec![],
+    );
+    assert_eq!(group_by_column_positions_of_tree(&by_position), Ok(vec![0]));
+    let distinct = select(
+        vec![column("k", 7, ""), column("j", 10, "")],
+        vec![],
+        vec![serde_json::json!({"type": "DISTINCT_MODIFIER"})],
+    );
+    assert_eq!(group_by_column_positions_of_tree(&distinct), Ok(vec![0, 1]));
+    assert_eq!(
+        group_by_column_positions_of_tree(&select(vec![sum.clone()], vec![], vec![])),
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn group_columns_it_cannot_read_are_asked_for() {
+    let star = serde_json::json!({"class": "STAR", "type": "STAR"});
+    let refused = [
+        select(vec![star], vec![column("k", 30, "")], vec![]),
+        select(vec![column("k", 7, "")], vec![column("j", 30, "")], vec![]),
+        serde_json::json!({"error": false, "statements": [{"node": {"type": "SET_OPERATION_NODE"}}]}),
+    ];
+    for tree in refused {
+        let error = group_by_column_positions_of_tree(&tree).unwrap_err();
+        assert!(
+            error.starts_with("declare group_by_column_positions"),
+            "{error}"
+        );
+    }
+    let error = group_by_column_positions_of_tree(
+        &serde_json::json!({"error": true, "error_message": "syntax error at end of input"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        "DuckDB cannot parse it: syntax error at end of input"
+    );
+}
+
+#[test]
+fn a_real_duckdb_reads_group_columns() {
+    let Some(program) = std::env::var_os("AQPBM_DUCKDB") else {
+        return;
+    };
+    let program = PathBuf::from(program);
+    assert_eq!(
+        group_by_column_positions(
+            &program,
+            "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC"
+        ),
+        Ok(vec![0])
+    );
+    assert_eq!(
+        group_by_column_positions(&program, "SELECT COUNT(*) FROM hits WHERE x <> ''"),
+        Ok(vec![])
+    );
 }

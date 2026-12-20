@@ -331,3 +331,127 @@ pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn On
         storage_version: options.duckdb_storage_version,
     })?))
 }
+
+pub fn group_by_column_positions(program: &Path, sql: &str) -> Result<Vec<usize>, String> {
+    let output = Command::new(program)
+        .args([
+            "-json",
+            "-c",
+            &format!("SELECT json_serialize_sql({}) AS tree", quoted_text(sql)),
+        ])
+        .output()
+        .map_err(|error| {
+            format!(
+                "declare group_by_column_positions, or give a DuckDB command line that reads them from its SQL: running {}: {error}",
+                program.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} could not serialize the query: {}",
+            program.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let unreadable = |error: serde_json::Error| {
+        format!(
+            "reading the syntax tree {} printed: {error}",
+            program.display()
+        )
+    };
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(unreadable)?;
+    let tree = match &rows[0]["tree"] {
+        serde_json::Value::String(text) => serde_json::from_str(text).map_err(unreadable)?,
+        tree => tree.clone(),
+    };
+    group_by_column_positions_of_tree(&tree)
+}
+
+pub fn group_by_column_positions_of_tree(tree: &serde_json::Value) -> Result<Vec<usize>, String> {
+    if tree["error"] == true {
+        return Err(format!(
+            "DuckDB cannot parse it: {}",
+            tree["error_message"].as_str().unwrap_or("")
+        ));
+    }
+    let ask = "declare group_by_column_positions";
+    let node = &tree["statements"][0]["node"];
+    if node["type"] != "SELECT_NODE" {
+        return Err(format!(
+            "{ask}; its group columns are not read from a {}",
+            node["type"].as_str().unwrap_or("statement")
+        ));
+    }
+    let list = |value: &serde_json::Value| value.as_array().cloned().unwrap_or_default();
+    let items = list(&node["select_list"]);
+    let groups = list(&node["group_expressions"]);
+    if node["aggregate_handling"] != "STANDARD_HANDLING" || list(&node["group_sets"]).len() > 1 {
+        return Err(format!(
+            "{ask}; GROUP BY ALL, ROLLUP, CUBE and GROUPING SETS are not read"
+        ));
+    }
+    let distinct = list(&node["modifiers"])
+        .iter()
+        .any(|modifier| modifier["type"] == "DISTINCT_MODIFIER");
+    if groups.is_empty() && !distinct {
+        return Ok(Vec::new());
+    }
+    if items.iter().any(|item| item["class"] == "STAR") {
+        return Err(format!(
+            "{ask}; a SELECT * with GROUP BY or DISTINCT is not read"
+        ));
+    }
+    if groups.is_empty() {
+        return Ok((0..items.len()).collect());
+    }
+    let mut aliases = BTreeMap::new();
+    for (position, item) in items.iter().enumerate() {
+        if let Some(alias) = item["alias"].as_str().filter(|alias| !alias.is_empty()) {
+            aliases.insert(alias.to_lowercase(), position);
+        }
+    }
+    let shapes: Vec<serde_json::Value> = items.iter().map(without_locations).collect();
+    let mut positions = std::collections::BTreeSet::new();
+    for group in &groups {
+        let column_names = list(&group["column_names"]);
+        if group["class"] == "CONSTANT"
+            && ["INTEGER", "BIGINT"].contains(&group["value"]["type"]["id"].as_str().unwrap_or(""))
+        {
+            if let Some(position) = group["value"]["value"]
+                .as_u64()
+                .and_then(|number| number.checked_sub(1))
+            {
+                positions.insert(position as usize);
+            }
+        } else if let Some(position) = (group["class"] == "COLUMN_REF" && column_names.len() == 1)
+            .then(|| column_names[0].as_str())
+            .flatten()
+            .and_then(|name| aliases.get(&name.to_lowercase()))
+        {
+            positions.insert(*position);
+        } else if let Some(position) = shapes
+            .iter()
+            .position(|shape| *shape == without_locations(group))
+        {
+            positions.insert(position);
+        }
+    }
+    if positions.is_empty() {
+        return Err(format!(
+            "{ask}; none of its GROUP BY keys is in its SELECT list"
+        ));
+    }
+    Ok(positions.into_iter().collect())
+}
+
+fn without_locations(node: &serde_json::Value) -> serde_json::Value {
+    match node {
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| *key != "query_location" && *key != "alias")
+            .map(|(key, value)| (key.clone(), without_locations(value)))
+            .collect(),
+        serde_json::Value::Array(values) => values.iter().map(without_locations).collect(),
+        value => value.clone(),
+    }
+}

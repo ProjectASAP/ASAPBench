@@ -37,7 +37,7 @@ approxbench system-bench write-throughput --help
 
 What to run comes from a run directory: the workloads, and the plans if a system runs planned queries.
 `scripts/plan-suite.sh` prepares a run directory from a suite.
-`scripts/one-shot-workload.sh` and `scripts/one-shot-clickbench.sh` prepare one and run every system for one-shot queries.
+`approxbench system-bench run` and `scripts/dataset_tools/clickbench_workload.py` prepare one and run every system for one-shot queries.
 `scripts/write-throughput-asapquery-precompute-engine.sh` measures the write throughput of an ASAPQuery precompute engine.
 
 ## Output

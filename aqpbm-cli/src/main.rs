@@ -26,7 +26,7 @@ use aqpbm_cli::cli::{Cli, Cmd, SketchBenchCmd, SystemBenchCmd};
 use aqpbm_cli::sketchbench;
 use aqpbm_cli::{
     atomic_costs_cmd, benchmark_external_cmd, derive_schedule_cmd, describe_schedule_cmd,
-    flatten_cmd, prepare_data_cmd,
+    flatten_cmd, prepare_data_cmd, run_cmd,
 };
 use clap::Parser;
 
@@ -52,6 +52,7 @@ fn main() -> Result<()> {
             SketchBenchCmd::Flatten(args) => flatten_cmd::run(args),
         },
         Cmd::SystemBench(command) => match command {
+            SystemBenchCmd::Run(args) => run_cmd::run(*args),
             SystemBenchCmd::PeriodicQueries(args) => {
                 benchmark_external_cmd::periodic_queries_cmd(*args)
             }
