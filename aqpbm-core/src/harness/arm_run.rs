@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use crate::harness::cgroup::{CgroupCpu, CgroupMemory, CgroupSource};
-use crate::harness::data::{workload_sample_chunks, DataError};
+use crate::harness::data::{workload_sample_chunks, DataError, PreparedDataLocation};
 use crate::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineError, EngineUnderTest, InstalledArm, MeasuredUsage,
     WorkloadSpec,
@@ -189,6 +189,7 @@ pub fn run_arm(
     engine: &dyn EngineUnderTest,
     workload: &WorkloadSpec,
     data_root: &Path,
+    prepared: &PreparedDataLocation,
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
@@ -236,6 +237,7 @@ pub fn run_arm(
             engine,
             workload,
             data_root,
+            prepared,
             arm,
             schedule,
             protocol,
@@ -249,6 +251,7 @@ pub fn run_arm(
             engine,
             workload,
             data_root,
+            prepared,
             arm,
             schedule,
             protocol,
@@ -374,6 +377,7 @@ fn steps_on_every_install_at_once(
     engine: &dyn EngineUnderTest,
     workload: &WorkloadSpec,
     data_root: &Path,
+    prepared: &PreparedDataLocation,
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
@@ -418,7 +422,7 @@ fn steps_on_every_install_at_once(
         answers.push((at_ms, last_answers));
         Ok(())
     };
-    for chunk in workload_sample_chunks(workload, data_root, schedule.refresh_ms)? {
+    for chunk in workload_sample_chunks(workload, data_root, prepared, schedule.refresh_ms)? {
         let chunk = chunk?;
         ingested_samples += chunk.samples.len() as u64;
         let mut call = 0;
@@ -455,6 +459,7 @@ fn steps_one_install_at_a_time(
     engine: &dyn EngineUnderTest,
     workload: &WorkloadSpec,
     data_root: &Path,
+    prepared: &PreparedDataLocation,
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
@@ -523,7 +528,7 @@ fn steps_one_install_at_a_time(
             answers.push((at_ms, step_answers.expect("one measured call")));
             Ok(())
         };
-        for chunk in workload_sample_chunks(workload, data_root, schedule.refresh_ms)? {
+        for chunk in workload_sample_chunks(workload, data_root, prepared, schedule.refresh_ms)? {
             let chunk = chunk?;
             ingested_samples += chunk.samples.len() as u64;
             let job = one_call.run_next_job(core, probe, load, clock, &mut || {

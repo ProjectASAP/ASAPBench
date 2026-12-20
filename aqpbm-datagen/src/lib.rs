@@ -518,6 +518,21 @@ mod tests {
     }
 
     #[test]
+    fn a_connected_domain_wider_than_its_chunk_is_refused() {
+        let labels = (0..4).map(|i| format!("c{i}")).collect::<Vec<_>>();
+        let spec = column(zipf(1_000_000, 1.1, 9), "i64");
+        let d = TableDescription {
+            column_num: 4,
+            column_label: labels.clone(),
+            column_spec: vec![spec; 4],
+            column_connected: vec![labels],
+            row_num: 10,
+        };
+        let err = d.generate().unwrap_err().to_string();
+        assert!(err.contains("at most 65536 of its 1000000 values"), "{err}");
+    }
+
+    #[test]
     fn a_connected_unbounded_distribution_is_refused() {
         let spec = column(normal(0.0, 1.0, 9), "f64");
         let d = TableDescription {

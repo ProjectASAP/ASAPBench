@@ -37,7 +37,12 @@ fn small_spec() -> WorkloadSpec {
 #[tokio::test(flavor = "current_thread")]
 async fn exact_distinct_count_equals_the_distinct_values_in_each_window() {
     let spec = small_spec();
-    let series = generate(&spec, std::path::Path::new(".")).unwrap();
+    let series = generate(
+        &spec,
+        std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
+    )
+    .unwrap();
     let arm = Arm {
         max_error: None,
         failure_probability: 0.01,
@@ -61,7 +66,12 @@ async fn exact_distinct_count_equals_the_distinct_values_in_each_window() {
 #[tokio::test(flavor = "current_thread")]
 async fn panes_built_at_ingestion_answer_as_the_query_time_reference() {
     let spec = small_spec();
-    let series = generate(&spec, std::path::Path::new(".")).unwrap();
+    let series = generate(
+        &spec,
+        std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
+    )
+    .unwrap();
     let arm = Arm {
         max_error: Some(0.05),
         failure_probability: 0.01,

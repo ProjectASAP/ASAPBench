@@ -12,7 +12,7 @@ use aqpbm_datagen::JsonLinesReader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::harness::data::{Sample, SeriesLabels};
+use crate::harness::data::{PreparedDataLocation, Sample, SeriesLabels};
 use crate::harness::engine::{DataFile, DataFileFormat, SeriesRegions};
 
 pub const PREPARED_FORMAT_VERSION: u32 = 1;
@@ -579,9 +579,17 @@ impl PreparedSet {
     pub fn open_prepared(
         data_files: &[DataFile],
         data_root: &Path,
-        options: &PrepareOptions,
+        location: &PreparedDataLocation,
     ) -> Result<PreparedSet> {
-        PreparedSet::prepare(data_files, data_root, &prepared_root(data_root), options)
+        let root = location
+            .root
+            .clone()
+            .unwrap_or_else(|| prepared_root(data_root));
+        let mut options = PrepareOptions::default();
+        if let Some(block_samples) = location.block_samples {
+            options.block_samples = block_samples;
+        }
+        PreparedSet::prepare(data_files, data_root, &root, &options)
     }
 
     fn check_overlaps_across_files(&self) -> Result<()> {

@@ -152,7 +152,11 @@ async fn main() -> Result<()> {
     };
     let exact = args.exact.as_deref().map(read_answers).transpose()?;
     let generated = Instant::now();
-    let series = workload_series(&spec, &args.data_root)?;
+    let series = workload_series(
+        &spec,
+        &args.data_root,
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
+    )?;
     let samples: usize = series.iter().map(|s| s.points.len()).sum();
     eprintln!(
         "generated {} samples in {} series in {:.1} s",

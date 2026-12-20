@@ -150,6 +150,7 @@ fn run_fake(run: &RunDirectory, only: Option<&[String]>) -> Result<Vec<EngineRun
         only,
         EngineRunSetup {
             data_root: std::path::Path::new("."),
+            prepared: &aqpbm_core::harness::data::PreparedDataLocation::default(),
             protocol: &protocol,
             core: 0,
             probe: &mut IdleProbe,
@@ -578,6 +579,7 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
             variant: "v1".into(),
         },
         std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap();
     let csv = report.summary_csv();
@@ -668,6 +670,7 @@ fn cpu_min_and_max_are_the_cheapest_and_dearest_whole_run() {
             variant: "v1".into(),
         },
         Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap();
     let row = &report.rows[0];
@@ -731,6 +734,7 @@ fn the_median_whole_run_lies_between_the_cheapest_and_dearest_run() {
             variant: "v1".into(),
         },
         Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap();
     let row = &report.rows[0];
@@ -781,6 +785,7 @@ fn without_harness_cpu_the_engine_counter_is_the_median_of_its_own_values() {
             variant: "v1".into(),
         },
         Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap();
     let row = &report.rows[0];
@@ -802,6 +807,7 @@ fn report_error(run: &RunDirectory, engine: &str, variant: &str) -> String {
             variant: variant.into(),
         },
         std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap_err()
     .to_string()
@@ -1028,7 +1034,13 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
     let mut w2 = result("e", "w2", "v", vec![(10_000, answers_of_sum())]);
     w2.ingested_samples = generated;
     put(&run, "e", "w2", "v", CellOutcome::Ran, Some(w2));
-    let report = report(&run, &ReportTruth::Declared, std::path::Path::new(".")).unwrap();
+    let report = report(
+        &run,
+        &ReportTruth::Declared,
+        std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
+    )
+    .unwrap();
     assert_eq!(report.truth, "declared");
     let distinct: Vec<_> = report
         .accuracy
@@ -1073,6 +1085,7 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
         &run,
         &ReportTruth::Declared,
         std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap_err()
     .to_string();
@@ -1134,6 +1147,7 @@ fn the_summary_has_a_processes_engine_memory_in_its_own_columns() {
             variant: "v1".into(),
         },
         std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap()
     .summary_csv();
@@ -1274,7 +1288,13 @@ fn a_workload_asking_each_query_from_its_own_window_answers_as_its_one_query_wor
             "{query}"
         );
     }
-    let report = report(&run, &ReportTruth::Declared, Path::new(".")).unwrap();
+    let report = report(
+        &run,
+        &ReportTruth::Declared,
+        Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
+    )
+    .unwrap();
     let scored = |workload: &str, query: &str| {
         report
             .accuracy
@@ -1314,6 +1334,7 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
         Some(&["v1".to_string()]),
         EngineRunSetup {
             data_root: Path::new("."),
+            prepared: &aqpbm_core::harness::data::PreparedDataLocation::default(),
             protocol: &protocol,
             core: 0,
             probe: probe.as_mut(),
@@ -1342,6 +1363,7 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
             variant: "v1".into(),
         },
         Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap()
     .summary_csv();

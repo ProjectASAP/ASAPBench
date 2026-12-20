@@ -94,7 +94,7 @@ pub fn query_polars_quantile_kll<T: PolarsColumnItem + 'static>(
         for v in items.iter() {
             sketch.0.update(v);
         }
-        sketch.0.finalize();
+        sketch.0.finalize_with(&probes);
         let probes = probes.clone();
         out.push(Box::new(move || {
             let mut answers = Vec::with_capacity(probes.len());

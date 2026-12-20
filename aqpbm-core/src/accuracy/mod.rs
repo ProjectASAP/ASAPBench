@@ -191,7 +191,13 @@ where
 pub fn scalar_error(truth: f64, answers: &[f64]) -> BTreeMap<String, f64> {
     let est = answers.first().copied().unwrap_or(0.0);
     let abs_err = (est - truth).abs();
-    let rel_err = if truth > 0.0 { abs_err / truth } else { 0.0 };
+    let rel_err = if est == truth {
+        0.0
+    } else if truth == 0.0 {
+        f64::INFINITY
+    } else {
+        abs_err / truth.abs()
+    };
     BTreeMap::from([
         ("truth".to_string(), truth),
         ("estimate".to_string(), est),
@@ -274,4 +280,20 @@ where
 pub(crate) fn table_of(titles: &[&str], data: Vec<ColumnData>) -> GeneratedTable {
     GeneratedTable::new(titles.iter().map(|t| (*t).to_string()).collect(), data)
         .expect("the test's columns are one length")
+}
+
+#[cfg(test)]
+mod scalar_error_tests {
+    use super::scalar_error;
+
+    #[test]
+    fn a_negative_truth_is_scored_by_its_magnitude() {
+        assert_eq!(scalar_error(-4.0, &[-3.0])["relative_error"], 0.25);
+    }
+
+    #[test]
+    fn a_miss_against_a_zero_truth_is_unbounded() {
+        assert_eq!(scalar_error(0.0, &[1.0])["relative_error"], f64::INFINITY);
+        assert_eq!(scalar_error(0.0, &[0.0])["relative_error"], 0.0);
+    }
 }

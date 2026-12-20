@@ -799,6 +799,7 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
             None,
             EngineRunSetup {
                 data_root: std::path::Path::new("."),
+                prepared: &aqpbm_core::harness::data::PreparedDataLocation::default(),
                 protocol: &protocol,
                 core: 0,
                 probe: probe.as_mut(),
@@ -819,6 +820,7 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
             variant: "equivalent-only".into(),
         },
         std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
     )
     .unwrap();
     println!("{}", report.summary_markdown());

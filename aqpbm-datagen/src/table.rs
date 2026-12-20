@@ -203,7 +203,19 @@ impl TableDescription {
                 }
             }
             match self.column_spec[head].distribution.domain() {
-                Some(domain) if domain.size > 0 => {}
+                Some(domain) if domain.size > 0 => {
+                    let width = u64::BITS as usize / group.len();
+                    if width < u64::BITS as usize && domain.size > 1u64 << width {
+                        return Err(DataGenError::BadParam(format!(
+                            "column_connected group {g}: {} columns share one 64-bit draw, \
+                             {width} bits each, so a column takes at most {} of its {} values; \
+                             narrow the domain or connect fewer columns",
+                            group.len(),
+                            1u64 << width,
+                            domain.size
+                        )));
+                    }
+                }
                 Some(_) => {
                     return Err(DataGenError::BadParam(format!(
                         "column_connected group {g}: the shared distribution needs a positive \

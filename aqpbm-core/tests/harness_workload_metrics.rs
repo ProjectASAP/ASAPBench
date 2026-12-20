@@ -79,7 +79,14 @@ fn the_metrics_generate_their_series_with_names_labels_and_values() {
     };
     assert_eq!(
         drawn(&series),
-        drawn(&workload_series(&workload, Path::new(".")).unwrap())
+        drawn(
+            &workload_series(
+                &workload,
+                Path::new("."),
+                &aqpbm_core::harness::data::PreparedDataLocation::default()
+            )
+            .unwrap()
+        )
     );
     let latency: Vec<_> = series
         .iter()
@@ -115,7 +122,14 @@ fn refresh_chunks_hold_every_metric_sample_in_time_order() {
     expected.sort();
     let mut seen = Vec::new();
     let mut ends = Vec::new();
-    for chunk in workload_sample_chunks(&workload, Path::new("."), 3000).unwrap() {
+    for chunk in workload_sample_chunks(
+        &workload,
+        Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        3000,
+    )
+    .unwrap()
+    {
         let chunk = chunk.unwrap();
         assert!(chunk
             .samples

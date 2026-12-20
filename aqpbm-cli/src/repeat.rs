@@ -116,8 +116,10 @@ fn across<'a>(
 }
 
 /// Collapse one measurement's per-process records into one. Timings recompute
-/// **across** repeats, each contributing its mean as one sample. Everything else
-/// comes from the first: deterministic, or a summary averaging would distort.
+/// **across** repeats, each contributing its mean as one sample. Marks are the
+/// union over repeats and the busy fractions and memory peaks the largest one, so a
+/// disturbed or heavier repeat stays visible. Everything else comes from the first:
+/// deterministic, or a summary averaging would distort.
 fn merge(records: Vec<Record>) -> Record {
     let repeats = records.len();
     let mut base = records[0].clone();
@@ -151,6 +153,21 @@ fn merge(records: Vec<Record>) -> Record {
             user_ms: user,
             sys_ms: sys,
         });
+    }
+    let larger = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    for other in records[1..].iter().filter_map(|r| r.bench.as_ref()) {
+        for mark in &other.marks {
+            if !bench.marks.contains(mark) {
+                bench.marks.push(mark.clone());
+            }
+        }
+        bench.core_busy_before_max = larger(bench.core_busy_before_max, other.core_busy_before_max);
+        bench.core_busy_after_max = larger(bench.core_busy_after_max, other.core_busy_after_max);
+        bench.rss_peak_kb = bench.rss_peak_kb.max(other.rss_peak_kb);
+        bench.heap_bytes_peak = bench.heap_bytes_peak.max(other.heap_bytes_peak);
     }
 
     base.runs = repeats;
@@ -321,6 +338,23 @@ mod tests {
             m.ci95.is_some(),
             "three independent processes support an interval"
         );
+    }
+
+    #[test]
+    fn marks_busy_fractions_and_peaks_cover_every_repeat() {
+        let mut later = record(101.0);
+        let b = later.bench.as_mut().expect("bench section");
+        b.marks = vec!["BusyAfter".into()];
+        b.core_busy_after_max = Some(0.5);
+        b.rss_peak_kb = Some(4096);
+        b.heap_bytes_peak = Some(131072);
+        let merged = merge(vec![record(100.0), later]);
+        let bench = merged.bench.expect("bench section");
+        assert_eq!(bench.marks, vec!["BusyAfter".to_string()]);
+        assert_eq!(bench.core_busy_before_max, Some(0.01));
+        assert_eq!(bench.core_busy_after_max, Some(0.5));
+        assert_eq!(bench.rss_peak_kb, Some(4096));
+        assert_eq!(bench.heap_bytes_peak, Some(131072));
     }
 
     /// One process is not an interval. `n == 1` is reachable because repeats

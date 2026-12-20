@@ -32,6 +32,11 @@ class ExactPlanErrorsTest(unittest.TestCase):
         self.assertEqual(rank_errors("r1", "uc", "sig", plain), [])
         self.assertEqual(len(relative_errors("r1", "uc", "sig", plain)), 1)
 
+    def test_an_error_against_an_exact_zero_gives_no_row(self):
+        approx = query("ratio", [answer(1000, 0.5, {"relative_error": None}),
+                                 answer(2000, 1.1, {"relative_error": 0.1})])
+        self.assertEqual([r["value"] for r in relative_errors("r1", "uc", "sig", approx)], [0.1])
+
 
 class Stage1Test(unittest.TestCase):
     def test_error_against_target_and_cost(self):

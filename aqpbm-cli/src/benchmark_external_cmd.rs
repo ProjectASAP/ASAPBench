@@ -12,6 +12,7 @@ use aqpbm_core::harness::benchmark_external::{
     check_dialects, read_workloads, report, run_engine, write_report, EngineRunSetup, ReportTruth,
 };
 use aqpbm_core::harness::cpu_frequency::{governors, HeldGovernor, LINUX_CPU_ROOT};
+use aqpbm_core::harness::data::PreparedDataLocation;
 use aqpbm_core::harness::engine::ArmSpec;
 use aqpbm_core::harness::engine::WorkloadSpec;
 use aqpbm_core::harness::machine::MachineDescription;
@@ -130,6 +131,16 @@ pub struct RunArgs {
         help = "Directory that imported tables' dataset paths are relative to"
     )]
     pub data_root: PathBuf,
+    #[arg(
+        long,
+        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+    )]
+    pub prepared_root: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+    )]
+    pub block_samples: Option<usize>,
     #[arg(
         long,
         value_enum,
@@ -365,6 +376,16 @@ pub struct ReportArgs {
         help = "Directory that imported tables' dataset paths are relative to"
     )]
     pub data_root: PathBuf,
+    #[arg(
+        long,
+        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+    )]
+    pub prepared_root: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+    )]
+    pub block_samples: Option<usize>,
 }
 
 pub fn run(args: BenchmarkExternalArgs) -> Result<()> {
@@ -598,6 +619,10 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
         only,
         EngineRunSetup {
             data_root: &args.data_root,
+            prepared: &PreparedDataLocation {
+                root: args.prepared_root.clone(),
+                block_samples: args.block_samples,
+            },
             protocol: &protocol,
             core: args.core,
             probe: probe.as_mut(),
@@ -620,7 +645,11 @@ fn report_cmd(args: ReportArgs) -> Result<()> {
     if truth == ReportTruth::Declared {
         workloads(&run_directory)?;
     }
-    let report = report(&run_directory, &truth, &args.data_root)?;
+    let prepared = PreparedDataLocation {
+        root: args.prepared_root.clone(),
+        block_samples: args.block_samples,
+    };
+    let report = report(&run_directory, &truth, &args.data_root, &prepared)?;
     write_report(&run_directory, &report)?;
     print!("{}", report.summary_markdown());
     Ok(())
