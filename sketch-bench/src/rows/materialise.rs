@@ -26,6 +26,13 @@ pub(super) fn peel_labeled<V: ColumnItem>(
     for (row, value) in values.into_iter().enumerate() {
         let mut key = String::new();
         for (column, labels) in labels.iter().enumerate() {
+            if labels[row].contains(';') {
+                return Err(RunError::Sketch(format!(
+                    "label {:?} in label column {column} contains ';', which this row uses to \
+                     join a record's labels into one key",
+                    labels[row],
+                )));
+            }
             if column > 0 {
                 key.push(';');
             }
@@ -147,4 +154,30 @@ pub(super) fn no_build_at(req: &Requirement, got: Dtype) -> RunError {
         req.library,
         got.name(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aqpbm_core::ColumnData;
+
+    #[test]
+    fn a_label_holding_the_join_separator_is_refused() {
+        let table = GeneratedTable::new(
+            vec!["host".into(), "value".into()],
+            vec![
+                ColumnData::String(vec!["a".into(), "b;c".into()]),
+                ColumnData::Float64(vec![1.0, 2.0]),
+            ],
+        )
+        .expect("table");
+        let value_column = ValueColumn {
+            index: 1,
+            key_offset: None,
+        };
+        let err = peel_labeled::<f64>(&value_column, table)
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains("\"b;c\""), "{err}");
+    }
 }

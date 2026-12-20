@@ -480,10 +480,12 @@ def merged_exact(reference, truth, name=VICTORIAMETRICS):
 def truth_errors(reference):
     out = {}
     for q in reference["queries"]:
-        errors = [a["exact_plan"]["relative_error"] for a in q.get("answers", []) if "exact_plan" in a]
-        if errors:
-            out[q["id"]] = {"max relative error": max(errors),
-                            "answers differing": sum(e > 1e-9 for e in errors), "answers": len(errors)}
+        compared = [a["exact_plan"]["relative_error"] for a in q.get("answers", []) if "exact_plan" in a]
+        errors = [e for e in compared if e is not None]
+        if compared:
+            out[q["id"]] = {"max relative error": "inf" if len(errors) < len(compared) else max(errors),
+                            "answers differing": sum(e > 1e-9 for e in errors) + len(compared) - len(errors),
+                            "answers": len(compared)}
     return out
 
 

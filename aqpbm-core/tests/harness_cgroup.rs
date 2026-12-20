@@ -331,6 +331,7 @@ fn an_arm_on_a_cgroup_server_records_cpu_memory_and_samples() {
         &engine,
         &workload,
         std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
         &arm,
         &schedule,
         &protocol,
@@ -420,6 +421,7 @@ fn installs_one_after_another_count_the_server_cpu_from_each_install() {
         &engine,
         &workload,
         std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
         &arm,
         &schedule,
         &protocol,
@@ -521,6 +523,7 @@ fn a_server_restarted_at_an_install_counts_from_its_new_group() {
             &engine,
             &workload,
             std::path::Path::new("."),
+            &aqpbm_core::harness::data::PreparedDataLocation::default(),
             &arm,
             &schedule,
             &Protocol {

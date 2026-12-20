@@ -560,7 +560,7 @@ pub const REGISTRY: &[SketchId] = &[
         algorithm: "kll",
         variant: "kll-cumulative-distribution",
         library: "polars",
-        description: "polars exact: 101-point quantile grid",
+        description: "polars exact: 101-point quantile grid, plus any --quantiles fraction off it",
         capability: Capability::Quantile,
         comparator: Some("rank-error"),
         operations: OperationMask::INSERT

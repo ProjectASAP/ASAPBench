@@ -80,6 +80,16 @@ struct Args {
         help = "Directory that imported tables' dataset paths are relative to"
     )]
     data_root: PathBuf,
+    #[arg(
+        long,
+        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+    )]
+    prepared_root: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+    )]
+    block_samples: Option<usize>,
 
     #[arg(
         long,
@@ -152,7 +162,14 @@ async fn main() -> Result<()> {
     };
     let exact = args.exact.as_deref().map(read_answers).transpose()?;
     let generated = Instant::now();
-    let series = workload_series(&spec, &args.data_root)?;
+    let series = workload_series(
+        &spec,
+        &args.data_root,
+        &aqpbm_core::harness::data::PreparedDataLocation {
+            root: args.prepared_root.clone(),
+            block_samples: args.block_samples,
+        },
+    )?;
     let samples: usize = series.iter().map(|s| s.points.len()).sum();
     eprintln!(
         "generated {} samples in {} series in {:.1} s",

@@ -12,7 +12,7 @@ use aqpbm_datagen::JsonLinesReader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::harness::data::{Sample, SeriesLabels};
+use crate::harness::data::{PreparedDataLocation, Sample, SeriesLabels};
 use crate::harness::engine::{DataFile, DataFileFormat, SeriesRegions};
 
 pub const PREPARED_FORMAT_VERSION: u32 = 1;
@@ -579,9 +579,17 @@ impl PreparedSet {
     pub fn open_prepared(
         data_files: &[DataFile],
         data_root: &Path,
-        options: &PrepareOptions,
+        location: &PreparedDataLocation,
     ) -> Result<PreparedSet> {
-        PreparedSet::prepare(data_files, data_root, &prepared_root(data_root), options)
+        let root = location
+            .root
+            .clone()
+            .unwrap_or_else(|| prepared_root(data_root));
+        let mut options = PrepareOptions::default();
+        if let Some(block_samples) = location.block_samples {
+            options.block_samples = block_samples;
+        }
+        PreparedSet::prepare(data_files, data_root, &root, &options)
     }
 
     fn check_overlaps_across_files(&self) -> Result<()> {
@@ -1112,6 +1120,25 @@ mod tests {
         r#"{"metric":{"__name__":"a","job":"x"},"values":[0.75],"timestamps":[500]}"#,
         "\n"
     );
+
+    #[test]
+    fn a_run_given_the_preparation_root_and_block_size_reuses_that_copy() {
+        let root = scratch("reused");
+        fs::write(root.join("day.jsonl"), DAY).unwrap();
+        let files = [data_file("day.jsonl", None)];
+        let prepared = root.join("prepared");
+        PreparedSet::prepare(&files, &root, &prepared, &small_options()).unwrap();
+        let copies = || fs::read_dir(&prepared).unwrap().count();
+        let before = copies();
+        let location = PreparedDataLocation {
+            root: Some(prepared.clone()),
+            block_samples: Some(small_options().block_samples),
+        };
+        PreparedSet::open_prepared(&files, &root, &location).unwrap();
+        assert_eq!(copies(), before);
+        assert!(!root.join(".asapbench-prepared").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn writes_time_ordered_blocks_and_reads_them_through_any_time() {

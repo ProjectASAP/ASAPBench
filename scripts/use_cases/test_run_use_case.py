@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import math
 import unittest
 
 from approx_rows import row
@@ -32,6 +33,11 @@ class ExactPlanErrorsTest(unittest.TestCase):
         self.assertEqual(rank_errors("r1", "uc", "sig", plain), [])
         self.assertEqual(len(relative_errors("r1", "uc", "sig", plain)), 1)
 
+    def test_a_miss_against_an_exact_zero_is_an_unbounded_error(self):
+        approx = query("ratio", [answer(1000, 0.5, {"relative_error": None}),
+                                 answer(2000, 1.1, {"relative_error": 0.1})])
+        self.assertEqual([r["value"] for r in relative_errors("r1", "uc", "sig", approx)], [math.inf, 0.1])
+
 
 class Stage1Test(unittest.TestCase):
     def test_error_against_target_and_cost(self):
@@ -54,6 +60,15 @@ class Stage1Test(unittest.TestCase):
                           out["exact peak raw sample bytes read at query"]), (0, 8000))
         self.assertEqual((out["planning ms"], out["exact planning ms"]), (300.0, 20.0))
         self.assertAlmostEqual(out["exact mean compile ms"], 1.0)
+
+
+    def test_an_unbounded_error_counts_as_over_the_target(self):
+        exact = query("ratio", [])
+        approx = query("ratio", [answer(1000, 0.5, {"relative_error": None})])
+        derived = [row(t, "low_level", "r1", {"query": "ratio"}, "relative_error", e, "ratio")
+                   for t, e in ((1000, math.inf), (2000, 0.02))]
+        out = stage1({"max_error": 0.05, "failure_probability": 0.01}, exact, approx, derived)
+        self.assertEqual((out["max error"], out["evaluations"], out["evaluations over target"]), (math.inf, 2, 1))
 
 
 class RolloutErrorsTest(unittest.TestCase):

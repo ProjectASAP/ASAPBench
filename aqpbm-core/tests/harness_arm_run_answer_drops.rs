@@ -174,6 +174,7 @@ fn answers_are_freed_outside_the_timed_window() {
         &MarkerEngine,
         &workload,
         std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
         &arm,
         &schedule,
         &Protocol::default(),

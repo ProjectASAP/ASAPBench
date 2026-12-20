@@ -517,6 +517,7 @@ impl SketchParams for CmsParams {
             && !in_algorithm(variant, "count-min-sketch-space-saving")
             && !in_algorithm(variant, "count-min-sketch-fold")
             && !in_algorithm(variant, "count-min-sketch-hyperloglog")
+            && !in_algorithm(variant, "count-min-sketch-heap")
     }
     fn canonical() -> Self {
         CmsParams {
@@ -1132,6 +1133,7 @@ mod tests {
         assert!(!CmsParams::owns("count-sketch"));
         assert!(!CmsParams::owns("topk-cms"));
         assert!(!CmsParams::owns("hydra-count-min-sketch"));
+        assert!(!CmsParams::owns("count-min-sketch-heap"));
 
         assert!(CountSketchParams::owns("count-sketch-fastpath-vector2d"));
         assert!(!CountSketchParams::owns("count-min-sketch"));

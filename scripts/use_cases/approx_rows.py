@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import json
+import math
 import os
 import re
 import shutil
@@ -85,7 +86,7 @@ def write_run(out_dir, run_id, use_case, rows, details=None, split=None):
         for name, file_rows in by_name.items():
             file_rows.sort(key=lambda r: r["time"])
             with open(os.path.join(path, f"{name}.json"), "w") as f:
-                json.dump(file_rows, f)
+                json.dump(non_finite_as_text(file_rows), f)
     times = [r["time"] for r in rows]
     entry = {"run_id": run_id, "use_case": use_case, "start": min(times), "end": max(times)}
     if details is not None:
@@ -93,7 +94,18 @@ def write_run(out_dir, run_id, use_case, rows, details=None, split=None):
     runs = [e for e in read_index(out_dir) if e["run_id"] != run_id] + [entry]
     runs.sort(key=lambda e: e["run_id"])
     with open(os.path.join(out_dir, "runs", INDEX), "w") as f:
-        json.dump(runs, f, indent=1)
+        json.dump(non_finite_as_text(runs), f, indent=1)
+
+
+
+def non_finite_as_text(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return "nan" if math.isnan(value) else "inf" if value > 0 else "-inf"
+    if isinstance(value, dict):
+        return {k: non_finite_as_text(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [non_finite_as_text(v) for v in value]
+    return value
 
 
 def read_index(out_dir):

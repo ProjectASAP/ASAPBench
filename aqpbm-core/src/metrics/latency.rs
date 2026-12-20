@@ -27,10 +27,11 @@ impl LatencyRecorder {
     pub fn new() -> Self {
         #[cfg(feature = "hdrhist")]
         {
-            // 1 ns → 10 s range, 3 significant figures. Covers
-            // every sketch-update latency we care about.
-            let hist = Histogram::<u64>::new_with_bounds(1, 10_000_000_000, 3)
+            // 1 ns → 10 s range, 3 significant figures, growing past
+            // 10 s rather than dropping a slower call.
+            let mut hist = Histogram::<u64>::new_with_bounds(1, 10_000_000_000, 3)
                 .expect("valid histogram bounds");
+            hist.auto(true);
             Self { hist }
         }
         #[cfg(not(feature = "hdrhist"))]
@@ -80,5 +81,20 @@ impl LatencyRecorder {
 impl Default for LatencyRecorder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, feature = "hdrhist"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_slower_than_ten_seconds_is_kept() {
+        let mut recorder = LatencyRecorder::new();
+        recorder.record_ns(100);
+        recorder.record_ns(20_000_000_000);
+        let snapshot = recorder.snapshot();
+        assert_eq!(snapshot.count, 2);
+        assert!(snapshot.max >= 20_000_000_000);
     }
 }

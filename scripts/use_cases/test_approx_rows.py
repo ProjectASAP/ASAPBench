@@ -60,6 +60,14 @@ class WriteRunTest(unittest.TestCase):
             self.assertEqual(read_index(out),
                              [{"run_id": "r1", "use_case": "uc", "start": 1000, "end": 2000}])
 
+    def test_an_unbounded_value_is_written_as_text(self):
+        with tempfile.TemporaryDirectory() as out:
+            write_run(out, "r1", "uc", [row(1000, "low_level", "r1", {}, "relative_error", float("inf"), "ratio")],
+                      details={"max_relative_error": {"q": float("inf")}})
+            with open(os.path.join(out, "runs", "r1", "low_level.json")) as f:
+                self.assertEqual(json.load(f)[0]["value"], "inf")
+            self.assertEqual(read_index(out)[0]["details"], {"max_relative_error": {"q": "inf"}})
+
     def test_rewrite_replaces_index_entry(self):
         with tempfile.TemporaryDirectory() as out:
             write_run(out, "r2", "uc", [sample("r2")])

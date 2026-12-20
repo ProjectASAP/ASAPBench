@@ -241,6 +241,17 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
              ask for one of them"
         );
     }
+    if args.repeat_experiment > 1 {
+        if let Some(metrics) = args.metrics.as_deref() {
+            if parse_mask(metrics)?.contains(MetricsMask::LATENCY) {
+                bail!(
+                    "--metrics latency cannot be combined with --repeat-experiment: each repeat \
+                     reports its own percentiles, and an average of percentiles from separate \
+                     processes is not a percentile of the calls they timed"
+                );
+            }
+        }
+    }
     let pretty = args.pretty_print && !repeat::is_child();
     if args.repeat_experiment > 1 && !repeat::is_child() {
         if args.flat {

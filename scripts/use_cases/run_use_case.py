@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -131,7 +132,7 @@ def unnamed(series):
 def exact_plan_errors(run_id, use_case, signal, approx_query, error, metric, unit):
     labels = {"use_case": use_case, "signal": signal, "query": approx_query["id"]}
     return [row(a["time"], "low_level", run_id, {**labels, **unnamed(a["series"])}, metric,
-                a["exact_plan"][error], unit)
+                math.inf if a["exact_plan"][error] is None else a["exact_plan"][error], unit)
             for a in approx_query["answers"] if error in a.get("exact_plan", {})]
 
 

@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::harness::cgroup::CgroupMemory;
-use crate::harness::data::SampleChunk;
+use crate::harness::data::{PreparedDataLocation, SampleChunk};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestAnswer, RequestError,
     RequestExchange, RequestSender, TransferredBytes, WorkloadSpec,
 };
-use crate::harness::prepared_data::{PrepareOptions, PreparedSet, ReadAhead};
+use crate::harness::prepared_data::{PreparedSet, ReadAhead};
 use crate::harness::protocol::{LoadProbe, Protocol};
 use crate::harness::schedule::{
     read_schedule, ScheduledRequest, ScheduledRunSettings, WrittenThrough,
@@ -912,6 +912,7 @@ pub fn run_scheduled(
     engine: &dyn EngineUnderTest,
     workload: &WorkloadSpec,
     data_root: &Path,
+    prepared: &PreparedDataLocation,
     arm: &ArmSpec,
     settings: &ScheduledRunSettings,
     protocol: &Protocol,
@@ -955,9 +956,8 @@ pub fn run_scheduled(
         )));
     };
     let through_ms = after_ms + duration_ms;
-    let set =
-        PreparedSet::open_prepared(&workload.data_files, data_root, &PrepareOptions::default())
-            .map_err(|error| setup(format!("{error:#}")))?;
+    let set = PreparedSet::open_prepared(&workload.data_files, data_root, prepared)
+        .map_err(|error| setup(format!("{error:#}")))?;
     let data_first_ms = set.span_ms().map(|(first, _)| first.max(after_ms + 1));
     let cursor = set
         .cursor(after_ms, through_ms)
@@ -1781,6 +1781,7 @@ mod tests {
             engine,
             workload,
             root,
+            &PreparedDataLocation::default(),
             &arm,
             settings,
             &protocol,

@@ -6,7 +6,7 @@
 //! `TimeSeriesDescription` on the left-open grid `(start, start + duration]`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aqpbm_datagen::{
@@ -202,9 +202,16 @@ pub fn workload_chunks(
     Ok(merged_by_end(per_record))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreparedDataLocation {
+    pub root: Option<PathBuf>,
+    pub block_samples: Option<usize>,
+}
+
 pub fn workload_sample_chunks(
     workload: &WorkloadSpec,
     data_root: &Path,
+    prepared: &PreparedDataLocation,
     refresh_ms: u64,
 ) -> Result<impl Iterator<Item = Result<SampleChunk, DataError>>, DataError> {
     let mut sources: Vec<ChunkSource> = Vec::with_capacity(workload.data.len() + 1);
@@ -215,7 +222,7 @@ pub fn workload_sample_chunks(
         if refresh_ms == 0 {
             return Err(DataError::ZeroRefresh);
         }
-        sources.push(data_file_chunks(workload, data_root, refresh_ms)?);
+        sources.push(data_file_chunks(workload, data_root, prepared, refresh_ms)?);
     }
     if !workload.metrics.is_empty() {
         if refresh_ms == 0 {
@@ -237,6 +244,7 @@ pub fn workload_sample_chunks(
 pub fn workload_series(
     workload: &WorkloadSpec,
     data_root: &Path,
+    prepared: &PreparedDataLocation,
 ) -> Result<Vec<Series>, DataError> {
     let mut out = Vec::new();
     for record in &workload.data {
@@ -258,7 +266,7 @@ pub fn workload_series(
         }
     }
     out.extend(metric_series(workload, data_root)?);
-    out.extend(data_file_series(workload, data_root)?);
+    out.extend(data_file_series(workload, data_root, prepared)?);
     Ok(out)
 }
 
@@ -273,11 +281,11 @@ fn data_files_error(workload: &WorkloadSpec, message: String) -> DataError {
 fn data_file_cursor(
     workload: &WorkloadSpec,
     data_root: &Path,
+    prepared: &PreparedDataLocation,
 ) -> Result<(crate::harness::prepared_data::SampleCursor, i64, i64), DataError> {
-    use crate::harness::prepared_data::{PrepareOptions, PreparedSet};
-    let set =
-        PreparedSet::open_prepared(&workload.data_files, data_root, &PrepareOptions::default())
-            .map_err(|error| data_files_error(workload, format!("{error:#}")))?;
+    use crate::harness::prepared_data::PreparedSet;
+    let set = PreparedSet::open_prepared(&workload.data_files, data_root, prepared)
+        .map_err(|error| data_files_error(workload, format!("{error:#}")))?;
     let (start_ms, duration_ms) = match (workload.start_ms, workload.duration_ms) {
         (Some(start_ms), Some(duration_ms)) => (start_ms, duration_ms),
         _ => {
@@ -298,9 +306,10 @@ fn data_file_cursor(
 fn data_file_chunks(
     workload: &WorkloadSpec,
     data_root: &Path,
+    prepared: &PreparedDataLocation,
     refresh_ms: u64,
 ) -> Result<ChunkSource, DataError> {
-    let (mut cursor, start_ms, through_ms) = data_file_cursor(workload, data_root)?;
+    let (mut cursor, start_ms, through_ms) = data_file_cursor(workload, data_root, prepared)?;
     let name = workload.name.clone();
     let mut end_ms = start_ms;
     Ok(Box::new(std::iter::from_fn(move || {
@@ -321,11 +330,15 @@ fn data_file_chunks(
 }
 
 #[cfg(feature = "import")]
-fn data_file_series(workload: &WorkloadSpec, data_root: &Path) -> Result<Vec<Series>, DataError> {
+fn data_file_series(
+    workload: &WorkloadSpec,
+    data_root: &Path,
+    prepared: &PreparedDataLocation,
+) -> Result<Vec<Series>, DataError> {
     if workload.data_files.is_empty() {
         return Ok(Vec::new());
     }
-    let (mut cursor, _, through_ms) = data_file_cursor(workload, data_root)?;
+    let (mut cursor, _, through_ms) = data_file_cursor(workload, data_root, prepared)?;
     let mut points: BTreeMap<Arc<SeriesLabels>, Vec<(i64, f64)>> = BTreeMap::new();
     loop {
         let samples = cursor
@@ -354,6 +367,7 @@ fn data_file_series(workload: &WorkloadSpec, data_root: &Path) -> Result<Vec<Ser
 fn data_file_chunks(
     workload: &WorkloadSpec,
     _data_root: &Path,
+    _prepared: &PreparedDataLocation,
     _refresh_ms: u64,
 ) -> Result<ChunkSource, DataError> {
     Err(data_files_error(
@@ -363,7 +377,11 @@ fn data_file_chunks(
 }
 
 #[cfg(not(feature = "import"))]
-fn data_file_series(workload: &WorkloadSpec, _data_root: &Path) -> Result<Vec<Series>, DataError> {
+fn data_file_series(
+    workload: &WorkloadSpec,
+    _data_root: &Path,
+    _prepared: &PreparedDataLocation,
+) -> Result<Vec<Series>, DataError> {
     if workload.data_files.is_empty() {
         return Ok(Vec::new());
     }
