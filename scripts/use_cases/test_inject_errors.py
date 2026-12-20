@@ -144,6 +144,9 @@ class InjectTest(unittest.TestCase):
         self.assertEqual(reached[0]["success_rate_canary"]["not_expressed"], 1)
         self.assertAlmostEqual(reached[0]["success_rate_canary"]["max"], 0.5)
 
+    def test_a_negative_exact_answer_is_scored_by_its_magnitude(self):
+        self.assertEqual(inject_errors.scalar_error(-4.0, -3.0)["relative_error"], 0.25)
+
     def test_rows_of_the_error_each_query_reached(self):
         exact = exact_document()
         injections = injections_of([0.1], (HIGH,), 1)

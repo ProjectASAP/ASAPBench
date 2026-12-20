@@ -179,7 +179,7 @@ class ExactTest(unittest.TestCase):
 
     def test_an_answer_against_an_exact_zero_counts_as_differing(self):
         out = truth_errors({"queries": [{"id": "a", "answers": answers((0.5, None), (1.1, 0.1))}]})
-        self.assertEqual(out, {"a": {"max relative error": 0.1, "answers differing": 2, "answers": 2}})
+        self.assertEqual(out, {"a": {"max relative error": "inf", "answers differing": 2, "answers": 2}})
 
     def test_the_reference_check_against_truth_is_named_after_the_role(self):
         reference = {"queries": [{"id": "a", "answers": answers((1.1, 0.1))}]}

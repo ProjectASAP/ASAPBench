@@ -36,16 +36,8 @@ impl GroundTruth for CardinalityGT {
     fn score(&self, truth: &f64, _probes: &[()], answers: &[f64]) -> BTreeMap<String, f64> {
         // Every answer is to the same question, so the first is the estimate
         // and the rest existed to make the timing readable.
-        let est = answers.first().copied().unwrap_or(0.0);
-        let abs_err = (est - truth).abs();
-        let rel_err = if *truth > 0.0 { abs_err / truth } else { 0.0 };
         // The null estimator answers 0, giving `relative_error = 1.0` exactly.
         // Any implementation scoring above 1.0 is worse than doing no work.
-        BTreeMap::from([
-            ("truth".to_string(), *truth),
-            ("estimate".to_string(), est),
-            ("absolute_error".to_string(), abs_err),
-            ("relative_error".to_string(), rel_err),
-        ])
+        crate::accuracy::scalar_error(*truth, answers)
     }
 }

@@ -100,7 +100,7 @@ def shifted_by_ratio(exact, error):
 def scalar_error(truth, estimate):
     absolute = abs(estimate - truth)
     return {"truth": truth, "estimate": estimate, "absolute_error": absolute,
-            "relative_error": absolute / truth if truth > 0 else 0.0}
+            "relative_error": absolute / abs(truth) if truth != 0 else 0.0}
 
 
 def injections_of(sizes, shapes, seeds):

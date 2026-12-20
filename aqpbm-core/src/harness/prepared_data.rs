@@ -1122,6 +1122,25 @@ mod tests {
     );
 
     #[test]
+    fn a_run_given_the_preparation_root_and_block_size_reuses_that_copy() {
+        let root = scratch("reused");
+        fs::write(root.join("day.jsonl"), DAY).unwrap();
+        let files = [data_file("day.jsonl", None)];
+        let prepared = root.join("prepared");
+        PreparedSet::prepare(&files, &root, &prepared, &small_options()).unwrap();
+        let copies = || fs::read_dir(&prepared).unwrap().count();
+        let before = copies();
+        let location = PreparedDataLocation {
+            root: Some(prepared.clone()),
+            block_samples: Some(small_options().block_samples),
+        };
+        PreparedSet::open_prepared(&files, &root, &location).unwrap();
+        assert_eq!(copies(), before);
+        assert!(!root.join(".asapbench-prepared").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn writes_time_ordered_blocks_and_reads_them_through_any_time() {
         let root = scratch("ordered");
         fs::write(root.join("day.jsonl"), DAY).unwrap();

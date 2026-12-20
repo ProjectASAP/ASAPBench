@@ -191,13 +191,7 @@ where
 pub fn scalar_error(truth: f64, answers: &[f64]) -> BTreeMap<String, f64> {
     let est = answers.first().copied().unwrap_or(0.0);
     let abs_err = (est - truth).abs();
-    let rel_err = if est == truth {
-        0.0
-    } else if truth == 0.0 {
-        f64::INFINITY
-    } else {
-        abs_err / truth.abs()
-    };
+    let rel_err = crate::harness::benchmark_external::relative_error(est, truth);
     BTreeMap::from([
         ("truth".to_string(), truth),
         ("estimate".to_string(), est),
