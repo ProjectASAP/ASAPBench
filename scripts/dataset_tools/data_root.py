@@ -1,14 +1,13 @@
-"""Where recorded datasets live: --data-root, else $ASAP_DATASETS, else datasets/ in the repository."""
+"""Where recorded datasets live: --data-root, else $ASAP_DATASETS, else datasets/ in the current directory."""
 
 import os
 import sys
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ENV = "ASAP_DATASETS"
 
 
 def default():
-    return os.environ.get(ENV) or os.path.join(REPO, "datasets")
+    return os.environ.get(ENV) or "datasets"
 
 
 def existing(path, root):

@@ -4,11 +4,11 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Measure the write throughput of an ASAPQuery precompute engine that is already
-running, with `approxbench benchmark-external write-throughput`: one
+running, with `approxbench system-bench write-throughput`: one
 measurement, open loop (the most the engine acknowledges) or at a target rate.
 Linux only: the engine's CPU and memory are read from /proc. Needs python3.
 
-  scripts/write-throughput-asapquery-precompute-engine.sh <engine-url> <engine-pid> <streaming-config> <run-directory>
+  scripts/write-throughput-asapquery-precompute-engine.sh [--approxbench <path>] <engine-url> <engine-pid> <streaming-config> <run-directory>
 
   engine-url        the engine's ingest address, e.g. http://127.0.0.1:8081
   engine-pid        the engine's process id; its CPU and memory are read from /proc
@@ -21,7 +21,7 @@ and windows of earlier writes and drops later samples at earlier event times
 while still acknowledging them.
 
 Environment (defaults in brackets):
-  APPROXBENCH                  the approxbench binary [approxbench]
+  APPROXBENCH                  the approxbench binary, unless --approxbench is given [approxbench]
   METRIC                       the metric written [the config's first aggregation's metric]
   LABELS                       its label names, space-separated [the config's metrics entry
                                for METRIC]; reading the config needs PyYAML, setting both does not
@@ -50,6 +50,11 @@ if [ $# -ge 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
   usage
   exit 0
 fi
+approxbench=${APPROXBENCH:-approxbench}
+if [ $# -ge 2 ] && [ "$1" = --approxbench ]; then
+  approxbench=$2
+  shift 2
+fi
 if [ $# -ne 4 ]; then
   usage >&2
   exit 2
@@ -61,8 +66,7 @@ command -v python3 >/dev/null || { echo "needs python3" >&2; exit 1; }
 [[ "$pid" =~ ^[0-9]+$ ]] || { echo "engine-pid must be one process id, got: $pid" >&2; exit 1; }
 [ -d "/proc/$pid" ] || { echo "no process $pid" >&2; exit 1; }
 
-approxbench=${APPROXBENCH:-approxbench}
-command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; set APPROXBENCH" >&2; exit 1; }
+command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; give --approxbench or set APPROXBENCH" >&2; exit 1; }
 if [ -n "${METRIC:-}" ] && [ -n "${LABELS:-}" ]; then
   metric=$METRIC
   labels=$LABELS
@@ -122,9 +126,9 @@ with open(path, "w") as file:
     json.dump(workload, file)
 PY
 
-command=("$(command -v "$approxbench")" benchmark-external write-throughput
+command=("$(command -v "$approxbench")" system-bench write-throughput
   --run-directory "$run"
-  --engine asapquery-precompute-engine
+  --system asapquery-precompute-engine
   --workload "$workload"
   --asapquery-precompute-engine-url "$url"
   --asapquery-precompute-engine-streaming-config "$config"

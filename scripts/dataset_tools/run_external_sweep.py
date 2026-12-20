@@ -9,6 +9,7 @@ windows can share one JSONL destination.
 import argparse
 import data_root
 import datetime as dt
+import os
 import subprocess
 import sys
 
@@ -27,8 +28,9 @@ def wire_time(value: dt.datetime) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="approxbench")
-    parser.add_argument("--workload-spec", required=True)
+    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
+                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
+    parser.add_argument("--external-table", required=True)
     parser.add_argument("--data-root", default=data_root.default())
     parser.add_argument("--start", required=True, help="UTC/RFC3339 sweep start")
     parser.add_argument("--end", required=True, help="UTC/RFC3339 sweep end")
@@ -55,10 +57,11 @@ def main() -> int:
     while cursor + dt.timedelta(seconds=args.window_seconds) <= end:
         window_end = cursor + dt.timedelta(seconds=args.window_seconds)
         command = [
-            args.binary,
-            "sketchbench",
-            "--workload-spec",
-            args.workload_spec,
+            args.approxbench,
+            "sketch-bench",
+            "run",
+            "--external-table",
+            args.external_table,
             "--data-root",
             args.data_root,
             "--window-start",

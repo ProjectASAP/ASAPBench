@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "System level: runs ASAPPlanner's plans on its executor (feature planeval), translates ASAPPlanner plan files for external engines, and adapts external systems (time series servers, one-shot SQL engines, write-only engines) as engines under test for approxbench benchmark-external."
+description = "System level: runs ASAPPlanner's plans on its executor (feature planeval), translates ASAPPlanner plan files for external engines, and adapts external systems (time series servers, one-shot SQL engines, write-only engines) as engines under test for approxbench system-bench."
 
 [features]
 default = []

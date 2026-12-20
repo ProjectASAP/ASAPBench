@@ -58,7 +58,7 @@ POLICY_TEXT = {
 
 def run_binary(binary, spec, out, flags):
     """Run planeval and return its output, with the process's peak resident memory and CPU time."""
-    cmd = [binary, "--spec", spec, "--out", out] + flags
+    cmd = [binary, "--workload", spec, "--output", out] + flags
     print("$ " + " ".join(cmd), file=sys.stderr)
     started = time.monotonic()
     proc = subprocess.Popen(cmd)
@@ -367,9 +367,9 @@ def main(argv=None):
         description="Run a use case through ASAPPlanner in process: the exact plan, then each approximate arm"
     )
     parser.add_argument("use_case", choices=sorted(USE_CASES))
-    parser.add_argument("--binary", default=os.path.join(REPO, "target", "release", "planeval"))
-    parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data"))
-    parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "planeval"))
+    parser.add_argument("--planeval", default=os.path.join(REPO, "target", "release", "planeval"))
+    parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data"))
+    parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "planeval"))
     parser.add_argument("--arm", action="append", help="repeatable; default every arm of the use case")
     parser.add_argument("--trials", type=int, default=1,
                         help="runs of each approximate arm, each with fresh sketch seeds")
@@ -377,7 +377,7 @@ def main(argv=None):
                         help="read the use case's recorded data from --data-root instead of generating it: its "
                              "_real spec, or with DATASET (e.g. caida-2019) its _real_<DATASET> spec")
     parser.add_argument("--data-root", default=data_root.default(),
-                        help=f"default ${data_root.ENV}, else datasets/ in the repository")
+                        help=f"default ${data_root.ENV}, else datasets/ in the current directory")
     parser.add_argument("--policy", action="append", choices=bounds.POLICIES,
                         help="repeatable; how a rule treats an answer whose error bound leaves its check open: "
                              "plain ignores the bound, bound takes no action, rerun asks the exact plan; "
@@ -403,8 +403,8 @@ def main(argv=None):
     for arm in args.arm or []:
         if arm not in case["arms"]:
             parser.error(f"arm {arm} is not one of {case['arms']}")
-    os.makedirs(args.raw_out, exist_ok=True)
-    exact_out = os.path.join(args.raw_out, f"{prefix}-exact.json")
+    os.makedirs(args.runs_root, exist_ok=True)
+    exact_out = os.path.join(args.runs_root, f"{prefix}-exact.json")
     with open(spec) as f:
         spec_doc = json.load(f)
     if real:
@@ -417,7 +417,7 @@ def main(argv=None):
               "--max-core-busy", str(args.max_core_busy)]
     if args.core is not None:
         extra += ["--core", str(args.core)]
-    exact = run_binary(args.binary, spec, exact_out, extra)
+    exact = run_binary(args.planeval, spec, exact_out, extra)
     for q in exact["queries"]:
         if "unsupported" in q:
             sys.exit(f"the exact plan of {q['id']} is unsupported: {q['unsupported']}")
@@ -429,12 +429,12 @@ def main(argv=None):
         arm_spec = spec
         if max_error is not None and set(policies) != {bounds.PLAIN}:
             widened = bounds.with_bound_queries(spec_doc, max_error)
-            arm_spec = os.path.join(args.raw_out, f"{prefix}-{arm}-spec.json")
+            arm_spec = os.path.join(args.runs_root, f"{prefix}-{arm}-spec.json")
             with open(arm_spec, "w") as f:
                 json.dump(widened, f)
         for trial in range(1, args.trials + 1):
             name = arm if trial == 1 else f"{arm}-trial{trial}"
-            approx = run_binary(args.binary, arm_spec, os.path.join(args.raw_out, f"{prefix}-{name}.json"),
+            approx = run_binary(args.planeval, arm_spec, os.path.join(args.runs_root, f"{prefix}-{name}.json"),
                                 arm_flags(arm) + extra + ["--exact", exact_out])
             approx["process"]["includes_bound_queries"] = arm_spec != spec
             widen = bounds.Widen(approx, max_error) if max_error is not None else None
@@ -443,7 +443,7 @@ def main(argv=None):
                     print(f"{run_name(prefix, arm, trial, policy)}: no plan has an error bound; not written",
                           file=sys.stderr)
                     continue
-                write_arm(args.data, case, prefix, arm, exact, approx, trial, policy,
+                write_arm(args.grafana_data, case, prefix, arm, exact, approx, trial, policy,
                           widen if policy != bounds.PLAIN else None, spec_doc)
 
 if __name__ == "__main__":

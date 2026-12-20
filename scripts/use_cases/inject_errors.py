@@ -281,9 +281,9 @@ def main(argv=None):
                     "and score each use case rule's decisions on them against the exact decisions"
     )
     parser.add_argument("use_case", choices=sorted(in_process.USE_CASES))
-    parser.add_argument("--binary", default=os.path.join(REPO, "target", "release", "planeval"))
-    parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data", "injected"))
-    parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "planeval"))
+    parser.add_argument("--planeval", default=os.path.join(REPO, "target", "release", "planeval"))
+    parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "injected"))
+    parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "planeval"))
     parser.add_argument("--size", type=float, action="append",
                         help="repeatable; error size: rank error for quantile queries, relative error for the "
                              f"others; default {', '.join(f'{s:g}' for s in SIZES)}")
@@ -295,7 +295,7 @@ def main(argv=None):
     parser.add_argument("--exact", help="planeval output of the exact run to inject into, instead of running "
                                         "planeval")
     parser.add_argument("--samples", help="with --exact: samples of the same spec written by planeval "
-                                          "--samples-out; needed when the use case has quantile queries")
+                                          "--samples-output; needed when the use case has quantile queries")
     args = parser.parse_args(argv)
     sizes = args.size or list(SIZES)
     if any(s < 0 for s in sizes):
@@ -315,11 +315,11 @@ def main(argv=None):
             exact = json.load(f)
         samples_path = args.samples
     else:
-        os.makedirs(args.raw_out, exist_ok=True)
-        samples_path = os.path.join(args.raw_out, f"{prefix}-samples.jsonl") if ranked else None
-        exact_out = os.path.join(args.raw_out, f"{prefix}-injected-exact.json")
-        exact = in_process.run_binary(args.binary, spec_path, exact_out, case.get("planeval_flags", [])
-                                      + (["--samples-out", samples_path] if samples_path else [])
+        os.makedirs(args.runs_root, exist_ok=True)
+        samples_path = os.path.join(args.runs_root, f"{prefix}-samples.jsonl") if ranked else None
+        exact_out = os.path.join(args.runs_root, f"{prefix}-injected-exact.json")
+        exact = in_process.run_binary(args.planeval, spec_path, exact_out, case.get("planeval_flags", [])
+                                      + (["--samples-output", samples_path] if samples_path else [])
                                       + in_process.ANSWERS_ONLY)
     for q in exact["queries"]:
         if "unsupported" in q:
@@ -334,7 +334,7 @@ def main(argv=None):
     for k, (size, shape, seed) in enumerate(injections):
         arm = {"injected_error": size, "shape": shape, "seed": seed,
                "error_metric": {q["id"]: "rank" if q["id"] in ranked else "relative" for q in exact["queries"]}}
-        run_id, fidelity = write_injected(args.data, case, prefix, exact,
+        run_id, fidelity = write_injected(args.grafana_data, case, prefix, exact,
                                           approx_document(exact, values[k], ranks[k], arm), spec)
         values[k] = ranks[k] = None
         achieved += reached_rows(run_id, injections[k], reached[k], ranked)
@@ -348,12 +348,12 @@ def main(argv=None):
                           "queries_not_expressed": flagged_queries(read, reached[k], "not_expressed"),
                           "queries_capped": flagged_queries(read, reached[k], "capped")})
         print(f"{run_id}: written", file=sys.stderr)
-    out = os.path.join(args.data, f"{prefix}-injected.csv")
+    out = os.path.join(args.grafana_data, f"{prefix}-injected.csv")
     with open(out, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=TABLE_FIELDS)
         writer.writeheader()
         writer.writerows(table)
-    queries_out = os.path.join(args.data, f"{prefix}-injected-queries.csv")
+    queries_out = os.path.join(args.grafana_data, f"{prefix}-injected-queries.csv")
     with open(queries_out, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(achieved[0]))
         writer.writeheader()

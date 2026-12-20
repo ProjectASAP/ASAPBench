@@ -65,9 +65,9 @@ class ArmsTest(unittest.TestCase):
                 mock.patch.object(run_use_case_on_systems, "own_cgroup_available", lambda: True), \
                 mock.patch.object(run_use_case_on_systems.in_process, "run_binary", planeval):
             with self.assertRaises(Planned):
-                run_use_case_on_systems.main(["2", "--arm", "raw-eps0.01", "--raw-out", root])
+                run_use_case_on_systems.main(["2", "--arm", "raw-eps0.01", "--runs-root", root])
             with self.assertRaises(SystemExit):
-                run_use_case_on_systems.main(["2", "--arm", "raw-eps0.5", "--raw-out", root])
+                run_use_case_on_systems.main(["2", "--arm", "raw-eps0.5", "--runs-root", root])
 
 
 class RawStoreTest(unittest.TestCase):

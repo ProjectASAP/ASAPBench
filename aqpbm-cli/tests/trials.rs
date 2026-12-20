@@ -29,7 +29,8 @@ const PARETO_F64: &[&str] = &[
 fn approxbench(variant: &str, config: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_approxbench"))
         .args([
-            "sketchbench",
+            "sketch-bench",
+            "run",
             "--variant",
             variant,
             "--library",
@@ -180,7 +181,12 @@ fn a_fresh_trial_reruns_from_its_own_descriptor() {
         let rerun = records(
             variant,
             config,
-            &["--spec", spec.to_str().unwrap(), "--dtype", dtype],
+            &[
+                "--generated-table",
+                spec.to_str().unwrap(),
+                "--dtype",
+                dtype,
+            ],
         );
         assert_eq!(rerun.len(), 1);
         assert_eq!(rerun[0]["bench"]["accuracy"], last["bench"]["accuracy"]);

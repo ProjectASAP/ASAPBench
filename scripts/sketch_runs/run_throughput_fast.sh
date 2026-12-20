@@ -28,8 +28,12 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+approxbench=${APPROXBENCH:-approxbench}
+if [[ "${1:-}" == "--approxbench" ]]; then
+    approxbench=$2
+    shift 2
+fi
+command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; give --approxbench or set APPROXBENCH" >&2; exit 1; }
 
 PIN_CORE="${PIN_CORE:-2}"
 LOCK_FREQUENCY="${LOCK_FREQUENCY:-0}"
@@ -61,11 +65,7 @@ config_for() {
 # scripts/archive/build_pgo.sh and docs/archive/PGO.md; with
 # asap_sketchlib 0.2.2 the inline hint inside the hash dispatch
 # delivers the same FixedMatrix specialization without PGO.
-BIN_PATH="${REPO_ROOT}/target/release/approxbench"
-if [[ ! -x "${BIN_PATH}" ]]; then
-    echo "building approxbench (release)..." >&2
-    (cd "${REPO_ROOT}" && cargo build --release -p aqpbm-cli >&2)
-fi
+BIN_PATH="$(command -v "$approxbench")"
 
 # --- environment lock-down ---
 restore=()
@@ -115,7 +115,7 @@ run_one() {
     taskset -c "${PIN_CORE}" bash -c "
 end=\$((SECONDS+${WARMUP_SECONDS}))
 while [ \$SECONDS -lt \$end ]; do :; done
-exec '${BIN_PATH}' sketchbench \
+exec '${BIN_PATH}' sketch-bench run \
   --core '${PIN_CORE}' \
   --variant '${variant}' \
   --library '${impl}' \

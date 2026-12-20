@@ -174,7 +174,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
             let Some(command) = self.restart_command.as_deref() else {
                 return Err(EngineError(
                     "ASAPQuery-backend keeps every sample written to it: restart the server before \
-                     the next arm, and run this engine with --warmup 0 --runs 1, or give \
+                     the next arm, and run this engine with --warmup-runs 0 --runs 1, or give \
                      --asapquery-backend-restart-command"
                         .into(),
                 ));
@@ -315,7 +315,7 @@ pub fn periodic_queries(
         && options.asapquery_backend_restart_command.is_none()
     {
         anyhow::bail!(
-            "engine asapquery-backend runs one arm per server start: pass --warmup 0 --runs 1, or give --asapquery-backend-restart-command"
+            "engine asapquery-backend runs one arm per server start: pass --warmup-runs 0 --runs 1, or give --asapquery-backend-restart-command"
         );
     }
     check_speed(options.speed)?;

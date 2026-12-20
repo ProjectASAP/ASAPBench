@@ -5,7 +5,7 @@ This is a roadmap about how `sketch-bench` is executed.
 In this document, the following is the example usage:
 
 ```sh
-% ./target/release/approxbench sketchbench \
+% ./target/release/approxbench sketch-bench run \
       --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
       --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
       --runs 10 --warmup-runs 3 \
@@ -22,7 +22,7 @@ cargo build --release
 
 ### sketchbench
 
-User starts from specifying `sketchbench`.
+User starts from specifying `sketch-bench run`.
 Command group refers to benchmark against wrappers defined in `sketch-bench`.
 
 ### Sketch Instance
@@ -107,7 +107,7 @@ More detail about `aqpbm-core` can be found at [aqpbm-core](./aqpbm-core.md).
 ## Output
 
 The result is one JSON record per measurement, printed on screen.
-`--report <file>` appends it to a JSONL file instead, and `--pretty-print` prints it on several lines.
+`--output <file>` appends it to a JSONL file instead, and `--pretty-print` prints it on several lines.
 
 The fields to look at:
 

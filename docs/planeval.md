@@ -77,7 +77,7 @@ It reads another system's answers (in `planeval`'s output layout) and scores the
 `--score-answers` needs `--exact`.
 `scripts/use_cases/run_use_case_on_systems.py` uses this to score VictoriaMetrics and ASAPQuery-backend.
 
-`--samples-out <file>` also writes every generated series, so another system can be fed the same samples.
+`--samples-output <file>` also writes every generated series, so another system can be fed the same samples.
 
 ## Fidelity
 

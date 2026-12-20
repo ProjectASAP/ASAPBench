@@ -9,8 +9,8 @@
 # (algorithm, workload) in output/profiles/, plus a combined all.jsonl.
 #
 # Usage:
-#   scripts/sketch_runs/run_profiles.sh             # build + run everything
-#   scripts/sketch_runs/run_profiles.sh --no-build  # skip cargo build
+#   scripts/sketch_runs/run_profiles.sh                          # approxbench from $APPROXBENCH, else PATH
+#   scripts/sketch_runs/run_profiles.sh --approxbench <path>     # this approxbench
 #   ALGORITHMS="hyperloglog kll" scripts/sketch_runs/run_profiles.sh  # subset of algorithms
 #
 # ── Key JSONL fields for analysis ──────────────────────────────
@@ -56,12 +56,13 @@
 
 set -euo pipefail
 
-BUILD=1
-if [[ "${1:-}" == "--no-build" ]]; then
-    BUILD=0
+approxbench=${APPROXBENCH:-approxbench}
+if [[ "${1:-}" == "--approxbench" ]]; then
+    approxbench=$2
+    shift 2
 fi
-
-BINARY=./target/release/approxbench
+command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; give --approxbench or set APPROXBENCH" >&2; exit 1; }
+BINARY=$(command -v "$approxbench")
 ALGORITHMS_DEFAULT="hyperloglog kll count-min-sketch count-sketch"
 
 # The variant and the three configs each algorithm is profiled at.
@@ -89,16 +90,6 @@ SEED=42
 OUT_DIR=output/profiles
 mkdir -p "$OUT_DIR"
 
-if [[ $BUILD -eq 1 ]]; then
-    echo "==> Building approxbench (release)..."
-    cargo build -p aqpbm-cli --release
-fi
-
-if [[ ! -x "$BINARY" ]]; then
-    echo "ERROR: $BINARY not found. Run without --no-build." >&2
-    exit 1
-fi
-
 # Truncate existing output files so reruns don't append duplicates
 # (the CLI opens with O_APPEND; clean slate on each script run).
 for ALGORITHM in $ALGORITHMS; do
@@ -118,18 +109,18 @@ bench() {
     for config in "${configs[@]}"; do
         echo ""
         echo "─── $algorithm / $label / $config ───────────────────────────────────"
-        "$BINARY" sketchbench \
+        "$BINARY" sketch-bench run \
             --variant  "$variant" --library asap_sketchlib --config "$config" \
             --runs      "$RUNS" \
             --warmup-runs "$WARMUP" \
             --core      "$PIN_CORE" \
             --operations insert --metrics throughput,cpu,memory \
-            --report    "$OUT_DIR/${algorithm}_${label}.jsonl" \
+            --output    "$OUT_DIR/${algorithm}_${label}.jsonl" \
             "$@"
-        "$BINARY" sketchbench \
+        "$BINARY" sketch-bench run \
             --variant  "$variant" --library asap_sketchlib --config "$config" \
             --operations query --metrics accuracy \
-            --report    "$OUT_DIR/${algorithm}_${label}.jsonl" \
+            --output    "$OUT_DIR/${algorithm}_${label}.jsonl" \
             "$@"
     done
 }

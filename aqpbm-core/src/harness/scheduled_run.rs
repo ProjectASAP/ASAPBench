@@ -927,7 +927,7 @@ pub fn run_scheduled(
         .ok_or_else(|| setup(format!("workload {} has no schedule", workload.name)))?;
     if protocol.warmup_runs + protocol.measured_runs != 1 {
         return Err(setup(
-            "a scheduled run installs the arm once: pass --warmup 0 --runs 1",
+            "a scheduled run installs the arm once: pass --warmup-runs 0 --runs 1",
         ));
     }
     if settings.senders == 0 {

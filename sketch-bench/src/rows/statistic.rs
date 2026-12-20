@@ -440,7 +440,7 @@ where
                 &group_columns(req, value_column)?,
                 value_column.index,
             )
-            .map_err(|e| RunError::Sketch(format!("--per-group-out: {e}")))?;
+            .map_err(|e| RunError::Sketch(format!("--per-group-output: {e}")))?;
             per_group_written(score, per_group, shapes, path, req.trial)?
         }
         None => score,
@@ -528,7 +528,7 @@ fn per_group_written<A: 'static>(
     trial: Option<u64>,
 ) -> Result<Score<A>, RunError> {
     let fail =
-        |e: std::io::Error| RunError::Sketch(format!("--per-group-out {}: {e}", path.display()));
+        |e: std::io::Error| RunError::Sketch(format!("--per-group-output {}: {e}", path.display()));
     let start = std::fs::metadata(path).map_err(fail)?.len();
     let path = path.to_path_buf();
     Ok(Rc::new(move |answers: &[A]| {
@@ -565,7 +565,7 @@ fn per_group_written<A: 'static>(
                 file.seek(std::io::SeekFrom::Start(start))?;
                 file.write_all(csv.as_bytes())
             });
-        written.unwrap_or_else(|e| panic!("--per-group-out {}: {e}", path.display()));
+        written.unwrap_or_else(|e| panic!("--per-group-output {}: {e}", path.display()));
         score(answers)
     }))
 }

@@ -23,13 +23,13 @@ The binary is `target/release/approxbench`.
 Compares: how fast a HyperLogLog from `asap_sketchlib` takes 1M Zipf keys, and how far its distinct count is from the exact count.
 
 ```sh
-./target/release/approxbench sketchbench \
+./target/release/approxbench sketch-bench run \
     --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
     --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
     --runs 10 --warmup-runs 3 \
     --operations insert --metrics throughput,memory --flat --pretty-print
 
-./target/release/approxbench sketchbench \
+./target/release/approxbench sketch-bench run \
     --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
     --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
     --operations query --metrics accuracy --flat --pretty-print
@@ -39,7 +39,7 @@ What to expect: one JSON record per command. The first has `insert_throughput_it
 
 | Flag | Meaning |
 |---|---|
-| `--variant`, `--library` | which sketch, from which library; `--list-impls` lists every pair |
+| `--variant`, `--library` | which sketch, from which library; `sketch-bench list` lists every pair |
 | `--config` | the sketch's parameters; `hyperloglog` takes `lg_k`, log2 of the register count |
 | `--dataset`, `--size`, `--zipf-s`, `--cardinality` | the generated data: distribution, row count, skew, key space |
 | `--dtype` | item type: `i64`, `u64`, `f64` or `string` |
@@ -52,9 +52,9 @@ What to expect: one JSON record per command. The first has `insert_throughput_it
 Compares: the cost of Hydra with UnivMon cells, which keeps one UnivMon for every subset of a record's labels, on insert and on merging 8 shards.
 
 ```sh
-./target/release/approxbench sketchbench \
+./target/release/approxbench sketch-bench run \
     --variant hydra-univmon-cardinality --library asap_sketchlib \
-    --spec configs/datagen/hydra_univmon_columns.yaml --dtype i64 \
+    --generated-table configs/datagen/hydra_univmon_columns.yaml --dtype i64 \
     --config "rows=2 cols=8 cell_heap_size=1000 cell_sketch_row=5 cell_sketch_col=2048 cell_layer_size=8" \
     --operations insert,merge --metrics throughput \
     --merge-shards 8 --runs 5 --warmup-runs 2 --flat --pretty-print
@@ -64,7 +64,7 @@ What to expect: `insert_throughput_items_per_sec` (about 2.3×10^5 records/s), `
 
 | Flag | Meaning |
 |---|---|
-| `--spec` | a YAML table description instead of `--dataset`: label columns, then the value column |
+| `--generated-table` | a YAML table description instead of `--dataset`: label columns, then the value column |
 | `--config` | `rows`, `cols`: the Hydra grid; `cell_*`: each UnivMon cell |
 | `--merge-shards`, `--merge-split` | how many shards merge folds, and how the stream is cut (`contiguous` or `interleaved`) |
 | `--group-columns` | which label columns a group is taken over; default `0` |
@@ -101,7 +101,7 @@ python3 scripts/use_cases/run_use_case_on_systems.py 5 \
     --backend-dir ~/asapquery-backend/target/release
 ```
 
-What to expect: one directory per arm under `target/grafana-data/phase3/runs/` (use case 5 has 4 arms, one per error target), which the phase 3 Grafana dashboards read (`tools/grafana/run.sh --phase 3`). It also prints, per arm, how many queries the backend supports and how many failed. Use case 5 takes about 10 minutes.
+What to expect: one directory per arm under `target/grafana-data/on-systems/runs/` (use case 5 has 4 arms, one per error target), which the phase 3 Grafana dashboards read (`tools/grafana/run.sh --phase on-systems`). It also prints, per arm, how many queries the backend supports and how many failed. Use case 5 takes about 10 minutes.
 
 Before the run:
 

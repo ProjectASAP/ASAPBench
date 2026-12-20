@@ -7,8 +7,8 @@ Ideally, this document can help reduce potential confusion in other docs.
 
 The benchmark has two levels, and one study built on the system level.
 
-- **Operator level**: one sketch instance, measured on data the benchmark generates. Crate `sketch-bench`, run through `approxbench sketchbench`.
-- **System level**: queries run on a data processing system, measured by the harness. Crate `system-bench`, run through `approxbench benchmark-external`.
+- **Operator level**: one sketch instance, measured on data the benchmark generates. Crate `sketch-bench`, run through `approxbench sketch-bench run`.
+- **System level**: queries run on a data processing system, measured by the harness. Crate `system-bench`, run through `approxbench system-bench`.
 - **Use-case study**: five applications whose decisions depend on query answers, run on in-process plans (`planeval`) and on systems. Crate `usecase-study` and `scripts/use_cases/`.
 
 | Crate | What it holds |
@@ -22,7 +22,7 @@ The benchmark has two levels, and one study built on the system level.
 
 ## Operator level
 
-Terms of the sketch benchmark (`sketch-bench`, `approxbench sketchbench`).
+Terms of the sketch benchmark (`sketch-bench`, `approxbench sketch-bench run`).
 
 ### Metrics
 
@@ -173,7 +173,7 @@ Sketch names follow the papers' names (`count-min-sketch`, `hyperloglog`, `ddske
 ### Row and registry
 
 - `row`: the function that builds a variant's wrapper and runs the asked operations on it (`sketch-bench/src/rows/`).
-- `registry`: the list of every `SketchId` (`sketch-bench/src/registry.rs`); `approxbench sketchbench --list-impls` prints it.
+- `registry`: the list of every `SketchId` (`sketch-bench/src/registry.rs`); `approxbench sketch-bench list` prints it.
 
 ### Hydra and subpopulation
 
@@ -188,12 +188,12 @@ Sketch names follow the papers' names (`count-min-sketch`, `hyperloglog`, `ddske
 
 ### Record
 
-- `record`: one JSON result of `approxbench sketchbench`; `schema_version` names its layout.
+- `record`: one JSON result of `approxbench sketch-bench run`; `schema_version` names its layout.
 - `flat record`: every measurement of one run in one JSON object (`--flat`).
 
 ## System level
 
-Terms of the harness (`aqpbm_core::harness`) and of `approxbench benchmark-external`.
+Terms of the harness (`aqpbm_core::harness`) and of `approxbench system-bench`.
 
 ### Workload
 
@@ -226,7 +226,7 @@ Terms of the harness (`aqpbm_core::harness`) and of `approxbench benchmark-exter
 - `engine time` and `harness time`: the time the engine reports for itself, and the wall time the harness measures around the call.
 - `first run` and `hot runs`: the first run of a one-shot query, and the runs after it; with `COLD_FIRST_RUN=1` the first run follows an engine restart and a dropped page cache.
 - `truth` and `baseline`: in a one-shot report, the configuration answers are compared with, and the configurations speedups are computed over.
-- `write throughput`: acknowledged samples per second while concurrent writers load an engine (`benchmark-external write-throughput`).
+- `write throughput`: acknowledged samples per second while concurrent writers load an engine (`system-bench write-throughput`).
 
 ## Use-case study
 

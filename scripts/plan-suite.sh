@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepare a benchmark-external run directory from a suite: copy each workload and
+# Prepare a system-bench periodic-queries run directory from a suite: copy each workload and
 # plan it once per variant with ASAPPlanner's `asap_planner --plan-file`.
 #
 #   scripts/plan-suite.sh <suite-dir> <run-directory>

@@ -18,7 +18,7 @@ queries read Pareto data (`--dataset pareto`, at `--dtype f64` or `i64`).
 ## Definition of N_sat
 
 Accuracy is scored once, after the full stream, so each checkpoint N is a
-separate `approxbench sketchbench --size N` run. For checkpoints
+separate `approxbench sketch-bench run --size N` run. For checkpoints
 `N_1 < ... < N_m` (log-spaced, `--per-decade` per decade) the error at each
 N is averaged over `--seeds` seeds, giving `e_1 .. e_m` with standard errors
 `se_1 .. se_m`.
@@ -75,12 +75,12 @@ k=50, alpha=0.005).
 At the final N of each point one extra run
 (`--operations insert,query,merge --metrics throughput,cpu,memory
 --merge-shards 16 --runs 3 --warmup-runs 1 --flat`) records insert, merge and
-query CPU seconds (user + sys) and `memory_bytes`. `BENCH_WARMUP_SECS`
+query CPU seconds (user + sys) and `memory_bytes`. `--cpu-warmup-seconds`
 defaults to 0, so these costs are indicative. The optimizer's costs come
 from `--phase optimizer-cost`: each configuration once, serially, at Zipf
 θ = 1.1 over 1e4 keys (Pareto `a` = 2 for quantiles) and 1e6 items, with 5
 runs after 3 warm-ups and one accuracy pass, reduced by `approxbench
-atomic-costs` to `rqe_atomic_costs.json` (#174). Top-k configs are measured at heaps 32, 128, 512 and
+sketch-bench atomic-costs` to `rqe_atomic_costs.json` (#174). Top-k configs are measured at heaps 32, 128, 512 and
 2048 (`TOPK_HEAPS`, `heap=`): a deployment merging `m` windows keeps `m · k`
 and rqe-optimizer interpolates between them. The accuracy grid measures top-k
 at each k in `--topk-ks`, at a heap of k. Put it under the curves'
@@ -320,7 +320,7 @@ Inner cells are the canonical ones, except UnivMon's (`HYDRA_UNIVMON_CELL`,
 3 × 16384 grid 32 GB. A study seed `s` rewrites the spec's `row_num` and adds
 `1000·(s − 1)` to every seed, so seed 1 is the file as written.
 
-Each run asks one grouping with `--group-columns` and `--per-group-out`, and
+Each run asks one grouping with `--group-columns` and `--per-group-output`, and
 adds one row to `hydra_saturation.csv`: `variant, statistic, config, R, W,
 dataset, group_columns` (label names joined by `,`, in schema order; quoted),
 `schema_width, records, fanned_mass, merge_shards, merge_split` (empty for

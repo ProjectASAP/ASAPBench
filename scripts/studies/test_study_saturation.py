@@ -174,7 +174,7 @@ def fake_binary(d):
 class AccuracyPhaseTest(unittest.TestCase):
     def run_study(self, d, points_csv):
         return subprocess.run([
-            sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+            sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
             "--phase", "accuracy", "--families", "cardinality", "--one-config",
             "--thetas", "0,1.0", "--cardinalities", "1000", "--n-max", "1e6",
             "--per-decade", "1", "--no-cost-shape", "--seeds", "2", "--points-from", points_csv,
@@ -205,7 +205,7 @@ class MergeCurveTest(unittest.TestCase):
     def test_one_row_per_shard_count_and_one_is_the_plain_query(self):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "accuracy", "--families", "cardinality", "--one-config",
                 "--thetas", "1.0", "--cardinalities", "1000", "--n-max", "1e4",
                 "--per-decade", "1", "--no-cost-shape", "--seeds", "2", "--merge-shards-list", "4,1",
@@ -220,7 +220,7 @@ class MergeCurveTest(unittest.TestCase):
     def test_without_the_flag_there_is_no_merge_curve(self):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "accuracy", "--families", "cardinality", "--one-config",
                 "--thetas", "1.0", "--cardinalities", "1000", "--n-max", "1e4",
                 "--per-decade", "1", "--no-cost-shape", "--seeds", "1",
@@ -244,7 +244,7 @@ class ResumeTest(unittest.TestCase):
                       + [["cardinality", "hyperloglog", "lg_k=12", "zipf", 2.0, 1000, n, 0.7, 0]
                          for n in ns])
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "accuracy", "--families", "cardinality", "--one-config",
                 "--thetas", "0,1.0", "--cardinalities", "1000", "--n-max", "1e6",
                 "--per-decade", "1", "--no-cost-shape", "--seeds", "2", "--resume",
@@ -276,7 +276,7 @@ class ResumeTest(unittest.TestCase):
                       [row + [0.0, 1000, n, m, 0.5, 0] for n in ns for m in (1, 4)]
                       + [row + [1.0, 1000, ns[0], 4, 0.9, 0]] * 2)
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "accuracy", "--families", "cardinality", "--one-config",
                 "--thetas", "0,1.0", "--cardinalities", "1000", "--n-max", "1e6",
                 "--per-decade", "1", "--no-cost-shape", "--seeds", "2", "--merge-shards-list", "1,4",
@@ -303,7 +303,7 @@ class CostPhaseTest(unittest.TestCase):
             write_csv(points, ["sketch", "config", "dist", "param", "cardinality"],
                       [["count-min-sketch-fastpath-vector2d", c, "zipf", 1.0, 1000] for c in configs])
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "cost", "--families", "frequency", "--thetas", "1.0",
                 "--cardinalities", "1000", "--n-max", "1e6", "--per-decade", "1", "--no-cost-shape",
                 "--points-from", points, "--cost-rows", "3",
@@ -324,7 +324,7 @@ class CostPhaseTest(unittest.TestCase):
                       [["cardinality", "hyperloglog", "lg_k=12", "zipf", 1.0, 1000, n, 0.01, 0]
                        for n in ns])
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", binary, "--out", d, "--phase", "cost",
+                sys.executable, SCRIPT, "--approxbench", binary, "--out", d, "--phase", "cost",
                 "--families", "cardinality", "--one-config", "--thetas", "1.0",
                 "--cardinalities", "1000", "--n-max", "1e6", "--per-decade", "1", "--no-cost-shape",
             ], check=True, capture_output=True)
@@ -350,7 +350,7 @@ class CostPhaseTest(unittest.TestCase):
             write_csv(os.path.join(d, "saturation_curve.csv"), CURVE_HEADER,
                       [["cardinality", "hyperloglog", "lg_k=12", "zipf", 1.0, 1000, n, 0.01, 0]
                        for n in ns])
-            args = [sys.executable, SCRIPT, "--binary", binary, "--out", d,
+            args = [sys.executable, SCRIPT, "--approxbench", binary, "--out", d,
                     "--families", "cardinality", "--one-config", "--thetas", "1.0",
                     "--cardinalities", "1000", "--n-max", "1e6", "--per-decade", "1", "--no-cost-shape"]
             subprocess.run(args + ["--phase", "cost"], check=True, capture_output=True)
@@ -375,7 +375,7 @@ class CostPhaseTest(unittest.TestCase):
             points = os.path.join(d, "points.csv")
             write_csv(points, ["sketch", "config", "dist", "param", "cardinality"],
                       [["count-min-sketch-fastpath-vector2d", c, "zipf", 1.0, 1000] for c in configs])
-            args = [sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+            args = [sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                     "--families", "frequency", "--thetas", "1.0", "--cardinalities",
                     "1000", "--n-max", "1e6", "--per-decade", "1", "--no-cost-shape", "--points-from", points]
             subprocess.run(args + ["--phase", "cost"], check=True, capture_output=True)
@@ -402,7 +402,7 @@ class CostPhaseTest(unittest.TestCase):
 class ResumeSummaryTest(unittest.TestCase):
     def test_a_narrower_resume_keeps_the_other_points_summary_rows(self):
         with tempfile.TemporaryDirectory() as d:
-            base = [sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+            base = [sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                     "--phase", "accuracy", "--one-config", "--thetas", "1.0",
                     "--cardinalities", "1000", "--n-max", "1e4", "--per-decade", "1",
                     "--seeds", "1", "--no-cost-shape"]
@@ -420,7 +420,7 @@ class TopkKTest(unittest.TestCase):
     def test_topk_curves_run_at_each_k(self):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "accuracy", "--families", "topk", "--one-config",
                 "--thetas", "1.0", "--cardinalities", "1000", "--n-max", "1e4",
                 "--per-decade", "1", "--seeds", "1", "--no-cost-shape", "--topk-ks", "10,32,100",
@@ -436,7 +436,7 @@ class TopkKsValidationTest(unittest.TestCase):
     def test_topk_ks_must_include_32(self):
         with tempfile.TemporaryDirectory() as d:
             result = subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "accuracy", "--families", "topk", "--topk-ks", "10,100",
             ], capture_output=True)
         self.assertNotEqual(result.returncode, 0)
@@ -447,7 +447,7 @@ class CostShapeTest(unittest.TestCase):
     def test_the_grid_also_runs_the_optimizer_cost_shape(self):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "accuracy", "--families", "cardinality", "--one-config",
                 "--thetas", "1.0", "--cardinalities", "1000", "--n-max", "1e4",
                 "--per-decade", "1", "--seeds", "1",
@@ -461,7 +461,7 @@ class CostShapeTest(unittest.TestCase):
     def test_a_grid_that_already_has_the_cost_shape_adds_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([
-                sys.executable, SCRIPT, "--binary", fake_binary(d), "--out", d,
+                sys.executable, SCRIPT, "--approxbench", fake_binary(d), "--out", d,
                 "--phase", "accuracy", "--families", "cardinality", "--one-config",
                 "--thetas", "1.1", "--cardinalities", "10000", "--n-max", "1e4",
                 "--per-decade", "1", "--seeds", "1",
@@ -478,20 +478,20 @@ FAKE_COST_APPROXBENCH = textwrap.dedent("""\
     value = lambda flag: a[a.index(flag) + 1] if flag in a else None
     with open(os.environ["FAKE_LOG"], "a") as f:
         f.write(json.dumps(a[1:]) + "\\n")
-    if a[1] == "atomic-costs":
+    if a[1:3] == ["sketch-bench", "atomic-costs"]:
         # One row per logged accuracy pass, scoring 0.5 in its metric.
-        metrics = dict(m.split("=") for m in a[3:] if "=" in m and "/" not in m)
+        metrics = dict(m.split("=") for m in a[4:] if "=" in m and "/" not in m)
         rows = []
         for line in open(os.environ["FAKE_LOG"]):
             c = json.loads(line)
-            if c[0] == "sketchbench" and "--report" in c and "accuracy" in c:
+            if c[:2] == ["sketch-bench", "run"] and "--output" in c and "accuracy" in c:
                 v = c[c.index("--variant") + 1]
                 cfg = c[c.index("--config") + 1] if "--config" in c else ""
                 params = {k: float(x) for k, x in (kv.split("=") for kv in cfg.split())}
                 # The reducer reads a Hydra row's width off its scores.
                 at = {}
                 if v.startswith("hydra-"):
-                    labels = open(c[c.index("--spec") + 1]).read().split("column_label: [")[1]
+                    labels = open(c[c.index("--generated-table") + 1]).read().split("column_label: [")[1]
                     at = {"schema_width": labels.split("]")[0].count(",")}
                 rows.append({"sketch": v, "sketch_config": {"params": params},
                              "query_accuracy": {metrics[v]: 0.5}, "accuracy_metric": metrics[v],
@@ -499,7 +499,7 @@ FAKE_COST_APPROXBENCH = textwrap.dedent("""\
         json.dump(rows, open(value("--output"), "w"))
         kept = int(os.environ["FAKE_KEPT"])
         sys.stderr.write(f"approxbench atomic-costs: {kept} row(s), 0 skipped\\n")
-    elif a[1] == "sketchbench" and "--report" not in a:
+    elif a[1:3] == ["sketch-bench", "run"] and "--output" not in a:
         # A seed run: error = seed / 100 in every metric.
         e = int(value("--seed")) / 100
         print(json.dumps({"bench": {"accuracy": {m: e for m in (
@@ -515,7 +515,7 @@ class OptimizerCostTest(unittest.TestCase):
         os.chmod(binary, 0o755)
         log = os.path.join(d, "log.jsonl")
         result = subprocess.run([
-            sys.executable, SCRIPT, "--binary", binary, "--out", os.path.join(d, "out"),
+            sys.executable, SCRIPT, "--approxbench", binary, "--out", os.path.join(d, "out"),
             "--phase", "optimizer-cost", "--families", families, "--one-config",
             "--seeds", "3",
         ], capture_output=True, env={**os.environ, "FAKE_LOG": log, "FAKE_KEPT": str(kept)})
@@ -528,7 +528,7 @@ class OptimizerCostTest(unittest.TestCase):
             # each, plus 5 exact.
             result, calls = self.run_phase(d, 11)
         self.assertEqual(result.returncode, 0, result.stderr)
-        bench = [c for c in calls if c[0] == "sketchbench" and "--report" in c]
+        bench = [c for c in calls if c[:2] == ["sketch-bench", "run"] and "--output" in c]
         self.assertEqual(len(bench), 22)
         value = lambda c, flag: c[c.index(flag) + 1]
         topk, kll = bench[0], bench[8]
@@ -540,13 +540,13 @@ class OptimizerCostTest(unittest.TestCase):
         self.assertEqual((value(topk, "--runs"), value(topk, "--warmup-runs")), ("5", "3"))
         self.assertEqual(value(bench[1], "--metrics"), "accuracy")
         self.assertEqual(value(bench[-1], "--library"), "exact")
-        [reduce] = [c for c in calls if c[0] == "atomic-costs"]
+        [reduce] = [c for c in calls if c[:2] == ["sketch-bench", "atomic-costs"]]
         self.assertIn("count-min-sketch-heap-topk-fastpath-vector2d=precision_at_k", reduce)
         self.assertIn("kll-percall=mean_rank_err", reduce)
         self.assertIn("exact-sum=relative_error", reduce)
         self.assertNotIn("--merge-accuracy", reduce)
         # Then 3 seed runs per sketch config at heap k: top-k, KLL, DD.
-        seeds = [c for c in calls if c[0] == "sketchbench" and "--report" not in c]
+        seeds = [c for c in calls if c[:2] == ["sketch-bench", "run"] and "--output" not in c]
         self.assertEqual(len(seeds), 9)
         self.assertEqual({c[c.index("--seed") + 1] for c in seeds}, {"1", "2", "3"})
         self.assertTrue(all("heap=32" in c[c.index("--config") + 1] for c in seeds
@@ -577,17 +577,17 @@ class OptimizerCostTest(unittest.TestCase):
                 rows = json.load(f)
         self.assertEqual(result.returncode, 0, result.stderr)
         value = lambda c, flag: c[c.index(flag) + 1]
-        hydra = [c for c in calls if c[0] == "sketchbench" and "--report" in c
+        hydra = [c for c in calls if c[:2] == ["sketch-bench", "run"] and "--output" in c
                  and value(c, "--variant").startswith("hydra-")]
         self.assertEqual(len(hydra), 10)
         cost = hydra[0]
         self.assertEqual((value(cost, "--runs"), value(cost, "--warmup-runs"),
                           value(cost, "--merge-shards")), ("3", "1", "16"))
         self.assertEqual(value(cost, "--config"), "rows=3 cols=1024")
-        self.assertTrue(value(cost, "--spec").endswith("hydra_http_n1000000.yaml"))
+        self.assertTrue(value(cost, "--generated-table").endswith("hydra_http_n1000000.yaml"))
         self.assertNotIn("--comparator", hydra[1])
         # No seed runs: Hydra accuracy comes from hydra_saturation.csv.
-        self.assertFalse([c for c in calls if c[0] == "sketchbench" and "--report" not in c])
+        self.assertFalse([c for c in calls if c[:2] == ["sketch-bench", "run"] and "--output" not in c])
         at = {(r["sketch"], r["measured_at"]["schema_width"]): r["measured_at"]["dataset"]
               for r in rows if r["sketch"].startswith("hydra-")}
         self.assertEqual(at, {
@@ -712,7 +712,7 @@ FAKE_HYDRA_APPROXBENCH = textwrap.dedent("""\
     m = int(value("--merge-shards") or 1)
     worse = 0.1 if m > 1 else 0.0
     groups = [(60, 0.1 + worse), (30, None), (6, 0.5 + worse), (4, 0.9 + worse)]
-    with open(value("--per-group-out"), "w") as f:
+    with open(value("--per-group-output"), "w") as f:
         f.write("group_key,n_q,error\\n")
         for i, (n, e) in enumerate(groups):
             f.write(f'"label0:g{i},x",{n},{"" if e is None else e}\\n')
@@ -739,7 +739,7 @@ class HydraPhaseTest(unittest.TestCase):
                 f.write(SPEC)
         log = os.path.join(d, "log.jsonl")
         result = subprocess.run([
-            sys.executable, SCRIPT, "--binary", binary, "--out", os.path.join(d, out),
+            sys.executable, SCRIPT, "--approxbench", binary, "--out", os.path.join(d, out),
             "--phase", "hydra", "--datagen", datagen, "--hydra-sweeps", "generic",
             "--hydra-datasets", "hydra_hier_d2", "--hydra-variants", "hydra-hyperloglog,hydra-count-min-sketch",
             "--hydra-ws", "1024", "--hydra-ns", "100", "--hydra-seeds", "1", "--jobs", "2",
@@ -782,7 +782,7 @@ class HydraPhaseTest(unittest.TestCase):
         hll = [c for c in calls if c[c.index("--variant") + 1] == "hydra-hyperloglog"]
         self.assertEqual(sorted({c[c.index("--group-columns") + 1] for c in hll}),
                          ["0", "0,1", "1"])
-        spec = hll[0][hll[0].index("--spec") + 1]
+        spec = hll[0][hll[0].index("--generated-table") + 1]
         self.assertTrue(spec.endswith("hydra_hier_d2_n100_s1.yaml"))
 
     def test_shards_split_the_runs_and_resume_reruns_only_the_missing(self):

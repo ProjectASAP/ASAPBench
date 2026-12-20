@@ -14,7 +14,7 @@ on each metric's data, and its result file gets `benchmark_secs_measured`.
 Exact accumulators have one configuration and no accuracy to check, so they
 cost nothing here.
 
-Usage: scripts/studies/autosketch_benchmark_time.py --binary APPROXBENCH --out TIMES.json RESULT.json...
+Usage: scripts/studies/autosketch_benchmark_time.py --approxbench APPROXBENCH --out TIMES.json RESULT.json...
 """
 
 import argparse
@@ -59,7 +59,7 @@ def bench_key(probe):
 
 def measure(binary, probe, n):
     sketch = current(probe["sketch"])
-    args = [binary, "sketchbench", "--variant", sketch, "--library", "asap_sketchlib",
+    args = [binary, "sketch-bench", "run", "--variant", sketch, "--library", "asap_sketchlib",
             "--config", config_string(sketch, probe["params"]),
             "--operations", "query", "--metrics", "accuracy",
             "--comparator", COMPARATOR[sketch], "--runs", "1", "--warmup-runs", "0",
@@ -72,7 +72,8 @@ def measure(binary, probe, n):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--binary", default="./target/release/approxbench")
+    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
+                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
     parser.add_argument("--n", type=float, default=1e8)
     parser.add_argument("--out", required=True, help="per-benchmark wall times (JSON)")
     parser.add_argument("results", nargs="+")
@@ -93,7 +94,7 @@ def main():
         shape = probe["tail_index"] if probe["tail_index"] is not None else probe["zipf_s"]
         if shape is None or not math.isfinite(shape):
             sys.exit(f"probe {key} has no finite data shape")
-        times[key] = measure(args.binary, probe, args.n)
+        times[key] = measure(args.approxbench, probe, args.n)
         print(f"{times[key]:8.1f} s  {key}", file=sys.stderr)
         with open(args.out, "w") as f:
             json.dump({"n": args.n, "secs": times}, f, indent=1, sort_keys=True)

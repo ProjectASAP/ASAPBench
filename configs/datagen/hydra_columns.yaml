@@ -9,13 +9,13 @@
 # value type, and a description that disagreed with the row would be coerced
 # rather than honoured.
 #
-#   approxbench sketchbench --variant hydra-count-min-sketch --library asap_sketchlib \
-#     --spec configs/datagen/hydra_columns.yaml \
+#   approxbench sketch-bench run --variant hydra-count-min-sketch --library asap_sketchlib \
+#     --generated-table configs/datagen/hydra_columns.yaml \
 #     --config "rows=3 cols=1024 cell_rows=3 cell_cols=1024" \
 #     --operations query --metrics accuracy
 #
-#   approxbench sketchbench --variant hydra-hyperloglog --library asap_sketchlib \
-#     --spec configs/datagen/hydra_columns.yaml \
+#   approxbench sketch-bench run --variant hydra-hyperloglog --library asap_sketchlib \
+#     --generated-table configs/datagen/hydra_columns.yaml \
 #     --config "rows=3 cols=1024" --operations query --metrics accuracy
 #
 # Swap `--library asap_sketchlib` for `--library polars` to get the exact answer to the same

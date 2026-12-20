@@ -85,8 +85,8 @@ fn selected(operations: OperationMask, metrics: MetricsMask) -> Vec<(Operation, 
     out
 }
 
-/// `--list-impls` prints and exits
-fn list_impls() -> Result<()> {
+/// `sketch-bench list` prints and exits
+pub fn list_impls() -> Result<()> {
     for line in registry::list() {
         println!("{line}");
     }
@@ -116,7 +116,7 @@ impl InputDataSetSpec {
     }
 }
 
-/// Load a `--spec` file as one [`TableDescription`]. One reader, because one
+/// Load a `--generated-table` file as one [`TableDescription`]. One reader, because one
 /// description covers both cases: a plain row takes a one-column table, and a
 /// record-ingesting row takes label columns before the value column.
 fn load_spec(path: &str) -> Result<InputDataSetSpec> {
@@ -125,20 +125,20 @@ fn load_spec(path: &str) -> Result<InputDataSetSpec> {
         .map_err(|e| anyhow::anyhow!("loading spec from {path}: {e}"))
 }
 
-/// Resolve where this run's items come from, in precedence order: `--spec` >
+/// Resolve where this run's items come from, in precedence order: `--generated-table` >
 /// the `--dataset` flags. The flag path builds the same
 /// `TableDescription` the spec path would, so it is sugar for a one-column
 /// description — one generator.
 fn dataset_spec(args: &SketchbenchArgs) -> Result<InputDataSetSpec> {
-    if let Some(path) = args.spec.as_deref() {
+    if let Some(path) = args.generated_table.as_deref() {
         // A spec carries its own `string:` block, so `--alphabet`/`--key-len`
         // would be editing the user's file from the command line.
         return load_spec(path);
     }
-    // Clap's `required_unless_present_any = ["list_impls", "spec"]` (and, for
+    // Clap's `required_unless_present_any = ["generated_table", "external_table"]` (and, for
     // `zipf_s`, `required_if_eq`) guarantees these are `Some` by the time
-    // we're here: `--spec` already returned above, and `--list-impls` is
-    // handled before `dataset_spec` is ever called.
+    // we're here: `--generated-table` already returned above, and an
+    // `--external-table` run never calls `dataset_spec`.
     let dataset = args.dataset.as_deref().expect("clap requires --dataset");
     let cardinality = args.cardinality.expect("clap requires --cardinality");
     // `--cardinality` names the key space either way: for uniform it is the
@@ -174,7 +174,7 @@ fn dataset_spec(args: &SketchbenchArgs) -> Result<InputDataSetSpec> {
             })
         }
         other => {
-            bail!("unknown dataset shape: {other} (expected uniform|zipf|pareto, or use --spec)")
+            bail!("unknown dataset shape: {other} (expected uniform|zipf|pareto, or use --generated-table)")
         }
     };
     // Only the rows that ingest text read this. Left `None` at the defaults
@@ -220,17 +220,10 @@ fn dataset_spec(args: &SketchbenchArgs) -> Result<InputDataSetSpec> {
     )))
 }
 
-/// Seconds of CPU burn before the first measured loop, so the cpufreq governor
-/// is at max turbo when timing starts
-const DEFAULT_WARMUP_SECS: &str = "10";
-
 pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
-    if args.list_impls {
-        return list_impls();
-    }
     let (variant, library) = match (args.variant.as_deref(), args.library.as_deref()) {
         (Some(a), Some(i)) => (a.to_string(), i.to_string()),
-        _ => bail!("--variant and --library are both required unless --list-impls is given"),
+        _ => bail!("--variant and --library are both required"),
     };
     if args.repeat_experiment == 0 {
         bail!("--repeat-experiment must be >= 1");
@@ -262,7 +255,7 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
             );
         }
         let records = repeat::run_repeats(args.repeat_experiment)?;
-        let mut sink = ReportSink::open(args.report.as_deref())?;
+        let mut sink = ReportSink::open(args.output.as_deref())?;
         for r in &records {
             if pretty {
                 sink.write_pretty(r)?;
@@ -280,7 +273,7 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
     let dtype = args.dtype.as_deref().unwrap_or("f64");
     let width = registry::Dtype::parse(dtype)
         .ok_or_else(|| anyhow::anyhow!("unknown --dtype: {dtype} (expected i64|u64|f64|string)"))?;
-    let external_workload = match args.workload_spec.as_deref() {
+    let external_workload = match args.external_table.as_deref() {
         Some(path) => {
             let mut spec = aqpbm_datagen::ExternalTableDescription::from_path(Path::new(path))?;
             if let Some(start) = args.window_start.clone() {
@@ -316,11 +309,11 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("--operations is required"))?,
     )?;
-    if metrics_mask == MetricsMask::ACCURACY {
-        std::env::set_var("BENCH_WARMUP_SECS", "0");
-    } else if std::env::var_os("BENCH_WARMUP_SECS").is_none() {
-        std::env::set_var("BENCH_WARMUP_SECS", DEFAULT_WARMUP_SECS);
-    }
+    let cpu_warmup_seconds = if metrics_mask == MetricsMask::ACCURACY {
+        0
+    } else {
+        args.cpu_warmup_seconds
+    };
     let want = selected(operations_mask, metrics_mask);
     let secondary = metrics_mask & MetricsMask::SECONDARY;
     let params = match args.config.as_deref() {
@@ -332,15 +325,15 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
     group_columns.sort_unstable();
     group_columns.dedup();
     let row = registry::find(&variant, &library);
-    if args.per_group_out.is_some() {
+    if args.per_group_output.is_some() {
         if !row.is_some_and(|row| row.capability.name().starts_with("subpop-")) {
-            bail!("--per-group-out: only the subpopulation rows score groups, and {variant}/{library} is not one");
+            bail!("--per-group-output: only the subpopulation rows score groups, and {variant}/{library} is not one");
         }
         match want.iter().filter(|(_, m)| *m == Metric::Accuracy).count() {
-            0 => bail!("--per-group-out writes an accuracy measurement, and none was asked for"),
+            0 => bail!("--per-group-output writes an accuracy measurement, and none was asked for"),
             1 => {}
             _ => bail!(
-                "--per-group-out writes one accuracy measurement; ask for query or merge, not both"
+                "--per-group-output writes one accuracy measurement; ask for query or merge, not both"
             ),
         }
     }
@@ -364,7 +357,7 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
         workers: args.workers.max(1),
         merge_shards: args.merge_shards,
         group_columns,
-        per_group_out: args.per_group_out.as_ref().map(std::path::PathBuf::from),
+        per_group_out: args.per_group_output.as_ref().map(std::path::PathBuf::from),
         merge_split: args.merge_split,
         comparator: args.comparator.clone(),
         quantiles: args.quantiles.clone(),
@@ -397,12 +390,13 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
         args.warmup_runs,
     );
 
-    if let Some(path) = args.per_group_out.as_deref() {
-        std::fs::File::create(path).map_err(|e| anyhow::anyhow!("--per-group-out {path}: {e}"))?;
+    if let Some(path) = args.per_group_output.as_deref() {
+        std::fs::File::create(path)
+            .map_err(|e| anyhow::anyhow!("--per-group-output {path}: {e}"))?;
     }
     let algorithm =
         registry::algorithm_of(&variant).expect("check proved the variant is registered");
-    let mut sink = ReportSink::open(args.report.as_deref())?;
+    let mut sink = ReportSink::open(args.output.as_deref())?;
     let mut run_trial = |columns: ColumnRoles,
                          table: GeneratedTable,
                          workload: WorkloadDescription,
@@ -433,6 +427,7 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
                 metrics: metric.bit() | secondary,
                 core: args.core.filter(|_| args.workers <= 1),
                 max_core_busy_fraction: args.max_core_busy,
+                cpu_warmup_seconds,
             };
             let mut runs = aqpbm_core::measure(&cfg, body)?;
             if args.workers > 1 {

@@ -63,8 +63,8 @@ def prepared_environment(args):
 
 def prepare(args, workload_path, workdir, env):
     facts = os.path.join(workdir, "metric-facts.json")
-    cmd = [args.approxbench, "prepare-data", "--spec", workload_path, "--data-root", args.data_root,
-           "--facts-out", facts]
+    cmd = [args.approxbench, "system-bench", "prepare-data", "--workload", workload_path, "--data-root",
+           args.data_root, "--facts-output", facts]
     window = None
     if args.facts_leading_ms is not None:
         workload = read_json(workload_path)
@@ -293,8 +293,8 @@ def scheduled_flags(args):
 
 
 def compare_scheduled(args, reference, candidates, workdir, name, not_answered_file=None):
-    cmd = [args.approxbench, "benchmark-external", "compare-scheduled", "--reference", reference,
-           "--out-directory", workdir, "--name", name]
+    cmd = [args.approxbench, "system-bench", "compare-scheduled", "--reference", reference,
+           "--output-directory", workdir, "--name", name]
     for candidate in candidates:
         cmd += ["--candidate", candidate + ".requests.jsonl.zst"]
     if not_answered_file is not None:
@@ -306,8 +306,8 @@ def compare_scheduled(args, reference, candidates, workdir, name, not_answered_f
 
 def run_engine(args, engine, server, flags, workload, path, env):
     run_directory(path, workload)
-    cmd = [args.approxbench, "benchmark-external", "run", "--run-directory", path, "--engine", engine,
-           "--warmup", "0", "--runs", "1", "--max-core-busy", args.max_core_busy, "--data-root", args.data_root,
+    cmd = [args.approxbench, "system-bench", "periodic-queries", "--run-directory", path, "--system", engine,
+           "--warmup-runs", "0", "--runs", "1", "--max-core-busy", args.max_core_busy, "--data-root", args.data_root,
            *flags, *scheduled_flags(args)]
     if server.cgroup_directory:
         cmd += ["--server-cgroup-directory", server.cgroup_directory]
@@ -358,7 +358,7 @@ def not_run_on_cluster():
 
 
 def run_scope(args, spec, scope, env):
-    workdir = os.path.join(args.raw_out, f"{spec['name']}-{scope['name']}")
+    workdir = os.path.join(args.runs_root, f"{spec['name']}-{scope['name']}")
     os.makedirs(workdir, exist_ok=True)
     workload = scope_workload(spec, scope, args)
     workload_path = os.path.join(workdir, "workload.json")
@@ -369,8 +369,8 @@ def run_scope(args, spec, scope, env):
         workload["start_ms"], workload["duration_ms"] = first - 1, last - first + 1
         write_json(workload_path, workload)
     described_path = os.path.join(workdir, "schedule-described.json")
-    run([args.approxbench, "describe-schedule", "--spec", workload_path, "--data-root", args.data_root,
-         "--out", described_path], env=env)
+    run([args.approxbench, "system-bench", "describe-schedule", "--workload", workload_path, "--data-root",
+         args.data_root, "--output", described_path], env=env)
     described = read_json(described_path)
     if workload["schedule"].get("filter") and described["queries"]:
         needed_from = min(q["earliest_read_ms"] for q in described["queries"])
@@ -459,7 +459,7 @@ def run_scope(args, spec, scope, env):
                                                          not_answered)
     write_json(os.path.join(workdir, "scope-result.json"), result)
     if result["reference"]["summary"]:
-        append_records(os.path.join(args.data, "scheduled", "records.json"),
+        append_records(os.path.join(args.grafana_data, "scheduled", "records.json"),
                        records_of(spec, result, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
     return result
 
@@ -630,10 +630,11 @@ def main(argv=None):
                                                            "relative to")
     parser.add_argument("--prepared-root", help="directory of prepared data; default $ASAPBENCH_PREPARED_ROOT, else "
                                                 "<data-root>/.asapbench-prepared")
-    parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "scheduled"))
-    parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data"),
+    parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "scheduled"))
+    parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data"),
                         help="the Grafana data directory; each run is added to scheduled/records.json under it")
-    parser.add_argument("--approxbench", default=os.path.join(REPO, "target", "release", "approxbench"))
+    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
+                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
     parser.add_argument("--backend-dir", default=systems.default_backend_dir())
     parser.add_argument("--accept-backend-commit", metavar="COMMIT")
     parser.add_argument("--victoriametrics", default=shutil.which("victoria-metrics") or "victoria-metrics")

@@ -1,4 +1,4 @@
-//! `approxbench benchmark-external run` and `report` on the fake engine.
+//! `approxbench system-bench periodic-queries` and `periodic-report` on the fake engine.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -99,13 +99,13 @@ fn a_fake_engine_runs_and_reports() {
     let run = fixture("x1");
     let run_directory = run.to_str().unwrap();
     let out = approxbench(&[
-        "benchmark-external",
-        "run",
+        "system-bench",
+        "periodic-queries",
         "--run-directory",
         run_directory,
-        "--engine",
+        "--system",
         "fake",
-        "--warmup",
+        "--warmup-runs",
         "0",
         "--runs",
         "1",
@@ -136,8 +136,8 @@ fn a_fake_engine_runs_and_reports() {
         "{record}"
     );
     let out = approxbench(&[
-        "benchmark-external",
-        "report",
+        "system-bench",
+        "periodic-report",
         "--run-directory",
         run_directory,
         "--truth",
@@ -170,11 +170,11 @@ fn a_fake_engine_runs_and_reports() {
 fn an_unknown_engine_names_the_known_engines() {
     let run = fixture("x2");
     let out = approxbench(&[
-        "benchmark-external",
-        "run",
+        "system-bench",
+        "periodic-queries",
         "--run-directory",
         run.to_str().unwrap(),
-        "--engine",
+        "--system",
         "no-such-engine",
     ]);
     assert!(!out.status.success());
@@ -191,11 +191,11 @@ fn an_unknown_engine_names_the_known_engines() {
 fn the_clickhouse_engine_needs_its_server() {
     let run = fixture("x3");
     let out = approxbench(&[
-        "benchmark-external",
-        "run",
+        "system-bench",
+        "periodic-queries",
         "--run-directory",
         run.to_str().unwrap(),
-        "--engine",
+        "--system",
         "clickhouse",
         "--clickhouse-url",
         "http://10.0.0.2:8123",
@@ -217,11 +217,11 @@ fn the_clickhouse_engine_needs_its_server() {
 fn the_victoriametrics_engine_needs_its_server() {
     let run = fixture("x4");
     let base = [
-        "benchmark-external",
-        "run",
+        "system-bench",
+        "periodic-queries",
         "--run-directory",
         run.to_str().unwrap(),
-        "--engine",
+        "--system",
         "victoriametrics",
     ];
     let out = approxbench(&base);
@@ -241,7 +241,7 @@ fn the_victoriametrics_engine_needs_its_server() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--warmup 0 --runs 1")
+        stderr.contains("--warmup-runs 0 --runs 1")
             && stderr.contains("--victoriametrics-restart-command"),
         "{stderr}"
     );
@@ -249,7 +249,7 @@ fn the_victoriametrics_engine_needs_its_server() {
     let out = approxbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(!stderr.contains("--warmup-runs 0 --runs 1"), "{stderr}");
     assert!(stderr.contains("127.0.0.1:1"), "{stderr}");
     let _ = std::fs::remove_dir_all(run.parent().unwrap());
 }
@@ -258,11 +258,11 @@ fn the_victoriametrics_engine_needs_its_server() {
 fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
     let run = fixture("x5");
     let base = [
-        "benchmark-external",
-        "run",
+        "system-bench",
+        "periodic-queries",
         "--run-directory",
         run.to_str().unwrap(),
-        "--engine",
+        "--system",
         "asapquery-backend",
     ];
     let out = approxbench(&base);
@@ -279,12 +279,12 @@ fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
     let out = approxbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(stderr.contains("--warmup-runs 0 --runs 1"), "{stderr}");
     with_server.extend(["--asapquery-backend-restart-command", "true"]);
     let out = approxbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("--warmup 0 --runs 1"), "{stderr}");
+    assert!(!stderr.contains("--warmup-runs 0 --runs 1"), "{stderr}");
     assert!(stderr.contains("127.0.0.1:1"), "{stderr}");
     let _ = std::fs::remove_dir_all(run.parent().unwrap());
 }
@@ -293,11 +293,11 @@ fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
 fn the_fake_engine_refuses_server_flags() {
     let run = fixture("x6");
     let out = approxbench(&[
-        "benchmark-external",
-        "run",
+        "system-bench",
+        "periodic-queries",
         "--run-directory",
         run.to_str().unwrap(),
-        "--engine",
+        "--system",
         "fake",
         "--asapquery-backend-url",
         "http://127.0.0.1:1",
@@ -312,11 +312,11 @@ fn the_fake_engine_refuses_server_flags() {
 fn the_clickhouse_engine_refuses_speed() {
     let run = fixture("clickhouse-speed");
     let out = approxbench(&[
-        "benchmark-external",
-        "run",
+        "system-bench",
+        "periodic-queries",
         "--run-directory",
         run.to_str().unwrap(),
-        "--engine",
+        "--system",
         "clickhouse",
         "--clickhouse-url",
         "http://127.0.0.1:1",
@@ -350,11 +350,11 @@ fn the_fake_and_clickhouse_engines_refuse_the_restart_commands() {
         for engine in [&["fake"][..], &clickhouse[..]] {
             let run = fixture(&format!("refuses-{}{flag}", engine[0]));
             let mut args = vec![
-                "benchmark-external",
-                "run",
+                "system-bench",
+                "periodic-queries",
                 "--run-directory",
                 run.to_str().unwrap(),
-                "--engine",
+                "--system",
             ];
             args.extend_from_slice(engine);
             args.extend([flag, "true"]);
@@ -375,7 +375,7 @@ fn write_throughput_names_its_engines_and_needs_the_precompute_engine_url() {
     let run = fixture("write-throughput");
     let run_directory = run.to_str().unwrap();
     let base = [
-        "benchmark-external",
+        "system-bench",
         "write-throughput",
         "--run-directory",
         run_directory,
@@ -385,7 +385,7 @@ fn write_throughput_names_its_engines_and_needs_the_precompute_engine_url() {
         "2",
         "--max-event-time-lead-ms",
         "2000",
-        "--engine",
+        "--system",
     ];
     let out = approxbench(&[&base[..], &["fake"]].concat());
     assert!(!out.status.success());

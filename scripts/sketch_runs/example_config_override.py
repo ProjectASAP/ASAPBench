@@ -29,12 +29,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import subprocess
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-BIN = REPO / "target" / "release" / "approxbench"
+BIN = os.environ.get("APPROXBENCH", "approxbench")
 
 # Which accuracy metric to show per algorithm. Each algorithm is scored by its
 # own comparator, so there is no one column that means the same thing across them.
@@ -83,7 +84,7 @@ class Result:
 def run(variant: str, impl: str, config: str, args) -> Result:
     """One cell: one variant, one impl, one construction point."""
     cmd = [
-        str(BIN), "sketchbench",
+        str(BIN), "sketch-bench", "run",
         "--variant", variant,
         "--library", impl,
         "--config", config,
@@ -93,9 +94,9 @@ def run(variant: str, impl: str, config: str, args) -> Result:
         "--metrics", "accuracy",
     ]
     if variant == "hydra-kll":
-        cmd += ["--spec", str(HYDRA_SPEC_F64), "--dtype", "f64"]
+        cmd += ["--generated-table", str(HYDRA_SPEC_F64), "--dtype", "f64"]
     elif variant.startswith("hydra"):
-        cmd += ["--spec", str(HYDRA_SPEC), "--dtype", "i64"]
+        cmd += ["--generated-table", str(HYDRA_SPEC), "--dtype", "i64"]
     else:
         cmd += [
             "--dataset", "uniform",
@@ -171,7 +172,7 @@ guess what a number was measured at.
     print()
     print("    omitting it is refused, naming the field the row needs:")
     proc = subprocess.run(
-        [str(BIN), "sketchbench", "--variant", "hyperloglog", "--library", "sketch_oxide",
+        [str(BIN), "sketch-bench", "run", "--variant", "hyperloglog", "--library", "sketch_oxide",
          "--dataset", "uniform", "--size", "1000", "--cardinality", "100",
          "--dtype", "i64", "--runs", "1", "--warmup-runs", "0",
          "--operations", "insert", "--metrics", "throughput"],
@@ -270,13 +271,14 @@ library made, and the footprint column reports it instead of hiding it. The
     ):
         show(variant, impl, config, args)
     print()
-    print("  `--list-impls` prints every pair, grouped by algorithm.")
+    print("  `approxbench sketch-bench list` prints every pair, grouped by algorithm.")
 
 
 SECTIONS = [section_1, section_2, section_3, section_4, section_5]
 
 
 def main() -> int:
+    global BIN
     parser = argparse.ArgumentParser(
         description="A guided tour of approxbench's --config surface.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -287,14 +289,10 @@ def main() -> int:
                         help="workload size (default: 200000)")
     parser.add_argument("--cardinality", type=int, default=50_000,
                         help="distinct keys in the workload (default: 50000)")
+    parser.add_argument("--approxbench", default=BIN,
+                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
     args = parser.parse_args()
-
-    if not BIN.exists():
-        print(f"building {BIN.name}...", file=sys.stderr)
-        subprocess.run(
-            ["cargo", "build", "--release", "-p", "aqpbm-cli"],
-            cwd=REPO, check=True,
-        )
+    BIN = args.approxbench
 
     chosen = args.sections or range(1, len(SECTIONS) + 1)
     for n in chosen:

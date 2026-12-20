@@ -15,21 +15,21 @@ For supported flag, user can check the full list by:
 approxbench --help
 ```
 
-or to check `sketchbench` related helper message:
+or to check `sketch-bench run` related helper message:
 
 ```sh
-approxbench sketchbench --help
+approxbench sketch-bench run --help
 ```
 
 If user want to know what sketches are supported, user can do:
 
 ```sh
-approxbench sketchbench --list-impls
+approxbench sketch-bench list
 ```
 
-Besides `sketchbench`, the binary has three more subcommands:
+Besides `sketch-bench run`, the binary has three more subcommands:
 
-- `benchmark-external`: the system level, run through `system-bench` (see [system-bench](./system-bench.md))
+- `system-bench`: the system level, run through `system-bench` (see [system-bench](./system-bench.md))
 - `atomic-costs`: reduce a `--flat` JSONL stream to ASAPQuery's atomic-cost table
 - `flatten`: fold raw JSONL from several invocations of the same cell into `--flat`-shaped rows
 
@@ -59,38 +59,38 @@ Each measurement is one primed pass per run.
 ## Output
 
 User can specify the benchmark result are printed on screen or to a JSONL file.
-User specify this by the `--report` flag.
+User specify this by the `--output` flag.
 The output file will be a JSONL.
 Each line in the JSONL stands for one (operation, metric) measurement.
 With `--trials`, each trial is its own record.
 With `--flat`, the whole invocation is one line.
 `--pretty-print` indents each record over several lines instead; the output is then not a JSONL stream.
-`--per-group-out <file>` also writes a subpopulation row's per-group errors to a CSV, one row per group.
+`--per-group-output <file>` also writes a subpopulation row's per-group errors to a CSV, one row per group.
 Example is:
 
 ```sh
-approxbench sketchbench \
+approxbench sketch-bench run \
     --variant count-min-sketch-fastpath-vector2d --library asap_sketchlib \
     --config 'rows=5 cols=2048' \
     --dataset uniform --size 1000000 --cardinality 100000 \
     --dtype i64 \
     --operations insert,query --metrics throughput \
-    --report results.jsonl
+    --output results.jsonl
 ```
 
 ## Interaction with aqpbm-datagen
 
 User define how input data looks like through command line.
 CLI will process that spec and call corresponding functions in `aqpbm-datagen`, and receives the data.
-`--spec <file>` reads a datagen spec file instead (examples in `configs/datagen/`); it overrides the inline options.
+`--generated-table <file>` reads a datagen spec file instead (examples in `configs/datagen/`); it overrides the inline options.
 
 ### External workloads
 
-External traces can be selected with `--workload-spec` and `--data-root`:
+External traces can be selected with `--external-table` and `--data-root`:
 
 ```sh
-approxbench sketchbench \
-    --workload-spec configs/workloads/google/task-usage-cpu.yaml \
+approxbench sketch-bench run \
+    --external-table configs/workloads/google/task-usage-cpu.yaml \
     --data-root <dataset-dir> \
     --variant hyperloglog --library sketch_oxide --config 'lg_k=12' --dtype f64 \
     --operations insert --metrics throughput

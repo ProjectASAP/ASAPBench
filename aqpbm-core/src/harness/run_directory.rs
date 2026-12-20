@@ -48,7 +48,7 @@ impl RunDirectory {
 
     /// Creates the run directory at `path` and its subdirectories, for a
     /// run whose engine runs are separate processes over one directory
-    /// (`benchmark-external --run-directory`). Refuses an existing `path`.
+    /// (`system-bench periodic-queries --run-directory`). Refuses an existing `path`.
     pub fn create_at(path: &Path) -> Result<Self, RunDirectoryError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| io(parent, source))?;

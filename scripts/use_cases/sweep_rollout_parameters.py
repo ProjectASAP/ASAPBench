@@ -91,11 +91,11 @@ def main(argv=None):
                     "rule's check thresholds and failure counts scaled by a multiplier, on the planeval outputs "
                     f"run_use_case.py {USE_CASE} wrote, so every set scores the same answers"
     )
-    parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "planeval"),
+    parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "planeval"),
                         help=f"where run_use_case.py {USE_CASE} wrote {PREFIX}-exact.json and one output per arm")
-    parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data", "rollout-parameters"))
+    parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "rollout-parameters"))
     parser.add_argument("--arm", action="append",
-                        help=f"repeatable; default every arm of use case {USE_CASE} with an output in --raw-out")
+                        help=f"repeatable; default every arm of use case {USE_CASE} with an output in --runs-root")
     parser.add_argument("--trials", type=int, default=1,
                         help="trials of each arm to score, as run_use_case.py --trials wrote them")
     parser.add_argument("--policy", action="append", choices=bounds.POLICIES,
@@ -113,18 +113,18 @@ def main(argv=None):
     if any(t <= 0 for t in args.threshold or []) or any(c <= 0 for c in args.count or []):
         parser.error("multipliers must be positive")
     case = in_process.USE_CASES[USE_CASE]
-    exact_path = os.path.join(args.raw_out, f"{PREFIX}-exact.json")
+    exact_path = os.path.join(args.runs_root, f"{PREFIX}-exact.json")
     if not os.path.exists(exact_path):
         parser.error(f"no {exact_path}: run run_use_case.py {USE_CASE} first")
-    arms = args.arm or [arm for arm in case["arms"] if os.path.exists(raw_path(args.raw_out, arm, 1))]
+    arms = args.arm or [arm for arm in case["arms"] if os.path.exists(raw_path(args.runs_root, arm, 1))]
     for arm in arms:
         if arm not in case["arms"]:
             parser.error(f"arm {arm} is not one of {case['arms']}")
         for trial in range(1, args.trials + 1):
-            if not os.path.exists(raw_path(args.raw_out, arm, trial)):
-                parser.error(f"no {raw_path(args.raw_out, arm, trial)}: run run_use_case.py {USE_CASE} first")
+            if not os.path.exists(raw_path(args.runs_root, arm, trial)):
+                parser.error(f"no {raw_path(args.runs_root, arm, trial)}: run run_use_case.py {USE_CASE} first")
     if not arms:
-        parser.error(f"no arm of use case {USE_CASE} has an output in {args.raw_out}")
+        parser.error(f"no arm of use case {USE_CASE} has an output in {args.runs_root}")
     with open(os.path.join(cases.WORKLOADS, case["spec"])) as f:
         spec = json.load(f)
     exact = read(exact_path)
@@ -133,10 +133,10 @@ def main(argv=None):
     written = []
     for arm in arms:
         for trial in range(1, args.trials + 1):
-            written += sweep(args.data, case, exact, read(raw_path(args.raw_out, arm, trial)), arm, trial,
+            written += sweep(args.grafana_data, case, exact, read(raw_path(args.runs_root, arm, trial)), arm, trial,
                              args.policy or bounds.POLICIES, groups, spec)
-    table = agreement_table(args.data, written)
-    out = os.path.join(args.data, f"{PREFIX}-rollout-parameters.csv")
+    table = agreement_table(args.grafana_data, written)
+    out = os.path.join(args.grafana_data, f"{PREFIX}-rollout-parameters.csv")
     with open(out, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["run_id", "arm", "trial", "policy", "threshold", "count", "rule",
                                                "agreement"])

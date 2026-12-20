@@ -117,7 +117,7 @@ def main(argv=None):
                                                  "experience metrics and write the real-data workload")
     parser.add_argument("--minutes", type=int, default=120)
     parser.add_argument("--data-root", default=data_root.default(),
-                        help=f"where the Puffer day is; default ${data_root.ENV}, else datasets/ in the repository")
+                        help=f"where the Puffer day is; default ${data_root.ENV}, else datasets/ in the current directory")
     parser.add_argument("--out-root", help="where converted/uc3 is written; default --data-root")
     parser.add_argument("--spec", default=SPEC)
     args = parser.parse_args(argv)

@@ -378,7 +378,11 @@ fn repeated_runs_install_one_after_another_and_a_plan_file_runs_once() {
         victoriametrics_server::periodic_queries(&with_restart, &Protocol::default()).unwrap();
     assert!(engine.holds_one_install_at_a_time());
     let refused = engine.install(&workload(), &with_plan).err().unwrap();
-    assert!(refused.0.contains("--warmup 0 --runs 1"), "{}", refused.0);
+    assert!(
+        refused.0.contains("--warmup-runs 0 --runs 1"),
+        "{}",
+        refused.0
+    );
     drop(engine.install(&workload(), &query_text_arm()).unwrap());
     assert!(!restarted.exists());
     drop(engine.install(&workload(), &query_text_arm()).unwrap());

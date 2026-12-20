@@ -15,7 +15,7 @@ import rollout
 
 DS = {"type": "yesoreyeram-infinity-datasource", "uid": "approx-rows"}
 DATA = "http://localhost:8000/runs/"
-PHASE3_DATA = "http://localhost:8000/phase3/runs/"
+PHASE3_DATA = "http://localhost:8000/on-systems/runs/"
 RUN = DATA + "${run}/"
 INDEX = DATA + "index.json"
 FIGURES = os.path.join(REPO, "docs", "figures", "phase2-use-cases")
@@ -1472,7 +1472,7 @@ def collapse_rows(panels, open_rows):
 def phase_boards(phase, figure):
     for m in cases.load().values():
         uid, title = m.DASHBOARD["uid"], m.DASHBOARD["title"]
-        if phase == 2:
+        if phase == "in-process":
             yield uid, use_case_dashboard(uid, title, parts_of(m, figure=figure), cases.spec_of(m), m)
         else:
             board = use_case_dashboard("phase3-" + uid, "Phase 3 · " + title, parts_of(m, phase3=True, figure=figure),
@@ -1706,7 +1706,7 @@ def scheduled_dashboard():
 
 def main():
     parser = argparse.ArgumentParser(description="Write the Grafana dashboards of the five use cases.")
-    parser.add_argument("--phase", type=int, choices=(2, 3), action="append",
+    parser.add_argument("--phase", choices=("in-process", "on-systems"), action="append",
                         help="repeatable; the phase whose dashboards to write; default both")
     parser.add_argument("--no-figure", action="store_true",
                         help="leave out the scenario figure at the top of each dashboard")
@@ -1723,10 +1723,10 @@ def main():
     args = parser.parse_args()
     global REAL_DATA
     REAL_DATA = args.real_data
-    phases = sorted(set(args.phase or (2, 3)))
+    phases = sorted(set(args.phase or ("in-process", "on-systems")))
     os.makedirs(args.out, exist_ok=True)
     for name in os.listdir(args.out):
-        if name.endswith(".json") and (3 if name.startswith("phase3-") else 2) in phases:
+        if name.endswith(".json") and ("on-systems" if name.startswith("phase3-") else "in-process") in phases:
             os.remove(os.path.join(args.out, name))
     for phase in phases:
         for uid, board in phase_boards(phase, not args.no_figure):

@@ -89,7 +89,7 @@ aqpbm-core --->|"time series generation"| aqpbm-datagen
 
 planeval ---> usecase-study
 
-cli --->|"benchmark-external"| system-bench
+cli --->|"system-bench"| system-bench
 system-bench --->|"harness: timing, CPU, memory"| aqpbm-core
 
 spacer~~~cli

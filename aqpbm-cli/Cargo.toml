@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Unified `approxbench` CLI: `sketchbench` + `workload` subcommands over every sketch impl in the repo."
+description = "Unified `approxbench` CLI: `sketch-bench` and `system-bench` subcommand groups."
 
 [[bin]]
 name = "approxbench"

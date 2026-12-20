@@ -104,7 +104,7 @@ fn machine_key_ignores_memory_size() {
 
 /// A VM without EDAC and without an override: `unknown-memory` ends the
 /// key (`...-56c-unknown-memory`), and the warning names it and the
-/// `AQPBM_MEMORY_TYPE` override. Known DIMMs give no warning.
+/// `--memory-type` override. Known DIMMs give no warning.
 /// Moved from the ASAPPlanner test `machine_key_without_edac_is_unknown_memory`.
 #[test]
 fn machine_key_without_edac_is_unknown_memory() {
@@ -115,13 +115,13 @@ fn machine_key_without_edac_is_unknown_memory() {
     );
     let warning = machine.warning().expect("a warning for unknown memory");
     assert!(warning.contains("unknown-memory"), "{warning}");
-    assert!(warning.contains("AQPBM_MEMORY_TYPE"), "{warning}");
+    assert!(warning.contains("--memory-type"), "{warning}");
     assert!(e5(E5_MEMORY_KIB, &["Registered-DDR4"], None)
         .warning()
         .is_none());
 }
 
-/// `--memory-type` / `AQPBM_MEMORY_TYPE` = `Registered-DDR4` supplies the
+/// `--memory-type` = `Registered-DDR4` supplies the
 /// type when EDAC has none: the key is `E5_KEY` and no warning is given.
 /// Moved from the ASAPPlanner test `machine_key_memory_type_override`.
 #[test]

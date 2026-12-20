@@ -943,7 +943,7 @@ fn variants_without_plans_and_variants_run_only_when_named() {
         write(&path, &text.replace('}', r#", "run_by_default": false}"#));
     }
     let error = run_fake(&lone, None).unwrap_err();
-    assert!(error.contains("--variant"), "{error}");
+    assert!(error.contains("--arm"), "{error}");
     assert_eq!(named.len(), 2);
     assert!(named.iter().all(|c| c.variant == "named"));
 

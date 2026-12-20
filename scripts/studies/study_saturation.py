@@ -11,7 +11,7 @@ baseline at every checkpoint N to find the crossover N* (see `n_star`).
 Frequency, top-k and cardinality sketches run on Zipf(theta) over K keys;
 quantile sketches run on Pareto(alpha, scale 1000) floored to i64 (the exact
 quantile baseline is i64 only), which is unbounded, so K is blank.
-`BENCH_WARMUP_SECS` defaults to 0 here: the per-point cost numbers are
+`--cpu-warmup-seconds` is 0 here: the per-point cost numbers are
 indicative. The optimizer's costs come from --phase optimizer-cost (#174).
 
 --phase accuracy runs only the (parallel) accuracy runs; --phase cost reads
@@ -143,7 +143,7 @@ EXACT_METRIC = "relative_error"
 # export_autosketch_eval_table.py's SCHEMAS). Each run asks one grouping (by
 # label name, every non-empty subset of the schema) at grid R x W, N records,
 # merged from m interleaved shards (1 = the plain query), one seed, and writes
-# its per-group errors (--per-group-out), from which the coverage columns are
+# its per-group errors (--per-group-output), from which the coverage columns are
 # read. The other statistics run on the generic hydra_hier*.yaml sweep
 # (schema width 2, 3, 4).
 HYDRA_R = 3
@@ -375,9 +375,9 @@ def mean_and_se(values):
 
 
 def run(binary, args):
-    """Run approxbench sketchbench and return the last JSONL record it prints."""
+    """Run approxbench sketch-bench run and return the last JSONL record it prints."""
     out = subprocess.run(
-        [binary, "sketchbench"] + args,
+        [binary, "sketch-bench", "run", "--cpu-warmup-seconds", "0"] + args,
         check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
     ).stdout
     return json.loads(out.strip().splitlines()[-1])
@@ -424,7 +424,7 @@ def cost_dataset(family):
 def optimizer_cost(args, families):
     """The optimizer's cost table: one serial cost pass and one accuracy pass
     per (sketch, config) at the COST_* shape, plus the exact accumulators,
-    reduced by `approxbench atomic-costs` to --out/COST_TABLE. Each sketch
+    reduced by `approxbench sketch-bench atomic-costs` to --out/COST_TABLE. Each sketch
     row's accuracy is then the mean over seeds 1..--seeds at COST_N, the
     same measurement as the curve's point there when --seeds matches the
     accuracy run's, so check_cost_table compares like with like. Exact rows
@@ -455,7 +455,7 @@ def optimizer_cost(args, families):
     narrowed = args.sketches or args.configs
     for variant, comparator, spec in [] if narrowed else EXACT_COST_ROWS:
         metrics[variant] = EXACT_METRIC
-        rows.append((variant, "exact", [], comparator, ["--spec", spec, "--dtype", "i64"]))
+        rows.append((variant, "exact", [], comparator, ["--generated-table", spec, "--dtype", "i64"]))
     # Hydra: each eval variant on its datasets at the full schema, at each
     # eval W, COST_N records (the spec as written, seed 1). Insert is per
     # record at that schema width, merge per grid, query per probe, memory
@@ -482,7 +482,7 @@ def optimizer_cost(args, families):
                         continue
                     config = hydra_config(variant, w)
                     rows.append((variant, "asap_sketchlib", ["--config", config], None,
-                                 ["--spec", spec, "--dtype", dtype]))
+                                 ["--generated-table", spec, "--dtype", dtype]))
                     # The reducer reads the schema width off the scores; the
                     # dataset is the one thing the record cannot name.
                     key = (variant, w, len(hydra_labels(text)))
@@ -493,8 +493,8 @@ def optimizer_cost(args, families):
 
     def sketchbench(variant, library, config, data, passes):
         subprocess.run(
-            [args.binary, "sketchbench", "--variant", variant, "--library", library]
-            + config + passes + data + ["--seed", str(COST_SEED), "--report", raw],
+            [args.approxbench, "sketch-bench", "run", "--variant", variant, "--library", library]
+            + config + passes + data + ["--seed", str(COST_SEED), "--output", raw],
             check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
     for variant, library, config, comparator, data in rows:
@@ -516,9 +516,9 @@ def optimizer_cost(args, families):
             "--operations", "query", "--metrics", "accuracy", "--runs", "1",
             "--warmup-runs", "0"] + (["--comparator", comparator] if comparator else []))
 
-    subprocess.run([args.binary, "flatten", raw, "--output", grid], check=True)
+    subprocess.run([args.approxbench, "sketch-bench", "flatten", raw, "--output", grid], check=True)
     reduce = subprocess.run(
-        [args.binary, "atomic-costs", grid, "--output", table]
+        [args.approxbench, "sketch-bench", "atomic-costs", grid, "--output", table]
         + [arg for variant, metric in sorted(metrics.items())
            for arg in ("--accuracy-metric", f"{variant}={metric}")],
         capture_output=True, text=True)
@@ -561,7 +561,7 @@ def seed_mean_accuracy(args, table, rows, metrics):
         if library == "exact" or variant.startswith("hydra-") or \
                 float(params(config[1]).get("heap", TOPK_HEAPS[0])) != TOPK_HEAPS[0]:
             continue
-        errors = [error(run(args.binary, [
+        errors = [error(run(args.approxbench, [
             "--variant", variant, "--library", library, *config,
             "--operations", "query", "--metrics", "accuracy", "--comparator", comparator,
             "--runs", "1", "--warmup-runs", "0", "--seed", str(seed)] + data),
@@ -634,7 +634,7 @@ def hydra_mem_bytes(job):
 
 
 def read_per_group(path):
-    """[(n_q, error or None)] from a --per-group-out CSV; an empty error is a
+    """[(n_q, error or None)] from a --per-group-output CSV; an empty error is a
     group the comparator could not score."""
     with open(path, newline="") as f:
         return [(int(r["n_q"]), float(r["error"]) if r["error"] else None)
@@ -725,7 +725,6 @@ def hydra(args):
     --hydra-shard i/n), one row each in --out/hydra_saturation.csv, rows
     written as runs finish. --resume keeps the rows already there and runs
     the rest; a failed run is reported and the phase exits 1 at the end."""
-    os.environ.setdefault("BENCH_WARMUP_SECS", "0")
     # --jobs runs share the cores; polars' own pool would oversubscribe them.
     os.environ.setdefault("POLARS_MAX_THREADS", "1")
     os.makedirs(args.out, exist_ok=True)
@@ -784,12 +783,12 @@ def hydra(args):
         need = hydra_mem_bytes(job)
         budget.acquire(need)
         try:
-            record = run(args.binary, [
+            record = run(args.approxbench, [
                 "--variant", variant, "--library", "asap_sketchlib", "--config", config,
-                "--spec", os.path.join(spec_dir, f"{stem}_n{n}_s{seed}.yaml"),
+                "--generated-table", os.path.join(spec_dir, f"{stem}_n{n}_s{seed}.yaml"),
                 "--dtype", dtype,
                 "--group-columns", ",".join(str(labels.index(g)) for g in grouping),
-                "--per-group-out", per_group, "--operations", *operation,
+                "--per-group-output", per_group, "--operations", *operation,
                 "--metrics", "accuracy", "--runs", "1", "--warmup-runs", "0"])
         finally:
             budget.release(need)
@@ -835,7 +834,8 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--binary", default="./target/release/approxbench")
+    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
+                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
     parser.add_argument("--out", default="out")
     parser.add_argument("--families", default="frequency,topk,cardinality,quantile,hydra",
                         help="hydra: --phase optimizer-cost's Hydra rows")
@@ -921,7 +921,6 @@ def main():
     shard_list = [int(m) for m in args.merge_shards_list.split(",") if m]
     if args.phase == "optimizer-cost":
         return optimizer_cost(args, families)
-    os.environ.setdefault("BENCH_WARMUP_SECS", "0")
     os.makedirs(args.out, exist_ok=True)
 
     # A point is (family, variant, config, comparator, metric, dataset args,
@@ -973,7 +972,7 @@ def main():
         _, variant, config, comparator, metric, dataset, *_ = point
         # One shard is the plain query; more score the sketch merged from them.
         operation = ["query"] if shards == 1 else ["merge", "--merge-shards", str(shards)]
-        return run(args.binary, [
+        return run(args.approxbench, [
             "--variant", variant, "--library", "asap_sketchlib", "--config", config,
             "--operations", *operation, "--metrics", "accuracy",
             "--comparator", comparator, "--runs", "1", "--warmup-runs", "0",
@@ -1112,7 +1111,7 @@ def main():
             record = saved_record(saved, point_key(variant, config, dist, param, k),
                                   cost_path)
         elif cost and not skip:
-            record = run(args.binary, [
+            record = run(args.approxbench, [
                 "--variant", variant, "--library", "asap_sketchlib", "--config", config,
                 "--operations", "insert,query,merge",
                 "--metrics", "throughput,cpu,memory",
@@ -1179,9 +1178,9 @@ def main():
                     timed, prepared = (saved_record(saved_exact, key + (op,), exact_path)
                                        for op in ("timed", "prepared"))
                 else:
-                    timed = run(args.binary, base + [
+                    timed = run(args.approxbench, base + [
                         "--operations", "insert,query", "--metrics", "throughput,cpu,memory"])
-                    prepared = run(args.binary, base + [
+                    prepared = run(args.approxbench, base + [
                         "--operations", "prepare", "--metrics", "latency,cpu,memory"])
                     for op, r in (("timed", timed), ("prepared", prepared)):
                         exact_raw.write(json.dumps(

@@ -14,7 +14,7 @@ pub struct DescribeScheduleArgs {
         long,
         help = "The workload spec whose schedule to describe, its filter applied"
     )]
-    pub spec: PathBuf,
+    pub workload: PathBuf,
     #[arg(
         long,
         env = "ASAP_DATASETS",
@@ -26,7 +26,7 @@ pub struct DescribeScheduleArgs {
         long,
         help = "Write the description here: per query its requests' kinds, classes, evaluation times, range steps and the earliest time any of its requests reads, its lookback included"
     )]
-    pub out: PathBuf,
+    pub output: PathBuf,
 }
 
 #[derive(Default)]
@@ -40,14 +40,14 @@ struct Described {
 }
 
 pub fn run(args: DescribeScheduleArgs) -> Result<()> {
-    let text = std::fs::read_to_string(&args.spec)
-        .with_context(|| format!("reading {}", args.spec.display()))?;
-    let spec: WorkloadSpec =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", args.spec.display()))?;
+    let text = std::fs::read_to_string(&args.workload)
+        .with_context(|| format!("reading {}", args.workload.display()))?;
+    let spec: WorkloadSpec = serde_json::from_str(&text)
+        .with_context(|| format!("parsing {}", args.workload.display()))?;
     let files = spec
         .schedule
         .as_ref()
-        .with_context(|| format!("{} has no schedule", args.spec.display()))?;
+        .with_context(|| format!("{} has no schedule", args.workload.display()))?;
     let requests = read_schedule(files, &args.data_root)?;
     let mut per_query: BTreeMap<String, (Described, serde_json::Value)> = BTreeMap::new();
     for request in &requests {
@@ -122,8 +122,8 @@ pub fn run(args: DescribeScheduleArgs) -> Result<()> {
         "last_send_ms": requests.last().map(|r| r.send_ms),
         "queries": queries,
     });
-    std::fs::write(&args.out, serde_json::to_string(&document)?)
-        .with_context(|| format!("writing {}", args.out.display()))?;
+    std::fs::write(&args.output, serde_json::to_string(&document)?)
+        .with_context(|| format!("writing {}", args.output.display()))?;
     println!(
         "{}",
         json!({"requests": requests.len(), "queries": document["queries"].as_array().map_or(0, Vec::len)})
@@ -174,9 +174,9 @@ mod tests {
         )
         .unwrap();
         run(DescribeScheduleArgs {
-            spec: root.join("spec.json"),
+            workload: root.join("spec.json"),
             data_root: root.clone(),
-            out: root.join("described.json"),
+            output: root.join("described.json"),
         })
         .unwrap();
         let described: serde_json::Value =

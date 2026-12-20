@@ -16,13 +16,20 @@ fn run_merge_accuracy(
     dataset: &[&str],
 ) -> serde_json::Value {
     let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
-        .args(["sketchbench", "--variant", variant, "--library", library])
+        .args([
+            "sketch-bench",
+            "run",
+            "--variant",
+            variant,
+            "--library",
+            library,
+        ])
         .args(config)
         .args(["--operations", "query,merge", "--metrics", "accuracy"])
         .args(["--merge-shards", "4", "--runs", "1", "--warmup-runs", "0"])
         .args(["--size", "20000", "--seed", "7", "--flat"])
         .args(dataset)
-        .env("BENCH_WARMUP_SECS", "0")
+        .args(["--cpu-warmup-seconds", "0"])
         .output()
         .expect("approxbench runs");
     assert!(
@@ -102,7 +109,7 @@ fn merged_exact_accumulators_score_exactly_like_one() {
             &[
                 "--comparator",
                 comparator,
-                "--spec",
+                "--generated-table",
                 &path,
                 "--dtype",
                 "i64",

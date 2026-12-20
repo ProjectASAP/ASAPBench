@@ -13,10 +13,10 @@ pub struct LoadedWorkload {
 
 pub fn load(spec: &ExternalTableDescription, data_root: &Path) -> Result<Option<LoadedWorkload>> {
     let Some((window_start_ns, window_end_ns)) = spec.window_ns()? else {
-        bail!("sketchbench runs one window per sketch: give the workload a window, or pass --window-start and --window-end");
+        bail!("sketch-bench run measures one window per sketch: give the workload a window, or pass --window-start and --window-end");
     };
     if !spec.sort_by_start_time {
-        bail!("sketchbench reports do not record arrival order yet, so sort_by_start_time has to stay true");
+        bail!("sketch-bench run reports do not record arrival order yet, so sort_by_start_time has to stay true");
     }
     let Some(table) = spec.load(data_root)? else {
         return Ok(None);
