@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -13,6 +14,7 @@ use system_bench::registry::{
 };
 
 use crate::cli::Cli;
+use crate::system_start::{DeploymentRecord, StartedSystem};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,13 +27,86 @@ pub struct SystemFile {
     pub cpu_and_memory: Option<CpuAndMemory>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub version: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+    #[serde(default, skip_serializing_if = "Resources::is_empty")]
+    pub resources: Resources,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mounts: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StartedBy {
+    Benchmark,
     SomeoneElse,
     Adapter,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    #[serde(default = "local_machine")]
+    pub machine: String,
+    pub listen_address: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<String, u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_directory: Option<PathBuf>,
+}
+
+pub const LOCAL_MACHINE: &str = "local";
+
+fn local_machine() -> String {
+    LOCAL_MACHINE.to_string()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    #[serde(
+        default,
+        deserialize_with = "text_or_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cores: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "text_or_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_node: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "text_or_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_limit: Option<String>,
+}
+
+impl Resources {
+    fn is_empty(&self) -> bool {
+        self == &Resources::default()
+    }
+}
+
+fn text_or_number<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(Value::Number(number)) => Ok(Some(number.to_string())),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected a string or a number, found {other}"
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,7 +132,7 @@ pub enum ProcessIds {
 }
 
 impl ProcessIds {
-    fn ids(&self) -> Vec<u32> {
+    pub fn ids(&self) -> Vec<u32> {
         match self {
             ProcessIds::One(id) => vec![*id],
             ProcessIds::Several(ids) => ids.clone(),
@@ -69,6 +144,21 @@ pub fn is_system_file(system: &str) -> bool {
     system.ends_with(".yaml") || system.ends_with(".yml") || system.contains(['/', '\\'])
 }
 
+pub fn listen_address_allowed(address: &str) -> bool {
+    match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) => address.is_loopback() || address.is_private(),
+        Ok(IpAddr::V6(address)) => address.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+fn setting_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
 impl SystemFile {
     pub fn read(path: &Path) -> Result<SystemFile> {
         let text =
@@ -78,11 +168,6 @@ impl SystemFile {
 
     pub fn parse(text: &str) -> Result<SystemFile> {
         let value: Value = serde_norway::from_str(text)?;
-        if value.get("started_by").and_then(Value::as_str) == Some("benchmark") {
-            bail!(
-                "started_by: benchmark: the benchmark does not start systems yet; start it yourself and write started_by: someone-else with its reach and cpu_and_memory"
-            );
-        }
         let file: SystemFile = serde_json::from_value(value)?;
         if registry::SYSTEMS
             .iter()
@@ -107,7 +192,69 @@ impl SystemFile {
             }
             _ => {}
         }
+        if file.started_by == StartedBy::Benchmark {
+            file.check_started_by_benchmark()?;
+        } else if let Some(field) = [
+            ("version", !file.version.is_empty()),
+            ("recipe", file.recipe.is_some()),
+            ("flags", !file.flags.is_empty()),
+            ("placement", file.placement.is_some()),
+            ("resources", !file.resources.is_empty()),
+            ("mounts", !file.mounts.is_empty()),
+        ]
+        .into_iter()
+        .find_map(|(field, given)| given.then_some(field))
+        {
+            bail!("{field}: only a system the benchmark starts (started_by: benchmark) has it");
+        }
         Ok(file)
+    }
+
+    fn check_started_by_benchmark(&self) -> Result<()> {
+        if self.recipe.is_none() {
+            bail!("a system the benchmark starts needs recipe: the shell file with its verbs install, up, restart and down");
+        }
+        if self.version.is_empty() {
+            bail!("a system the benchmark starts needs version: what must be running, such as {{image: <image>@sha256:<digest>}}");
+        }
+        if !self.reach.is_empty() {
+            bail!("reach: the deployment record of a system the benchmark starts says how to reach it");
+        }
+        if matches!(
+            self.cpu_and_memory,
+            Some(
+                CpuAndMemory::Cgroup { .. }
+                    | CpuAndMemory::Process { .. }
+                    | CpuAndMemory::ChildProcesses
+            )
+        ) {
+            bail!("cpu_and_memory: the deployment record of a system the benchmark starts says where its CPU and memory are read; the system file may only say not-measured");
+        }
+        let Some(placement) = &self.placement else {
+            bail!("a system the benchmark starts needs placement: {{machine: local, listen_address: 127.0.0.1, ports: {{...}}}}");
+        };
+        if !listen_address_allowed(&placement.listen_address) {
+            bail!(
+                "placement.listen_address {}: refused, a system the benchmark starts listens on a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) address, never on every interface or a public one",
+                placement.listen_address
+            );
+        }
+        if placement.machine.is_empty() {
+            bail!("placement.machine: local or an SSH destination");
+        }
+        for (what, names) in [
+            ("version", self.version.keys().collect::<Vec<_>>()),
+            ("placement.ports", placement.ports.keys().collect()),
+            ("mounts", self.mounts.keys().collect()),
+        ] {
+            if let Some(name) = names.into_iter().find(|name| !setting_name(name)) {
+                bail!("{what}.{name}: a name is lowercase letters, digits and '_', as it names an environment variable of the recipe");
+            }
+        }
+        if let Some(flag) = self.flags.iter().find(|flag| flag.contains('\n')) {
+            bail!("flags: {flag:?} holds a line break");
+        }
+        Ok(())
     }
 
     pub fn check_cpu_and_memory_written(&self) -> Result<()> {
@@ -122,26 +269,49 @@ impl SystemFile {
         Ok(())
     }
 
-    pub fn arguments<M: Measurement>(&self, measurement: &M) -> Result<Vec<String>> {
+    pub fn arguments<M: Measurement>(
+        &self,
+        measurement: &M,
+        record: Option<&DeploymentRecord>,
+    ) -> Result<Vec<String>> {
         let declared = (measurement.options())(Command::new("options"));
-        let check = |field: &str, long: &str| -> Result<()> {
-            if declared
+        let declares = |long: &str| {
+            declared
                 .get_arguments()
                 .any(|option| option.get_long() == Some(long))
-            {
+        };
+        let check = |field: &str, long: &str| -> Result<()> {
+            if declares(long) {
                 Ok(())
             } else {
                 bail!("{field}: system {} has no option --{long}", self.adapter)
             }
         };
+        let reach_option = |key: &str| format!("{}-{}", self.adapter, key.replace('_', "-"));
+        let restart_option = format!("{}-restart-command", self.adapter);
+        let (reach, cpu_and_memory) = match (self.started_by, record) {
+            (StartedBy::Benchmark, Some(record)) => (
+                record
+                    .reach
+                    .iter()
+                    .filter(|(key, _)| declares(&reach_option(key)))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+                match self.cpu_and_memory {
+                    Some(CpuAndMemory::NotMeasured) => Some(CpuAndMemory::NotMeasured),
+                    _ => record.cpu_and_memory.clone(),
+                },
+            ),
+            _ => (self.reach.clone(), self.cpu_and_memory.clone()),
+        };
         let mut arguments = Vec::new();
-        for (key, value) in &self.reach {
-            let long = format!("{}-{}", self.adapter, key.replace('_', "-"));
+        for (key, value) in &reach {
+            let long = reach_option(key);
             check(&format!("reach.{key}"), &long)?;
             arguments.push(format!("--{long}={value}"));
         }
         let mut fields = vec![];
-        match &self.cpu_and_memory {
+        match &cpu_and_memory {
             Some(CpuAndMemory::Cgroup {
                 directory,
                 ssh_destination,
@@ -163,12 +333,20 @@ impl SystemFile {
             check("cpu_and_memory", long)?;
             arguments.push(format!("--{long}={value}"));
         }
+        if let Some(record) = record.filter(|record| {
+            self.started_by == StartedBy::Benchmark
+                && !record.restart.is_empty()
+                && declares(&restart_option)
+        }) {
+            arguments.push(format!("--{restart_option}={}", record.restart));
+        }
         let covered: Vec<String> = declared
             .get_arguments()
             .filter_map(|option| option.get_long())
             .filter(|long| {
                 long.strip_prefix(&format!("{}-", self.adapter))
                     .is_some_and(|key| ["url", "connection", "deployment"].contains(&key))
+                    || (self.started_by == StartedBy::Benchmark && *long == restart_option)
                     || [
                         "server-cgroup-directory",
                         "server-ssh-host",
@@ -180,7 +358,7 @@ impl SystemFile {
             .map(|long| long.replace('-', "_"))
             .collect();
         if let Some(key) = self.options.keys().find(|key| covered.contains(key)) {
-            bail!("options.{key}: write it as the system file's reach or cpu_and_memory");
+            bail!("options.{key}: write it as the system file's reach or cpu_and_memory, or for a system the benchmark starts leave it to the deployment record");
         }
         arguments.extend(
             option_arguments(&self.adapter, &declared, &self.options, &|text| {
@@ -274,9 +452,15 @@ pub fn expand_system<M: Measurement>(
             registry::names::<M>().join(", ")
         )
     })?;
+    let record = match file.started_by {
+        StartedBy::Benchmark => {
+            Some(StartedSystem::new(Path::new(&given), file.clone())?.running_record()?)
+        }
+        _ => None,
+    };
     let arguments = file
         .check_cpu_and_memory_written()
-        .and_then(|()| file.arguments(measurement))
+        .and_then(|()| file.arguments(measurement, record.as_ref()))
         .with_context(|| format!("system file {given}"))?;
     let replacement = ["--system".to_string(), file.adapter.clone()]
         .into_iter()
@@ -484,10 +668,6 @@ mod tests {
 
     #[test]
     fn a_system_file_refuses_what_it_cannot_do() {
-        let error = SystemFile::parse("adapter: clickhouse\nstarted_by: benchmark\nrecipe: x.sh\n")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("started_by: benchmark"), "{error}");
         let error = SystemFile::parse("adapter: sqlite\nstarted_by: adapter\n")
             .unwrap_err()
             .to_string();
@@ -509,14 +689,168 @@ mod tests {
         let mut file = SystemFile::parse(CLICKHOUSE).unwrap();
         file.options
             .insert("clickhouse_url".into(), Value::String("http://x".into()));
-        let error = file.arguments(clickhouse).unwrap_err().to_string();
+        let error = file.arguments(clickhouse, None).unwrap_err().to_string();
         assert!(error.contains("options.clickhouse_url"), "{error}");
         let mut file = SystemFile::parse(CLICKHOUSE).unwrap();
         file.cpu_and_memory = Some(CpuAndMemory::Process {
             id: ProcessIds::One(7),
         });
-        let error = file.arguments(clickhouse).unwrap_err().to_string();
+        let error = file.arguments(clickhouse, None).unwrap_err().to_string();
         assert!(error.contains("--server-pid"), "{error}");
+    }
+
+    const VICTORIAMETRICS: &str = "adapter: victoriametrics\n\
+        started_by: benchmark\n\
+        recipe: systems/recipes/victoriametrics.sh\n\
+        version: {image: \"victoriametrics/victoria-metrics@sha256:c788\"}\n\
+        flags: [-search.latencyOffset=0]\n\
+        placement: {listen_address: 127.0.0.1, ports: {http: 18428}}\n\
+        resources: {cores: 2, memory_node: 0}\n";
+
+    #[test]
+    fn a_system_the_benchmark_starts_states_how_and_where_and_listens_privately() {
+        let file = SystemFile::parse(VICTORIAMETRICS).unwrap();
+        assert_eq!(file.started_by, StartedBy::Benchmark);
+        assert_eq!(file.resources.cores.as_deref(), Some("2"));
+        let placement = file.placement.unwrap();
+        assert_eq!(placement.machine, LOCAL_MACHINE);
+        assert_eq!(placement.ports["http"], 18428);
+        for (address, accepted) in [
+            ("10.0.0.2", true),
+            ("172.16.4.1", true),
+            ("192.168.1.9", true),
+            ("127.0.0.1", true),
+            ("::1", true),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("8.8.8.8", false),
+            ("172.32.0.1", false),
+            ("10.0.0", false),
+            ("10.0.0.256", false),
+            ("localhost", false),
+        ] {
+            let text = VICTORIAMETRICS.replace("127.0.0.1", &format!("\"{address}\""));
+            let parsed = SystemFile::parse(&text);
+            assert_eq!(parsed.is_ok(), accepted, "{address}");
+            if !accepted {
+                let error = parsed.unwrap_err().to_string();
+                assert!(error.contains("placement.listen_address"), "{error}");
+            }
+        }
+        for (change, refusal) in [
+            (
+                "recipe: systems/recipes/victoriametrics.sh\n",
+                "needs recipe",
+            ),
+            (
+                "version: {image: \"victoriametrics/victoria-metrics@sha256:c788\"}\n",
+                "needs version",
+            ),
+            (
+                "placement: {listen_address: 127.0.0.1, ports: {http: 18428}}\n",
+                "needs placement",
+            ),
+        ] {
+            let error = SystemFile::parse(&VICTORIAMETRICS.replace(change, ""))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
+        for (extra, refusal) in [
+            (
+                "reach: {url: \"http://127.0.0.1:1\"}\n",
+                "reach: the deployment record",
+            ),
+            (
+                "cpu_and_memory: {cgroup: {directory: /sys/fs/cgroup/x}}\n",
+                "may only say not-measured",
+            ),
+            ("mounts: {Table-Files: /data}\n", "mounts.Table-Files"),
+        ] {
+            let error = SystemFile::parse(&format!("{VICTORIAMETRICS}{extra}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
+        assert!(
+            SystemFile::parse(&format!("{VICTORIAMETRICS}cpu_and_memory: not-measured\n")).is_ok()
+        );
+        let error = SystemFile::parse(&format!("{CLICKHOUSE}recipe: x.sh\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("recipe: only a system the benchmark starts"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_system_the_benchmark_started_is_reached_through_its_deployment_record() {
+        let directory = std::env::temp_dir().join(format!(
+            "approxbench-system-file-{}-record",
+            std::process::id()
+        ));
+        let state = directory.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let path = directory.join("victoriametrics.yaml");
+        std::fs::write(
+            &path,
+            VICTORIAMETRICS.replace(
+                "ports: {http: 18428}",
+                &format!(
+                    "ports: {{http: 18428}}, state_directory: {}",
+                    state.display()
+                ),
+            ),
+        )
+        .unwrap();
+        let mut words: Vec<OsString> = ["periodic-queries", "--system", path.to_str().unwrap()]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let error = expand_system::<PeriodicQueries>(&mut words, "periodic-queries")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("approxbench system-bench start"), "{error}");
+        std::fs::write(
+            state.join("deployment.json"),
+            r#"{"reach": {"url": "http://127.0.0.1:18428", "stream_aggregation_config": "/s/config/stream-aggregation.yaml", "other": "x"},
+                "cpu_and_memory": {"cgroup": {"directory": "/sys/fs/cgroup/system.slice/docker-1.scope"}},
+                "state_directory": "/s", "restart": "approxbench system-bench restart v.yaml"}"#,
+        )
+        .unwrap();
+        expand_system::<PeriodicQueries>(&mut words, "periodic-queries").unwrap();
+        assert_eq!(
+            words[1..],
+            [
+                "--system",
+                "victoriametrics",
+                "--victoriametrics-stream-aggregation-config=/s/config/stream-aggregation.yaml",
+                "--victoriametrics-url=http://127.0.0.1:18428",
+                "--server-cgroup-directory=/sys/fs/cgroup/system.slice/docker-1.scope",
+                "--victoriametrics-restart-command=approxbench system-bench restart v.yaml",
+            ]
+            .map(OsString::from)
+        );
+        std::fs::write(
+            &path,
+            format!(
+                "{}cpu_and_memory: not-measured\n",
+                std::fs::read_to_string(&path).unwrap()
+            ),
+        )
+        .unwrap();
+        let mut words: Vec<OsString> = ["periodic-queries", "--system", path.to_str().unwrap()]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        expand_system::<PeriodicQueries>(&mut words, "periodic-queries").unwrap();
+        assert!(words.contains(&OsString::from("--cpu-and-memory=not-measured")));
+        assert!(!words.iter().any(|word| word
+            .to_string_lossy()
+            .starts_with("--server-cgroup-directory")));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
@@ -525,7 +859,7 @@ mod tests {
         assert_eq!(
             SystemFile::parse(CLICKHOUSE)
                 .unwrap()
-                .arguments(clickhouse)
+                .arguments(clickhouse, None)
                 .unwrap(),
             [
                 "--clickhouse-url=http://127.0.0.1:8123",

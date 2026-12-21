@@ -1744,7 +1744,7 @@ pub struct VictoriaMetricsOptions {
     pub cgroup: ServerCgroupOptions,
     #[arg(
         long,
-        help = "A shell command that restarts the VictoriaMetrics server with its data deleted, e.g. `scripts/extbench-up-victoriametrics.sh restart /data/run-1/victoriametrics`, run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm without a plan file can run with warm-up and more than one measured run (engine `victoriametrics`)"
+        help = "A shell command that restarts the VictoriaMetrics server with its data deleted, e.g. `approxbench system-bench restart systems/victoriametrics.yaml` (a system file with started_by: benchmark gives it from its deployment record), run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm without a plan file can run with warm-up and more than one measured run (engine `victoriametrics`)"
     )]
     pub victoriametrics_restart_command: Option<String>,
     #[arg(

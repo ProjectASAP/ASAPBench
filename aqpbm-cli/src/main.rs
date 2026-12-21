@@ -26,7 +26,7 @@ use aqpbm_cli::cli::{Cmd, SketchBenchCmd, SystemBenchCmd};
 use aqpbm_cli::sketchbench;
 use aqpbm_cli::{
     atomic_costs_cmd, benchmark_external_cmd, derive_schedule_cmd, describe_schedule_cmd,
-    flatten_cmd, prepare_data_cmd, run_cmd, system_file,
+    flatten_cmd, prepare_data_cmd, run_cmd, system_file, system_start,
 };
 
 fn main() -> Result<()> {
@@ -83,6 +83,10 @@ fn main() -> Result<()> {
             ),
             SystemBenchCmd::ScoreAnswers(args) => system_bench::score_answers::score_answers(args),
             SystemBenchCmd::Systems(args) => system_file::systems_cmd(args),
+            SystemBenchCmd::Start(args) => system_start::start_cmd(args),
+            SystemBenchCmd::Restart(args) => system_start::restart_cmd(args),
+            SystemBenchCmd::Stop(args) => system_start::stop_cmd(args),
+            SystemBenchCmd::Check(args) => system_start::check_cmd(args),
         },
     }
 }

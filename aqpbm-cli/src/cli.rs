@@ -13,6 +13,7 @@ use crate::flatten_cmd;
 use crate::prepare_data_cmd;
 use crate::run_cmd;
 use crate::system_file;
+use crate::system_start;
 
 #[derive(Parser, Debug)]
 // `max_term_width` is pinned so `--help` renders identically under any
@@ -111,6 +112,23 @@ pub enum SystemBenchCmd {
         about = "List the systems with the measurements each supports; with a system's name, the options it takes in each"
     )]
     Systems(system_file::SystemsArgs),
+    #[command(
+        about = "Start a system whose system file says started_by: benchmark with its recipe, check it, and write its deployment record",
+        long_about = system_start::RECIPE_CONTRACT
+    )]
+    Start(system_start::StartArgs),
+    #[command(
+        about = "Restart a system the benchmark started, with its data deleted, through its recipe's restart verb, and check it again"
+    )]
+    Restart(system_start::StartArgs),
+    #[command(
+        about = "Stop a system the benchmark started, through its recipe's down verb, and remove its deployment record"
+    )]
+    Stop(system_start::StopArgs),
+    #[command(
+        about = "Report what the machine of a system the benchmark starts lacks (ss, control groups v2, Docker on the systemd cgroup driver, systemd-run --user, lingering) and the state of its state directory; starts nothing"
+    )]
+    Check(system_start::StopArgs),
 }
 
 #[cfg(feature = "sketch-bench")]
