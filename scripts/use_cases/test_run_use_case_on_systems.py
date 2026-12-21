@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 from unittest import mock
 
+import apply_rules
 import run_use_case
 import run_use_case_on_systems
 from run_use_case_on_systems import (answered_query, backend_arms, backend_commit, backend_rev, cell_of,
@@ -530,41 +531,6 @@ class BenchmarkExternalTest(unittest.TestCase):
                                                        [([QUERY], (None, {"failed": busy}))], None)
         self.assertEqual((document["queries"][0]["failed"], document["queries"][0]["failed_evaluations"]), (busy, 0))
 
-    def test_a_run_where_every_query_failed_writes_its_failures(self):
-        answer = {"time": 60000, "series": {}, "value": 1.0}
-        exact = {"use_case": "uc", "queries": [{"id": "a", "unit": "s", "failed": "the job failed: query a: 422",
-                                                "failed_evaluations": 1, "costs": []},
-                                               {"id": "b", "unit": "s", "failed": "the job failed: query b: 422",
-                                                "failed_evaluations": 1, "costs": []}]}
-        approx = {"queries": [{"id": "a", "answers": [answer], "costs": [{"time": 60000, "series_returned": 1}]},
-                              {"id": "b", "answers": [answer], "costs": [{"time": 60000, "series_returned": 1}]}]}
-        case = {"signal": lambda query: "s", "split": {}}
-        details = {"failed": {"a": "VictoriaMetrics failed while running: the job failed: query a: 422",
-                              "b": "VictoriaMetrics failed while running: the job failed: query b: 422"}}
-        with tempfile.TemporaryDirectory() as data, mock.patch("sys.stderr"):
-            run_use_case_on_systems.write_arm(data, case, "r", exact, approx, {}, details, {"start_ms": 0})
-            with open(os.path.join(data, "runs", "index.json")) as f:
-                self.assertEqual(json.load(f)[0]["details"]["failed"], details["failed"])
-            with open(os.path.join(data, "runs", "r", "low_level.json")) as f:
-                self.assertEqual([(r["labels"]["query"], r["labels"]["arm"], r["metric"], r["value"])
-                                  for r in json.load(f)],
-                                 [("a", "exact", "failed_evaluations", 1), ("b", "exact", "failed_evaluations", 1)])
-
-    def test_a_failed_query_is_neither_scored_nor_dropped_from_the_run(self):
-        answer = {"time": 60000, "series": {}, "value": 1.0}
-        exact = {"use_case": "uc", "queries": [{"id": "a", "unit": "s", "answers": [answer], "costs": []},
-                                               {"id": "b", "unit": "s", "answers": [answer], "costs": []}]}
-        approx = {"queries": [{"id": "a", "answers": [answer], "costs": []},
-                              {"id": "b", "failed": "the job failed: query b: 422", "costs": []}]}
-        case = {"signal": lambda query: "s", "split": {},
-                "derive": lambda *a: self.fail("decisions derived without query b")}
-        with tempfile.TemporaryDirectory() as data, mock.patch("sys.stderr"):
-            run_use_case_on_systems.write_arm(data, case, "r", exact, approx, {}, {"failed": {"b": "x"}}, {})
-            with open(os.path.join(data, "runs", "index.json")) as f:
-                self.assertEqual(json.load(f)[0]["details"], {"failed": {"b": "x"}})
-            with open(os.path.join(data, "runs", "r", "query_result.json")) as f:
-                self.assertEqual({r["labels"]["query"] for r in json.load(f)}, {"a"})
-
     def test_an_arm_result_becomes_answers_and_per_evaluation_costs(self):
         result = {"answers": [[60000, {"p95": [[{"host": "a"}, 2.0], [{"host": "b"}, None]]}],
                               [120000, {"p95": []}]],
@@ -903,11 +869,50 @@ class ReferenceBackendTest(unittest.TestCase):
             exact = {"use_case": "x", "queries": [{"id": i, "unit": "s", "answers": [], "costs": timed}
                                                   for i in ("q1", "q2")]}
             case = {"signal": lambda query: "s", "split": {}, "supported_rules": lambda rows, planned: []}
-            run_use_case_on_systems.write_arm(os.path.join(root, "data"), case, "r", exact, approx, unsupported,
-                                              {}, spec)
+            apply_rules.write_systems_arm(os.path.join(root, "data"), case, "r", exact, approx, unsupported, {},
+                                          spec, "ASAPQuery-backend")
             with open(os.path.join(root, "data", "runs", "r", "low_level.json")) as f:
                 self.assertEqual({(r["labels"]["query"], r["labels"]["arm"]) for r in json.load(f)},
                                  {("q1", "approx"), ("q1", "exact")})
+
+
+class SavedAnswersTest(unittest.TestCase):
+    def test_each_arm_saves_its_answers_and_a_record_that_apply_rules_reads(self):
+        answer = {"time": 60000, "series": {}, "value": 1.0}
+        timed = [{"time": 60000, "series_returned": 1, "query_seconds": 0.001}]
+        document = {"use_case": "x", "queries": [{"id": "q1", "unit": "s", "answers": [answer], "costs": timed}]}
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
+        summary = {"cpu seconds": None}
+        case = {"signal": lambda query: "s", "split": {}, "dashboard": "d",
+                "derive": lambda rows, planned, policy, widen: []}
+        with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
+                mock.patch.dict(apply_rules.USE_CASES, {"x": case}), \
+                mock.patch.object(run_use_case_on_systems, "run_reference",
+                                  lambda *a: (document, summary, {}, {})), \
+                mock.patch.object(run_use_case_on_systems, "run_system",
+                                  lambda *a: (document, summary, {}, {})), \
+                mock.patch.object(run_use_case_on_systems, "backend_rev", lambda directory: (None, None)):
+            spec_path = os.path.join(root, "spec.json")
+            with open(spec_path, "w") as f:
+                json.dump(spec, f)
+            data = os.path.join(root, "data")
+            args = argparse.Namespace(reference="victoriametrics", candidate="asapquery-backend", backend_dir="/b",
+                                      use_case="x", speed=None, grafana_data=data)
+            run_use_case_on_systems.run_case_trial(args, case, ["noraw"], spec_path, spec, "ucx-systems-bulk", root,
+                                                   document, None, 1)
+            with open(os.path.join(root, "rules", "ucx-systems-bulk-noraw.json")) as f:
+                record = json.load(f)
+            self.assertEqual((record["exact"], record["approx"], record["candidate"], record["spec"]),
+                             ("exact.json", "noraw.candidate.json", "ASAPQuery-backend", spec_path))
+            with open(os.path.join(root, "noraw.candidate.json")) as f:
+                self.assertEqual(json.load(f), document)
+            with open(os.path.join(data, "runs", "index.json")) as f:
+                written = json.load(f)
+            self.assertEqual([e["run_id"] for e in written], ["ucx-systems-bulk-noraw"])
+            again = os.path.join(root, "again")
+            apply_rules.main([root, "--grafana-data", again])
+            with open(os.path.join(again, "runs", "index.json")) as f:
+                self.assertEqual(json.load(f), written)
 
 
 class TrialsTest(unittest.TestCase):
@@ -915,7 +920,7 @@ class TrialsTest(unittest.TestCase):
         self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 1), "uc1-systems-bulk-noraw-eps0.05")
         self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 3), "uc1-systems-bulk-noraw-eps0.05-trial3")
         self.assertEqual(trial_name("uc1-systems-bulk-noraw-eps0.05", 3),
-                         run_use_case.run_name("uc1-systems-bulk", "noraw-eps0.05", 3, "plain"))
+                         apply_rules.run_name("uc1-systems-bulk", "noraw-eps0.05", 3, "plain"))
 
     def test_at_least_one_trial(self):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):

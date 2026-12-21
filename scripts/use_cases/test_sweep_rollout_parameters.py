@@ -6,7 +6,7 @@ import unittest
 
 import bounds
 from approx_rows import read_index
-from run_use_case import USE_CASES, write_arm
+from apply_rules import USE_CASES, write_arm
 from sweep_rollout_parameters import agreement_table, grid_text, parameter_suffix, sweep
 
 ARM = "noraw-eps0.01"

@@ -18,13 +18,11 @@ import urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dataset_tools"))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import bounds
+import apply_rules
 import cases
 import data_root
 import leaderboard_catalog
 import run_use_case as in_process
-import scenario
-from approx_rows import row, write_run
 
 REPO = in_process.REPO
 VICTORIAMETRICS = "VictoriaMetrics"
@@ -594,86 +592,6 @@ def plan_groups(binary, spec, arm, workdir, calls=None, timeout=None):
     return groups, unsupported
 
 
-def query_costs(run_id, use_case, signal, query, arm):
-    labels = {"use_case": use_case, "signal": signal, "query": query["id"], "arm": arm}
-    return [row(c["time"], "low_level", run_id, labels, "query_latency", c["query_seconds"], "s")
-            for c in query["costs"] if c.get("series_returned", 0) is not None and "query_seconds" in c]
-
-
-def failure_rows(run_id, use_case, case, spec, exact_by_id, approx, failed):
-    rows = []
-    for q in approx["queries"]:
-        if q["id"] not in failed:
-            continue
-        for arm, query in (("approx", q), ("exact", exact_by_id[q["id"]])):
-            if "failed" in query:
-                labels = {"use_case": use_case, "signal": case["signal"](q["id"]), "query": q["id"], "arm": arm}
-                rows.append(row(spec["start_ms"], "low_level", run_id, labels, "failed_evaluations",
-                                query.get("failed_evaluations", 0), "count"))
-    return rows
-
-
-def write_arm(data, case, run_id, exact, approx, unsupported, details, spec, candidate=BACKEND):
-    use_case = exact["use_case"]
-    exact_by_id = {q["id"]: q for q in exact["queries"]}
-    rows, errors, relative, costs, planned, failed = [], [], [], [], [], {}
-    for q in approx["queries"]:
-        signal = case["signal"](q["id"])
-        if q["id"] in unsupported:
-            costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], "exact")
-            continue
-        if "failed" in q or "failed" in exact_by_id[q["id"]]:
-            failed[q["id"]] = q.get("failed") or exact_by_id[q["id"]]["failed"]
-            costs += query_costs(run_id, use_case, signal, q, "approx")
-            costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], "exact")
-            continue
-        rows += in_process.query_rows(run_id, use_case, signal, exact_by_id[q["id"]], q)
-        errors += in_process.rank_errors(run_id, use_case, signal, q)
-        relative += in_process.relative_errors(run_id, use_case, signal, q)
-        costs += query_costs(run_id, use_case, signal, q, "approx")
-        costs += query_costs(run_id, use_case, signal, exact_by_id[q["id"]], "exact")
-        planned.append(q)
-    if not rows:
-        if not costs and failed:
-            write_run(data, run_id, use_case, failure_rows(run_id, use_case, case, spec, exact_by_id, approx, failed),
-                      details, case["split"])
-            print(f"{run_id}: every query that ran failed; only the failures written", file=sys.stderr)
-            return
-        if not costs:
-            print(f"{run_id}: no query was asked; nothing written", file=sys.stderr)
-            return
-        write_run(data, run_id, use_case, costs, details, case["split"])
-        print(f"{run_id}: no query answered by {candidate}; only costs written", file=sys.stderr)
-        return
-    if unsupported or failed:
-        partial = case.get("supported_rules")
-        if partial is None and unsupported:
-            raise RuntimeError(f"{run_id}: {use_case} has no rules without {sorted(unsupported)}")
-        if partial is None:
-            write_run(data, run_id, use_case, rows + costs, details, case["split"])
-            print(f"{run_id}: no decisions: {use_case} has no rules without the failed queries {failed}",
-                  file=sys.stderr)
-            return
-        derived = partial(rows, planned)
-    else:
-        derived = case["derive"](rows, planned, bounds.PLAIN, None)
-    derived += relative + errors
-    scored_rows, scored_scenario = scenario.derive(run_id, spec, case.get("scenario_entity"), derived,
-                                                   case.get("signals", case["signal"]))
-    derived += scored_rows
-    details["scenario"] = scored_scenario
-    details["max_relative_error"] = in_process.max_relative_errors(derived)
-    details["fidelity"] = in_process.headlines(derived)
-    for signal, by_arm in details.get("scenario", {}).items():
-        if signal in details["fidelity"]:
-            details["fidelity"][signal]["fidelity"] += in_process.caught_text(by_arm)
-    if "stage2" in case and not unsupported and not failed:
-        details["stage2"] = case["stage2"](derived, errors)
-    write_run(data, run_id, use_case, rows + derived + costs, details, case["split"])
-    print(f"{run_id}: {len(planned)} queries, {len(unsupported)} not supported by {candidate}, {len(failed)} failed",
-          file=sys.stderr)
-
-
 def backend_source(backend_dir):
     build = os.path.dirname(os.path.dirname(os.path.abspath(backend_dir)))
     built_from = os.path.join(build, "source")
@@ -1148,7 +1066,9 @@ def main(argv=None):
     parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
                         help="the approxbench binary, built with --features planeval; default $APPROXBENCH, else "
                              "approxbench on PATH")
-    parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "on-systems"))
+    parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "on-systems"),
+                        help="where scripts/use_cases/apply_rules.py writes the rows, from the answers saved in "
+                             "each run directory under --runs-root")
     parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "systems"))
     parser.add_argument("--arm", action="append", help="repeatable; default every arm of the use case that keeps "
                                                        "no raw samples")
@@ -1261,10 +1181,14 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
         if "rules" in case:
             details["rules"] = {name: rule["description"] for name, rule in case["rules"].items()}
             details["signal_dashboards"] = {name: "rules" for name in case["rules"]}
-        write_arm(args.grafana_data, case, run_id, exact, approx, unsupported, details, spec, names[1])
-        runs = os.path.join(args.grafana_data, "runs")
-        leaderboard_catalog.write_sidecar(runs, *leaderboard_catalog.use_case_catalog(
-            os.path.join(runs, "index.json"), leaderboard_catalog.load_texts()))
+        candidate_answers = f"{arm}.candidate.json"
+        with open(os.path.join(workdir, candidate_answers), "w") as f:
+            json.dump(approx, f)
+        record = apply_rules.save_record(workdir, run_id, {
+            "answers_from": apply_rules.ON_SYSTEMS, "use_case": args.use_case, "run_id": run_id, "spec": spec_path,
+            "exact": os.path.basename(exact_path), "approx": candidate_answers, "candidate": names[1],
+            "unsupported": unsupported, "details": details})
+        apply_rules.apply_record(record, args.grafana_data)
 
 
 if __name__ == "__main__":
