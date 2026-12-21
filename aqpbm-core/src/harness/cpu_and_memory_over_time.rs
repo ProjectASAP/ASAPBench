@@ -9,7 +9,7 @@ use crate::harness::cgroup::CgroupSource;
 use crate::harness::engine::CpuAccounting;
 use crate::harness::one_shot::OneShotCpuAccounting;
 use crate::harness::protocol::{
-    ChildProcesses, CpuClock, ProcessCpuFiles, ProcessesCpuClock, SessionProcess,
+    nearest_rank, ChildProcesses, CpuClock, ProcessCpuFiles, ProcessesCpuClock, SessionProcess,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,13 +47,6 @@ pub struct CpuAndMemoryOverTimeSummary {
     pub p95_memory_bytes: Option<u64>,
     pub p99_memory_bytes: Option<u64>,
     pub peak_memory_bytes: Option<u64>,
-}
-
-fn nearest_rank<T: Copy>(sorted: &[T], fraction: f64) -> Option<T> {
-    if sorted.is_empty() {
-        return None;
-    }
-    Some(sorted[((sorted.len() - 1) as f64 * fraction).round() as usize])
 }
 
 pub fn summarize(samples: &[CpuAndMemorySample]) -> CpuAndMemoryOverTimeSummary {

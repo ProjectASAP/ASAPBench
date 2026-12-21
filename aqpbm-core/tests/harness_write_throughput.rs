@@ -4,14 +4,15 @@ use std::time::Duration;
 use aqpbm_core::harness::data::{DataRecord, Sample};
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, SampleChunk, SampleWriter, StepReport, WorkloadSpec,
+    InstalledArm, PlanSummary, Request, RequestExchange, RequestSender, Response, SampleChunk,
+    SampleWriter, StepReport, WorkloadSpec,
 };
 use aqpbm_core::harness::fake::{FakeEngine, FakeServer};
 use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_core::harness::protocol::{MeasurementClocks, OsCpuClock, ProcessesMemory};
 use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::write_throughput::{
-    run_write_throughput, WriteLoad, WriteThroughputError, WriteThroughputResult,
+    run_write_throughput, VisibilityProbe, WriteLoad, WriteThroughputError, WriteThroughputResult,
 };
 use aqpbm_datagen::{DataDistribution, SeriesLabelSpec, TimeSeriesDescription, UniformParameter};
 
@@ -84,6 +85,7 @@ fn load(writers: usize, target: Option<f64>) -> WriteLoad {
         warmup_ms: 100,
         measure_ms: 500,
         stop_grace_ms: 5_000,
+        visibility_probe: None,
     }
 }
 
@@ -254,10 +256,13 @@ struct RecordingEngine {
     panicking_writer: Option<usize>,
     hanging_writer: Option<usize>,
     gives_writers: bool,
+    visible_after: Option<Duration>,
 }
 
 #[derive(Default)]
 struct Writes {
+    acknowledged: std::collections::BTreeMap<i64, Vec<(usize, std::time::Instant)>>,
+    asked: Vec<String>,
     latest_ms: Vec<i64>,
     widest_spread_ms: i64,
     samples: u64,
@@ -272,6 +277,7 @@ struct RecordingArm {
     panicking_writer: Option<usize>,
     hanging_writer: Option<usize>,
     gives_writers: bool,
+    visible_after: Option<Duration>,
 }
 
 struct RecordingWriter {
@@ -318,6 +324,13 @@ impl SampleWriter for RecordingWriter {
         if self.slow {
             std::thread::sleep(Duration::from_millis(2));
         }
+        self.writes
+            .lock()
+            .unwrap()
+            .acknowledged
+            .entry(samples[0].ts_ms)
+            .or_default()
+            .push((samples.len(), std::time::Instant::now()));
         Ok(())
     }
 }
@@ -348,6 +361,7 @@ impl EngineUnderTest for RecordingEngine {
             panicking_writer: self.panicking_writer,
             hanging_writer: self.hanging_writer,
             gives_writers: self.gives_writers,
+            visible_after: self.visible_after,
         }))
     }
 }
@@ -367,6 +381,29 @@ impl InstalledArm for RecordingArm {
 
     fn footprint(&self) -> Result<Footprint, EngineError> {
         Ok(Footprint::default())
+    }
+
+    fn request_sender(&self) -> Option<RequestSender> {
+        let visible_after = self.visible_after?;
+        let writes = Arc::clone(&self.engine_writes);
+        Some(Arc::new(move |request: &Request| {
+            let mut writes = writes.lock().unwrap();
+            writes.asked.push(request.texts()[0].text.clone());
+            let Request::Instant { time_ms, .. } = request else {
+                panic!("the probe asks instant queries");
+            };
+            let visible: usize = writes
+                .acknowledged
+                .get(time_ms)
+                .into_iter()
+                .flatten()
+                .filter(|(_, at)| at.elapsed() >= visible_after)
+                .map(|(samples, _)| samples)
+                .sum();
+            RequestExchange::without_byte_counts(Ok(Response::Vector {
+                series: vec![(Default::default(), visible.to_string())],
+            }))
+        }))
     }
 
     fn sample_writers(&mut self, count: usize) -> Option<Vec<Box<dyn SampleWriter>>> {
@@ -402,7 +439,164 @@ fn recording_engine(test: &str) -> RecordingEngine {
         panicking_writer: None,
         hanging_writer: None,
         gives_writers: true,
+        visible_after: None,
     }
+}
+
+fn probed_load(interval_ms: u64, timeout_ms: u64) -> WriteLoad {
+    WriteLoad {
+        measure_ms: 1_500,
+        visibility_probe: Some(VisibilityProbe {
+            interval_ms,
+            timeout_ms,
+        }),
+        ..load(4, Some(4_000.0))
+    }
+}
+
+fn clocks_of(engine: &RecordingEngine) -> MeasurementClocks<'static> {
+    MeasurementClocks {
+        calling_thread: &OsCpuClock,
+        process_cpu_files: engine.server.cpu_files.clone(),
+    }
+}
+
+#[test]
+fn the_visibility_probe_measures_from_the_last_acknowledgment_to_the_first_full_count() {
+    let mut engine = recording_engine("visible-after");
+    engine.visible_after = Some(Duration::from_millis(200));
+    let result = run_write_throughput(
+        &engine,
+        &workload(40, 1_000_000_000),
+        &arm(),
+        &probed_load(20, 5_000),
+        &clocks_of(&engine),
+        None,
+    )
+    .unwrap();
+    let visibility = result.visibility.unwrap();
+    assert_eq!(
+        visibility.query,
+        "count(count_over_time({__name__=~\"bench_metric\"}[500ms]))"
+    );
+    assert!(visibility.probes.len() >= 3, "{visibility:?}");
+    assert_eq!(visibility.visible, visibility.probes.len() as u64);
+    assert_eq!(visibility.not_visible_within_timeout, 0);
+    assert_eq!(visibility.failed_requests, 0);
+    for probe in &visibility.probes {
+        let delay = probe.delay_ms.unwrap();
+        assert!((199.0..700.0).contains(&delay), "{probe:?}");
+        assert!(probe.requests >= 2, "{probe:?}");
+        assert_eq!(probe.data_through_ms % 1_000, 0);
+    }
+    assert!(visibility
+        .probes
+        .windows(2)
+        .all(|pair| pair[0].data_through_ms < pair[1].data_through_ms));
+    let (median, p95, p99, max) = (
+        visibility.delay_ms_median.unwrap(),
+        visibility.delay_ms_p95.unwrap(),
+        visibility.delay_ms_p99.unwrap(),
+        visibility.delay_ms_max.unwrap(),
+    );
+    assert!(median <= p95 && p95 <= p99 && p99 <= max, "{visibility:?}");
+    let largest = visibility
+        .probes
+        .iter()
+        .filter_map(|probe| probe.delay_ms)
+        .fold(0.0, f64::max);
+    assert!((max - largest).abs() < 1e-3, "{max} {largest}");
+    let asked = &engine.writes.lock().unwrap().asked;
+    assert!(asked.iter().all(|query| query == &visibility.query));
+    let line = serde_json::to_string(&WriteThroughputResult {
+        visibility: Some(visibility.clone()),
+        ..result
+    })
+    .unwrap();
+    let read: WriteThroughputResult = serde_json::from_str(&line).unwrap();
+    assert_eq!(read.visibility, Some(visibility));
+    assert_eq!(
+        read.load.visibility_probe,
+        Some(VisibilityProbe {
+            interval_ms: 20,
+            timeout_ms: 5_000
+        })
+    );
+}
+
+#[test]
+fn a_time_never_counted_in_full_is_not_visible_within_the_timeout() {
+    let mut engine = recording_engine("never-visible");
+    engine.visible_after = Some(Duration::from_secs(3_600));
+    let result = run_write_throughput(
+        &engine,
+        &workload(40, 1_000_000_000),
+        &arm(),
+        &probed_load(20, 300),
+        &clocks_of(&engine),
+        None,
+    )
+    .unwrap();
+    let visibility = result.visibility.unwrap();
+    assert!(!visibility.probes.is_empty());
+    assert_eq!(visibility.visible, 0);
+    assert_eq!(
+        visibility.not_visible_within_timeout,
+        visibility.probes.len() as u64
+    );
+    assert!(visibility
+        .probes
+        .iter()
+        .all(|probe| probe.delay_ms.is_none()
+            && probe.requests >= 5
+            && probe.failed_requests == 0));
+    assert_eq!(visibility.delay_ms_median, None);
+    assert_eq!(visibility.delay_ms_max, None);
+}
+
+#[test]
+fn a_probe_without_a_way_to_ask_queries_or_with_a_zero_interval_is_refused() {
+    let engine = recording_engine("probe-refused");
+    let error = run_write_throughput(
+        &engine,
+        &workload(40, 1_000_000_000),
+        &arm(),
+        &probed_load(20, 5_000),
+        &clocks_of(&engine),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("answers no queries"), "{error}");
+    let error = run_write_throughput(
+        &engine,
+        &workload(40, 1_000_000_000),
+        &arm(),
+        &probed_load(0, 5_000),
+        &clocks_of(&engine),
+        None,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("interval_ms"), "{error}");
+}
+
+#[test]
+fn a_run_without_the_probe_records_no_visibility() {
+    let mut engine = recording_engine("no-probe");
+    engine.visible_after = Some(Duration::ZERO);
+    let result = run_write_throughput(
+        &engine,
+        &workload(40, 1_000_000_000),
+        &arm(),
+        &load(4, None),
+        &clocks_of(&engine),
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.visibility, None);
+    assert!(engine.writes.lock().unwrap().asked.is_empty());
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("visibility"));
 }
 
 #[test]

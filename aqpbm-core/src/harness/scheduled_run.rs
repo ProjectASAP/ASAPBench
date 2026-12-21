@@ -19,7 +19,7 @@ use crate::harness::engine::{
     RequestExchange, RequestSender, TransferredBytes, WorkloadSpec,
 };
 use crate::harness::prepared_data::{PreparedSet, ReadAhead};
-use crate::harness::protocol::{LoadProbe, ProcessCpuFiles, Protocol};
+use crate::harness::protocol::{percentile, LoadProbe, ProcessCpuFiles, Protocol};
 use crate::harness::schedule::{
     read_schedule, ScheduledRequest, ScheduledRunSettings, WrittenThrough,
 };
@@ -353,14 +353,6 @@ struct Group {
     wall_ns: Vec<u64>,
     server_cpu_ns: Option<u64>,
     transferred: Option<TransferredBytes>,
-}
-
-fn percentile(sorted: &[u64], fraction: f64) -> f64 {
-    if sorted.is_empty() {
-        return f64::NAN;
-    }
-    let rank = ((sorted.len() - 1) as f64 * fraction).round() as usize;
-    sorted[rank] as f64 / 1e6
 }
 
 fn group_totals(groups: BTreeMap<(String, &'static str), Group>) -> Vec<RequestTotals> {

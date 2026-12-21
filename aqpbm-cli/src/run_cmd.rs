@@ -35,7 +35,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an approxbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds, visibility_probe_interval_ms, visibility_timeout_ms: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an approxbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -163,6 +163,10 @@ pub struct Load {
     pub measure_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_grace_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_probe_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +494,11 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     }
     if comparison.measurement == Write && comparison.load.is_none() {
         bail!("load: a comparison of write-throughput says the load it writes, at least load: {{writers: <writers at once>, max_event_time_lead_ms: <ms>}}");
+    }
+    if comparison.load.as_ref().is_some_and(|load| {
+        load.visibility_timeout_ms.is_some() && load.visibility_probe_interval_ms.is_none()
+    }) {
+        bail!("load.visibility_timeout_ms: only a load with visibility_probe_interval_ms has it");
     }
     if let Some(speed) = comparison.speed {
         system_bench::prometheus_api::query_text_arm::check_speed(Some(speed))?;
@@ -826,6 +835,14 @@ fn load_flags(load: &Load) -> Vec<String> {
         (
             "--stop-grace-seconds",
             load.stop_grace_seconds.map(|n| n.to_string()),
+        ),
+        (
+            "--visibility-probe-interval-ms",
+            load.visibility_probe_interval_ms.map(|n| n.to_string()),
+        ),
+        (
+            "--visibility-timeout-ms",
+            load.visibility_timeout_ms.map(|n| n.to_string()),
         ),
     ];
     for (flag, value) in optional {
@@ -1324,8 +1341,23 @@ fn write_throughput_summary(run: &Path, comparison: &Comparison) -> Result<()> {
                         .map_or_else(|| "-".to_string(), |bytes| bytes.to_string()),
                 )
             });
+            let visibility = &result["visibility"];
+            let visible = if visibility.is_object() {
+                let delay = |key: &str| visibility[key].as_f64().unwrap_or(f64::NAN);
+                format!(
+                    "; visible after median {:.0} ms, p95 {:.0} ms, p99 {:.0} ms, max {:.0} ms ({} times visible, {} not visible within the timeout)",
+                    delay("delay_ms_median"),
+                    delay("delay_ms_p95"),
+                    delay("delay_ms_p99"),
+                    delay("delay_ms_max"),
+                    visibility["visible"],
+                    visibility["not_visible_within_timeout"],
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "{adapter}/{arm} {workload}: {:.0} acknowledged samples/s, system {:.2} CPU cores, harness {:.2} CPU cores{sampled}",
+                "{adapter}/{arm} {workload}: {:.0} acknowledged samples/s, system {:.2} CPU cores, harness {:.2} CPU cores{sampled}{visible}",
                 number("acknowledged_samples_per_second"),
                 number("engine_cpu_cores"),
                 number("harness_cpu_cores"),
