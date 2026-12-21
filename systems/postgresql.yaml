@@ -1,0 +1,4 @@
+adapter: postgresql
+started_by: someone-else
+reach:
+  connection: host=127.0.0.1 dbname=bench

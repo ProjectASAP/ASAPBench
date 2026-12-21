@@ -13,5 +13,6 @@ pub mod report_sink;
 pub mod run_cmd;
 #[cfg(feature = "sketch-bench")]
 pub mod sketchbench;
+pub mod system_file;
 #[cfg(feature = "sketch-bench")]
 pub mod trials;

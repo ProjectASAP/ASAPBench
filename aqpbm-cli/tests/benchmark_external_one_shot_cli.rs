@@ -287,3 +287,64 @@ fn duckdb_loads_runs_and_reports_against_itself() {
         .unwrap()
         .contains("duckdb,exact,events,4,"));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_server_system_without_a_cpu_and_memory_source_fails_unless_not_measured_is_said() {
+    let fixture = Fixture::new("not-measured");
+    write_workload(&fixture.run());
+    let psql = fixture.0.join("psql");
+    std::fs::write(&psql, "#!/bin/sh\necho 1\n").unwrap();
+    Command::new("chmod")
+        .arg("755")
+        .arg(&psql)
+        .status()
+        .unwrap();
+    let run = fixture.run();
+    let common = [
+        "one-shot-queries",
+        "--run-directory",
+        run.to_str().unwrap(),
+        "--workload",
+        "events",
+        "--arm",
+        "exact",
+    ];
+    let postgresql = [
+        "--system",
+        "postgresql",
+        "--postgresql-program",
+        psql.to_str().unwrap(),
+        "--postgresql-connection",
+        "host=127.0.0.1",
+    ];
+    let rule = "nothing says where the server's CPU and memory are read";
+    let output = approxbench(&[&common[..], &postgresql[..]].concat());
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(rule), "{stderr}");
+    assert!(stderr.contains("--cpu-and-memory not-measured"), "{stderr}");
+    let output = approxbench(
+        &[
+            &common[..],
+            &postgresql[..],
+            &["--cpu-and-memory", "not-measured"],
+        ]
+        .concat(),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(rule), "{stderr}");
+    let system = fixture.0.join("postgresql.yaml");
+    std::fs::write(
+        &system,
+        format!(
+            "adapter: postgresql\nstarted_by: someone-else\nreach: {{connection: host=127.0.0.1}}\ncpu_and_memory: not-measured\noptions: {{postgresql_program: {}}}\n",
+            psql.display()
+        ),
+    )
+    .unwrap();
+    let output = approxbench(&[&common[..], &["--system", system.to_str().unwrap()]].concat());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(rule), "{stderr}");
+    assert!(!stderr.contains("system file"), "{stderr}");
+}

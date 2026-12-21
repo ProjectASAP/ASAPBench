@@ -228,6 +228,8 @@ def benchmark_external(args, engine, path, flags, server):
            "--data-root", args.data_root] + flags
     if server.cgroup_directory:
         cmd += ["--server-cgroup-directory", server.cgroup_directory]
+    elif "--victoriametrics-deployment" not in flags:
+        cmd += ["--cpu-and-memory", "not-measured"]
     if args.speed is not None:
         cmd += ["--speed", str(args.speed)]
     print("$ " + " ".join(cmd), file=sys.stderr)

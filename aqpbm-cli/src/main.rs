@@ -21,17 +21,16 @@ static GLOBAL: aqpbm_core::metrics::heap_track::TrackingAllocator<std::alloc::Sy
     aqpbm_core::metrics::heap_track::TrackingAllocator(std::alloc::System);
 
 use anyhow::Result;
-use aqpbm_cli::cli::{Cli, Cmd, SketchBenchCmd, SystemBenchCmd};
+use aqpbm_cli::cli::{Cmd, SketchBenchCmd, SystemBenchCmd};
 #[cfg(feature = "sketch-bench")]
 use aqpbm_cli::sketchbench;
 use aqpbm_cli::{
     atomic_costs_cmd, benchmark_external_cmd, derive_schedule_cmd, describe_schedule_cmd,
-    flatten_cmd, prepare_data_cmd, run_cmd,
+    flatten_cmd, prepare_data_cmd, run_cmd, system_file,
 };
-use clap::Parser;
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = system_file::parse_command_line(std::env::args_os().collect())?;
     #[cfg(feature = "heap-track")]
     if let Cmd::SketchBench(SketchBenchCmd::Run(args)) = &cli.command {
         if args.workers <= 1 {
@@ -83,6 +82,7 @@ fn main() -> Result<()> {
                 "this approxbench was built without ASAPPlanner; build it with the planeval feature: cargo build --release -p aqpbm-cli --features planeval"
             ),
             SystemBenchCmd::ScoreAnswers(args) => system_bench::score_answers::score_answers(args),
+            SystemBenchCmd::Systems(args) => system_file::systems_cmd(args),
         },
     }
 }

@@ -12,6 +12,7 @@ use crate::describe_schedule_cmd;
 use crate::flatten_cmd;
 use crate::prepare_data_cmd;
 use crate::run_cmd;
+use crate::system_file;
 
 #[derive(Parser, Debug)]
 // `max_term_width` is pinned so `--help` renders identically under any
@@ -106,6 +107,10 @@ pub enum SystemBenchCmd {
         about = "Score answers in plan-in-process's output layout, such as another system's, against an exact run's answers and each query's declared truth; plans and runs nothing"
     )]
     ScoreAnswers(system_bench::score_answers::ScoreAnswersArgs),
+    #[command(
+        about = "List the systems with the measurements each supports; with a system's name, the options it takes in each"
+    )]
+    Systems(system_file::SystemsArgs),
 }
 
 #[cfg(feature = "sketch-bench")]

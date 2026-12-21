@@ -13,8 +13,8 @@ use aqpbm_core::harness::benchmark_external::{
 };
 use aqpbm_core::harness::cpu_frequency::{governors, HeldGovernor, LINUX_CPU_ROOT};
 use aqpbm_core::harness::data::PreparedDataLocation;
-use aqpbm_core::harness::engine::ArmSpec;
 use aqpbm_core::harness::engine::WorkloadSpec;
+use aqpbm_core::harness::engine::{ArmSpec, CpuAccounting};
 use aqpbm_core::harness::machine::MachineDescription;
 use aqpbm_core::harness::one_shot::{
     run_one_shot_queries, OneShotSchedule, OneShotSetup, LINUX_DROP_CACHES,
@@ -30,6 +30,7 @@ use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
 use aqpbm_core::harness::scheduled_run::check_write_batching;
 use aqpbm_core::harness::write_throughput::{run_write_throughput, WriteLoad};
 use clap::Parser;
+use system_bench::engines_external::server_cgroup::check_cpu_and_memory;
 use system_bench::registry::{
     self, OneShotQueries, PeriodicQueries, SystemOptions, WriteThroughput,
 };
@@ -71,12 +72,17 @@ pub struct CompareScheduledArgs {
 }
 
 #[derive(Parser, Debug)]
+#[command(
+    after_help = "The system's own options are listed by approxbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
+)]
 pub struct PeriodicQueriesArgs {
     /// The run directory: workloads/, plans/<arm>/, results/.
     #[arg(long)]
     pub run_directory: PathBuf,
-    /// The system: `fake` (the harness's own fake engine), `clickhouse`,
-    /// `victoriametrics` or `asapquery-backend`.
+    /// The system: a system file (YAML, such as systems/clickhouse.yaml),
+    /// whose fields become this system's options, which options given after it
+    /// override; or a name: `fake` (the harness's own fake engine),
+    /// `clickhouse`, `victoriametrics` or `asapquery-backend`.
     #[arg(long)]
     pub system: String,
     /// Only these arms (repeatable); every arm under plans/ by default.
@@ -194,14 +200,20 @@ pub enum WrittenThroughChoice {
 }
 
 #[derive(Parser, Debug)]
-#[command(next_line_help = true)]
+#[command(
+    next_line_help = true,
+    after_help = "The system's own options are listed by approxbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
+)]
 pub struct WriteThroughputArgs {
     #[arg(
         long,
         help = "The run directory: the workload is read from its workloads/, and the result is appended to results/<system>/write-throughput.jsonl"
     )]
     pub run_directory: PathBuf,
-    #[arg(long, help = "The system to load: asapquery-precompute-engine")]
+    #[arg(
+        long,
+        help = "The system to load: a system file (YAML), whose fields become this system's options, which options given after it override; or a name: asapquery-precompute-engine"
+    )]
     pub system: String,
     #[arg(
         long,
@@ -268,6 +280,9 @@ pub struct WriteThroughputArgs {
 }
 
 #[derive(Parser, Debug)]
+#[command(
+    after_help = "The system's own options are listed by approxbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
+)]
 pub struct OneShotQueriesArgs {
     #[arg(
         long,
@@ -276,7 +291,7 @@ pub struct OneShotQueriesArgs {
     pub run_directory: PathBuf,
     #[arg(
         long,
-        help = "The system to run the queries on: duckdb, clickhouse, pilotdb, postgresql or druid"
+        help = "The system to run the queries on: a system file (YAML, such as systems/duckdb.yaml), whose fields become this system's options, which options given after it override; or a name: duckdb, clickhouse, pilotdb, postgresql or druid"
     )]
     pub system: String,
     #[arg(
@@ -424,6 +439,11 @@ pub fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
         );
     };
     let mut engine = (system.build)(&args.systems.matches)?;
+    check_cpu_and_memory(
+        &args.system,
+        engine.cpu_accounting().is_some(),
+        &args.systems.matches,
+    )?;
     let schedule = OneShotSchedule {
         runs: args.runs,
         cold_first_run: args.cold_first_run,
@@ -495,6 +515,11 @@ pub fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
         );
     };
     let engine = (system.build)(&args.systems.matches)?;
+    check_cpu_and_memory(
+        &args.system,
+        !matches!(engine.cpu_accounting(), CpuAccounting::NotMeasured),
+        &args.systems.matches,
+    )?;
     let run_directory = RunDirectory::open(&args.run_directory)?;
     let mut workloads = workloads(&run_directory)?;
     let Some(workload) = workloads.remove(&args.workload) else {
@@ -582,6 +607,12 @@ pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
         );
     };
     let engine = (system.build)(&args.systems.matches, &protocol)?;
+    check_cpu_and_memory(
+        &args.system,
+        !matches!(engine.cpu_accounting(), CpuAccounting::NotMeasured)
+            || !engine.server_components().is_empty(),
+        &args.systems.matches,
+    )?;
     let run_directory = RunDirectory::open(&args.run_directory)?;
     let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
     // The idle check watches the server's cores for an external server, the

@@ -258,3 +258,64 @@ fn a_comparison_run_cannot_take_is_refused_before_anything_runs() {
     }
     assert!(!fixture.0.join("runs").exists());
 }
+
+#[test]
+fn an_arm_takes_its_system_from_a_system_file_and_its_own_options_after_it() {
+    let fixture = Fixture::new("system-file");
+    let duckdb = fixture.0.join("duckdb");
+    std::fs::create_dir_all(fixture.0.join("systems")).unwrap();
+    std::fs::write(
+        fixture.0.join("systems/stub-duckdb.yaml"),
+        format!(
+            "adapter: duckdb\nstarted_by: adapter\noptions: {{duckdb_program: {}, duckdb_threads: 4}}\n",
+            duckdb.display()
+        ),
+    )
+    .unwrap();
+    let comparison = fixture.0.join("system-file.yaml");
+    std::fs::write(
+        &comparison,
+        format!(
+            "name: stub-system-file\n\
+             measurement: one-shot-queries\n\
+             workloads: [events.json]\n\
+             duckdb_program: {}\n\
+             arms:\n\
+             \x20 - system: systems/stub-duckdb.yaml\n\
+             \x20   arm: exact\n\
+             \x20   options: {{duckdb_database: \"{{run_directory}}/{{workload}}.duckdb\", duckdb_threads: 2}}\n\
+             truth: duckdb/exact\n",
+            duckdb.display()
+        ),
+    )
+    .unwrap();
+    let output = fixture.approxbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    succeeded(&output);
+    let run = fixture.0.join("run");
+    let resolved = json(&run.join("comparison.json"));
+    let root = std::fs::canonicalize(&fixture.0).unwrap();
+    assert_eq!(
+        resolved["arms"][0]["system"],
+        root.join("systems/stub-duckdb.yaml").to_str().unwrap()
+    );
+    assert!(run
+        .join("results/duckdb/events__exact.one-shot.json")
+        .is_file());
+    let lines = std::fs::read_to_string(run.join("command-lines.txt")).unwrap();
+    let step = lines.lines().nth(1).unwrap();
+    assert!(step.contains("--system duckdb --duckdb-program="), "{step}");
+    let file_threads = step.find("--duckdb-threads=4").unwrap();
+    let arm_threads = step.find("--duckdb-threads=2").unwrap();
+    assert!(file_threads < arm_threads, "{step}");
+
+    std::fs::write(
+        fixture.0.join("systems/stub-duckdb.yaml"),
+        "adapter: duckdb\nstarted_by: adapter\noptions: {druid_url: http://127.0.0.1:8888}\n",
+    )
+    .unwrap();
+    let error = failure(&fixture.approxbench(&[comparison.to_str().unwrap()]));
+    assert!(
+        error.contains("system file") && error.contains("duckdb has no option druid_url"),
+        "{error}"
+    );
+}
