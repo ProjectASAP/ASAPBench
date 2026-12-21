@@ -33,8 +33,9 @@ NOT_MEASURED = "not measured"
 SPEC_ARM = "noraw"
 REFERENCE_ARM = "noraw"
 SYSTEM_FILES = {"victoriametrics": os.path.join(REPO, "systems", "victoriametrics.yaml"),
-                "asapquery-backend": os.path.join(REPO, "systems", "asapquery-backend.yaml")}
-DATA_DIRECTORIES = {"victoriametrics": "storage", "asapquery-backend": "views"}
+                "asapquery-backend": os.path.join(REPO, "systems", "asapquery-backend.yaml"),
+                "asapquery": os.path.join(REPO, "systems", "asapquery.yaml")}
+DATA_DIRECTORIES = {"victoriametrics": "storage", "asapquery-backend": "views", "asapquery": "raw-store"}
 BACKEND_BINARIES = ("control_plane", "data_plane")
 
 

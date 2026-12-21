@@ -10,10 +10,7 @@ import statistics
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-import run_use_case_on_systems as systems
-
 NAME = "ASAPQuery"
-ENGINE_DEFAULT_INGESTION_INTERVAL_MS = 15_000
 PLANNED_FILES = ("inference_config.yaml", "streaming_config.yaml")
 DESTINATION = re.compile(r"query='(.*)' destination=(\w+)")
 
@@ -41,10 +38,11 @@ def metric_labels(prepared):
     return {metric: sorted(names) for metric, names in sorted(labels.items())}
 
 
-def controller_config(queries, labels):
+def controller_config(queries, labels, accuracy_sla, latency_sla_ms):
     """ASAPQuery's planner input: each query in a group of its own, with its repeat interval."""
     return {"query_groups": [{"id": number, "queries": [text], "repetition_delay_ms": interval,
-                              "controller_options": {"accuracy_sla": 0.95, "latency_sla_ms": 1000}}
+                              "controller_options": {"accuracy_sla": accuracy_sla,
+                                                     "latency_sla_ms": latency_sla_ms}}
                              for number, (_, text, interval) in enumerate(queries, start=1)],
             "metrics": [{"metric": metric, "labels": names} for metric, names in labels.items()],
             "aggregate_cleanup": {"policy": "read_based"}}
@@ -55,7 +53,7 @@ def run_planner(args, config, out):
     path = os.path.join(out, "planner-input.yaml")
     with open(path, "w") as f:
         json.dump(config, f, indent=1)  # JSON is YAML
-    done = subprocess.run([os.path.join(args.asapquery_dir, "asap-planner"), "--input_config", path,
+    done = subprocess.run([args.asapquery_planner, "--input_config", path,
                            "--output_dir", out, "--streaming_engine", "precompute",
                            "--data-ingestion-interval-ms", str(args.asapquery_ingestion_interval_ms)],
                           capture_output=True, text=True, timeout=args.probe_timeout)
@@ -83,7 +81,9 @@ def plan(args, described, prepared, workdir):
 
     def probe(item):
         number, query = item
-        out, error = run_planner(args, controller_config([query], labels), os.path.join(root, f"q{number}"))
+        out, error = run_planner(args, controller_config([query], labels, args.asapquery_accuracy_sla,
+                                                         args.asapquery_latency_sla_ms),
+                                 os.path.join(root, f"q{number}"))
         if error:
             return query[0], error
         return query[0], "planned" if planned_query_texts(out) else "no config"
@@ -91,45 +91,12 @@ def plan(args, described, prepared, workdir):
     with ThreadPoolExecutor(max_workers=args.probe_parallel) as pool:
         outcome = dict(pool.map(probe, enumerate(queries)))
     accepted = [query for query in queries if outcome[query[0]] in ("planned", "no config")]
-    out, error = run_planner(args, controller_config(accepted, labels), os.path.join(root, "together"))
+    out, error = run_planner(args, controller_config(accepted, labels, args.asapquery_accuracy_sla,
+                                                     args.asapquery_latency_sla_ms),
+                             os.path.join(root, "together"))
     if error:
         raise RuntimeError(f"ASAPQuery's planner refused the queries it accepted one by one: {error}")
     return out, outcome
-
-
-def start(args, workdir, name, planned):
-    store, store_flags, store_data = systems.start_victoriametrics(args, workdir, f"{name}-raw-store")
-    query_port, ingest_port = systems.free_port(), systems.free_port()
-    output = os.path.join(workdir, f"{name}-output")
-    shutil.rmtree(output, ignore_errors=True)
-    os.makedirs(output)
-    config = os.path.join(workdir, f"{name}-engine-config.yaml")
-    with open(config, "w") as f:
-        json.dump({"output_dir": output, "data_ingestion_interval_ms": args.asapquery_ingestion_interval_ms,
-                   "http_server": {"port": query_port},
-                   "backend": {"type": "prometheus", "server": store_flags[1], "health_endpoint": "/health",
-                               "forward_unsupported_queries": True},
-                   "ingest": {"type": "http_remote_write", "port": ingest_port},
-                   **{key: os.path.join(os.path.abspath(planned), f"{key}.yaml")
-                      for key in ("inference_config", "streaming_config")}}, f)
-    url = f"http://127.0.0.1:{query_port}"
-    try:
-        server = systems.Server(NAME, [os.path.join(args.asapquery_dir, "query_engine_rust"), "--config-file", config,
-                                       *args.asapquery_flag],
-                                url + "/api/v1/query?query=1", os.path.join(workdir, f"{name}-query-engine.log"),
-                                args.own_cgroup)
-    except RuntimeError:
-        store.stop()
-        raise
-    server.companions.append(store)
-    flags = ["--asapquery-url", url, "--asapquery-ingest-url", f"http://127.0.0.1:{ingest_port}",
-             "--asapquery-raw-store-url", store_flags[1]]
-    if server.cgroup_directory and store.cgroup_directory:
-        flags += ["--asapquery-query-engine-cgroup-directory", server.cgroup_directory,
-                  "--asapquery-raw-store-cgroup-directory", store.cgroup_directory]
-    # Each component is measured by its own cgroup: the engine takes no --server-cgroup-directory.
-    server.cgroup_directory = None
-    return server, flags, store_data
 
 
 def destinations(log_directory, described):
@@ -146,13 +113,21 @@ def destinations(log_directory, described):
     return {entry["id"]: by_text.get(promql_text(entry), {}) for entry in described["queries"]}
 
 
-def check_tools(parser, args):
-    for binary in ("asap-planner", "query_engine_rust"):
-        if not os.path.isfile(os.path.join(args.asapquery_dir, binary)):
-            parser.error(f"--asapquery-dir {args.asapquery_dir} has no {binary}")
+def check_tools(parser):
     if not shutil.which("zstd"):
         parser.error("ASAPQuery's planner needs the metrics' label names, read from the prepared data with zstd")
     try:
         import yaml  # noqa: F401
     except ImportError:
         parser.error("ASAPQuery's planner output is read with PyYAML: pip install pyyaml")
+
+
+def ingestion_interval_ms(parser, system_file):
+    import yaml
+    with open(system_file) as f:
+        settings = (yaml.safe_load(f) or {}).get("settings") or {}
+    interval = str(settings.get("data_ingestion_interval_ms", ""))
+    if not interval.isdigit() or int(interval) == 0:
+        parser.error(f"{system_file}: settings.data_ingestion_interval_ms, the sample interval ASAPQuery's planner "
+                     "and query engine assume, is a positive number of milliseconds")
+    return int(interval)

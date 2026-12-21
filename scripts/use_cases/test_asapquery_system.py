@@ -20,9 +20,11 @@ class PlannerInputTest(unittest.TestCase):
 
     def test_each_query_is_a_group_of_its_own_with_the_metrics_label_names(self):
         config = asapquery_system.controller_config([("q1", "rate(m[5m])", 60_000), ("q2", "sum(n)", 300_000)],
-                                                    {"m": ["a", "b"]})
+                                                    {"m": ["a", "b"]}, 0.9, 500)
         self.assertEqual([(g["id"], g["queries"], g["repetition_delay_ms"]) for g in config["query_groups"]],
                          [(1, ["rate(m[5m])"], 60_000), (2, ["sum(n)"], 300_000)])
+        self.assertEqual({(g["controller_options"]["accuracy_sla"], g["controller_options"]["latency_sla_ms"])
+                          for g in config["query_groups"]}, {(0.9, 500)})
         self.assertEqual(config["metrics"], [{"metric": "m", "labels": ["a", "b"]}])
 
 

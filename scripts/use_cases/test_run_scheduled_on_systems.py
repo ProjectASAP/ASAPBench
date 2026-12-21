@@ -21,12 +21,14 @@ def arguments(directory):
                               grafana_data=directory, keep_data=True, approxbench="approxbench", data_root=directory,
                               written_through="send-time", reference_requests=None,
                               query_data_age_bounds_ms=None, victoriametrics_flag=[], backend_dir="/b",
-                              reuse_victoriametrics_run=False)
+                              reuse_victoriametrics_run=False, asapquery=None,
+                              system_files={"victoriametrics": scheduled.systems.SYSTEM_FILES["victoriametrics"]})
 
 
 class Started:
-    def __init__(self, reach=None):
-        self.record = {"reach": reach or {"url": "http://127.0.0.1:18428"}}
+    def __init__(self, reach=None, state_directory="/state"):
+        self.record = {"reach": reach or {"url": "http://127.0.0.1:18428"}, "state_directory": state_directory,
+                       "version": {"commit": "c"}}
         self.stopped = False
 
     def data_directory(self):
@@ -208,18 +210,87 @@ class RunScopeTest(unittest.TestCase):
 
 
     def test_a_saved_victoriametrics_run_is_reused_when_asked(self):
-        saved = ("saved", {"requests": 7})
+        saved = (("saved", {"requests": 7}),
+                 {"settings": {}, "reference": {"system": "VictoriaMetrics", "system_file_sha256": "x"}})
         with mock.patch.object(scheduled, "saved_victoriametrics_run", return_value=saved):
             self.run_scope([("plan.json", ["q1"])], {}, {}, reuse_victoriametrics_run=True,
                            start_system=AssertionError("VictoriaMetrics ran again"))
         self.assertEqual([engine for engine, _ in self.engine_flags], ["asapquery-backend"])
         self.assertEqual(self.result["reference"]["summary"], {"requests": 7})
+        self.assertEqual(self.result["reference"]["system_file_sha256"], "x")
+        self.assertTrue(self.result["reference"]["reused"].endswith("victoriametrics-run"))
         self.assertEqual(self.references, ["saved.requests.jsonl.zst"])
+
+    def test_asapquery_is_planned_started_from_its_system_file_and_compared_against_the_reference(self):
+        with tempfile.TemporaryDirectory() as state:
+            os.makedirs(os.path.join(state, "output"))
+            with mock.patch.object(scheduled.asapquery_system, "plan",
+                                   return_value=("planned", {"q1": "planned"})) as plan, \
+                    mock.patch.object(scheduled.asapquery_system, "destinations",
+                                      return_value={"q1": {"asap": 1}}) as destinations, \
+                    mock.patch.object(scheduled.systems, "system_bench", return_value="/install") as install:
+                workloads, compares = self.run_scope([], {}, {}, arm=[], asapquery="asapquery.yaml",
+                                                     start_system=lambda *a: Started(state_directory=state))
+        self.assertEqual(workloads, [])
+        self.assertEqual([engine for engine, _ in self.engine_flags], ["victoriametrics", "asapquery"])
+        self.assertEqual(install.call_args.args[1:], ("install", "asapquery"))
+        self.assertEqual(plan.call_args.args[0].asapquery_planner, "/install/target/release/asap-planner")
+        self.assertEqual(destinations.call_args.args[0], os.path.join(state, "output"))
+        self.assertEqual(self.references, ["victoriametrics.requests.jsonl.zst"])
+        self.assertEqual([[os.path.basename(c) for c in candidates] for candidates, _ in compares],
+                         [["asapquery.requests.jsonl.zst"]])
+        asapquery = self.result["asapquery"]
+        self.assertEqual((asapquery["summary"], asapquery["planning"], asapquery["destinations"],
+                          asapquery["version"]), ({"requests": 1}, {"q1": "planned"}, {"q1": {"asap": 1}},
+                                                  {"commit": "c"}))
+
+    def test_asapquery_whose_planner_fails_is_recorded_as_not_run(self):
+        with mock.patch.object(scheduled.asapquery_system, "plan", side_effect=RuntimeError("refused")), \
+                mock.patch.object(scheduled.systems, "system_bench", return_value="/install"):
+            self.run_scope([], {}, {}, arm=[], asapquery="asapquery.yaml")
+        self.assertEqual([engine for engine, _ in self.engine_flags], ["victoriametrics"])
+        self.assertEqual(self.result["asapquery"]["summary"],
+                         {"NotRun": {"error": "ASAPQuery's planner: refused"}})
+
+
+class SavedVictoriaMetricsRunTest(unittest.TestCase):
+    def saved(self, directory, settings, workload, sha256):
+        path = os.path.join(directory, "victoriametrics-run")
+        summary = os.path.join(path, "results", "victoriametrics", "w__query-text.scheduled.json")
+        os.makedirs(os.path.dirname(summary))
+        scheduled.write_json(summary, {"requests": 7})
+        scheduled.write_json(os.path.join(directory, "scope-result.json"),
+                             {"settings": settings, "workload": workload,
+                              "reference": {"system": "VictoriaMetrics", "system_file_sha256": sha256}})
+        return path
+
+    def test_a_saved_run_is_reused_only_with_the_same_settings_workload_and_system_file(self):
+        args = argparse.Namespace(system_files={"victoriametrics": scheduled.systems.SYSTEM_FILES["victoriametrics"]})
+        sha256 = scheduled.systems.file_sha256(args.system_files["victoriametrics"])
+        workload = {"name": "w", "start_ms": 0}
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.saved(directory, {"senders": 4, "arms": ["a"]}, workload, sha256)
+            (base, summary), _ = scheduled.saved_victoriametrics_run(args, path, workload,
+                                                                     {"senders": 4, "arms": ["b"]})
+            self.assertEqual(summary, {"requests": 7})
+            for settings, other_workload, refused in (({"senders": 8}, workload, "senders"),
+                                                      ({"senders": 4}, {"name": "w", "start_ms": 1}, "workload")):
+                with self.assertRaises(SystemExit) as raised:
+                    scheduled.saved_victoriametrics_run(args, path, other_workload, settings)
+                self.assertIn(refused, str(raised.exception))
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.saved(directory, {"senders": 4}, workload, "other")
+            with self.assertRaises(SystemExit) as raised:
+                scheduled.saved_victoriametrics_run(args, path, workload, {"senders": 4})
+            self.assertIn("system file", str(raised.exception))
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(scheduled.saved_victoriametrics_run(args, directory, workload, {}))
 
 
 class PartsTest(unittest.TestCase):
-    def test_parts_are_merged_into_one_plan_when_a_merge_script_is_given(self):
-        args = argparse.Namespace(probe_parallel=1, probe_timeout=1, part_size=1, merge_plans_script="merge_plans.py")
+    def test_parts_are_merged_into_one_plan_by_the_installed_backends_merge_script_when_asked(self):
+        args = argparse.Namespace(probe_parallel=1, probe_timeout=1, part_size=1, plan_parts="merged",
+                                  backend_dir="/install/target/release")
 
         def plan(args, arm, workload, workdir, name=None, timeout=None):
             planned = name is not None and ("-q" in name or "-part" in name)
@@ -232,7 +303,7 @@ class PartsTest(unittest.TestCase):
             merged_plan = os.path.join(d, "arm-merged-plan.json")
         self.assertEqual(parts, [(merged_plan, ["q1", "q2"])])
         self.assertEqual(unsupported, {})
-        self.assertEqual(merged.call_args.args[0][1:], ["merge_plans.py", merged_plan,
+        self.assertEqual(merged.call_args.args[0][1:], ["/install/bench/demo/harness/merge_plans.py", merged_plan,
                                                          "arm-part001.json", "arm-part002.json"])
         self.assertEqual(attempts[-1], {"merged_parts": 2, "queries": 2})
 

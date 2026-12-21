@@ -11,6 +11,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import asapquery_system
 import run_use_case as in_process
 import run_use_case_on_systems as systems
 import scheduled_records
@@ -20,6 +21,11 @@ VARIANT = "query-text"
 REGULAR_SHARE = 0.9
 REGULAR_TOLERANCE_MS = 1000
 NO_DISTRIBUTED_MODE = f"{systems.BACKEND} has no distributed mode"
+MERGE_PLANS_SCRIPT = os.path.join("bench", "demo", "harness", "merge_plans.py")
+REFERENCE_SETTINGS = ("written_through", "written_through_lag_ms", "speed", "senders", "idle_check_interval_ms",
+                      "filter", "victoriametrics_flags", "request_timeout_seconds", "harness_late_limit_ms",
+                      "flush_each_write", "write_batch_samples", "write_flush_interval_ms", "write_connections",
+                      "network_interfaces")
 
 
 def read_json(path):
@@ -245,20 +251,67 @@ def plan_with_fallback(args, arm, workload, ids, workdir):
             parts.append((path, [q for q, _ in members]))
         else:
             unsupported.update({q: f"its part did not plan: {planning['why']}" for q, _ in members})
-    if len(parts) > 1 and args.merge_plans_script:
+    if len(parts) > 1 and args.plan_parts == "merged":
         merged = os.path.join(workdir, f"{arm}-merged-plan.json")
-        run([sys.executable, args.merge_plans_script, merged, *[path for path, _ in parts]])
+        script = os.path.join(systems.backend_source(args.backend_dir), MERGE_PLANS_SCRIPT)
+        run([sys.executable, script, merged, *[path for path, _ in parts]])
         attempts.append({"merged_parts": len(parts), "queries": sum(len(members) for _, members in parts)})
         parts = [(merged, [q for _, members in parts for q in members])]
     return parts, unsupported, attempts
 
 
-def saved_victoriametrics_run(path, workload):
+def comparable(value):
+    return json.loads(json.dumps(value))
+
+
+def saved_victoriametrics_run(args, path, workload, settings):
     base = os.path.join(path, "results", "victoriametrics", f"{workload['name']}__{VARIANT}")
-    if os.path.exists(base + ".scheduled.json"):
-        print(f"reusing the VictoriaMetrics run in {path}", file=sys.stderr)
-        return base, read_json(base + ".scheduled.json")
-    return None
+    if not os.path.exists(base + ".scheduled.json"):
+        return None
+    saved_path = os.path.join(os.path.dirname(path), scheduled_records.SCOPE_RESULT)
+    if not os.path.exists(saved_path):
+        raise SystemExit(f"{path} holds a VictoriaMetrics run, but no {saved_path} says with which settings and "
+                         "system file it ran: not reused")
+    saved = read_json(saved_path)
+    differ = [key for key in REFERENCE_SETTINGS
+              if comparable(saved["settings"].get(key)) != comparable(settings.get(key))]
+    if saved.get("workload") != comparable(workload):
+        differ.append("workload")
+    if saved["reference"].get("system_file_sha256") != systems.file_sha256(args.system_files["victoriametrics"]):
+        differ.append("system file (version or flags)")
+    if differ:
+        raise SystemExit(f"the VictoriaMetrics run in {path} ran with another {', '.join(differ)}: not reused; "
+                         "run without --reuse-victoriametrics-run")
+    print(f"reusing the VictoriaMetrics run in {path}", file=sys.stderr)
+    return (base, read_json(base + ".scheduled.json")), saved
+
+
+def run_asapquery(args, workload, described, prepared, workdir, reference_requests, env):
+    if not getattr(args, "asapquery_planner", None):
+        args.asapquery_planner = os.path.join(systems.system_bench(args, "install", "asapquery"), "target",
+                                              "release", "asap-planner")
+    try:
+        planned, planning = asapquery_system.plan(args, described, prepared, workdir)
+    except Exception as error:
+        return {"system": asapquery_system.NAME, "planning": None,
+                "summary": not_run(f"ASAPQuery's planner: {error}")}
+    started = []
+
+    def start():
+        started.append(systems.start_system(args, "asapquery", planned))
+        return started[-1]
+
+    output, summary = start_and_run(args, "asapquery", start, workload, os.path.join(workdir, "asapquery-run"),
+                                    env, os.path.join(workdir, "asapquery-raw-store-data"))
+    log_directory = os.path.join(started[0].record["state_directory"], "output") if started else None
+    outcome = {"system": asapquery_system.NAME, "planning": planning, "summary": summary,
+               "destinations": asapquery_system.destinations(log_directory, described)
+               if log_directory and os.path.isdir(log_directory) else None}
+    if started:
+        outcome["version"] = started[0].record.get("version")
+    if reference_requests and output:
+        outcome["comparison"] = compare_scheduled(args, reference_requests, [output], workdir, "asapquery")
+    return outcome
 
 
 def run_directory(path, workload):
@@ -380,14 +433,20 @@ def run_scope(args, spec, scope, env):
         started.append(systems.start_system(args, "victoriametrics", args.victoriametrics_flag))
         return started[-1]
 
-    if args.reuse_victoriametrics_run and saved_victoriametrics_run(reference_path, workload):
-        reference = saved_victoriametrics_run(reference_path, workload)
+    saved = args.reuse_victoriametrics_run and saved_victoriametrics_run(args, reference_path, workload,
+                                                                         result["settings"])
+    if saved:
+        reference, saved_result = saved
+        deployment = saved_result["settings"].get("victoriametrics_deployment")
+        result["reference"] = {**saved_result["reference"], "summary": reference[1], "reused": reference_path}
     else:
         reference = start_and_run(args, "victoriametrics", start_reference, workload, reference_path, env,
                                   os.path.join(workdir, "victoriametrics-data"), scope["name"])
-    deployment = started[0].record["reach"].get("deployment") if started else None
+        deployment = started[0].record["reach"].get("deployment") if started else None
+        result["reference"] = {"system": systems.VICTORIAMETRICS, "summary": reference[1],
+                               "system_file_sha256": systems.file_sha256(args.system_files["victoriametrics"]),
+                               "version": started[0].record.get("version") if started else None}
     result["settings"]["victoriametrics_deployment"] = deployment
-    result["reference"] = {"system": systems.VICTORIAMETRICS, "summary": reference[1]}
     reference_requests = reference[0] and reference[0] + ".requests.jsonl.zst"
     if args.reference_requests:
         reference_requests = args.reference_requests
@@ -395,6 +454,8 @@ def run_scope(args, spec, scope, env):
         if reference[0]:
             result["victoriametrics_comparison"] = compare_scheduled(args, reference_requests, [reference[0]],
                                                                      workdir, "victoriametrics")
+    if args.asapquery:
+        result["asapquery"] = run_asapquery(args, workload, described, prepared, workdir, reference_requests, env)
     for arm in args.arm:
         if deployment:
             print(f"{arm}: not run: {NO_DISTRIBUTED_MODE}", file=sys.stderr)
@@ -473,8 +534,11 @@ def settings_of(args):
             "write_connections": args.write_connections,
             "reference_requests": args.reference_requests, "victoriametrics_only": args.victoriametrics_only,
             "victoriametrics_deployment": None,
-            "network_interfaces": args.network_interface, "merge_plans_script": args.merge_plans_script,
-            "reuse_victoriametrics_run": args.reuse_victoriametrics_run}
+            "network_interfaces": args.network_interface, "plan_parts": args.plan_parts,
+            "reuse_victoriametrics_run": args.reuse_victoriametrics_run, "asapquery_only": args.asapquery_only,
+            "asapquery_accuracy_sla": args.asapquery_accuracy_sla,
+            "asapquery_latency_sla_ms": args.asapquery_latency_sla_ms,
+            "asapquery_ingestion_interval_ms": args.asapquery_ingestion_interval_ms}
 
 
 def main(argv=None):
@@ -577,22 +641,47 @@ def main(argv=None):
                         help="repeatable; a network interface of this host, such as eth1, whose received and sent "
                              "bytes each run records; a cluster's deployment file names its machines' own; default "
                              "none")
-    parser.add_argument("--merge-plans-script",
-                        help="ASAPQuery-backend's eval/harness/merge_plans.py: when the queries plan only in parts, "
-                             "merge the parts into one plan that one backend instance runs, so data is written once; "
-                             "default each part on an instance of its own")
+    parser.add_argument("--plan-parts", choices=["separate-instances", "merged"], default="separate-instances",
+                        help="when the queries plan only in parts: run each part on a backend instance of its own, "
+                             "or merge the parts with the installed backend's "
+                             f"{MERGE_PLANS_SCRIPT} into one plan that one instance runs, so the data is written "
+                             "once; default separate-instances")
     parser.add_argument("--reuse-victoriametrics-run", action="store_true",
                         help="use the VictoriaMetrics run already in a schedule's run folder, such as one copied "
-                             "from a run on another host, instead of running VictoriaMetrics again")
+                             "from a run on another host, instead of running VictoriaMetrics again; refused when the "
+                             f"{scheduled_records.SCOPE_RESULT} beside it records other settings, another workload "
+                             "or another --reference system file; its latencies were measured where it ran")
+    parser.add_argument("--asapquery", metavar="SYSTEM_FILE",
+                        help="also run ASAPQuery from this system file (such as systems/asapquery.yaml): its "
+                             "asap-planner, which approxbench system-bench install builds, plans the schedule's "
+                             "queries, then its query engine runs in front of a VictoriaMetrics raw store it forwards "
+                             "unanswered queries to, started with approxbench system-bench start with the planner's "
+                             "output and stopped after the run; default not run")
+    parser.add_argument("--asapquery-accuracy-sla", type=float, default=0.95,
+                        help="the accuracy each query asks ASAPQuery's planner for; default 0.95")
+    parser.add_argument("--asapquery-latency-sla-ms", type=int, default=1000,
+                        help="the latency, in ms, each query asks ASAPQuery's planner for; default 1000")
+    parser.add_argument("--asapquery-only", action="store_true",
+                        help="run no ASAPQuery-backend arm, only VictoriaMetrics and ASAPQuery")
     parser.add_argument("--keep-data", action="store_true")
     args = parser.parse_args(argv)
     if args.deployment == "shared-storage":
         parser.error("shared-storage needs VictoriaMetrics cluster binaries and is not implemented yet")
-    args.arm = [] if args.victoriametrics_only else args.arm or ["noraw-eps0.01"]
+    if args.asapquery_only and not args.asapquery:
+        parser.error("--asapquery-only needs --asapquery")
+    args.arm = [] if args.victoriametrics_only or args.asapquery_only else args.arm or ["noraw-eps0.01"]
     args.system_files = systems.system_files(parser, args)
     if (args.reference, args.candidate) != ("victoriametrics", "asapquery-backend"):
         parser.error(f"--reference is a {systems.VICTORIAMETRICS} system file and --candidate an "
                      f"{systems.BACKEND} one")
+    args.asapquery_ingestion_interval_ms = None
+    if args.asapquery:
+        path = os.path.abspath(args.asapquery)
+        if not os.path.isfile(path) or systems.system_file_adapter(path) != "asapquery":
+            parser.error(f"--asapquery: {path} is not a system file of asapquery")
+        asapquery_system.check_tools(parser)
+        args.system_files["asapquery"] = path
+        args.asapquery_ingestion_interval_ms = asapquery_system.ingestion_interval_ms(parser, path)
     spec = read_json(args.spec)
     wanted = args.schedules or [s["name"] for s in spec["schedules"]]
     unknown = set(wanted) - {s["name"] for s in spec["schedules"]}
