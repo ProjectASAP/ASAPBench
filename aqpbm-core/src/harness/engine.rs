@@ -42,6 +42,9 @@ pub trait EngineUnderTest {
     fn network_interfaces(&self) -> Vec<crate::harness::server_machines::NetworkInterface> {
         Vec::new()
     }
+    fn cpu_by_thread_name(&self) -> Vec<crate::harness::cpu_by_thread_name::ThreadGroup> {
+        Vec::new()
+    }
 }
 
 /// Which engine and which build a measurement ran on.

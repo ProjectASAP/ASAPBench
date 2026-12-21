@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aqpbm_core::harness::cgroup::CgroupSource;
+use aqpbm_core::harness::cpu_by_thread_name::ThreadGroup;
 use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
@@ -31,6 +32,7 @@ pub struct AsapqueryBackendEngine {
     connection: AsapqueryBackendConnection,
     installed_once: AtomicBool,
     restart_command: Option<String>,
+    cpu_by_thread_name: Vec<ThreadGroup>,
 }
 
 const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -132,6 +134,7 @@ impl AsapqueryBackendEngine {
             connection,
             installed_once: AtomicBool::new(false),
             restart_command: None,
+            cpu_by_thread_name: Vec::new(),
         })
     }
 }
@@ -155,6 +158,10 @@ impl EngineUnderTest for AsapqueryBackendEngine {
 
     fn holds_one_install_at_a_time(&self) -> bool {
         true
+    }
+
+    fn cpu_by_thread_name(&self) -> Vec<ThreadGroup> {
+        self.cpu_by_thread_name.clone()
     }
 
     fn install(
@@ -286,6 +293,12 @@ pub struct AsapqueryBackendOptions {
     pub cgroup: ServerCgroupOptions,
     #[arg(
         long,
+        value_name = "GROUP=PREFIX[,PREFIX...]",
+        help = "Split the server's CPU by thread name (repeatable; off when not given): the threads of the processes in the server's control group are read from /proc on the server host (over SSH with --server-ssh-host) at the points where the arm's whole-arm server CPU is read (a scheduled run: its start, its end and, with several senders, every second); each thread's CPU (utime plus stime of /proc/<pid>/task/<tid>/stat) goes to the first group with a prefix of its name, and group other gets the rest of the processes' CPU (utime plus stime of /proc/<pid>/stat: unnamed threads and threads that exited), so the groups sum to the processes' CPU; for ASAPQuery-backend's data plane, for example ingest=ingest, precompute=precompute, query=query-, persist=persist-, view-cache=view-cache; written to the arm's result and to server-cpu-by-thread-name.csv of the report; needs --server-cgroup-directory"
+    )]
+    pub server_cpu_by_thread_name: Vec<String>,
+    #[arg(
+        long,
         help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `approxbench system-bench restart systems/asapquery-backend.yaml` (a system file with started_by: benchmark gives it from its deployment record; a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
     )]
     pub asapquery_backend_restart_command: Option<String>,
@@ -312,6 +325,13 @@ pub fn periodic_queries(
         anyhow::bail!("engine asapquery-backend needs --asapquery-backend-url");
     };
     let cgroup = options.cgroup.source();
+    let cpu_by_thread_name = ThreadGroup::parse_all(&options.server_cpu_by_thread_name)
+        .map_err(|error| anyhow::anyhow!("--server-cpu-by-thread-name: {error}"))?;
+    if !cpu_by_thread_name.is_empty() && cgroup.is_none() {
+        anyhow::bail!(
+            "--server-cpu-by-thread-name reads the processes of the server's control group: give --server-cgroup-directory (a system file with started_by: benchmark gives it from its deployment record)"
+        );
+    }
     if protocol.warmup_runs + protocol.measured_runs != 1
         && options.asapquery_backend_restart_command.is_none()
     {
@@ -334,5 +354,6 @@ pub fn periodic_queries(
         request_senders(matches),
     )?;
     engine.restart_command = options.asapquery_backend_restart_command;
+    engine.cpu_by_thread_name = cpu_by_thread_name;
     Ok(Box::new(engine))
 }

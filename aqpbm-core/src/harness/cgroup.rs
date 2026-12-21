@@ -390,7 +390,7 @@ fn ssh_replace(ssh_program: &str, host: &str, path: &Path, text: &str) -> Result
 }
 
 /// `text` in single quotes for the server host's shell, each `'` as `'\''`.
-fn shell_quoted(text: &str) -> String {
+pub(crate) fn shell_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 

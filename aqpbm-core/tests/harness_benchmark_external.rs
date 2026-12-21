@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use aqpbm_core::accuracy::declared_truth::{Statistic, Truth};
 use aqpbm_core::harness::benchmark_external::{
     read_variants, read_workloads, report, run_engine, write_report, CellOutcome, EngineRunCell,
-    EngineRunRecord, EngineRunSetup, PlanEntry, ReportTruth, SUMMARY_CSV_HEADER,
+    EngineRunRecord, EngineRunSetup, PlanEntry, ReportTruth, SERVER_CPU_BY_THREAD_NAME_CSV_HEADER,
+    SUMMARY_CSV_HEADER,
 };
 use aqpbm_core::harness::cgroup::CgroupMemory;
+use aqpbm_core::harness::cpu_by_thread_name::{CpuByThreadName, ThreadGroupCpu};
 use aqpbm_core::harness::data::{DataRecord, SeriesLabels};
 use aqpbm_core::harness::engine::{
     Answers, Footprint, PlanSummary, QueryLanguage, QueryText, StepCost, StepReport, WorkloadQuery,
@@ -423,6 +425,7 @@ fn result(engine: &str, workload: &str, variant: &str, answers: Vec<(i64, Answer
         server_process_memory_before: None,
         server_process_memory_after: None,
         server_cpu_ns_whole_arm: None,
+        server_cpu_by_thread_name_whole_arm: None,
         cpu_and_memory_over_time: None,
         cpu_source: "calling-thread".into(),
         installs_held: 1,
@@ -509,6 +512,21 @@ fn report_fixture(temp: &TempDir) -> RunDirectory {
     spread(&mut b.evaluate[0], [1_000_000, 2_000_000]);
     spread(&mut b.evaluate[1], [2_000_000, 4_500_000]);
     b.server_cpu_ns_whole_arm = Some(9_000_000);
+    b.server_cpu_by_thread_name_whole_arm = Some(CpuByThreadName {
+        process_cpu_ns: 9_000_000,
+        groups: vec![
+            ThreadGroupCpu {
+                group: "query".into(),
+                cpu_ns: 7_000_000,
+                thread_names: ["query-0".to_string(), "query-1".to_string()].into(),
+            },
+            ThreadGroupCpu {
+                group: "other".into(),
+                cpu_ns: 2_000_000,
+                thread_names: ["data_plane".to_string()].into(),
+            },
+        ],
+    });
     b.cpu_source =
         "cgroup bench@192.0.2.1:/sys/fs/cgroup/system.slice/docker-1a2b.scope/cpu.stat over SSH"
             .into();
@@ -633,6 +651,40 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
         assert!(run.path().join(file).is_file(), "{file}");
     }
     assert!(report_error(&run, "a", "v9").contains("a/v9"));
+}
+
+#[test]
+fn the_server_cpu_by_thread_name_is_one_line_per_group_of_each_arm_that_has_it() {
+    let temp = TempDir::new("by-thread-name");
+    let run = report_fixture(&temp);
+    let report = report(
+        &run,
+        &ReportTruth::Cells {
+            engine: "a".into(),
+            variant: "v1".into(),
+        },
+        std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        report.server_cpu_by_thread_name_csv(),
+        format!(
+            "{SERVER_CPU_BY_THREAD_NAME_CSV_HEADER}\nw1,b,v1,query,7,query-0 query-1\nw1,b,v1,other,2,data_plane\n"
+        )
+    );
+    write_report(&run, &report).unwrap();
+    let path = run.path().join("server-cpu-by-thread-name.csv");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        report.server_cpu_by_thread_name_csv()
+    );
+    let mut without = report.clone();
+    for row in &mut without.rows {
+        row.server_cpu_by_thread_name_whole_arm = None;
+    }
+    write_report(&run, &without).unwrap();
+    assert!(!path.exists());
 }
 
 #[test]

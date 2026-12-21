@@ -544,6 +544,8 @@ pub struct ReportRow {
     pub query_cpu_ms_per_evaluation_max: Option<f64>,
     pub ingest_cpu_ns_per_sample_median_run: Option<f64>,
     pub query_cpu_ms_per_evaluation_median_run: Option<f64>,
+    pub server_cpu_by_thread_name_whole_arm:
+        Option<crate::harness::cpu_by_thread_name::CpuByThreadName>,
 }
 
 /// Relative errors of answers against the truth over a set of points.
@@ -822,6 +824,7 @@ pub fn report(
             query_cpu_ms_per_evaluation_max: None,
             ingest_cpu_ns_per_sample_median_run: None,
             query_cpu_ms_per_evaluation_median_run: None,
+            server_cpu_by_thread_name_whole_arm: None,
         };
         if let Some(result) = result {
             fill_measurements(&mut row, result);
@@ -1127,6 +1130,7 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
             counter_ns.map(|ns| ns / 1e6 / evaluations as f64);
     }
     row.server_cpu_ms_whole_arm = result.server_cpu_ns_whole_arm.map(|ns| ns as f64 / 1e6);
+    row.server_cpu_by_thread_name_whole_arm = result.server_cpu_by_thread_name_whole_arm.clone();
     row.server_memory_before_bytes = result
         .server_memory_before
         .map(|memory| memory.current_bytes);
@@ -1156,6 +1160,9 @@ fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
 pub const SUMMARY_CSV_HEADER: &str = "workload,engine,variant,status,cpu_accounting,ingest_cpu_ns_per_sample,query_cpu_ms_per_evaluation,engine_counter_cpu_ms_per_evaluation,server_cpu_ms_whole_arm,server_memory_before_bytes,server_memory_after_bytes,server_lifetime_peak_bytes,server_process_proportional_set_size_before_bytes,server_process_proportional_set_size_after_bytes,server_process_peak_resident_set_size_bytes,installs_held,stored_bytes_last_install,max_relative_error,median_relative_error,points,missing_points,extra_points,substitutions,sharing_lost,ingest_cpu_ns_per_sample_measured_runs,ingest_cpu_ns_per_sample_min,ingest_cpu_ns_per_sample_max,query_cpu_ms_per_evaluation_measured_runs,query_cpu_ms_per_evaluation_min,query_cpu_ms_per_evaluation_max,ingest_cpu_ns_per_sample_median_run,query_cpu_ms_per_evaluation_median_run";
 
 pub const SCORES_CSV_HEADER: &str = "workload,engine,variant,query,score,max,median,points";
+
+pub const SERVER_CPU_BY_THREAD_NAME_CSV_HEADER: &str =
+    "workload,engine,variant,group,server_cpu_ms_whole_arm,thread_names";
 
 /// The `accuracy.csv` header.
 pub const ACCURACY_CSV_HEADER: &str =
@@ -1240,6 +1247,34 @@ impl Report {
                 csv_text(&row.query),
                 error_fields(Some(&row.errors))
             ));
+        }
+        text
+    }
+
+    pub fn server_cpu_by_thread_name_csv(&self) -> String {
+        let mut text = format!("{SERVER_CPU_BY_THREAD_NAME_CSV_HEADER}\n");
+        for row in &self.rows {
+            let Some(split) = &row.server_cpu_by_thread_name_whole_arm else {
+                continue;
+            };
+            for group in &split.groups {
+                text.push_str(&format!(
+                    "{},{},{},{},{},{}\n",
+                    csv_text(&row.workload),
+                    csv_text(&row.engine),
+                    csv_text(&row.variant),
+                    csv_text(&group.group),
+                    group.cpu_ns as f64 / 1e6,
+                    csv_text(
+                        &group
+                            .thread_names
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                ));
+            }
         }
         text
     }
@@ -1339,6 +1374,16 @@ pub fn write_report(
     ] {
         let path = run_directory.path().join(name);
         std::fs::write(&path, text).map_err(|e| io(&path, e))?;
+    }
+    let path = run_directory.path().join("server-cpu-by-thread-name.csv");
+    if report
+        .rows
+        .iter()
+        .any(|row| row.server_cpu_by_thread_name_whole_arm.is_some())
+    {
+        std::fs::write(&path, report.server_cpu_by_thread_name_csv()).map_err(|e| io(&path, e))?;
+    } else if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| io(&path, e))?;
     }
     write_cpu_and_memory_over_time(run_directory)?;
     Ok(())
