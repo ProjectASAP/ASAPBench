@@ -306,13 +306,6 @@ pub struct ServerCgroups {
 }
 
 impl ServerCgroups {
-    pub fn memory_current_bytes(&self) -> Option<u64> {
-        self.components
-            .iter()
-            .map(|component| component.cgroup.memory_current_bytes().ok())
-            .sum()
-    }
-
     pub fn cpu_ns(&self) -> Option<u64> {
         self.components
             .iter()
