@@ -98,6 +98,7 @@ fn arm_result(workload: &str) -> ArmResult {
         server_process_memory_before: None,
         server_process_memory_after: None,
         server_cpu_ns_whole_arm: None,
+        cpu_and_memory_over_time: None,
         cpu_source: "calling-thread".into(),
         installs_held: 1,
     }

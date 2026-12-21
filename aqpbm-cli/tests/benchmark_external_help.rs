@@ -83,7 +83,7 @@ fn help_shows_the_chosen_systems_options_only() {
         "--help",
     ]);
     assert!(clickhouse.contains("--clickhouse-url"), "{clickhouse}");
-    assert!(clickhouse.contains("--cpu-and-memory"), "{clickhouse}");
+    assert!(clickhouse.contains("--cpu-and-memory <"), "{clickhouse}");
     assert!(!clickhouse.contains("--duckdb-threads"), "{clickhouse}");
     let duckdb = help(&[
         "system-bench",
@@ -94,7 +94,7 @@ fn help_shows_the_chosen_systems_options_only() {
     ]);
     assert!(duckdb.contains("--duckdb-threads"), "{duckdb}");
     assert!(!duckdb.contains("--clickhouse-url"), "{duckdb}");
-    assert!(!duckdb.contains("--cpu-and-memory"), "{duckdb}");
+    assert!(!duckdb.contains("--cpu-and-memory <"), "{duckdb}");
     let none = help(&["system-bench", "one-shot-queries", "--help"]);
     assert!(!none.contains("--duckdb-threads"), "{none}");
     assert!(

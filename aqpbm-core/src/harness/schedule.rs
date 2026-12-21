@@ -33,6 +33,8 @@ pub struct ScheduledRunSettings {
     pub write_flush_interval_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_and_memory_sample_interval_ms: Option<u64>,
 }
 
 fn default_harness_late_limit_ms() -> f64 {
@@ -60,6 +62,7 @@ impl Default for ScheduledRunSettings {
             write_batch_samples: default_write_batch_samples(),
             write_flush_interval_ms: 0,
             network_interfaces: Vec::new(),
+            cpu_and_memory_sample_interval_ms: None,
         }
     }
 }

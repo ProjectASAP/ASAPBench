@@ -160,6 +160,7 @@ fn run_fake(run: &RunDirectory, only: Option<&[String]>) -> Result<Vec<EngineRun
             harness_version: "0.1.0+test".into(),
             machine: Some(test_machine()),
             scheduled: Default::default(),
+            cpu_and_memory_sample_interval_ms: None,
         },
     )
     .map_err(|error| error.to_string())
@@ -422,6 +423,7 @@ fn result(engine: &str, workload: &str, variant: &str, answers: Vec<(i64, Answer
         server_process_memory_before: None,
         server_process_memory_after: None,
         server_cpu_ns_whole_arm: None,
+        cpu_and_memory_over_time: None,
         cpu_source: "calling-thread".into(),
         installs_held: 1,
     }
@@ -1345,6 +1347,7 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
             harness_version: "0.1.0+test".into(),
             machine: None,
             scheduled: Default::default(),
+            cpu_and_memory_sample_interval_ms: None,
         },
     )
     .unwrap();

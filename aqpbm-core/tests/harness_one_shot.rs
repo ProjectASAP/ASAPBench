@@ -179,6 +179,7 @@ fn setup<'a>(
         schedule,
         data_directory: data,
         drop_caches,
+        cpu_and_memory_sample_interval_ms: None,
     }
 }
 

@@ -110,6 +110,7 @@ fn an_open_loop_run_reports_the_acknowledged_rate_cpu_and_process_memory() {
         &arm(),
         &load(4, None),
         &clocks,
+        None,
     )
     .unwrap();
     assert_eq!(result.series, 40);
@@ -180,6 +181,7 @@ fn a_rate_limited_run_holds_its_target() {
         &arm(),
         &load,
         &clocks,
+        None,
     )
     .unwrap();
     let achieved = result.acknowledged_samples_per_second;
@@ -198,6 +200,7 @@ fn an_engine_measured_on_the_calling_thread_is_refused() {
         &arm(),
         &load(4, None),
         &clocks,
+        None,
     )
     .unwrap_err();
     assert!(matches!(error, WriteThroughputError::Load(_)), "{error:?}");
@@ -217,6 +220,7 @@ fn a_load_with_no_writers_is_refused() {
         &arm(),
         &load(0, None),
         &clocks,
+        None,
     )
     .unwrap_err();
     assert!(error.to_string().contains("writers"), "{error}");
@@ -235,6 +239,7 @@ fn a_workload_that_runs_out_of_samples_is_an_error() {
         &arm(),
         &load(4, None),
         &clocks,
+        None,
     )
     .unwrap_err();
     assert!(error.to_string().contains("ran out of samples"), "{error}");
@@ -416,6 +421,7 @@ fn a_slow_writer_holds_the_others_within_the_event_time_lead() {
         &arm(),
         &load,
         &clocks,
+        None,
     )
     .unwrap();
     let writes = engine.writes.lock().unwrap();
@@ -442,6 +448,7 @@ fn a_failing_writer_fails_the_run_with_its_error() {
         &arm(),
         &load(4, None),
         &clocks,
+        None,
     )
     .unwrap_err();
     assert_eq!(
@@ -464,6 +471,7 @@ fn an_engine_without_sample_writers_is_refused() {
         &arm(),
         &load(4, None),
         &clocks,
+        None,
     )
     .unwrap_err();
     assert!(error.to_string().contains("no sample writers"), "{error}");
@@ -492,6 +500,7 @@ fn a_panicking_writer_fails_the_run_at_once_with_its_message() {
         &arm(),
         &long_load(4),
         &clocks,
+        None,
     )
     .unwrap_err();
     assert!(
@@ -522,6 +531,7 @@ fn a_writer_that_never_returns_fails_the_run_after_the_stop_grace() {
         &arm(),
         &load,
         &clocks,
+        None,
     )
     .unwrap_err();
     assert!(error.to_string().contains("still running"), "{error}");
@@ -542,7 +552,7 @@ fn a_writer_whose_series_end_first_ends_the_run_at_once_with_an_error() {
     workload.data.push(long);
     let started = std::time::Instant::now();
     let error =
-        run_write_throughput(&engine, &workload, &arm(), &long_load(2), &clocks).unwrap_err();
+        run_write_throughput(&engine, &workload, &arm(), &long_load(2), &clocks, None).unwrap_err();
     assert!(error.to_string().contains("ran out of samples"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
@@ -560,7 +570,7 @@ fn a_writer_with_part_of_its_series_ending_first_ends_the_run_with_an_error() {
     workload.data.push(long);
     let started = std::time::Instant::now();
     let error =
-        run_write_throughput(&engine, &workload, &arm(), &long_load(2), &clocks).unwrap_err();
+        run_write_throughput(&engine, &workload, &arm(), &long_load(2), &clocks, None).unwrap_err();
     assert!(error.to_string().contains("ran out of samples"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
@@ -577,8 +587,8 @@ fn metrics_with_different_starts_are_refused() {
     late.metric = "late_metric".into();
     late.description.start_ms = 1_000_000_000;
     workload.data.push(late);
-    let error =
-        run_write_throughput(&engine, &workload, &arm(), &load(2, None), &clocks).unwrap_err();
+    let error = run_write_throughput(&engine, &workload, &arm(), &load(2, None), &clocks, None)
+        .unwrap_err();
     assert!(error.to_string().contains("same start"), "{error}");
 }
 
@@ -601,6 +611,7 @@ fn a_cgroup_engine_reports_its_cgroup_cpu_source_and_memory() {
         &arm(),
         &load(4, None),
         &clocks,
+        None,
     )
     .unwrap();
     assert!(
@@ -630,7 +641,8 @@ fn writers_split_the_series_of_several_metrics_between_them() {
     other.description.series_num = 10;
     workload.data.push(other);
     engine.slow_writer = usize::MAX;
-    let result = run_write_throughput(&engine, &workload, &arm(), &load(3, None), &clocks).unwrap();
+    let result =
+        run_write_throughput(&engine, &workload, &arm(), &load(3, None), &clocks, None).unwrap();
     assert_eq!(result.series, 30);
     let writes = engine.writes.lock().unwrap();
     assert_eq!(writes.writers_of_series.len(), 30);

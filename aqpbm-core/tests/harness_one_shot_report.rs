@@ -125,6 +125,7 @@ fn result(
             runs,
         }],
         cpu_frequency_governors: BTreeSet::new(),
+        cpu_and_memory_over_time: None,
     }
 }
 

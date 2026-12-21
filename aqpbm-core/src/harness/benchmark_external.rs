@@ -25,12 +25,16 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::accuracy::declared_truth::{without_name, AnswerAt, QueryTruth, Series, Statistic};
 use crate::harness::arm_run::{run_arm, ArmSchedule};
+use crate::harness::cpu_and_memory_over_time::{
+    write_over_time_csv, CpuAndMemoryOverTime, CpuAndMemorySampler, OverTimeRow, SampledSource,
+};
 use crate::harness::data::{workload_sample_chunks, PreparedDataLocation, SeriesLabels};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineUnderTest, WorkloadSpec,
@@ -259,6 +263,7 @@ pub struct EngineRunSetup<'a> {
     pub harness_version: String,
     pub machine: Option<MachineDescription>,
     pub scheduled: crate::harness::schedule::ScheduledRunSettings,
+    pub cpu_and_memory_sample_interval_ms: Option<u64>,
 }
 
 /// Runs every (workload, variant) cell of `run_directory` on `engine`, the
@@ -400,7 +405,16 @@ fn run_cell(
         raw_data_retained: true,
         engine_options,
     };
-    let result = run_arm(
+    let sampler = setup
+        .cpu_and_memory_sample_interval_ms
+        .zip(SampledSource::of_accounting(
+            &engine.cpu_accounting(),
+            &setup.clocks.process_cpu_files,
+        ))
+        .map(|(interval_ms, source)| {
+            CpuAndMemorySampler::start(Duration::from_millis(interval_ms), source)
+        });
+    let mut result = run_arm(
         engine,
         workload,
         setup.data_root,
@@ -413,6 +427,7 @@ fn run_cell(
         setup.clocks,
     )
     .map_err(|e| e.to_string())?;
+    result.cpu_and_memory_over_time = sampler.map(CpuAndMemorySampler::finish);
     if !variant.record.substitutions_allowed {
         if let Some(first) = result.plan.substitutions.first() {
             return Err(format!(
@@ -451,7 +466,10 @@ fn run_scheduled_cell(
         setup.data_root,
         setup.prepared,
         &arm,
-        &setup.scheduled,
+        &crate::harness::schedule::ScheduledRunSettings {
+            cpu_and_memory_sample_interval_ms: setup.cpu_and_memory_sample_interval_ms,
+            ..setup.scheduled.clone()
+        },
         setup.protocol,
         setup.core,
         setup.probe,
@@ -1322,7 +1340,60 @@ pub fn write_report(
         let path = run_directory.path().join(name);
         std::fs::write(&path, text).map_err(|e| io(&path, e))?;
     }
+    write_cpu_and_memory_over_time(run_directory)?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct CellSeries {
+    engine: String,
+    workload: String,
+    arm: String,
+    #[serde(default)]
+    cpu_and_memory_over_time: Option<CpuAndMemoryOverTime>,
+}
+
+pub fn write_cpu_and_memory_over_time(
+    run_directory: &RunDirectory,
+) -> Result<Option<PathBuf>, BenchmarkExternalError> {
+    let results = run_directory.path().join("results");
+    let mut rows = Vec::new();
+    if results.is_dir() {
+        for engine_directory in sorted_entries(&results)? {
+            if !engine_directory.is_dir() {
+                continue;
+            }
+            for path in sorted_entries(&engine_directory)? {
+                let Some(base) = file_name(&path)
+                    .strip_suffix(".cell.json")
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                let cell: EngineRunCell = read_json(&path)?;
+                if !matches!(cell.outcome, CellOutcome::Ran) {
+                    continue;
+                }
+                let scheduled = engine_directory.join(format!("{base}.scheduled.json"));
+                let result = if scheduled.exists() {
+                    scheduled
+                } else {
+                    engine_directory.join(format!("{base}.json"))
+                };
+                let series: CellSeries = read_json(&result)?;
+                if let Some(over_time) = series.cpu_and_memory_over_time {
+                    rows.push(OverTimeRow {
+                        system: series.engine,
+                        arm: series.arm,
+                        workload: series.workload,
+                        measurement: None,
+                        over_time,
+                    });
+                }
+            }
+        }
+    }
+    write_over_time_csv(run_directory.path(), &rows).map_err(|e| io(run_directory.path(), e))
 }
 
 fn cell_path(engine_directory: &Path, workload: &str, variant: &str) -> PathBuf {

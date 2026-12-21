@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::harness::benchmark_external::{median_of, relative_error};
+use crate::harness::cpu_and_memory_over_time::{write_over_time_csv, OverTimeRow};
 use crate::harness::one_shot::{
     OneShotResult, QueryRecord, QueryTime, ResultTable, ResultValue, RunRecord,
 };
@@ -212,6 +213,7 @@ pub struct OneShotReport {
     pub baselines: Vec<ConfigurationName>,
     pub rows: Vec<OneShotReportRow>,
     pub tables: Vec<TableRow>,
+    pub over_time: Vec<OverTimeRow>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -425,11 +427,24 @@ pub fn one_shot_report(
             rows.push(row);
         }
     }
+    let over_time = results
+        .iter()
+        .filter_map(|result| {
+            Some(OverTimeRow {
+                system: result.engine.id.clone(),
+                arm: result.configuration.clone(),
+                workload: result.workload.clone(),
+                measurement: None,
+                over_time: result.cpu_and_memory_over_time.clone()?,
+            })
+        })
+        .collect();
     Ok(OneShotReport {
         truth: truth.cloned(),
         baselines: baselines.to_vec(),
         rows,
         tables,
+        over_time,
     })
 }
 
@@ -812,5 +827,6 @@ pub fn write_one_shot_report(
         std::fs::write(&path, text)?;
         written.push(path);
     }
+    written.extend(write_over_time_csv(run_directory, &report.over_time)?);
     Ok(written)
 }

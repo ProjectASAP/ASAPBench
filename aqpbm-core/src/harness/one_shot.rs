@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::harness::cgroup::CgroupSource;
+use crate::harness::cpu_and_memory_over_time::{
+    CpuAndMemoryOverTime, CpuAndMemorySampler, SampledSource,
+};
 use crate::harness::engine::{EngineDescription, EngineError, SqlDialect, WorkloadSpec};
 use crate::harness::machine::MachineDescription;
 use crate::harness::protocol::{
@@ -256,6 +259,8 @@ pub struct OneShotResult {
     pub queries: Vec<QueryRecord>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cpu_frequency_governors: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_and_memory_over_time: Option<CpuAndMemoryOverTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -567,6 +572,7 @@ pub struct OneShotSetup<'a> {
     pub schedule: &'a OneShotSchedule,
     pub data_directory: Option<&'a Path>,
     pub drop_caches: &'a Path,
+    pub cpu_and_memory_sample_interval_ms: Option<u64>,
 }
 
 pub fn run_one_shot_queries(
@@ -666,6 +672,15 @@ pub fn run_one_shot_queries(
         });
     }
     engine.wait_until_idle()?;
+    let sampler = setup
+        .cpu_and_memory_sample_interval_ms
+        .zip(engine.cpu_accounting())
+        .map(|(interval_ms, accounting)| {
+            CpuAndMemorySampler::start(
+                Duration::from_millis(interval_ms),
+                SampledSource::of_one_shot(&accounting),
+            )
+        });
     let mut queries = Vec::new();
     for query in &workload.one_shot_queries {
         if !schedule.queries.is_empty() && !schedule.queries.contains(&query.id) {
@@ -806,5 +821,6 @@ pub fn run_one_shot_queries(
         tables,
         queries,
         cpu_frequency_governors: BTreeSet::new(),
+        cpu_and_memory_over_time: sampler.map(CpuAndMemorySampler::finish),
     })
 }

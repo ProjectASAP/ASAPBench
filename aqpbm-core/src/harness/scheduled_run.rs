@@ -9,13 +9,16 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::harness::cgroup::CgroupMemory;
+use crate::harness::cpu_and_memory_over_time::{
+    CpuAndMemoryOverTime, CpuAndMemorySampler, SampledSource,
+};
 use crate::harness::data::{PreparedDataLocation, SampleChunk};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestAnswer, RequestError,
     RequestExchange, RequestSender, TransferredBytes, WorkloadSpec,
 };
 use crate::harness::prepared_data::{PreparedSet, ReadAhead};
-use crate::harness::protocol::{LoadProbe, Protocol};
+use crate::harness::protocol::{LoadProbe, ProcessCpuFiles, Protocol};
 use crate::harness::schedule::{
     read_schedule, ScheduledRequest, ScheduledRunSettings, WrittenThrough,
 };
@@ -208,6 +211,8 @@ pub struct ScheduledSummary {
     pub writes_file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cpu_by_second_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_and_memory_over_time: Option<CpuAndMemoryOverTime>,
 }
 
 #[derive(Serialize)]
@@ -992,6 +997,23 @@ pub fn run_scheduled(
     let components_before: Vec<(Option<u64>, Option<CgroupMemory>)> =
         named_components.iter().map(component_reading).collect();
     let cpu_at_start = cgroup_cpu(cgroup.as_ref());
+    let sampled = match &cgroup {
+        Some(groups) => Some(SampledSource::Cgroups(
+            groups
+                .components
+                .iter()
+                .map(|component| component.cgroup.clone())
+                .collect(),
+        )),
+        None => SampledSource::of_accounting(&engine.cpu_accounting(), &ProcessCpuFiles::os()),
+    };
+    let sampler =
+        settings
+            .cpu_and_memory_sample_interval_ms
+            .zip(sampled)
+            .map(|(interval_ms, source)| {
+                CpuAndMemorySampler::start(Duration::from_millis(interval_ms), source)
+            });
     let network_at_start = network
         .as_mut()
         .map(|sampler| (Instant::now(), sampler.read()));
@@ -1154,6 +1176,7 @@ pub fn run_scheduled(
         None => Some(install.footprint().map_err(setup)?),
     };
     let memory_after = cgroup.as_ref().and_then(ServerCgroups::memory);
+    let cpu_and_memory_over_time = sampler.map(CpuAndMemorySampler::finish);
     let server_cpu_ns_whole_run = cpu_at_start
         .zip(cgroup_cpu(cgroup.as_ref()))
         .map(|(a, b)| b.saturating_sub(a));
@@ -1247,6 +1270,7 @@ pub fn run_scheduled(
         requests_file,
         writes_file,
         server_cpu_by_second_file,
+        cpu_and_memory_over_time,
     };
     let path = out_directory.join(format!("{base_name}.scheduled.json"));
     std::fs::write(

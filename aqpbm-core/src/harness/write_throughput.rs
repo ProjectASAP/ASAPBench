@@ -9,6 +9,9 @@ use aqpbm_datagen::GeneratedTimeSeries;
 use serde::{Deserialize, Serialize};
 
 use crate::harness::cgroup::CgroupMemory;
+use crate::harness::cpu_and_memory_over_time::{
+    CpuAndMemoryOverTime, CpuAndMemorySampler, SampledSource,
+};
 use crate::harness::data::{DataRecord, Sample, SeriesLabels};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, SampleWriter,
@@ -56,6 +59,8 @@ pub struct WriteThroughputResult {
     pub widest_event_time_lead_ms: i64,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cpu_frequency_governors: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_and_memory_over_time: Option<CpuAndMemoryOverTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -398,6 +403,7 @@ pub fn run_write_throughput(
     arm: &ArmSpec,
     load: &WriteLoad,
     clocks: &MeasurementClocks,
+    cpu_and_memory_sample_interval_ms: Option<u64>,
 ) -> Result<WriteThroughputResult, WriteThroughputError> {
     check_load(load)?;
     let description = engine.description();
@@ -517,6 +523,14 @@ pub fn run_write_throughput(
     sleep_until(started + Duration::from_millis(load.warmup_ms), &shared);
     let acknowledged_before = shared.acknowledged_samples.load(Ordering::Relaxed);
     let acknowledged_started = Instant::now();
+    let sampler = cpu_and_memory_sample_interval_ms
+        .zip(SampledSource::of_accounting(
+            &accounting,
+            &clocks.process_cpu_files,
+        ))
+        .map(|(interval_ms, source)| {
+            CpuAndMemorySampler::start(Duration::from_millis(interval_ms), source)
+        });
     let engine_cpu_before = engine_clock.process_cpu_ns();
     let engine_started = Instant::now();
     let harness_cpu_before = harness_clock.process_cpu_ns();
@@ -529,6 +543,7 @@ pub fn run_write_throughput(
     let acknowledged_window = acknowledged_started.elapsed();
     let engine_cpu_after = engine_clock.process_cpu_ns();
     let engine_window = engine_started.elapsed();
+    let cpu_and_memory_over_time = sampler.map(CpuAndMemorySampler::finish);
     let harness_cpu_after = harness_clock.process_cpu_ns();
     let harness_window = harness_started.elapsed();
     let stopped_early = shared.stopped();
@@ -602,5 +617,6 @@ pub fn run_write_throughput(
         server_process_memory_after,
         widest_event_time_lead_ms: shared.widest_lead_ms.load(Ordering::Relaxed),
         cpu_frequency_governors: BTreeSet::new(),
+        cpu_and_memory_over_time,
     })
 }

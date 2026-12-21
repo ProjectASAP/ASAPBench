@@ -606,12 +606,21 @@ pub fn reset_peak_resident_bytes(proc_root: &Path, pid: u32) -> std::io::Result<
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct ChildProcesses(Arc<Mutex<ChildUsage>>);
+pub struct ChildProcesses {
+    usage: Arc<Mutex<ChildUsage>>,
+    running: Arc<Mutex<RunningChildren>>,
+}
+
+#[derive(Debug, Default)]
+struct RunningChildren {
+    pids: std::collections::BTreeSet<u32>,
+    finished_cpu_ns: u64,
+}
 
 impl ChildProcesses {
     pub fn output(&self, command: &mut Command) -> std::io::Result<Output> {
-        let (output, usage) = output_with_usage(command)?;
-        let mut total = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (output, usage) = output_with_usage(command, &self.running)?;
+        let mut total = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(usage) = usage {
             total.processes += 1;
             total.cpu_ns += usage.cpu_ns;
@@ -630,12 +639,23 @@ impl ChildProcesses {
     }
 
     pub fn take(&self) -> ChildUsage {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.usage.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn running(&self) -> (Vec<u32>, u64) {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            running.pids.iter().copied().collect(),
+            running.finished_cpu_ns,
+        )
     }
 }
 
 #[cfg(unix)]
-fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<ChildUsage>)> {
+fn output_with_usage(
+    command: &mut Command,
+    running: &Mutex<RunningChildren>,
+) -> std::io::Result<(Output, Option<ChildUsage>)> {
     use std::io::Read;
     use std::os::unix::process::ExitStatusExt;
     let mut child = command
@@ -643,6 +663,11 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pids
+        .insert(child.id());
     let memory = process_memory_sampler(child.id());
     let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
     let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
@@ -667,6 +692,11 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
         }
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
+            running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pids
+                .remove(&child.id());
             return Err(error);
         }
     }
@@ -674,9 +704,15 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
     let sampled_peak_memory_bytes = memory.peak_bytes.filter(|_| memory.samples > 0);
     let (peak_memory_bytes, peak_memory_source) =
         child_peak_memory(usage.ru_maxrss, sampled_peak_memory_bytes);
+    let microseconds = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
+    let cpu_ns = (microseconds(usage.ru_utime) + microseconds(usage.ru_stime)) * 1_000;
+    {
+        let mut running = running.lock().unwrap_or_else(PoisonError::into_inner);
+        running.pids.remove(&child.id());
+        running.finished_cpu_ns += cpu_ns;
+    }
     stdout_read?;
     let stderr = stderr?;
-    let microseconds = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
     Ok((
         Output {
             status: std::process::ExitStatus::from_raw(status),
@@ -685,7 +721,7 @@ fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<C
         },
         Some(ChildUsage {
             processes: 1,
-            cpu_ns: (microseconds(usage.ru_utime) + microseconds(usage.ru_stime)) * 1_000,
+            cpu_ns,
             sampled_peak_memory_bytes,
             memory_samples: memory.samples,
             peak_memory_bytes,
@@ -725,7 +761,10 @@ fn child_peak_memory(
 }
 
 #[cfg(not(unix))]
-fn output_with_usage(command: &mut Command) -> std::io::Result<(Output, Option<ChildUsage>)> {
+fn output_with_usage(
+    command: &mut Command,
+    _running: &Mutex<RunningChildren>,
+) -> std::io::Result<(Output, Option<ChildUsage>)> {
     Ok((command.output()?, None))
 }
 

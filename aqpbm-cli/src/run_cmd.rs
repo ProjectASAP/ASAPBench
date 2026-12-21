@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use aqpbm_core::harness::benchmark_external::{
-    CellOutcome, EngineRunCell, NoPlanRecord, VariantRecord,
+    write_cpu_and_memory_over_time, CellOutcome, EngineRunCell, NoPlanRecord, VariantRecord,
+};
+use aqpbm_core::harness::cpu_and_memory_over_time::{
+    write_over_time_csv, CpuAndMemoryOverTime, OverTimeRow,
 };
 use aqpbm_core::harness::engine::{QueryLanguage, SqlDialect, WorkloadSpec};
 use aqpbm_core::harness::run_directory::RunDirectory;
@@ -32,7 +35,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load; periodic queries: speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an approxbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an approxbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -114,6 +117,8 @@ pub struct Comparison {
     pub schedule: Option<Schedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_and_memory_sample_interval_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -424,6 +429,11 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     }
     if comparison.arms.is_empty() {
         bail!("the comparison has no arms");
+    }
+    if comparison.cpu_and_memory_sample_interval_ms == Some(0) {
+        bail!(
+            "cpu_and_memory_sample_interval_ms: at least 1 ms, or leave it out to take no samples"
+        );
     }
     use Measurement::{
         OneShotQueries as OneShot, PeriodicQueries as Periodic, WriteThroughput as Write,
@@ -1021,12 +1031,26 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
     ran.and(stopped)?;
     match comparison.measurement {
         Measurement::PeriodicQueries if comparison.schedule.is_some() => {
-            compare_scheduled(run, comparison, &workloads)
+            compare_scheduled(run, comparison, &workloads)?;
+            periodic_cpu_and_memory_over_time(run, comparison)
         }
-        Measurement::PeriodicQueries => periodic_report(run, comparison),
+        Measurement::PeriodicQueries => {
+            periodic_report(run, comparison)?;
+            periodic_cpu_and_memory_over_time(run, comparison)
+        }
         Measurement::OneShotQueries => report(run, comparison),
         Measurement::WriteThroughput => write_throughput_summary(run, comparison),
     }
+}
+
+fn periodic_cpu_and_memory_over_time(run: &Path, comparison: &Comparison) -> Result<()> {
+    if comparison.cpu_and_memory_sample_interval_ms.is_none() {
+        return Ok(());
+    }
+    if let Some(path) = write_cpu_and_memory_over_time(&RunDirectory::open(run)?)? {
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(())
 }
 
 fn prepare_and_describe(
@@ -1246,6 +1270,7 @@ fn run_write_throughput_arms(
                     arm.arm.clone(),
                 ];
                 step.extend(load_flags(load));
+                step.extend(sample_interval_flags(comparison));
                 if let Some(governor) = &comparison.cpu_frequency_governor {
                     step.extend(["--cpu-frequency-governor".to_string(), governor.clone()]);
                 }
@@ -1277,18 +1302,51 @@ fn run_write_throughput_arms(
 
 fn write_throughput_summary(run: &Path, comparison: &Comparison) -> Result<()> {
     let adapters: BTreeSet<&str> = comparison.arms.iter().map(Arm::adapter).collect();
+    let mut over_time_rows = Vec::new();
     for adapter in adapters {
+        let mut measurements: BTreeMap<(String, String), usize> = BTreeMap::new();
         for result in write_throughput_results(run, adapter)? {
             let number = |key: &str| result[key].as_f64().unwrap_or(f64::NAN);
+            let arm = result["arm"].as_str().unwrap_or_default().to_string();
+            let workload = result["workload"].as_str().unwrap_or_default().to_string();
+            let over_time: Option<CpuAndMemoryOverTime> =
+                serde_json::from_value(result["cpu_and_memory_over_time"].clone())
+                    .with_context(|| format!("the CPU and memory samples of {adapter}/{arm}"))?;
+            let sampled = over_time.as_ref().map_or_else(String::new, |over_time| {
+                let summary = &over_time.summary;
+                format!(
+                    "; sampled every {} ms: mean {:.2}, peak {:.2} CPU cores, peak memory {} bytes",
+                    over_time.interval_ms,
+                    summary.mean_cores.unwrap_or(f64::NAN),
+                    summary.peak_cores.unwrap_or(f64::NAN),
+                    summary
+                        .peak_memory_bytes
+                        .map_or_else(|| "-".to_string(), |bytes| bytes.to_string()),
+                )
+            });
             println!(
-                "{adapter}/{} {}: {:.0} acknowledged samples/s, system {:.2} CPU cores, harness {:.2} CPU cores",
-                result["arm"].as_str().unwrap_or_default(),
-                result["workload"].as_str().unwrap_or_default(),
+                "{adapter}/{arm} {workload}: {:.0} acknowledged samples/s, system {:.2} CPU cores, harness {:.2} CPU cores{sampled}",
                 number("acknowledged_samples_per_second"),
                 number("engine_cpu_cores"),
                 number("harness_cpu_cores"),
             );
+            let measurement = measurements
+                .entry((arm.clone(), workload.clone()))
+                .or_default();
+            *measurement += 1;
+            if let Some(over_time) = over_time {
+                over_time_rows.push(OverTimeRow {
+                    system: adapter.to_string(),
+                    arm,
+                    workload,
+                    measurement: Some(*measurement),
+                    over_time,
+                });
+            }
         }
+    }
+    if let Some(path) = write_over_time_csv(run, &over_time_rows)? {
+        eprintln!("wrote {}", path.display());
     }
     Ok(())
 }
@@ -1489,6 +1547,7 @@ fn run_arms(
             if let Some(memory_type) = memory_type {
                 step.extend(["--memory-type".to_string(), memory_type.to_string()]);
             }
+            step.extend(sample_interval_flags(comparison));
             step.extend(option_arguments(
                 arm.adapter(),
                 &(measurement.options)(clap::Command::new("options")),
@@ -1776,6 +1835,7 @@ fn run_periodic_arms(
             ];
             step.extend(common_periodic_flags(comparison, args));
             step.extend(speed_and_schedule_flags(comparison));
+            step.extend(sample_interval_flags(comparison));
             let measurement = registry::find::<PeriodicQueries>(arm.adapter())
                 .ok_or_else(|| anyhow!("unknown system {}", arm.adapter()))?;
             step.extend(option_arguments(
@@ -1798,6 +1858,18 @@ fn run_periodic_arms(
         }
     }
     Ok(())
+}
+
+fn sample_interval_flags(comparison: &Comparison) -> Vec<String> {
+    comparison
+        .cpu_and_memory_sample_interval_ms
+        .map(|interval_ms| {
+            vec![
+                "--cpu-and-memory-sample-interval-ms".to_string(),
+                interval_ms.to_string(),
+            ]
+        })
+        .unwrap_or_default()
 }
 
 fn common_periodic_flags(comparison: &Comparison, args: &RunArgs) -> Vec<String> {
