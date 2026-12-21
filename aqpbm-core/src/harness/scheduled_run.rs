@@ -1260,6 +1260,9 @@ struct SecondRecord {
     server_cpu_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server_memory_bytes: Option<u64>,
+    /// Each named component's memory, for a server of more than one component.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    component_memory_bytes: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     network: Vec<InterfaceSecond>,
 }
@@ -1503,6 +1506,25 @@ fn concurrent(
                                 .collect();
                             network_mark = now_network;
                         }
+                        let memory: Vec<(&str, Option<u64>)> = cgroup
+                            .map(|cgroups| {
+                                cgroups
+                                    .components
+                                    .iter()
+                                    .map(|c| {
+                                        (c.name.as_str(), c.cgroup.memory_current_bytes().ok())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let component_memory_bytes = if memory.len() > 1 {
+                            memory
+                                .iter()
+                                .filter_map(|(name, bytes)| Some((name.to_string(), (*bytes)?)))
+                                .collect()
+                        } else {
+                            BTreeMap::new()
+                        };
                         let now = Instant::now();
                         write_line(
                             &mut by_second,
@@ -1516,7 +1538,8 @@ fn concurrent(
                                     .zip(now_cpu)
                                     .map(|(a, b)| b.saturating_sub(a)),
                                 server_memory_bytes: cgroup
-                                    .and_then(ServerCgroups::memory_current_bytes),
+                                    .and(memory.iter().map(|(_, bytes)| *bytes).sum()),
+                                component_memory_bytes,
                                 network: interfaces,
                             },
                         )?;
@@ -1935,6 +1958,15 @@ mod tests {
             })
             .collect();
         assert_eq!(named, vec![("storage", Some(100)), ("select", Some(50))]);
+        if let Some(file) = &summary.server_cpu_by_second_file {
+            for second in lines(&root.join("out").join(file)) {
+                assert_eq!(second["server_memory_bytes"], 150);
+                assert_eq!(
+                    second["component_memory_bytes"],
+                    serde_json::json!({"select": 50, "storage": 100})
+                );
+            }
+        }
         assert_eq!(summary.server_cpu_ns_whole_run, Some(0));
         assert!(summary.network.is_empty());
     }
