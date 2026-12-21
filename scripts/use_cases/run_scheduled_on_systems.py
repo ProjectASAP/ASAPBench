@@ -244,7 +244,60 @@ def plan_with_fallback(args, arm, workload, ids, workdir):
             parts.append((path, [q for q, _ in members]))
         else:
             unsupported.update({q: f"its part did not plan: {planning['why']}" for q, _ in members})
+    if len(parts) > 1 and args.merge_plans_script:
+        merged = os.path.join(workdir, f"{arm}-merged-plan.json")
+        run([sys.executable, args.merge_plans_script, merged, *[path for path, _ in parts]])
+        attempts.append({"merged_parts": len(parts), "queries": sum(len(members) for _, members in parts)})
+        parts = [(merged, [q for _, members in parts for q in members])]
     return parts, unsupported, attempts
+
+
+ASAPQUERY = "ASAPQuery"
+
+
+def start_asapquery(args, workdir, name):
+    """ASAPQuery's query engine with the planner output it was given, in front of a VictoriaMetrics raw store it
+    forwards unanswered queries to; each in its own cgroup."""
+    store, store_flags, store_data = systems.start_victoriametrics(args, workdir, f"{name}-raw-store")
+    query_port, ingest_port = systems.free_port(), systems.free_port()
+    output = os.path.join(workdir, f"{name}-output")
+    shutil.rmtree(output, ignore_errors=True)
+    os.makedirs(output)
+    planned = os.path.abspath(args.asapquery_planner_output)
+    config = os.path.join(workdir, f"{name}-engine-config.yaml")
+    with open(config, "w") as f:
+        json.dump({"output_dir": output, "http_server": {"port": query_port},
+                   "backend": {"type": "prometheus", "server": store_flags[1], "health_endpoint": "/health",
+                               "forward_unsupported_queries": True},
+                   "ingest": {"type": "http_remote_write", "port": ingest_port},
+                   "inference_config": os.path.join(planned, "inference_config.yaml"),
+                   "streaming_config": os.path.join(planned, "streaming_config.yaml")}, f)
+    url = f"http://127.0.0.1:{query_port}"
+    try:
+        server = systems.Server(ASAPQUERY, [os.path.join(args.asapquery_dir, "query_engine_rust"),
+                                            "--config-file", config, *args.asapquery_flag],
+                                url + "/api/v1/query?query=1", os.path.join(workdir, f"{name}-query-engine.log"),
+                                args.own_cgroup)
+    except RuntimeError:
+        store.stop()
+        raise
+    server.companions.append(store)
+    flags = ["--asapquery-url", url, "--asapquery-ingest-url", f"http://127.0.0.1:{ingest_port}",
+             "--asapquery-raw-store-url", store_flags[1]]
+    if server.cgroup_directory and store.cgroup_directory:
+        flags += ["--asapquery-query-engine-cgroup-directory", server.cgroup_directory,
+                  "--asapquery-raw-store-cgroup-directory", store.cgroup_directory]
+    # The runner measures each component by its own cgroup, so the server needs no cgroup of its own here.
+    server.cgroup_directory = None
+    return server, flags, store_data
+
+
+def saved_victoriametrics_run(path, workload):
+    base = os.path.join(path, "results", "victoriametrics", f"{workload['name']}__{VARIANT}")
+    if os.path.exists(base + ".scheduled.json"):
+        print(f"reusing the VictoriaMetrics run in {path}", file=sys.stderr)
+        return base, read_json(base + ".scheduled.json")
+    return None
 
 
 def loopback_only(server):
@@ -332,7 +385,11 @@ def start_and_run(args, engine, start, workload, path, env):
     except Exception as error:
         return None, not_run(f"{engine} did not start: {error}")
     try:
-        loopback_only(server)
+        if engine == "asapquery":
+            print("ASAPQuery's query engine listens on every address and has no setting for it: keep its ports "
+                  "closed to other hosts while it runs", file=sys.stderr)
+        else:
+            loopback_only(server)
         return run_engine(args, engine, server, flags, workload, path, env)
     except Exception as error:
         return None, not_run(error)
@@ -389,6 +446,8 @@ def run_scope(args, spec, scope, env):
     reference_path = os.path.join(workdir, "victoriametrics-run")
     if args.victoriametrics_deployment:
         reference = run_on_cluster(args, scope, workload, reference_path, env)
+    elif args.reuse_victoriametrics_run and saved_victoriametrics_run(reference_path, workload):
+        reference = saved_victoriametrics_run(reference_path, workload)
     else:
         reference = start_and_run(args, "victoriametrics",
                                   lambda: systems.start_victoriametrics(args, workdir, "victoriametrics"), workload,
@@ -401,6 +460,13 @@ def run_scope(args, spec, scope, env):
         if reference[0]:
             result["victoriametrics_comparison"] = compare_scheduled(args, reference_requests, [reference[0]],
                                                                      workdir, "victoriametrics")
+    if args.asapquery_planner_output:
+        output, summary = start_and_run(args, "asapquery", lambda: start_asapquery(args, workdir, "asapquery"),
+                                        workload, os.path.join(workdir, "asapquery-run"), env)
+        result["asapquery"] = {"system": ASAPQUERY, "summary": summary}
+        if reference_requests and output:
+            result["asapquery"]["comparison"] = compare_scheduled(args, reference_requests, [output], workdir,
+                                                                  "asapquery")
     for arm in args.arm:
         if args.victoriametrics_deployment:
             print(f"{arm}: not run: {NO_DISTRIBUTED_MODE}", file=sys.stderr)
@@ -592,6 +658,23 @@ def records_of(spec, result, started):
                                for side, kinds in comparison.get("failures", {}).items()
                                for kind, count in kinds.items()]}
         out.append(record)
+    if "asapquery" in result:
+        summary, comparison = result["asapquery"]["summary"], result["asapquery"].get("comparison") or {}
+        systems_run = [(systems.VICTORIAMETRICS, reference), (ASAPQUERY, summary)]
+        out.append({"benchmark": "scheduled", "workload": spec["name"], "scope": result["scope"], "arm": "asapquery",
+                    "run_id": f"{spec['name']}-{result['scope']}-asapquery-{started}", "start": started,
+                    "settings": result["settings"], "requests": result["requests"],
+                    "latency": [row for system, s in systems_run for row in latency_rows(system, s)],
+                    "writes": [row for system, s in systems_run for row in write_rows(system, s)],
+                    "network": [row for system, s in systems_run for row in network_rows(system, s)],
+                    "totals": [total_row(system, s) for system, s in systems_run],
+                    "agreement": ([agreement_row("all", comparison["overall"]),
+                                   agreement_row("windows inside the data", comparison["without_window_before_data"])] +
+                                  [agreement_row(group, a) for group, a in comparison["by_class_and_kind"].items()])
+                    if comparison else [],
+                    "failures": [{"side": side, "kind": kind, "requests": count}
+                                 for side, kinds in comparison.get("failures", {}).items()
+                                 for kind, count in kinds.items()]})
     return out
 
 
@@ -613,7 +696,9 @@ def settings_of(args):
             "write_connections": args.write_connections,
             "reference_requests": args.reference_requests, "victoriametrics_only": args.victoriametrics_only,
             "victoriametrics_deployment": args.victoriametrics_deployment,
-            "network_interfaces": args.network_interface}
+            "network_interfaces": args.network_interface, "merge_plans_script": args.merge_plans_script,
+            "asapquery_planner_output": args.asapquery_planner_output, "asapquery_flags": args.asapquery_flag,
+            "reuse_victoriametrics_run": args.reuse_victoriametrics_run}
 
 
 def main(argv=None):
@@ -713,6 +798,23 @@ def main(argv=None):
                         help="repeatable; a network interface of this host, such as eth1, whose received and sent "
                              "bytes each run records; a cluster's deployment file names its machines' own; default "
                              "none")
+    parser.add_argument("--merge-plans-script",
+                        help="ASAPQuery-backend's eval/harness/merge_plans.py: when the queries plan only in parts, "
+                             "merge the parts into one plan that one backend instance runs, so data is written once; "
+                             "default each part on an instance of its own")
+    parser.add_argument("--asapquery-planner-output",
+                        help="a directory with ASAPQuery's planner output (inference_config.yaml, "
+                             "streaming_config.yaml): also run ASAPQuery, its query engine in front of a "
+                             "VictoriaMetrics raw store it forwards unanswered queries to; default not run")
+    parser.add_argument("--asapquery-dir", help="the directory of ASAPQuery's query_engine_rust binary")
+    parser.add_argument("--asapquery-flag", action="append", default=[],
+                        help="repeatable; one more KEY=VALUE override for ASAPQuery's engine configuration, such as "
+                             "precompute_engine.num_workers=16")
+    parser.add_argument("--asapquery-only", action="store_true",
+                        help="run no ASAPQuery-backend arm, only VictoriaMetrics and ASAPQuery")
+    parser.add_argument("--reuse-victoriametrics-run", action="store_true",
+                        help="use the VictoriaMetrics run already in a schedule's run folder, such as one copied "
+                             "from a run on another host, instead of running VictoriaMetrics again")
     parser.add_argument("--keep-data", action="store_true")
     args = parser.parse_args(argv)
     if args.victoriametrics_deployment and args.victoriametrics_flag:
@@ -720,9 +822,13 @@ def main(argv=None):
                      "the cluster's components their flags in the layout file's flag lines")
     if args.deployment == "shared-storage":
         parser.error("shared-storage needs VictoriaMetrics cluster binaries and is not implemented yet")
-    args.arm = [] if args.victoriametrics_only else args.arm or ["noraw-eps0.01"]
+    if args.asapquery_planner_output and not args.asapquery_dir:
+        parser.error("--asapquery-planner-output needs --asapquery-dir")
+    if args.asapquery_only and not args.asapquery_planner_output:
+        parser.error("--asapquery-only needs --asapquery-planner-output")
+    args.arm = [] if args.victoriametrics_only or args.asapquery_only else args.arm or ["noraw-eps0.01"]
     args.reference, args.candidate = "victoriametrics", "asapquery-backend"
-    if not args.victoriametrics_only and not args.victoriametrics_deployment:
+    if args.arm and not args.victoriametrics_deployment:
         systems.check_backend_pin(parser, args)
     args.own_cgroup = systems.own_cgroup_available()
     if not args.own_cgroup:
