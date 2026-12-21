@@ -14,6 +14,7 @@ use serde_json::value::RawValue;
 use crate::harness::benchmark_external::relative_error;
 use crate::harness::data::SeriesLabels;
 use crate::harness::engine::Response;
+use crate::harness::series_fidelity::{SeriesFidelity, SeriesFidelityTally, SeriesValue};
 
 #[derive(Debug, Clone, Deserialize)]
 struct RequestLine {
@@ -281,6 +282,7 @@ struct Compared {
     missing: u64,
     extra: u64,
     duplicates: u64,
+    series_values: Vec<(String, SeriesValue, SeriesValue)>,
 }
 
 static NO_LABELS: SeriesLabels = SeriesLabels::new();
@@ -365,10 +367,17 @@ fn keyed_points<'a>(
     (keyed, duplicates)
 }
 
-fn compare_series<'a>(
+struct KeyedSeries<'a> {
+    want: Points,
+    got: Points,
+    duplicates: u64,
+    ids: SeriesIds<'a>,
+}
+
+fn keyed_series<'a>(
     want: &[(&'a SeriesLabels, i64, &'a str)],
     got: &[(&'a SeriesLabels, i64, &'a str)],
-) -> (Vec<f64>, u64, u64, u64) {
+) -> KeyedSeries<'a> {
     let mut ids = SeriesIds::new();
     let (mut want_points, mut want_duplicates) = keyed_points(want, false, &mut ids);
     let (mut got_points, mut got_duplicates) = keyed_points(got, false, &mut ids);
@@ -379,10 +388,75 @@ fn compare_series<'a>(
         if want_named_duplicates + got_named_duplicates < want_duplicates + got_duplicates {
             (want_points, want_duplicates) = (want_named, want_named_duplicates);
             (got_points, got_duplicates) = (got_named, got_named_duplicates);
+            ids = named_ids;
         }
     }
-    let (errors, missing, extra) = compare_points(&want_points, &got_points);
-    (errors, missing, extra, want_duplicates + got_duplicates)
+    KeyedSeries {
+        want: want_points,
+        got: got_points,
+        duplicates: want_duplicates + got_duplicates,
+        ids,
+    }
+}
+
+fn series_values(keyed: &KeyedSeries) -> Vec<(String, SeriesValue, SeriesValue)> {
+    let mut names = vec![String::new(); keyed.ids.len()];
+    for (labels, id) in &keyed.ids {
+        names[*id as usize] = labels
+            .iter()
+            .map(|(name, value)| format!("{name}={value:?}"))
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    let value = |point: Option<&Option<f64>>| match point {
+        None => SeriesValue::Absent,
+        Some(None) => SeriesValue::WithoutNumber,
+        Some(Some(number)) => SeriesValue::Number(*number),
+    };
+    let mut values: Vec<(String, SeriesValue, SeriesValue)> = keyed
+        .want
+        .iter()
+        .map(|(key, truth)| {
+            (
+                names[key.0 as usize].clone(),
+                value(Some(truth)),
+                value(keyed.got.get(key)),
+            )
+        })
+        .collect();
+    values.extend(
+        keyed
+            .got
+            .iter()
+            .filter(|(key, _)| !keyed.want.contains_key(*key))
+            .map(|(key, answer)| {
+                (
+                    names[key.0 as usize].clone(),
+                    SeriesValue::Absent,
+                    value(Some(answer)),
+                )
+            }),
+    );
+    values
+}
+
+fn one_side_values(
+    line: &RequestLine,
+    raw: &RawValue,
+    side_is_truth: bool,
+) -> Vec<(String, SeriesValue, SeriesValue)> {
+    let Ok(response) = response_of(line, raw) else {
+        return Vec::new();
+    };
+    let Some(points) = series_points(&response) else {
+        return Vec::new();
+    };
+    let keyed = if side_is_truth {
+        keyed_series(&points, &[])
+    } else {
+        keyed_series(&[], &points)
+    };
+    series_values(&keyed)
 }
 
 fn response_of(line: &RequestLine, raw: &RawValue) -> Result<Response> {
@@ -395,9 +469,19 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
         (Some(want), Some(got)) => {
             let (want, got) = (response_of(reference, want)?, response_of(candidate, got)?);
             let (want, got) = (&want, &got);
-            let (errors, missing, extra, duplicates) =
+            let (errors, missing, extra, duplicates, series_values) =
                 match (series_points(want), series_points(got)) {
-                    (Some(want), Some(got)) => compare_series(&want, &got),
+                    (Some(want), Some(got)) => {
+                        let keyed = keyed_series(&want, &got);
+                        let (errors, missing, extra) = compare_points(&keyed.want, &keyed.got);
+                        (
+                            errors,
+                            missing,
+                            extra,
+                            keyed.duplicates,
+                            series_values(&keyed),
+                        )
+                    }
                     _ => match (want, got) {
                         (Response::Strings { values: want }, Response::Strings { values: got }) => {
                             let want: BTreeSet<&String> = want.iter().collect();
@@ -408,14 +492,15 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
                                 (want.len() - common) as u64,
                                 (got.len() - common) as u64,
                                 0,
+                                Vec::new(),
                             )
                         }
                         (Response::String { value: want }, Response::String { value: got })
                             if want == got =>
                         {
-                            (vec![0.0], 0, 0, 0)
+                            (vec![0.0], 0, 0, 0, Vec::new())
                         }
-                        _ => (Vec::new(), 1, 1, 0),
+                        _ => (Vec::new(), 1, 1, 0, Vec::new()),
                     },
                 };
             Compared {
@@ -428,23 +513,26 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
                 missing,
                 extra,
                 duplicates,
+                series_values,
             }
         }
-        (None, Some(_)) => Compared {
+        (None, Some(got)) => Compared {
             status: "reference_failed",
             identical: false,
             errors: Vec::new(),
             missing: 0,
             extra: 0,
             duplicates: 0,
+            series_values: one_side_values(candidate, got, false),
         },
-        (Some(_), None) => Compared {
+        (Some(want), None) => Compared {
             status: "candidate_failed",
             identical: false,
             errors: Vec::new(),
             missing: 0,
             extra: 0,
             duplicates: 0,
+            series_values: one_side_values(reference, want, true),
         },
         (None, None) => Compared {
             status: "both_failed",
@@ -453,6 +541,7 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
             missing: 0,
             extra: 0,
             duplicates: 0,
+            series_values: Vec::new(),
         },
     })
 }
@@ -496,6 +585,8 @@ pub struct QueryAgreement {
     pub agreement: Agreement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_candidate_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<SeriesFidelity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -735,6 +826,13 @@ pub fn compare_scheduled_parts(
     )
 }
 
+type QueryTally = (
+    Tally,
+    BTreeSet<String>,
+    Option<String>,
+    SeriesFidelityTally<String>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn compare_with(
     reference: &Path,
@@ -763,7 +861,7 @@ fn compare_with(
     let mut clean = Tally::default();
     let mut groups: BTreeMap<String, Tally> = BTreeMap::new();
     let mut ages: BTreeMap<String, Tally> = BTreeMap::new();
-    let mut queries: HashMap<String, (Tally, BTreeSet<String>, Option<String>)> = HashMap::new();
+    let mut queries: HashMap<String, QueryTally> = HashMap::new();
     let mut failures: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let stop = AtomicBool::new(false);
     let (work_tx, work_rx) = mpsc::sync_channel::<(u64, Work)>(2 * workers);
@@ -833,6 +931,10 @@ fn compare_with(
                     let entry = queries.entry(r.query.clone()).or_default();
                     entry.0.add(&compared, r.window_before_data);
                     entry.1.insert(r.kind.clone());
+                    entry.3.start_slot();
+                    for (series, truth, answer) in &compared.series_values {
+                        entry.3.add(series.clone(), *truth, *answer);
+                    }
                     for (side, line) in [("reference", &r), ("candidate", &c)] {
                         if line.outcome == "failed" {
                             *failures
@@ -891,11 +993,12 @@ fn compare_with(
     lines_out.finish()?.flush()?;
     let mut per_query: Vec<QueryAgreement> = queries
         .into_iter()
-        .map(|(query, (tally, kinds, error))| QueryAgreement {
+        .map(|(query, (tally, kinds, error, fidelity))| QueryAgreement {
             query,
             kinds: kinds.into_iter().collect(),
             agreement: tally.finish(),
             first_candidate_error: error,
+            fidelity: fidelity.finish(),
         })
         .collect();
     per_query.sort_by(|a, b| a.query.cmp(&b.query));
@@ -1017,6 +1120,88 @@ mod tests {
         assert_eq!(result.without_window_before_data.requests, 2);
         assert_eq!(result.failures["candidate"]["limit"], 1);
         assert!(directory.join("x.queries.json").exists());
+    }
+
+    #[test]
+    fn each_query_gets_the_fidelity_of_its_series_over_requests() {
+        let directory = scratch("fidelity");
+        let line = |index: u32, query: &str, series: &[(&str, &str)]| {
+            let series: Vec<String> = series
+                .iter()
+                .map(|(job, value)| format!(r#"[{{"job":"{job}"}},"{value}"]"#))
+                .collect();
+            format!(
+                r#"{{"index":{index},"send_ms":{index},"query":"{query}","kind":"instant","outcome":"answered","response":{{"type":"vector","series":[{}]}}}}"#,
+                series.join(",")
+            )
+        };
+        let failed = |index: u32, query: &str| {
+            format!(
+                r#"{{"index":{index},"send_ms":{index},"query":"{query}","kind":"instant","outcome":"failed","status":500,"error":"down"}}"#
+            )
+        };
+        let reference = [
+            line(1, "q", &[("x", "1"), ("y", "5")]),
+            line(2, "q", &[("x", "2"), ("y", "5")]),
+            line(3, "q", &[("x", "3"), ("y", "5")]),
+            line(4, "f", &[("z", "0")]),
+            line(5, "f", &[("z", "2")]),
+            line(6, "g", &[("w", "1")]),
+        ];
+        let candidate = [
+            line(1, "q", &[("x", "3"), ("y", "5")]),
+            line(2, "q", &[("x", "2"), ("y", "5")]),
+            line(3, "q", &[("x", "1")]),
+            line(4, "f", &[("z", "1")]),
+            line(5, "f", &[("z", "2")]),
+            failed(6, "g"),
+        ];
+        let reference: Vec<&str> = reference.iter().map(String::as_str).collect();
+        let candidate: Vec<&str> = candidate.iter().map(String::as_str).collect();
+        compare_scheduled(
+            &written(&directory, "r.zst", &reference),
+            &written(&directory, "c.zst", &candidate),
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            &directory,
+            "x",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(directory.join("x.queries.json")).unwrap();
+        assert!(text.contains(r#""l1": "inf""#), "{text}");
+        let queries: Vec<QueryAgreement> = serde_json::from_str(&text).unwrap();
+        let fidelity = |query: &str| {
+            queries
+                .iter()
+                .find(|q| q.query == query)
+                .unwrap()
+                .fidelity
+                .clone()
+                .unwrap()
+        };
+        let close = |got: Option<f64>, want: f64| {
+            assert!(
+                (got.unwrap() - want).abs() < 1e-12,
+                "{got:?} against {want}"
+            )
+        };
+        let q = fidelity("q");
+        assert_eq!((q.truth_series, q.scored_series), (2, 1));
+        close(q.correlation, -0.5);
+        close(q.l1, 8.0 / 3.0 / 2.0);
+        close(q.l2, 16.0 / 3.0 / 2.0);
+        close(q.mean_absolute_percentage_error, 800.0 / 9.0 / 2.0);
+        close(
+            q.root_mean_square_percentage_error,
+            100.0 * (40.0 / 27.0_f64).sqrt() / 2.0,
+        );
+        let f = fidelity("f");
+        assert_eq!((f.truth_series, f.scored_series), (1, 1));
+        close(f.correlation, 1.0);
+        assert_eq!(f.l1, Some(f64::INFINITY));
+        assert_eq!(f.mean_absolute_percentage_error, Some(0.0));
+        let g = fidelity("g");
+        assert_eq!((g.truth_series, g.scored_series), (1, 0));
+        assert_eq!((g.correlation, g.l1), (None, None));
     }
 
     #[test]

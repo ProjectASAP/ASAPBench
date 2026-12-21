@@ -632,6 +632,17 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
         "{accuracy}"
     );
 
+    let fidelity = report.fidelity_csv();
+    assert_eq!(
+        fidelity.lines().collect::<Vec<_>>(),
+        [
+            "workload,engine,variant,query,truth_series,scored_series,correlation,l1,l2,mean_absolute_percentage_error,root_mean_square_percentage_error",
+            "w1,a,v1,q,2,2,,0,0,0,0",
+            "w1,b,v1,q,2,2,,0.05,0.05,5,5",
+        ],
+        "{fidelity}"
+    );
+
     let markdown = report.summary_markdown();
     assert!(
         markdown.contains("| q 2.000 ms, i 2000.0 ns/sample, err 0.100 [cgroup] |"),
@@ -647,7 +658,7 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
     );
 
     write_report(&run, &report).unwrap();
-    for file in ["summary.csv", "summary.md", "accuracy.csv"] {
+    for file in ["summary.csv", "summary.md", "accuracy.csv", "fidelity.csv"] {
         assert!(run.path().join(file).is_file(), "{file}");
     }
     assert!(report_error(&run, "a", "v9").contains("a/v9"));
@@ -1126,6 +1137,9 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
     assert!(distinct[0].scores.contains_key("relative_error"));
     assert!(!distinct[0].scores.contains_key("truth"));
     assert!(!distinct[0].scores.contains_key("estimate"));
+    let fidelity = distinct[0].fidelity.as_ref().unwrap();
+    assert_eq!((fidelity.truth_series, fidelity.scored_series), (2, 1));
+    assert_eq!(median.fidelity, None);
     let w2 = report.rows.iter().find(|r| r.workload == "w2").unwrap();
     assert!(w2.no_truth);
     write_report(&run, &report).unwrap();

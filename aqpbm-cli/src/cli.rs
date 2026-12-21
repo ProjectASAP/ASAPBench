@@ -70,7 +70,7 @@ pub enum SystemBenchCmd {
     Run(Box<run_cmd::RunArgs>),
     /// Run every (workload, arm) cell of the run directory on one system.
     PeriodicQueries(Box<benchmark_external_cmd::PeriodicQueriesArgs>),
-    /// Join every system run's cells into summary.csv, summary.md, accuracy.csv and scores.csv.
+    /// Join every system run's cells into summary.csv, summary.md, accuracy.csv, scores.csv and fidelity.csv.
     PeriodicReport(benchmark_external_cmd::PeriodicReportArgs),
     #[command(
         about = "Run a workload's one-shot queries on one system arm and write results/<system>/<workload>__<arm>.one-shot.json"
