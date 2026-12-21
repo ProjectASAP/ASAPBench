@@ -333,6 +333,7 @@ fn asapquery_writes_every_sample_to_its_engine_and_its_raw_store_and_asks_its_en
             query_url: engine_url.clone(),
             ingest_url: engine_url,
             raw_store_url: store_url,
+            server_cgroup: None,
             query_engine_cgroup: Some(cgroup()),
             raw_store_cgroup: Some(cgroup()),
             request_timeout: Duration::from_secs(5),
@@ -399,6 +400,82 @@ fn asapquery_needs_its_three_addresses_and_one_run_per_server_start() {
     ]);
     assert!(asapquery_server::periodic_queries(&all, &protocol(2)).is_err());
     assert!(asapquery_server::periodic_queries(&all, &protocol(1)).is_ok());
+}
+
+#[test]
+fn asapquery_reads_both_component_cgroups_or_one_server_cgroup_over_ssh_too() {
+    let (url, _) = recording_server();
+    let reach = [
+        "--asapquery-url",
+        &url,
+        "--asapquery-ingest-url",
+        &url,
+        "--asapquery-raw-store-url",
+        &url,
+    ];
+    let with = |more: &[&str]| -> Vec<String> {
+        reach
+            .iter()
+            .chain(more)
+            .map(|word| word.to_string())
+            .collect()
+    };
+    let one_component = with(&["--asapquery-query-engine-cgroup-directory", "/e"]);
+    assert!(AsapqueryOptions::augment_args(clap::Command::new("run"))
+        .try_get_matches_from(std::iter::once("run".to_string()).chain(one_component))
+        .is_err());
+    let words = with(&[
+        "--asapquery-query-engine-cgroup-directory",
+        "/e",
+        "--asapquery-raw-store-cgroup-directory",
+        "/s",
+        "--server-ssh-host",
+        "bench@10.0.0.2",
+    ]);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let protocol = Protocol {
+        warmup_runs: 0,
+        measured_runs: 1,
+        ..Protocol::default()
+    };
+    let engine = asapquery_server::periodic_queries(
+        &periodic_options::<AsapqueryOptions>(&words),
+        &protocol,
+    )
+    .unwrap();
+    let components: Vec<(String, bool)> = engine
+        .server_components()
+        .into_iter()
+        .map(|component| {
+            let remote = matches!(
+                component.cgroup,
+                aqpbm_core::harness::cgroup::CgroupSource::Remote { ref host, .. }
+                    if host == "bench@10.0.0.2"
+            );
+            (component.name, remote)
+        })
+        .collect();
+    assert_eq!(
+        components,
+        [
+            ("query engine".to_string(), true),
+            ("raw store".to_string(), true)
+        ]
+    );
+    let both = with(&[
+        "--asapquery-query-engine-cgroup-directory",
+        "/e",
+        "--asapquery-raw-store-cgroup-directory",
+        "/s",
+        "--server-cgroup-directory",
+        "/all",
+    ]);
+    let both: Vec<&str> = both.iter().map(String::as_str).collect();
+    assert!(asapquery_server::periodic_queries(
+        &periodic_options::<AsapqueryOptions>(&both),
+        &protocol
+    )
+    .is_err());
 }
 
 fn periodic_options<O: Args>(arguments: &[&str]) -> clap::ArgMatches {

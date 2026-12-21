@@ -16,6 +16,7 @@ use aqpbm_core::harness::engine::{
 use aqpbm_core::harness::protocol::Protocol;
 use aqpbm_core::harness::server_machines::ServerComponent;
 
+use super::server_cgroup::ServerCgroupOptions;
 use super::victoriametrics_server::{ServerMetrics, VictoriaMetricsConnection};
 use crate::prometheus_api::query_text_arm::{
     ask_every_query, connection_writers, queries_to_ask, request_senders, samples_in_time_order,
@@ -30,6 +31,7 @@ pub struct AsapqueryServer {
     pub ingest_url: String,
     /// The VictoriaMetrics server the query engine forwards to.
     pub raw_store_url: String,
+    pub server_cgroup: Option<CgroupSource>,
     pub query_engine_cgroup: Option<CgroupSource>,
     pub raw_store_cgroup: Option<CgroupSource>,
     pub request_timeout: Duration,
@@ -82,11 +84,9 @@ impl EngineUnderTest for AsapqueryEngine {
     }
 
     fn cpu_accounting(&self) -> CpuAccounting {
-        match &self.server.query_engine_cgroup {
-            Some(source) if self.server.raw_store_cgroup.is_none() => {
-                CpuAccounting::Cgroup(source.clone())
-            }
-            _ => CpuAccounting::NotMeasured,
+        match &self.server.server_cgroup {
+            Some(source) => CpuAccounting::Cgroup(source.clone()),
+            None => CpuAccounting::NotMeasured,
         }
     }
 
@@ -224,25 +224,28 @@ impl InstalledArm for AsapqueryArm {
 #[derive(clap::Args, Debug, Clone)]
 pub struct AsapqueryOptions {
     /// ASAPQuery's query engine PromQL HTTP interface, e.g.
-    /// `http://127.0.0.1:8088` (engine `asapquery`).
+    /// `http://127.0.0.1:8088` (system `asapquery`).
     #[arg(long)]
     pub asapquery_url: Option<String>,
     /// The query engine's Prometheus Remote Write ingest endpoint, e.g.
-    /// `http://127.0.0.1:9091` (engine `asapquery`).
+    /// `http://127.0.0.1:9091` (system `asapquery`).
     #[arg(long)]
     pub asapquery_ingest_url: Option<String>,
     /// The VictoriaMetrics server the query engine forwards unanswered queries
-    /// to; every sample is written to it too (engine `asapquery`).
+    /// to; every sample is written to it too (system `asapquery`).
     #[arg(long)]
     pub asapquery_raw_store_url: Option<String>,
     /// The query engine's control group (cgroup v2) directory. With
     /// `--asapquery-raw-store-cgroup-directory`, CPU and memory are reported
-    /// per component and summed (engine `asapquery`).
-    #[arg(long)]
+    /// per component and summed; read over SSH with `--server-ssh-host`
+    /// (system `asapquery`).
+    #[arg(long, requires = "asapquery_raw_store_cgroup_directory")]
     pub asapquery_query_engine_cgroup_directory: Option<PathBuf>,
-    /// The raw store's control group (cgroup v2) directory (engine `asapquery`).
-    #[arg(long)]
+    /// The raw store's control group (cgroup v2) directory (system `asapquery`).
+    #[arg(long, requires = "asapquery_query_engine_cgroup_directory")]
     pub asapquery_raw_store_cgroup_directory: Option<PathBuf>,
+    #[command(flatten)]
+    pub cgroup: ServerCgroupOptions,
     #[arg(
         long,
         default_value_t = 600,
@@ -268,14 +271,26 @@ pub fn periodic_queries(
         options.asapquery_raw_store_url,
     ) else {
         anyhow::bail!(
-            "engine asapquery needs --asapquery-url, --asapquery-ingest-url and --asapquery-raw-store-url"
+            "system asapquery needs --asapquery-url, --asapquery-ingest-url and --asapquery-raw-store-url"
         );
     };
     if protocol.warmup_runs + protocol.measured_runs != 1 {
         anyhow::bail!(
-            "engine asapquery keeps every sample written to it: run one arm per server start with --warmup 0 --runs 1"
+            "system asapquery keeps every sample written to it: run one arm per server start with --warmup-runs 0 --runs 1"
         );
     }
+    if options.asapquery_query_engine_cgroup_directory.is_some()
+        && options.cgroup.server_cgroup_directory.is_some()
+    {
+        anyhow::bail!(
+            "system asapquery reads its CPU and memory from one control group (--server-cgroup-directory) or from one per component (--asapquery-query-engine-cgroup-directory and --asapquery-raw-store-cgroup-directory), not both"
+        );
+    }
+    let component = |directory: Option<PathBuf>| {
+        let mut options = options.cgroup.clone();
+        options.server_cgroup_directory = directory;
+        options.source()
+    };
     if options.write_connections == 0 {
         anyhow::bail!("--write-connections must be at least 1");
     }
@@ -284,12 +299,9 @@ pub fn periodic_queries(
             query_url,
             ingest_url,
             raw_store_url,
-            query_engine_cgroup: options
-                .asapquery_query_engine_cgroup_directory
-                .map(CgroupSource::Local),
-            raw_store_cgroup: options
-                .asapquery_raw_store_cgroup_directory
-                .map(CgroupSource::Local),
+            server_cgroup: options.cgroup.source(),
+            query_engine_cgroup: component(options.asapquery_query_engine_cgroup_directory),
+            raw_store_cgroup: component(options.asapquery_raw_store_cgroup_directory),
             request_timeout: Duration::from_secs(options.request_timeout_seconds),
             write_connections: options.write_connections,
         },

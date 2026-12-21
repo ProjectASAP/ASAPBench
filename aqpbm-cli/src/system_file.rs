@@ -420,6 +420,35 @@ impl SystemFile {
             check("cpu_and_memory", long)?;
             arguments.push(format!("--{long}={value}"));
         }
+        if let (None, Some(record)) = (&cpu_and_memory, record) {
+            let mut machines = Vec::new();
+            for component in &record.components {
+                let long = format!(
+                    "{}-{}-cgroup-directory",
+                    self.adapter,
+                    component.name.replace(['_', ' '], "-")
+                );
+                if declares(&long) {
+                    arguments.push(format!("--{long}={}", component.cgroup_directory.display()));
+                    if !machines.contains(&component.machine) {
+                        machines.push(component.machine.clone());
+                    }
+                }
+            }
+            match machines.as_slice() {
+                [] => {}
+                [machine] if machine == LOCAL_MACHINE => {}
+                [machine] => {
+                    check("components", "server-ssh-host")?;
+                    arguments.push(format!("--server-ssh-host={machine}"));
+                }
+                _ => bail!(
+                    "components: system {} reads every component's control group on one machine, and the deployment record places them on {}",
+                    self.adapter,
+                    machines.join(", ")
+                ),
+            }
+        }
         if let Some(record) = record.filter(|record| {
             self.started_by == StartedBy::Benchmark
                 && !record.restart.is_empty()
@@ -682,6 +711,7 @@ fn options_help<M: Measurement>(system: &str, command: &str, measurement: &M) ->
 mod tests {
     use super::*;
     use crate::benchmark_external_cmd::OneShotQueriesArgs;
+    use crate::system_start::ComponentRecord;
 
     fn write(name: &str, text: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
@@ -986,6 +1016,51 @@ mod tests {
             .to_string_lossy()
             .starts_with("--server-cgroup-directory")));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_components_of_a_deployment_record_become_the_adapters_cgroup_options() {
+        let asapquery = registry::find::<PeriodicQueries>("asapquery").unwrap();
+        let file = SystemFile::parse(
+            "adapter: asapquery\nstarted_by: benchmark\nrecipe: r.sh\nversion: {commit: c}\n\
+             placement: {listen_address: 127.0.0.1, ports: {query: 18088}}\n",
+        )
+        .unwrap();
+        let component = |name: &str, machine: &str| ComponentRecord {
+            name: name.to_string(),
+            machine: machine.to_string(),
+            cgroup_directory: PathBuf::from(format!("/sys/fs/cgroup/{name}")),
+        };
+        let mut record = DeploymentRecord {
+            reach: BTreeMap::from([
+                ("url".to_string(), "http://127.0.0.1:18088".to_string()),
+                (
+                    "raw_store_url".to_string(),
+                    "http://127.0.0.1:18438".to_string(),
+                ),
+            ]),
+            components: vec![
+                component("query_engine", "bench@10.0.0.2"),
+                component("raw_store", "bench@10.0.0.2"),
+            ],
+            ..DeploymentRecord::default()
+        };
+        assert_eq!(
+            file.arguments(asapquery, Some(&record)).unwrap(),
+            [
+                "--asapquery-raw-store-url=http://127.0.0.1:18438",
+                "--asapquery-url=http://127.0.0.1:18088",
+                "--asapquery-query-engine-cgroup-directory=/sys/fs/cgroup/query_engine",
+                "--asapquery-raw-store-cgroup-directory=/sys/fs/cgroup/raw_store",
+                "--server-ssh-host=bench@10.0.0.2",
+            ]
+        );
+        record.components[1].machine = LOCAL_MACHINE.to_string();
+        let error = file
+            .arguments(asapquery, Some(&record))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("on one machine"), "{error}");
     }
 
     #[test]
