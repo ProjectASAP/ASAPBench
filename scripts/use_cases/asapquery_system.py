@@ -8,7 +8,6 @@ import re
 import shutil
 import statistics
 import subprocess
-import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import run_use_case_on_systems as systems
@@ -156,5 +155,4 @@ def check_tools(parser, args):
     try:
         import yaml  # noqa: F401
     except ImportError:
-        print("ASAPQuery's planner output is read with PyYAML: pip install pyyaml", file=sys.stderr)
-        raise
+        parser.error("ASAPQuery's planner output is read with PyYAML: pip install pyyaml")
