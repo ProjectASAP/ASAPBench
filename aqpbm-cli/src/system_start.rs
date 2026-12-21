@@ -13,6 +13,7 @@ use crate::system_file::{CpuAndMemory, StartedBy, SystemFile, LOCAL_MACHINE};
 
 pub const TABLE_FILES_DIRECTORY_PLACEHOLDER: &str = "{table_files_directory}";
 pub const PLAN_FILE_PLACEHOLDER: &str = "{plan_file}";
+pub const DATA_START_PLACEHOLDER: &str = "{data_start_ms}";
 
 pub const RECIPE_HELPERS: &str = include_str!("../../systems/recipes/helpers.sh");
 pub const STATE_DIRECTORY_MARKER: &str = ".asapbench-state-directory";
@@ -38,12 +39,12 @@ Settings reach the recipe as environment variables:
   ASAPBENCH_DEPLOYMENT_RECORD        where up and restart write the record: <state directory>/deployment.json
   ASAPBENCH_INSTALL_DIRECTORY        install_directory, default system-install/<system file name> in the current directory (on an SSH machine, in its login directory)
   ASAPBENCH_VERSION_<KEY>            version.<key>, such as ASAPBENCH_VERSION_IMAGE
-  ASAPBENCH_SERVER_FLAGS             flags, one per line
+  ASAPBENCH_SERVER_FLAGS             flags, one per line; {plan_file} and {data_start_ms} in a flag are replaced as in a setting, and without a value the flag is left out
   ASAPBENCH_CORES                    resources.cores
   ASAPBENCH_MEMORY_NODE              resources.memory_node
   ASAPBENCH_MEMORY_LIMIT             resources.memory_limit
   ASAPBENCH_MOUNT_<NAME>             mounts.<name>; {table_files_directory} in it is --table-files-directory, or the comparison's table_files_directory in system-bench run, and without one the mount is left out
-  ASAPBENCH_SETTING_<NAME>           settings.<name>, a setting of the recipe, such as ASAPBENCH_SETTING_DATABASE; {plan_file} in it is --plan-file, or in system-bench run the plan the arm's plan source made for the workload, and without one the setting is left out
+  ASAPBENCH_SETTING_<NAME>           settings.<name>, a setting of the recipe, such as ASAPBENCH_SETTING_DATABASE; {plan_file} in it is --plan-file, or in system-bench run the plan the arm's plan source made for the workload; {data_start_ms} in it is --data-start-ms, or in system-bench run the time, in milliseconds, at which the workload's data starts; without one the setting is left out
 A setting the system file leaves out is not set.
 
 The deployment record (JSON) the recipe writes: reach (how the benchmark talks to the system, by the adapter's option names without the system's prefix, such as url), cpu_and_memory ({\"cgroup\": {\"directory\": ...}} or {\"process\": {\"id\": ...}}), or for a system of several processes components (a list of name, machine and cgroup_directory), version (what the running system reports, with the keys of the system file's version), resources (cores and memory_node as applied, and what else describes the machine), state_directory. The benchmark adds system_file, recipe, machine, state_directory_marker, listening_sockets, listening_sockets_checked, and the restart (when the recipe has a restart verb) and stop command lines. Measuring commands given the system file read the record for reach, cpu_and_memory and the restart command.";
@@ -260,6 +261,7 @@ pub struct StartedSystem {
     pub record_path: PathBuf,
     pub table_files_directory: Option<PathBuf>,
     pub plan_file: Option<PathBuf>,
+    pub data_start_ms: Option<i64>,
 }
 
 impl StartedSystem {
@@ -325,6 +327,7 @@ impl StartedSystem {
             record_path,
             table_files_directory: None,
             plan_file: None,
+            data_start_ms: None,
         })
     }
 
@@ -388,7 +391,14 @@ impl StartedSystem {
                 "ASAPBENCH_DEPLOYMENT_RECORD".to_string(),
                 self.record_path.display().to_string(),
             ),
-            ("ASAPBENCH_SERVER_FLAGS".to_string(), file.flags.join("\n")),
+            (
+                "ASAPBENCH_SERVER_FLAGS".to_string(),
+                file.flags
+                    .iter()
+                    .filter_map(|flag| self.filled(flag))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
         ];
         if let Some(placement) = &file.placement {
             environment.push((
@@ -415,7 +425,7 @@ impl StartedSystem {
             ));
         }
         for (name, value) in &file.settings {
-            let Some(value) = self.setting(value) else {
+            let Some(value) = self.filled(value) else {
                 continue;
             };
             environment.push((format!("ASAPBENCH_SETTING_{}", name.to_uppercase()), value));
@@ -464,13 +474,35 @@ impl StartedSystem {
         })
     }
 
-    fn setting(&self, value: &str) -> Option<String> {
-        if !value.contains(PLAN_FILE_PLACEHOLDER) {
-            return Some(value.to_string());
+    fn filled(&self, value: &str) -> Option<String> {
+        let mut text = value.to_string();
+        for (placeholder, given) in [
+            (
+                PLAN_FILE_PLACEHOLDER,
+                self.plan_file
+                    .as_ref()
+                    .map(|plan| plan.display().to_string()),
+            ),
+            (
+                DATA_START_PLACEHOLDER,
+                self.data_start_ms.map(|ms| ms.to_string()),
+            ),
+        ] {
+            if text.contains(placeholder) {
+                text = text.replace(placeholder, &given?);
+            }
         }
-        self.plan_file
-            .as_ref()
-            .map(|plan| value.replace(PLAN_FILE_PLACEHOLDER, &plan.display().to_string()))
+        Some(text)
+    }
+
+    fn left_out_because(&self, value: &str) -> Option<&'static str> {
+        if value.contains(PLAN_FILE_PLACEHOLDER) && self.plan_file.is_none() {
+            Some("no plan file was given")
+        } else if value.contains(DATA_START_PLACEHOLDER) && self.data_start_ms.is_none() {
+            Some("no data start was given")
+        } else {
+            None
+        }
     }
 
     pub fn takes_plan_file(&self) -> bool {
@@ -605,8 +637,13 @@ impl StartedSystem {
             );
         }
         for (name, value) in &self.file.settings {
-            if self.setting(value).is_none() {
-                eprintln!("settings.{name} ({value}) is left out: no plan file was given");
+            if let Some(reason) = self.left_out_because(value) {
+                eprintln!("settings.{name} ({value}) is left out: {reason}");
+            }
+        }
+        for flag in &self.file.flags {
+            if let Some(reason) = self.left_out_because(flag) {
+                eprintln!("the flag {flag} is left out: {reason}");
             }
         }
         self.run_recipe("install")?;
@@ -1085,9 +1122,16 @@ pub struct StartArgs {
     pub table_files_directory: Option<PathBuf>,
     #[arg(
         long,
-        help = "The plan the system starts with, for example a plan file of ASAPQuery-backend's control_plane: it replaces {plan_file} in the system file's settings; without it such a setting is left out"
+        help = "The plan the system starts with, for example a plan file of ASAPQuery-backend's control_plane: it replaces {plan_file} in the system file's settings and flags; without it such a setting or flag is left out"
     )]
     pub plan_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "MILLISECONDS",
+        allow_hyphen_values = true,
+        help = "The time, in milliseconds, at which the workload's data starts, for example for ASAPQuery-backend's data plane to answer the first window: it replaces {data_start_ms} in the system file's settings and flags; without it such a setting or flag is left out"
+    )]
+    pub data_start_ms: Option<i64>,
     #[arg(
         long,
         value_name = "FLAG",
@@ -1119,6 +1163,7 @@ pub fn start_cmd(args: StartArgs) -> Result<()> {
         .map(std::path::absolute)
         .transpose()?;
     system.plan_file = args.plan_file.map(std::path::absolute).transpose()?;
+    system.data_start_ms = args.data_start_ms;
     if let Some(flag) = args.server_flag.iter().find(|flag| flag.contains('\n')) {
         bail!("--server-flag {flag:?} holds a line break");
     }

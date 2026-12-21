@@ -10,5 +10,6 @@ placement:
   listen_address: 127.0.0.1
   ports:
     http: 18080
+flags: ["--stream-start-ms={data_start_ms}"]
 settings:
   plan_file: "{plan_file}"

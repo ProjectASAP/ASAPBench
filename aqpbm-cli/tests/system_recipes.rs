@@ -92,6 +92,29 @@ fn the_backend_starts_with_the_plan_file_it_is_given_and_without_one_the_setting
 }
 
 #[test]
+fn the_backend_starts_with_the_data_start_it_is_given_and_without_one_the_flag_is_left_out() {
+    let path = repository().join("systems/asapquery-backend.yaml");
+    let mut system = StartedSystem::read(&path).unwrap();
+    assert!(system.file.takes_data_start());
+    let flags = |system: &StartedSystem| {
+        system
+            .environment()
+            .into_iter()
+            .find(|(name, _)| name == "ASAPBENCH_SERVER_FLAGS")
+            .map(|(_, value)| value)
+    };
+    assert_eq!(flags(&system).as_deref(), Some(""));
+    system.data_start_ms = Some(1_767_225_600_000);
+    assert_eq!(
+        flags(&system).as_deref(),
+        Some("--stream-start-ms=1767225600000")
+    );
+    let victoriametrics =
+        StartedSystem::read(&repository().join("systems/victoriametrics.yaml")).unwrap();
+    assert!(!victoriametrics.file.takes_data_start());
+}
+
+#[test]
 fn a_component_on_a_public_or_wildcard_address_is_refused_before_anything_starts() {
     let file = |address: &str| {
         SystemFile::parse(&format!(

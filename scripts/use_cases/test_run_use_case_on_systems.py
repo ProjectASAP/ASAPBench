@@ -99,10 +99,10 @@ class SystemFilesTest(unittest.TestCase):
     def test_the_backend_starts_from_its_system_file_with_the_plan_and_the_stream_start(self):
         calls, server = self.started({"start_ms": 1000})
         self.assertEqual(calls, [("start", "asapquery-backend",
-                                  ["--plan-file", "plan.json", "--server-flag=--stream-start-ms=1000"])])
+                                  ["--plan-file", "plan.json", "--data-start-ms=1000"])])
         self.assertEqual(server.data_directory(), "/state/views")
         calls, _ = self.started({"start_ms": 0}, backend_flag=["--query-threads=2"])
-        self.assertEqual(calls[0][2][-2:], ["--server-flag=--stream-start-ms=0", "--server-flag=--query-threads=2"])
+        self.assertEqual(calls[0][2][-2:], ["--server-flag=--query-threads=2", "--data-start-ms=0"])
 
     def test_no_arm_forwards_queries_to_a_raw_store(self):
         args = argparse.Namespace(candidate="asapquery-backend")

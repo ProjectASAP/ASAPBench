@@ -161,8 +161,10 @@ class StartedSystem:
         system_bench(self.args, "stop", self.name)
 
 
-def start_system(args, name, plan_file=None, flags=()):
+def start_system(args, name, plan_file=None, flags=(), data_start_ms=None):
     options = (["--plan-file", plan_file] if plan_file else []) + [f"--server-flag={flag}" for flag in flags]
+    if data_start_ms is not None:
+        options.append(f"--data-start-ms={data_start_ms}")
     return StartedSystem(args, name, system_bench(args, "start", name, *options))
 
 
@@ -732,8 +734,7 @@ def backend_rev(backend_dir):
 
 
 def start_backend(args, spec, plan):
-    return start_system(args, "asapquery-backend", plan, [f"--stream-start-ms={spec['start_ms']}",
-                                                          *(getattr(args, "backend_flag", None) or [])])
+    return start_system(args, "asapquery-backend", plan, getattr(args, "backend_flag", None) or [], spec["start_ms"])
 
 
 def victoriametrics_reference(args):
