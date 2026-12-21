@@ -245,7 +245,20 @@ def plan_with_fallback(args, arm, workload, ids, workdir):
             parts.append((path, [q for q, _ in members]))
         else:
             unsupported.update({q: f"its part did not plan: {planning['why']}" for q, _ in members})
+    if len(parts) > 1 and args.merge_plans_script:
+        merged = os.path.join(workdir, f"{arm}-merged-plan.json")
+        run([sys.executable, args.merge_plans_script, merged, *[path for path, _ in parts]])
+        attempts.append({"merged_parts": len(parts), "queries": sum(len(members) for _, members in parts)})
+        parts = [(merged, [q for _, members in parts for q in members])]
     return parts, unsupported, attempts
+
+
+def saved_victoriametrics_run(path, workload):
+    base = os.path.join(path, "results", "victoriametrics", f"{workload['name']}__{VARIANT}")
+    if os.path.exists(base + ".scheduled.json"):
+        print(f"reusing the VictoriaMetrics run in {path}", file=sys.stderr)
+        return base, read_json(base + ".scheduled.json")
+    return None
 
 
 def run_directory(path, workload):
@@ -367,8 +380,11 @@ def run_scope(args, spec, scope, env):
         started.append(systems.start_system(args, "victoriametrics", args.victoriametrics_flag))
         return started[-1]
 
-    reference = start_and_run(args, "victoriametrics", start_reference, workload, reference_path, env,
-                              os.path.join(workdir, "victoriametrics-data"), scope["name"])
+    if args.reuse_victoriametrics_run and saved_victoriametrics_run(reference_path, workload):
+        reference = saved_victoriametrics_run(reference_path, workload)
+    else:
+        reference = start_and_run(args, "victoriametrics", start_reference, workload, reference_path, env,
+                                  os.path.join(workdir, "victoriametrics-data"), scope["name"])
     deployment = started[0].record["reach"].get("deployment") if started else None
     result["settings"]["victoriametrics_deployment"] = deployment
     result["reference"] = {"system": systems.VICTORIAMETRICS, "summary": reference[1]}
@@ -457,7 +473,8 @@ def settings_of(args):
             "write_connections": args.write_connections,
             "reference_requests": args.reference_requests, "victoriametrics_only": args.victoriametrics_only,
             "victoriametrics_deployment": None,
-            "network_interfaces": args.network_interface}
+            "network_interfaces": args.network_interface, "merge_plans_script": args.merge_plans_script,
+            "reuse_victoriametrics_run": args.reuse_victoriametrics_run}
 
 
 def main(argv=None):
@@ -560,6 +577,13 @@ def main(argv=None):
                         help="repeatable; a network interface of this host, such as eth1, whose received and sent "
                              "bytes each run records; a cluster's deployment file names its machines' own; default "
                              "none")
+    parser.add_argument("--merge-plans-script",
+                        help="ASAPQuery-backend's eval/harness/merge_plans.py: when the queries plan only in parts, "
+                             "merge the parts into one plan that one backend instance runs, so data is written once; "
+                             "default each part on an instance of its own")
+    parser.add_argument("--reuse-victoriametrics-run", action="store_true",
+                        help="use the VictoriaMetrics run already in a schedule's run folder, such as one copied "
+                             "from a run on another host, instead of running VictoriaMetrics again")
     parser.add_argument("--keep-data", action="store_true")
     args = parser.parse_args(argv)
     if args.deployment == "shared-storage":

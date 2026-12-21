@@ -20,7 +20,8 @@ def arguments(directory):
     return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", runs_root=directory,
                               grafana_data=directory, keep_data=True, approxbench="approxbench", data_root=directory,
                               written_through="send-time", reference_requests=None,
-                              query_data_age_bounds_ms=None, victoriametrics_flag=[], backend_dir="/b")
+                              query_data_age_bounds_ms=None, victoriametrics_flag=[], backend_dir="/b",
+                              reuse_victoriametrics_run=False)
 
 
 class Started:
@@ -204,6 +205,36 @@ class RunScopeTest(unittest.TestCase):
             "w", {**self.result, "reference": {"system": "VictoriaMetrics", "summary": None}}, "now")
         self.assertEqual(record["totals"][1]["stopped_because"],
                          "did not run: ASAPQuery-backend has no distributed mode")
+
+
+    def test_a_saved_victoriametrics_run_is_reused_when_asked(self):
+        saved = ("saved", {"requests": 7})
+        with mock.patch.object(scheduled, "saved_victoriametrics_run", return_value=saved):
+            self.run_scope([("plan.json", ["q1"])], {}, {}, reuse_victoriametrics_run=True,
+                           start_system=AssertionError("VictoriaMetrics ran again"))
+        self.assertEqual([engine for engine, _ in self.engine_flags], ["asapquery-backend"])
+        self.assertEqual(self.result["reference"]["summary"], {"requests": 7})
+        self.assertEqual(self.references, ["saved.requests.jsonl.zst"])
+
+
+class PartsTest(unittest.TestCase):
+    def test_parts_are_merged_into_one_plan_when_a_merge_script_is_given(self):
+        args = argparse.Namespace(probe_parallel=1, probe_timeout=1, part_size=1, merge_plans_script="merge_plans.py")
+
+        def plan(args, arm, workload, workdir, name=None, timeout=None):
+            planned = name is not None and ("-q" in name or "-part" in name)
+            return (f"{name}.json", {"planned": True}) if planned else (None, {"planned": False, "why": "slow"})
+
+        workload = {"query_workload": {"repeating_queries": [{"query": "a"}, {"query": "b"}]}}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(scheduled, "plan", side_effect=plan), \
+                mock.patch.object(scheduled, "run") as merged:
+            parts, unsupported, attempts = scheduled.plan_with_fallback(args, "arm", workload, ["q1", "q2"], d)
+            merged_plan = os.path.join(d, "arm-merged-plan.json")
+        self.assertEqual(parts, [(merged_plan, ["q1", "q2"])])
+        self.assertEqual(unsupported, {})
+        self.assertEqual(merged.call_args.args[0][1:], ["merge_plans.py", merged_plan,
+                                                         "arm-part001.json", "arm-part002.json"])
+        self.assertEqual(attempts[-1], {"merged_parts": 2, "queries": 2})
 
 
 class ScheduledArgumentsTest(unittest.TestCase):
