@@ -17,7 +17,9 @@ use crate::engines_external::druid_sql::{self, DruidOptions};
 use crate::engines_external::duckdb_command_line::{self, DuckDbOptions};
 use crate::engines_external::pilotdb::{self, PilotDbOptions};
 use crate::engines_external::postgresql_command_line::{self, PostgreSqlOptions};
-use crate::engines_external::victoriametrics_server::{self, VictoriaMetricsOptions};
+use crate::engines_external::victoriametrics_server::{
+    self, VictoriaMetricsOptions, VictoriaMetricsWriteThroughputOptions,
+};
 
 pub struct System {
     pub name: &'static str,
@@ -81,7 +83,10 @@ pub const SYSTEMS: &[System] = &[
             options: VictoriaMetricsOptions::augment_args,
             build: victoriametrics_server::periodic_queries,
         }),
-        write_throughput: None,
+        write_throughput: Some(WriteThroughput {
+            options: VictoriaMetricsWriteThroughputOptions::augment_args,
+            build: victoriametrics_server::write_throughput,
+        }),
         one_shot_queries: None,
     },
     System {

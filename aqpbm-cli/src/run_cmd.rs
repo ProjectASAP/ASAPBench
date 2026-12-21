@@ -12,12 +12,16 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use system_bench::engines_external::duckdb_command_line;
-use system_bench::registry::{self, OneShotQueries, PeriodicQueries};
+use system_bench::registry::{self, OneShotQueries, PeriodicQueries, WriteThroughput};
 
 use crate::benchmark_external_cmd::{
-    one_shot_queries_cmd, one_shot_report_cmd, periodic_queries_cmd, periodic_report_cmd,
-    OneShotQueriesArgs, OneShotReportArgs, PeriodicQueriesArgs, PeriodicReportArgs,
+    compare_scheduled_cmd, one_shot_queries_cmd, one_shot_report_cmd, periodic_queries_cmd,
+    periodic_report_cmd, replays_data, scheduled_settings, write_throughput_cmd,
+    CompareScheduledArgs, OneShotQueriesArgs, OneShotReportArgs, PeriodicQueriesArgs,
+    PeriodicReportArgs, WriteThroughputArgs, WrittenThroughChoice,
 };
+use crate::describe_schedule_cmd::{self, DescribeScheduleArgs};
+use crate::prepare_data_cmd::{self, PrepareDataArgs};
 use crate::system_file::{
     expand_system, is_system_file, option_arguments, parse_measurement, StartedBy, SystemFile,
 };
@@ -28,7 +32,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement (one-shot-queries or periodic-queries), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an approxbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load; periodic queries: speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an approxbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -104,6 +108,56 @@ pub struct Comparison {
     pub max_core_busy: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placeholders: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<Load>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_through: Option<WrittenThroughChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_through_lag_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub senders: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_check_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples_per_write: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_late_limit_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_each_write: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_batch_samples: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_flush_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_interface: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_data_age_bounds_ms: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Load {
+    pub writers: usize,
+    pub max_event_time_lead_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples_per_request: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_samples_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +166,16 @@ pub enum Measurement {
     PeriodicQueries,
     OneShotQueries,
     WriteThroughput,
+}
+
+impl Measurement {
+    fn name(self) -> &'static str {
+        match self {
+            Measurement::PeriodicQueries => "periodic-queries",
+            Measurement::OneShotQueries => "one-shot-queries",
+            Measurement::WriteThroughput => "write-throughput",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,13 +407,7 @@ fn set_field(fields: &mut Value, set: &str) -> Result<()> {
 }
 
 fn check_comparison(comparison: &Comparison) -> Result<()> {
-    let periodic = match comparison.measurement {
-        Measurement::OneShotQueries => false,
-        Measurement::PeriodicQueries => true,
-        Measurement::WriteThroughput => bail!(
-            "system-bench run reads comparisons of one-shot-queries and periodic-queries; for write-throughput run approxbench system-bench write-throughput on each system"
-        ),
-    };
+    let periodic = comparison.measurement == Measurement::PeriodicQueries;
     if comparison.name.is_empty()
         || !comparison
             .name
@@ -367,33 +425,67 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     if comparison.arms.is_empty() {
         bail!("the comparison has no arms");
     }
-    let only_one_shot = [
-        ("baselines", !comparison.baselines.is_empty()),
+    use Measurement::{
+        OneShotQueries as OneShot, PeriodicQueries as Periodic, WriteThroughput as Write,
+    };
+    let fields: [(&str, bool, &[Measurement]); 12] = [
+        ("baselines", !comparison.baselines.is_empty(), &[OneShot]),
         (
             "cpu_frequency_governor",
             comparison.cpu_frequency_governor.is_some(),
+            &[OneShot, Write],
         ),
         (
             "repetition.cold_first_run",
             comparison.repetition.cold_first_run,
+            &[OneShot],
         ),
-    ];
-    let only_periodic = [
-        ("data_root", comparison.data_root.is_some()),
-        ("max_core_busy", comparison.max_core_busy.is_some()),
-        ("placeholders", !comparison.placeholders.is_empty()),
+        ("data_root", comparison.data_root.is_some(), &[Periodic]),
+        (
+            "max_core_busy",
+            comparison.max_core_busy.is_some(),
+            &[Periodic],
+        ),
+        (
+            "placeholders",
+            !comparison.placeholders.is_empty(),
+            &[Periodic],
+        ),
         (
             "repetition.warmup_runs",
             comparison.repetition.warmup_runs.is_some(),
+            &[Periodic],
+        ),
+        ("speed", comparison.speed.is_some(), &[Periodic]),
+        ("schedule", comparison.schedule.is_some(), &[Periodic]),
+        ("load", comparison.load.is_some(), &[Write]),
+        ("truth", comparison.truth.is_some(), &[OneShot, Periodic]),
+        (
+            "table_files_directory",
+            comparison.table_files_directory.is_some(),
+            &[OneShot, Periodic],
         ),
     ];
-    let (refused, measurement) = if periodic {
-        (&only_one_shot[..], "one-shot-queries")
-    } else {
-        (&only_periodic[..], "periodic-queries")
-    };
-    if let Some((field, _)) = refused.iter().find(|(_, given)| *given) {
-        bail!("{field}: only a comparison of {measurement} has it");
+    for (field, given, measurements) in fields {
+        if given && !measurements.contains(&comparison.measurement) {
+            bail!(
+                "{field}: only a comparison of {} has it",
+                measurements
+                    .iter()
+                    .map(|measurement| measurement.name())
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            );
+        }
+    }
+    if comparison.measurement == Write && comparison.load.is_none() {
+        bail!("load: a comparison of write-throughput says the load it writes, at least load: {{writers: <writers at once>, max_event_time_lead_ms: <ms>}}");
+    }
+    if let Some(speed) = comparison.speed {
+        system_bench::prometheus_api::query_text_arm::check_speed(Some(speed))?;
+    }
+    if comparison.schedule.is_some() {
+        check_schedule(comparison)?;
     }
     for name in comparison.placeholders.keys() {
         if BUILT_IN_PLACEHOLDERS.contains(&name.as_str())
@@ -411,11 +503,12 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     let mut names = Vec::new();
     for arm in &comparison.arms {
         let name = arm.name();
-        if periodic {
-            check_periodic_arm(arm, comparison).with_context(|| format!("arm {name}"))?;
-        } else {
-            check_one_shot_arm(arm).with_context(|| format!("arm {name}"))?;
+        match comparison.measurement {
+            Periodic => check_periodic_arm(arm, comparison),
+            OneShot => check_one_shot_arm(arm),
+            Write => check_write_throughput_arm(arm),
         }
+        .with_context(|| format!("arm {name}"))?;
         if !result_name(&arm.arm) {
             bail!("arm {name}: an arm is letters, digits, '.', '-' and '_', not starting with '.' and without '__'");
         }
@@ -427,6 +520,9 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
         }
         names.push(name);
     }
+    if comparison.measurement == Write {
+        check_fresh_systems(comparison)?;
+    }
     if periodic {
         check_plans_directories(comparison)?;
         if let Some(truth) = comparison
@@ -435,6 +531,9 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
             .filter(|truth| truth.starts_with(&format!("{IN_PROCESS_SYSTEM}/")))
         {
             bail!("the truth {truth}: an arm on {IN_PROCESS_SYSTEM} writes its own output, not cells of the report; name declared or an arm on another system");
+        }
+        if comparison.schedule.is_some() && comparison.truth.as_deref() == Some(DECLARED_TRUTH) {
+            bail!("the truth declared: a scheduled comparison compares each arm's answers with those of the truth arm; name an arm, or leave truth out");
         }
     }
     for (what, named) in comparison.truth.iter().map(|truth| ("truth", truth)).chain(
@@ -488,6 +587,9 @@ fn check_periodic_arm(arm: &Arm, comparison: &Comparison) -> Result<()> {
         if arm.plan.is_some() {
             bail!("plan: {IN_PROCESS_SYSTEM} plans each query itself; its options say how, such as max_error");
         }
+        if comparison.speed.is_some() || comparison.schedule.is_some() {
+            bail!("{IN_PROCESS_SYSTEM} runs each query in this process as fast as it can, so a comparison with speed or a schedule cannot have it");
+        }
         return check_in_process_arm(arm);
     }
     let Some(measurement) = registry::find::<PeriodicQueries>(arm.adapter()) else {
@@ -507,6 +609,17 @@ fn check_periodic_arm(arm: &Arm, comparison: &Comparison) -> Result<()> {
         &arm.options,
         &|text| text.to_string(),
     )?;
+    if comparison.speed.is_some() && comparison.schedule.is_none() && !replays_data(measurement) {
+        bail!(
+            "speed: without a schedule, speed replays each workload's data at that rate, which system {} does not do; the systems that do: {}",
+            arm.adapter(),
+            registry::names::<PeriodicQueries>()
+                .into_iter()
+                .filter(|name| registry::find::<PeriodicQueries>(name).is_some_and(replays_data))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if let Some(plan) = &arm.plan {
         match (plan.source, &plan.file, plan.command.is_empty()) {
             (PlanSource::None, None, true)
@@ -547,6 +660,170 @@ fn check_periodic_arm(arm: &Arm, comparison: &Comparison) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn check_write_throughput_arm(arm: &Arm) -> Result<()> {
+    let Some(measurement) = registry::find::<WriteThroughput>(arm.adapter()) else {
+        bail!(
+            "unknown system '{}' for write throughput; known systems: {}",
+            arm.adapter(),
+            registry::names::<WriteThroughput>().join(", ")
+        );
+    };
+    if let Some(file) = &arm.system_file {
+        file.arguments(measurement, None)
+            .with_context(|| format!("system file {}", arm.system))?;
+    }
+    if arm.plan.is_some() {
+        bail!("plan: only an arm of periodic-queries has a plan");
+    }
+    if arm.query_variant.is_some() || !arm.queries.is_empty() {
+        bail!("query_variant and queries: only an arm of one-shot-queries has them");
+    }
+    option_arguments(
+        arm.adapter(),
+        &(measurement.options)(clap::Command::new("options")),
+        &arm.options,
+        &|text| text.to_string(),
+    )?;
+    Ok(())
+}
+
+fn check_fresh_systems(comparison: &Comparison) -> Result<()> {
+    let mut measurements: BTreeMap<&str, (u32, &Arm)> = BTreeMap::new();
+    for arm in &comparison.arms {
+        let entry = measurements.entry(&arm.system).or_insert((0, arm));
+        entry.0 +=
+            arm.runs.unwrap_or(comparison.repetition.runs) * comparison.workloads.len() as u32;
+    }
+    for (system, (count, arm)) in measurements {
+        let started = arm
+            .system_file
+            .as_ref()
+            .is_some_and(|file| file.started_by == StartedBy::Benchmark);
+        if count > 1 && !started {
+            bail!(
+                "system {system}: {count} measurements, and each needs a freshly started system, which run gives only to a system whose system file says started_by: benchmark; give this one a single measurement (runs: 1, one arm and one workload on it)"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_schedule(comparison: &Comparison) -> Result<()> {
+    let runs = |arm: &Arm| arm.runs.unwrap_or(comparison.repetition.runs);
+    if comparison.repetition.warmup_runs != Some(0)
+        || comparison.arms.iter().any(|arm| runs(arm) != 1)
+    {
+        bail!("schedule: a scheduled comparison sends each workload's schedule once per arm: repetition: {{runs: 1, warmup_runs: 0}}, and no arm with other runs");
+    }
+    let mut step = vec![
+        "periodic-queries".to_string(),
+        "--run-directory".to_string(),
+        "run".to_string(),
+        "--system".to_string(),
+        "fake".to_string(),
+    ];
+    step.extend(speed_and_schedule_flags(comparison));
+    let settings =
+        scheduled_settings(&parse_step::<PeriodicQueriesArgs>(&step).context("schedule")?)
+            .context("schedule")?;
+    aqpbm_core::harness::scheduled_run::check_scheduled_settings(&settings).context("schedule")?;
+    Ok(())
+}
+
+fn speed_and_schedule_flags(comparison: &Comparison) -> Vec<String> {
+    let mut flags = Vec::new();
+    if let Some(speed) = comparison.speed {
+        flags.extend(["--speed".to_string(), speed.to_string()]);
+    }
+    let Some(schedule) = &comparison.schedule else {
+        return flags;
+    };
+    if let Some(choice) = schedule.written_through {
+        let value = serde_json::to_value(choice).unwrap_or_default();
+        flags.extend([
+            "--written-through".to_string(),
+            value.as_str().unwrap_or_default().to_string(),
+        ]);
+    }
+    let numbers = [
+        (
+            "--written-through-lag-ms",
+            schedule.written_through_lag_ms.map(|n| n.to_string()),
+        ),
+        ("--senders", schedule.senders.map(|n| n.to_string())),
+        (
+            "--idle-check-interval-ms",
+            schedule.idle_check_interval_ms.map(|n| n.to_string()),
+        ),
+        (
+            "--samples-per-write",
+            schedule.samples_per_write.map(|n| n.to_string()),
+        ),
+        (
+            "--harness-late-limit-ms",
+            schedule.harness_late_limit_ms.map(|n| n.to_string()),
+        ),
+        (
+            "--flush-each-write",
+            schedule.flush_each_write.map(|flag| flag.to_string()),
+        ),
+        (
+            "--write-batch-samples",
+            schedule.write_batch_samples.map(|n| n.to_string()),
+        ),
+        (
+            "--write-flush-interval-ms",
+            schedule.write_flush_interval_ms.map(|n| n.to_string()),
+        ),
+    ];
+    for (flag, value) in numbers {
+        if let Some(value) = value {
+            flags.extend([flag.to_string(), value]);
+        }
+    }
+    for interface in &schedule.network_interface {
+        flags.extend(["--network-interface".to_string(), interface.clone()]);
+    }
+    flags
+}
+
+fn load_flags(load: &Load) -> Vec<String> {
+    let mut flags = vec![
+        "--writers".to_string(),
+        load.writers.to_string(),
+        "--max-event-time-lead-ms".to_string(),
+        load.max_event_time_lead_ms.to_string(),
+    ];
+    let optional = [
+        (
+            "--samples-per-request",
+            load.samples_per_request.map(|n| n.to_string()),
+        ),
+        (
+            "--target-samples-per-second",
+            load.target_samples_per_second.map(|n| n.to_string()),
+        ),
+        (
+            "--warmup-seconds",
+            load.warmup_seconds.map(|n| n.to_string()),
+        ),
+        (
+            "--measure-seconds",
+            load.measure_seconds.map(|n| n.to_string()),
+        ),
+        (
+            "--stop-grace-seconds",
+            load.stop_grace_seconds.map(|n| n.to_string()),
+        ),
+    ];
+    for (flag, value) in optional {
+        if let Some(value) = value {
+            flags.extend([flag.to_string(), value]);
+        }
+    }
+    flags
 }
 
 #[cfg(feature = "planeval")]
@@ -716,12 +993,17 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
     let periodic = comparison.measurement == Measurement::PeriodicQueries;
     if periodic {
         make_plans(run, comparison, &workloads)?;
+        prepare_and_describe(run, comparison, &workloads)?;
     }
     let mut running = None;
-    let ran = if periodic {
-        run_periodic_arms(run, comparison, &workloads, args, &mut running)
-    } else {
-        run_arms(run, comparison, &workloads, args, &mut running)
+    let ran = match comparison.measurement {
+        Measurement::PeriodicQueries => {
+            run_periodic_arms(run, comparison, &workloads, args, &mut running)
+        }
+        Measurement::OneShotQueries => run_arms(run, comparison, &workloads, args, &mut running),
+        Measurement::WriteThroughput => {
+            run_write_throughput_arms(run, comparison, &workloads, args, &mut running)
+        }
     };
     let stopped = match running {
         Some(system) if args.keep_running => {
@@ -737,11 +1019,278 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
         None => Ok(()),
     };
     ran.and(stopped)?;
-    if periodic {
-        periodic_report(run, comparison)
-    } else {
-        report(run, comparison)
+    match comparison.measurement {
+        Measurement::PeriodicQueries if comparison.schedule.is_some() => {
+            compare_scheduled(run, comparison, &workloads)
+        }
+        Measurement::PeriodicQueries => periodic_report(run, comparison),
+        Measurement::OneShotQueries => report(run, comparison),
+        Measurement::WriteThroughput => write_throughput_summary(run, comparison),
     }
+}
+
+fn prepare_and_describe(
+    run: &Path,
+    comparison: &Comparison,
+    workloads: &[WorkloadSpec],
+) -> Result<()> {
+    let data_root: Vec<String> = comparison
+        .data_root
+        .iter()
+        .flat_map(|directory| ["--data-root".to_string(), directory.display().to_string()])
+        .collect();
+    for workload in workloads {
+        let stored = run
+            .join("workloads")
+            .join(format!("{}.json", workload.name))
+            .display()
+            .to_string();
+        if !workload.data_files.is_empty() {
+            let directory = run.join("prepared-data");
+            std::fs::create_dir_all(&directory)
+                .with_context(|| format!("creating {}", directory.display()))?;
+            let facts = directory.join(format!("{}.metric-facts.json", workload.name));
+            if facts.is_file() {
+                eprintln!("keeping {}", facts.display());
+            } else {
+                let mut step = vec![
+                    "prepare-data".to_string(),
+                    "--workload".to_string(),
+                    stored.clone(),
+                    "--facts-output".to_string(),
+                    facts.display().to_string(),
+                ];
+                step.extend(data_root.iter().cloned());
+                append_command_line(run, &step_command_line(&step))?;
+                prepare_data_cmd::run(parse_step::<PrepareDataArgs>(&step)?)
+                    .with_context(|| format!("preparing the data of workload {}", workload.name))?;
+            }
+        }
+        if workload.schedule.is_some() {
+            let directory = run.join("schedules");
+            std::fs::create_dir_all(&directory)
+                .with_context(|| format!("creating {}", directory.display()))?;
+            let output = directory.join(format!("{}.json", workload.name));
+            if output.is_file() {
+                eprintln!("keeping {}", output.display());
+                continue;
+            }
+            let mut step = vec![
+                "describe-schedule".to_string(),
+                "--workload".to_string(),
+                stored,
+                "--output".to_string(),
+                output.display().to_string(),
+            ];
+            step.extend(data_root.iter().cloned());
+            append_command_line(run, &step_command_line(&step))?;
+            describe_schedule_cmd::run(parse_step::<DescribeScheduleArgs>(&step)?).with_context(
+                || format!("describing the schedule of workload {}", workload.name),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn compare_scheduled(
+    run: &Path,
+    comparison: &Comparison,
+    workloads: &[WorkloadSpec],
+) -> Result<()> {
+    let Some(truth) = comparison
+        .truth
+        .as_ref()
+        .and_then(|truth| comparison.arms.iter().find(|arm| &arm.name() == truth))
+    else {
+        eprintln!(
+            "no truth, so no comparison; compare an arm with another with: approxbench system-bench compare-scheduled --reference {}/results/<system>/<workload>__<arm>.requests.jsonl.zst --candidate ... --output-directory {}/scheduled-comparisons --name <name>",
+            run.display(),
+            run.display()
+        );
+        return Ok(());
+    };
+    let requests = |arm: &Arm, workload: &str| {
+        run.join("results")
+            .join(arm.adapter())
+            .join(format!("{workload}__{}.requests.jsonl.zst", arm.arm))
+    };
+    let output = run.join("scheduled-comparisons");
+    for workload in workloads {
+        let reference = requests(truth, &workload.name);
+        for arm in comparison
+            .arms
+            .iter()
+            .filter(|arm| arm.name() != truth.name())
+        {
+            let name = format!("{}__{}__{}", workload.name, arm.adapter(), arm.arm);
+            if output.join(format!("{name}.comparison.json")).is_file() {
+                eprintln!("keeping the comparison {name}");
+                continue;
+            }
+            let candidate = requests(arm, &workload.name);
+            if let Some(missing) = [&reference, &candidate]
+                .into_iter()
+                .find(|path| !path.is_file())
+            {
+                eprintln!(
+                    "{name}: not compared, {} is missing (see that arm's .cell.json)",
+                    missing.display()
+                );
+                continue;
+            }
+            std::fs::create_dir_all(&output)
+                .with_context(|| format!("creating {}", output.display()))?;
+            let mut step = vec![
+                "compare-scheduled".to_string(),
+                "--reference".to_string(),
+                reference.display().to_string(),
+                "--candidate".to_string(),
+                candidate.display().to_string(),
+                "--output-directory".to_string(),
+                output.display().to_string(),
+                "--name".to_string(),
+                name,
+            ];
+            let bounds = comparison
+                .schedule
+                .as_ref()
+                .map(|schedule| &schedule.query_data_age_bounds_ms)
+                .filter(|bounds| !bounds.is_empty());
+            if let Some(bounds) = bounds {
+                step.push(format!(
+                    "--query-data-age-bounds-ms={}",
+                    bounds
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            append_command_line(run, &step_command_line(&step))?;
+            compare_scheduled_cmd(parse_step::<CompareScheduledArgs>(&step)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_throughput_results(run: &Path, adapter: &str) -> Result<Vec<Value>> {
+    let path = run
+        .join("results")
+        .join(adapter)
+        .join("write-throughput.jsonl");
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    std::fs::read_to_string(&path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).with_context(|| format!("parsing {}", path.display()))
+        })
+        .collect()
+}
+
+fn measured(results: &[Value], workload: &str, arm: &str) -> usize {
+    results
+        .iter()
+        .filter(|result| result["workload"] == workload && result["arm"] == arm)
+        .count()
+}
+
+fn run_write_throughput_arms(
+    run: &Path,
+    comparison: &Comparison,
+    workloads: &[WorkloadSpec],
+    args: &RunArgs,
+    running: &mut Option<StartedSystem>,
+) -> Result<()> {
+    let load = comparison
+        .load
+        .as_ref()
+        .ok_or_else(|| anyhow!("a comparison of write-throughput has a load"))?;
+    let mut installed = Vec::new();
+    for arm in &comparison.arms {
+        let measurement = registry::find::<WriteThroughput>(arm.adapter())
+            .ok_or_else(|| anyhow!("unknown system {}", arm.adapter()))?;
+        let runs = arm.runs.unwrap_or(comparison.repetition.runs) as usize;
+        for workload in workloads {
+            let done = measured(
+                &write_throughput_results(run, arm.adapter())?,
+                &workload.name,
+                &arm.arm,
+            );
+            if done > 0 {
+                eprintln!(
+                    "keeping {} of {runs} measurements of arm {} on workload {}",
+                    done.min(runs),
+                    arm.name(),
+                    workload.name
+                );
+            }
+            for _ in done..runs {
+                install_system(run, arm, &mut installed)?;
+                if let Some(system) = running.take() {
+                    stop_system(run, &system)?;
+                }
+                start_system(run, arm, comparison, args, running, None)?;
+                let mut step = vec![
+                    "write-throughput".to_string(),
+                    "--run-directory".to_string(),
+                    run.display().to_string(),
+                    "--workload".to_string(),
+                    workload.name.clone(),
+                    "--system".to_string(),
+                    arm.system.clone(),
+                    "--arm".to_string(),
+                    arm.arm.clone(),
+                ];
+                step.extend(load_flags(load));
+                if let Some(governor) = &comparison.cpu_frequency_governor {
+                    step.extend(["--cpu-frequency-governor".to_string(), governor.clone()]);
+                }
+                if let Some(memory_type) = &args.memory_type {
+                    step.extend(["--memory-type".to_string(), memory_type.clone()]);
+                }
+                step.extend(option_arguments(
+                    arm.adapter(),
+                    &(measurement.options)(clap::Command::new("options")),
+                    &arm.options,
+                    &|text: &str| substitute(text, run, &workload.name),
+                )?);
+                let mut words = step.iter().map(std::ffi::OsString::from).collect();
+                expand_system::<WriteThroughput>(&mut words, "write-throughput")?;
+                let step: Vec<String> = words
+                    .into_iter()
+                    .map(|word| word.to_string_lossy().into_owned())
+                    .collect();
+                append_command_line(run, &step_command_line(&step))?;
+                write_throughput_cmd(parse_measurement::<WriteThroughputArgs, WriteThroughput>(
+                    &step,
+                )?)
+                .with_context(|| format!("arm {} on workload {}", arm.name(), workload.name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_throughput_summary(run: &Path, comparison: &Comparison) -> Result<()> {
+    let adapters: BTreeSet<&str> = comparison.arms.iter().map(Arm::adapter).collect();
+    for adapter in adapters {
+        for result in write_throughput_results(run, adapter)? {
+            let number = |key: &str| result[key].as_f64().unwrap_or(f64::NAN);
+            println!(
+                "{adapter}/{} {}: {:.0} acknowledged samples/s, system {:.2} CPU cores, harness {:.2} CPU cores",
+                result["arm"].as_str().unwrap_or_default(),
+                result["workload"].as_str().unwrap_or_default(),
+                number("acknowledged_samples_per_second"),
+                number("engine_cpu_cores"),
+                number("harness_cpu_cores"),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn periodic_report(run: &Path, comparison: &Comparison) -> Result<()> {
@@ -1208,6 +1757,7 @@ fn run_periodic_arms(
                 arm.runs.unwrap_or(comparison.repetition.runs).to_string(),
             ];
             step.extend(common_periodic_flags(comparison, args));
+            step.extend(speed_and_schedule_flags(comparison));
             let measurement = registry::find::<PeriodicQueries>(arm.adapter())
                 .ok_or_else(|| anyhow!("unknown system {}", arm.adapter()))?;
             step.extend(option_arguments(
@@ -1383,6 +1933,11 @@ fn prepare_workload(source: &Path, run: &Path, comparison: &Comparison) -> Resul
             .with_context(|| format!("workload {}", source.display()))?;
         return store_workload(run, workload, value);
     }
+    if comparison.measurement == Measurement::WriteThroughput {
+        check_write_throughput_workload(&workload)
+            .with_context(|| format!("workload {}", source.display()))?;
+        return store_workload(run, workload, value);
+    }
     check_workload(&workload, comparison.table_files_directory.as_deref())
         .with_context(|| format!("workload {}", source.display()))?;
     for (query, written) in workload.one_shot_queries.iter().zip(
@@ -1443,6 +1998,13 @@ fn has_results(run: &Path, workload: &str) -> Result<bool> {
         if !system.is_dir() {
             continue;
         }
+        let adapter = system.file_name().unwrap_or_default().to_string_lossy();
+        if write_throughput_results(run, &adapter)?
+            .iter()
+            .any(|result| result["workload"] == workload)
+        {
+            return Ok(true);
+        }
         for file in std::fs::read_dir(&system)? {
             let name = file?.file_name();
             let name = name.to_string_lossy();
@@ -1462,10 +2024,24 @@ fn check_periodic_workload(workload: &WorkloadSpec) -> Result<()> {
     if !result_name(&workload.name) {
         bail!("the name must be letters, digits, '-', '_' and '.', not start with '.', and not contain '__'");
     }
-    if workload.queries.is_empty() {
+    if workload.schedule.is_some() {
+        if workload.start_ms.is_none() || workload.duration_ms.is_none() {
+            bail!("a workload with a schedule needs start_ms and duration_ms: the span (start, start + duration] of data to write");
+        }
+    } else if workload.queries.is_empty() {
         bail!("no queries");
     }
     workload.check().map_err(anyhow::Error::msg)
+}
+
+fn check_write_throughput_workload(workload: &WorkloadSpec) -> Result<()> {
+    if !result_name(&workload.name) {
+        bail!("the name must be letters, digits, '-', '_' and '.', not start with '.', and not contain '__'");
+    }
+    if workload.data.is_empty() || !workload.data_files.is_empty() || workload.schedule.is_some() {
+        bail!("a write-throughput workload generates the series it writes: it has data (each metric's description) and no data_files or schedule");
+    }
+    Ok(())
 }
 
 fn check_workload(workload: &WorkloadSpec, table_files_directory: Option<&Path>) -> Result<()> {
@@ -1524,6 +2100,21 @@ fn check_workload(workload: &WorkloadSpec, table_files_directory: Option<&Path>)
 }
 
 fn check_arms_against_workloads(comparison: &Comparison, workloads: &[WorkloadSpec]) -> Result<()> {
+    if comparison.measurement == Measurement::PeriodicQueries {
+        for workload in workloads {
+            match (comparison.schedule.is_some(), workload.schedule.is_some()) {
+                (false, true) => bail!(
+                    "workload {} has a schedule: give the comparison a schedule block, schedule: {{}} for the defaults",
+                    workload.name
+                ),
+                (true, false) => bail!(
+                    "workload {} has no schedule, and the comparison's schedule block is for workloads that have one; run it in a comparison without a schedule",
+                    workload.name
+                ),
+                _ => {}
+            }
+        }
+    }
     for arm in &comparison.arms {
         for workload in workloads {
             if let Some(variant) = &arm.query_variant {

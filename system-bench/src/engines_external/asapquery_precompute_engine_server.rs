@@ -4,14 +4,13 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use aqpbm_core::harness::data::Sample;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
     InstalledArm, PlanSummary, SampleChunk, SampleWriter, StepReport, WorkloadSpec,
 };
 
 use crate::prometheus_api::query_text_arm::{connection_writers, write_chunk, ConnectionWriters};
-use crate::prometheus_api::remote_write::{send_to, write_url, RemoteWriteEncoder, Sent};
+use crate::prometheus_api::remote_write::RemoteWriteSampleWriter;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsapqueryPrecomputeEngineServer {
@@ -195,34 +194,13 @@ impl InstalledArm for AsapqueryPrecomputeEngineArm {
         Some(
             (0..count)
                 .map(|_| {
-                    Box::new(RemoteWriteSampleWriter {
-                        agent: agent(self.request_timeout),
-                        url: write_url(&self.base),
-                        encoder: RemoteWriteEncoder::default(),
-                    }) as Box<dyn SampleWriter>
+                    Box::new(RemoteWriteSampleWriter::new(
+                        agent(self.request_timeout),
+                        &self.base,
+                    )) as Box<dyn SampleWriter>
                 })
                 .collect(),
         )
-    }
-}
-
-struct RemoteWriteSampleWriter {
-    agent: ureq::Agent,
-    url: String,
-    encoder: RemoteWriteEncoder,
-}
-
-impl SampleWriter for RemoteWriteSampleWriter {
-    fn write(&mut self, samples: &[Sample]) -> Result<(), EngineError> {
-        let body = self.encoder.encode(samples);
-        match send_to(&self.agent, &self.url, &body) {
-            Ok(Sent::Accepted) => Ok(()),
-            Ok(Sent::Busy) => Err(EngineError(format!(
-                "{} answered busy; ASAPQuery's precompute engine is not expected to",
-                self.url
-            ))),
-            Err(error) => Err(EngineError(format!("{error:#}"))),
-        }
     }
 }
 

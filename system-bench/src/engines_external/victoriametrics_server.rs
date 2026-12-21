@@ -61,7 +61,7 @@ use aqpbm_core::harness::data::Sample;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
     InstalledArm, PlanSummary, QueryLanguage, Request, RequestExchange, RequestSender, SampleChunk,
-    SeriesLabels, SeriesRegions, StepReport, TransferredBytes, WorkloadSpec,
+    SampleWriter, SeriesLabels, SeriesRegions, StepReport, TransferredBytes, WorkloadSpec,
 };
 use aqpbm_core::harness::server_machines::{NetworkInterface, ServerComponent};
 use serde_json::Value;
@@ -79,7 +79,7 @@ use crate::prometheus_api::query_text_arm::{
     request_senders, samples_in_time_order, write_chunk, write_samples, ConnectionWriters,
     QueryToAsk, Replay,
 };
-use crate::prometheus_api::remote_write::PointerMap;
+use crate::prometheus_api::remote_write::{PointerMap, RemoteWriteSampleWriter};
 use aqpbm_core::harness::protocol::Protocol;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,7 +255,9 @@ impl VictoriaMetricsEngine {
             replay: self
                 .server
                 .speed
+                .filter(|_| workload.schedule.is_none())
                 .map(|speed| Replay::new(speed, data_start_ms(workload))),
+            request_timeout: self.server.request_timeout,
             encoders: self
                 .endpoints
                 .inserts
@@ -329,7 +331,7 @@ impl EngineUnderTest for VictoriaMetricsEngine {
                     .into(),
             ));
         }
-        if self.server.speed.is_some() {
+        if self.server.speed.is_some() && workload.schedule.is_none() {
             return Err(EngineError(
                 "--speed replays an arm without a plan file; an arm with a plan file is fed in \
                  real time"
@@ -1418,6 +1420,7 @@ struct VictoriaMetricsQueryTextArm {
     metrics: Vec<String>,
     data_bytes_at_install: u64,
     replay: Option<Replay>,
+    request_timeout: Duration,
     encoders: Vec<ConnectionWriters>,
     routing: Option<SeriesRouting>,
     stored_rows_target: Option<StoredRowsTarget>,
@@ -1622,6 +1625,22 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
             peak_bytes: None,
         })
     }
+
+    fn sample_writers(&mut self, count: usize) -> Option<Vec<Box<dyn SampleWriter>>> {
+        if self.endpoints.cluster.is_some() {
+            return None;
+        }
+        let base = self.endpoints.inserts.first()?;
+        Some(
+            (0..count)
+                .map(|_| {
+                    let connection = VictoriaMetricsConnection::new(base, self.request_timeout, 1);
+                    Box::new(RemoteWriteSampleWriter::new(connection.agent, base))
+                        as Box<dyn SampleWriter>
+                })
+                .collect(),
+        )
+    }
 }
 
 fn now_ms() -> i64 {
@@ -1737,7 +1756,7 @@ pub struct VictoriaMetricsOptions {
     pub victoriametrics_stream_aggregation_config: Option<PathBuf>,
     #[arg(
         long,
-        help = "Replay the data at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); omitted writes as fast as the server accepts"
+        help = "Replay the data of a workload without a schedule at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); a workload with a schedule is paced by its schedule at the same speed instead; omitted writes as fast as the server accepts"
     )]
     pub speed: Option<f64>,
     #[command(flatten)]
@@ -1810,4 +1829,41 @@ pub fn periodic_queries(
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
     engine.restart_command = options.victoriametrics_restart_command;
     Ok(Box::new(engine))
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct VictoriaMetricsWriteThroughputOptions {
+    #[arg(
+        long,
+        help = "The single-node VictoriaMetrics server's HTTP interface, for example http://127.0.0.1:8428; the load is written to its /api/v1/write"
+    )]
+    pub victoriametrics_url: Option<String>,
+    #[command(flatten)]
+    pub cgroup: ServerCgroupOptions,
+    #[arg(
+        long,
+        default_value_t = 60,
+        help = "How long one HTTP request to the server may take, in seconds"
+    )]
+    pub request_timeout_seconds: u64,
+}
+
+pub fn write_throughput(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn EngineUnderTest>> {
+    let options =
+        <VictoriaMetricsWriteThroughputOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
+    let Some(url) = options.victoriametrics_url else {
+        anyhow::bail!(
+            "engine victoriametrics measures write throughput on a single-node server: give --victoriametrics-url"
+        );
+    };
+    Ok(Box::new(VictoriaMetricsEngine::new(
+        VictoriaMetricsServer {
+            address: VictoriaMetricsAddress::SingleNode(url),
+            cgroup: options.cgroup.source(),
+            stream_aggregation_config: None,
+            request_timeout: Duration::from_secs(options.request_timeout_seconds),
+            speed: None,
+            write_connections: 1,
+        },
+    )?))
 }

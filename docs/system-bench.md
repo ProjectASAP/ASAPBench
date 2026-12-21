@@ -38,7 +38,7 @@ approxbench system-bench write-throughput --help
 What to run comes from a run directory: the workloads, and the plans if a system runs planned queries.
 `approxbench system-bench run` prepares a run directory from a suite.
 `approxbench system-bench run` and `scripts/dataset_tools/clickbench_workload.py` prepare one and run every system for one-shot queries.
-`scripts/write-throughput-asapquery-precompute-engine.sh` measures the write throughput of an ASAPQuery precompute engine.
+`approxbench system-bench run` measures the write throughput of an ASAPQuery precompute engine.
 
 ## Output
 
@@ -70,7 +70,7 @@ An adapter never times anything; the harness does.
 The VictoriaMetrics, ASAPQuery-backend and ASAPQuery precompute engine adapters share a Prometheus Remote Write client and query client in [prometheus_api](../system-bench/src/prometheus_api/).
 
 Servers are started by `approxbench system-bench start systems/<system>.yaml`, except the ASAPQuery precompute engine.
-`scripts/write-throughput-asapquery-precompute-engine.sh` expects that engine already running, and takes its URL and process id.
+`approxbench system-bench run` expects that engine already running, and takes its URL and process id.
 DuckDB and PilotDB are installed by `scripts/install-*.sh`.
 
 ### Plan file translation

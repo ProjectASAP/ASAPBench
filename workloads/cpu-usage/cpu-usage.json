@@ -1,0 +1,15 @@
+{
+  "name": "cpu-usage",
+  "start_ms": 1767225599999,
+  "duration_ms": 1800001,
+  "data_files": [
+    {
+      "format": "victoriametrics-json-lines",
+      "path": "cpu-usage.jsonl"
+    }
+  ],
+  "schedule": {
+    "queries": "queries.jsonl",
+    "requests": "requests.jsonl"
+  }
+}
