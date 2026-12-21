@@ -11,6 +11,7 @@ use crate::engines_external::asapquery_backend_server::{self, AsapqueryBackendOp
 use crate::engines_external::asapquery_precompute_engine_server::{
     self, AsapqueryPrecomputeEngineOptions,
 };
+use crate::engines_external::asapquery_server::{self, AsapqueryOptions};
 use crate::engines_external::clickhouse_query_text::{self, ClickHouseQueryTextOptions};
 use crate::engines_external::clickhouse_server::{self, ClickHouseServerOptions};
 use crate::engines_external::druid_sql::{self, DruidOptions};
@@ -89,6 +90,15 @@ pub const SYSTEMS: &[System] = &[
         periodic_queries: Some(PeriodicQueries {
             options: AsapqueryBackendOptions::augment_args,
             build: asapquery_backend_server::periodic_queries,
+        }),
+        write_throughput: None,
+        one_shot_queries: None,
+    },
+    System {
+        name: "asapquery",
+        periodic_queries: Some(PeriodicQueries {
+            options: AsapqueryOptions::augment_args,
+            build: asapquery_server::periodic_queries,
         }),
         write_throughput: None,
         one_shot_queries: None,

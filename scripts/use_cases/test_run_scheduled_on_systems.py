@@ -20,7 +20,8 @@ def arguments(directory):
     return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", raw_out=directory,
                               data=directory, keep_data=True, approxbench="approxbench", data_root=directory,
                               written_through="send-time", reference_requests=None,
-                              query_data_age_bounds_ms=None, victoriametrics_deployment=None)
+                              query_data_age_bounds_ms=None, victoriametrics_deployment=None,
+                              reuse_victoriametrics_run=False, asapquery_planner_output=None)
 
 
 class RunScopeTest(unittest.TestCase):
@@ -71,7 +72,8 @@ class RunScopeTest(unittest.TestCase):
                     mock.patch.object(scheduled.systems, "start_victoriametrics",
                                       side_effect=start_victoriametrics, return_value=(server, [], directory)), \
                     mock.patch.object(scheduled.systems, "start_backend", side_effect=start_backend,
-                                      return_value=(server, [], directory)):
+                                      return_value=(server, [], directory)), \
+                    mock.patch.object(scheduled, "start_asapquery", return_value=(server, [], directory)):
                 args = arguments(directory)
                 vars(args).update(settings)
                 self.result = scheduled.run_scope(args, spec, spec["schedules"][0], {})
@@ -189,6 +191,45 @@ class RunScopeTest(unittest.TestCase):
                          "did not run: ASAPQuery-backend has no distributed mode")
 
 
+    def test_asapquery_runs_after_the_reference_and_is_compared_against_it(self):
+        workloads, compares = self.run_scope([], {}, {}, arm=[], asapquery_planner_output="planned")
+        self.assertEqual(workloads, [])
+        self.assertEqual([engine for engine, _ in self.engine_flags], ["victoriametrics", "asapquery"])
+        self.assertEqual(self.references, ["victoriametrics.requests.jsonl.zst"])
+        self.assertEqual([[os.path.basename(c) for c in candidates] for candidates, _ in compares],
+                         [["asapquery.requests.jsonl.zst"]])
+        self.assertEqual(self.result["asapquery"]["summary"], {"requests": 1})
+
+    def test_a_saved_victoriametrics_run_is_reused_when_asked(self):
+        saved = ("saved", {"requests": 7})
+        with mock.patch.object(scheduled, "saved_victoriametrics_run", return_value=saved):
+            self.run_scope([("plan.json", ["q1"])], {}, {}, reuse_victoriametrics_run=True,
+                           start_victoriametrics=AssertionError("VictoriaMetrics ran again"))
+        self.assertEqual([engine for engine, _ in self.engine_flags], ["asapquery-backend"])
+        self.assertEqual(self.result["reference"]["summary"], {"requests": 7})
+        self.assertEqual(self.references, ["saved.requests.jsonl.zst"])
+
+
+class PartsTest(unittest.TestCase):
+    def test_parts_are_merged_into_one_plan_when_a_merge_script_is_given(self):
+        args = argparse.Namespace(probe_parallel=1, probe_timeout=1, part_size=1, merge_plans_script="merge_plans.py")
+
+        def plan(args, arm, workload, workdir, name=None, timeout=None):
+            planned = name is not None and ("-q" in name or "-part" in name)
+            return (f"{name}.json", {"planned": True}) if planned else (None, {"planned": False, "why": "slow"})
+
+        workload = {"query_workload": {"repeating_queries": [{"query": "a"}, {"query": "b"}]}}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(scheduled, "plan", side_effect=plan), \
+                mock.patch.object(scheduled, "run") as merged:
+            parts, unsupported, attempts = scheduled.plan_with_fallback(args, "arm", workload, ["q1", "q2"], d)
+            merged_plan = os.path.join(d, "arm-merged-plan.json")
+        self.assertEqual(parts, [(merged_plan, ["q1", "q2"])])
+        self.assertEqual(unsupported, {})
+        self.assertEqual(merged.call_args.args[0][1:], ["merge_plans.py", merged_plan,
+                                                         "arm-part001.json", "arm-part002.json"])
+        self.assertEqual(attempts[-1], {"merged_parts": 2, "queries": 2})
+
+
 class ScheduledArgumentsTest(unittest.TestCase):
     def test_victoriametrics_flags_are_refused_with_a_cluster(self):
         stderr = io.StringIO()
@@ -256,6 +297,15 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(record["totals"][2], {"system": f"{backend} part 2",
                                                "stopped_because": "did not run: the plan was refused"})
 
+
+    def test_asapquery_has_a_record_of_its_own(self):
+        not_run = {"NotRun": {"error": "the server did not start"}}
+        result = {"scope": "r", "settings": {}, "requests": 3, "reference": {"summary": not_run}, "arms": {},
+                  "asapquery": {"system": scheduled.ASAPQUERY, "summary": not_run}}
+        record, = scheduled.records_of({"name": "w"}, result, "now")
+        self.assertEqual(record["arm"], "asapquery")
+        self.assertEqual([row["system"] for row in record["totals"]],
+                         [scheduled.systems.VICTORIAMETRICS, scheduled.ASAPQUERY])
 
     def test_network_rows_carry_each_interface_and_the_harness_bytes(self):
         writes = {"writes": 1, "samples": 10, "wall_ns": 1e9, "sent_bytes": 400, "received_bytes": 0}
