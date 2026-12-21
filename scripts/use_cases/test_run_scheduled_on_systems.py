@@ -21,7 +21,7 @@ def arguments(directory):
                               data=directory, keep_data=True, approxbench="approxbench", data_root=directory,
                               written_through="send-time", reference_requests=None,
                               query_data_age_bounds_ms=None, victoriametrics_deployment=None,
-                              reuse_victoriametrics_run=False, asapquery_planner_output=None)
+                              reuse_victoriametrics_run=False, asapquery_dir=None)
 
 
 class RunScopeTest(unittest.TestCase):
@@ -73,7 +73,10 @@ class RunScopeTest(unittest.TestCase):
                                       side_effect=start_victoriametrics, return_value=(server, [], directory)), \
                     mock.patch.object(scheduled.systems, "start_backend", side_effect=start_backend,
                                       return_value=(server, [], directory)), \
-                    mock.patch.object(scheduled, "start_asapquery", return_value=(server, [], directory)):
+                    mock.patch.object(scheduled.asapquery_system, "plan",
+                                      return_value=("planned", {"q1": "planned"})), \
+                    mock.patch.object(scheduled.asapquery_system, "start", return_value=(server, [], directory)), \
+                    mock.patch.object(scheduled.asapquery_system, "destinations", return_value={"q1": {"asap": 1}}):
                 args = arguments(directory)
                 vars(args).update(settings)
                 self.result = scheduled.run_scope(args, spec, spec["schedules"][0], {})
@@ -192,13 +195,15 @@ class RunScopeTest(unittest.TestCase):
 
 
     def test_asapquery_runs_after_the_reference_and_is_compared_against_it(self):
-        workloads, compares = self.run_scope([], {}, {}, arm=[], asapquery_planner_output="planned")
+        workloads, compares = self.run_scope([], {}, {}, arm=[], asapquery_dir="asapquery")
         self.assertEqual(workloads, [])
         self.assertEqual([engine for engine, _ in self.engine_flags], ["victoriametrics", "asapquery"])
         self.assertEqual(self.references, ["victoriametrics.requests.jsonl.zst"])
         self.assertEqual([[os.path.basename(c) for c in candidates] for candidates, _ in compares],
                          [["asapquery.requests.jsonl.zst"]])
         self.assertEqual(self.result["asapquery"]["summary"], {"requests": 1})
+        self.assertEqual(self.result["asapquery"]["planning"], {"q1": "planned"})
+        self.assertEqual(self.result["asapquery"]["destinations"], {"q1": {"asap": 1}})
 
     def test_a_saved_victoriametrics_run_is_reused_when_asked(self):
         saved = ("saved", {"requests": 7})
