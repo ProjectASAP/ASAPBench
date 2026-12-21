@@ -568,9 +568,9 @@ class BackendPinTest(unittest.TestCase):
             f.write(record)
         return binaries
 
-    def test_the_pin_is_the_commit_the_backend_script_builds(self):
-        with open(run_use_case_on_systems.BACKEND_PIN_SCRIPT) as f:
-            self.assertIn(f"commit={pinned_backend_commit()}\n", f.read())
+    def test_the_pin_is_the_commit_the_backend_system_file_builds(self):
+        with open(run_use_case_on_systems.BACKEND_SYSTEM_FILE) as f:
+            self.assertIn(f"  commit: {pinned_backend_commit()}\n", f.read())
 
     def test_a_build_of_the_pinned_commit_runs_and_another_is_refused(self):
         pinned = pinned_backend_commit()

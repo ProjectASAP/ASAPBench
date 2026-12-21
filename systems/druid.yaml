@@ -1,4 +1,14 @@
 adapter: druid
-started_by: someone-else
-reach:
-  url: http://127.0.0.1:8888
+started_by: benchmark
+recipe: systems/recipes/druid.sh
+version:
+  image: apache/druid@sha256:0116fb802786649fc3635d6d4ab5be4da8abee3edafbe95c7f358a564d4c82e8
+placement:
+  machine: local
+  listen_address: 127.0.0.1
+  ports:
+    router: 18888
+mounts:
+  table_files: "{table_files_directory}"
+settings:
+  task_heap: 8g

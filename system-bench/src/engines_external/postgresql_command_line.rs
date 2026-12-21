@@ -296,7 +296,7 @@ pub struct PostgreSqlOptions {
     pub postgresql_settings: Vec<(String, String)>,
     #[arg(
         long,
-        help = "A shell command that restarts the PostgreSQL server, for example `docker restart extbench-timescaledb`; needed for --cold-first-run"
+        help = "A shell command that restarts the PostgreSQL server, for example `docker restart asapbench-timescaledb`; needed for --cold-first-run"
     )]
     pub postgresql_restart_command: Option<String>,
     #[arg(

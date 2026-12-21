@@ -215,7 +215,7 @@ pub struct System {
 
 ### Start script
 
-If the system is a server, add `scripts/extbench-up-<system>.sh` to start and stop it at a pinned version, as the existing ones do.
+If the system is a server, add `systems/recipes/<system>.sh` and `systems/<system>.yaml` to start and stop it at a pinned version, as the existing ones do.
 
 ## Wire New Use Case
 

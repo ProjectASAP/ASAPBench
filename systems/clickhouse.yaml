@@ -1,4 +1,14 @@
 adapter: clickhouse
-started_by: someone-else
-reach:
-  url: http://127.0.0.1:8123
+started_by: benchmark
+recipe: systems/recipes/clickhouse.sh
+version:
+  binary_url: https://github.com/ClickHouse/ClickHouse/releases/download/v26.8.39.19-lts/clickhouse-common-static-26.8.39.19-amd64.tgz
+  binary_sha256: 47829ea3b6ef61086fc20c7ec1f25b01102665206bb66d476d5adf9270f2dad0
+  base_image: ubuntu@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+placement:
+  machine: local
+  listen_address: 127.0.0.1
+  ports:
+    http: 18123
+mounts:
+  table_files: "{table_files_directory}"

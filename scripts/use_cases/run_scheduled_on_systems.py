@@ -705,7 +705,8 @@ def main(argv=None):
                              "late the harness itself sent its writes, and that of its requests, are each at most this; default 100")
     parser.add_argument("--victoriametrics-deployment", metavar="FILE",
                         help="run VictoriaMetrics as the cluster this deployment file describes (as "
-                             "scripts/extbench-up-victoriametrics-cluster.sh writes it) instead of starting a "
+                             "approxbench system-bench start systems/victoriametrics-cluster.yaml writes it, as "
+                             "<state directory>/cluster.json) instead of starting a "
                              "single-node server: each schedule's requests go to the select entry point that lists "
                              "its name; ASAPQuery-backend has no distributed mode, so its arms are recorded as not "
                              "run; default a single-node server on this host")

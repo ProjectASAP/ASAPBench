@@ -118,6 +118,10 @@ pub enum SystemBenchCmd {
     )]
     Start(system_start::StartArgs),
     #[command(
+        about = "Run the install verb of a system file's recipe (started_by: benchmark or adapter) and print the install directory; start runs it too, and so does run before the first arm on a system the adapter starts"
+    )]
+    Install(system_start::InstallArgs),
+    #[command(
         about = "Restart a system the benchmark started, with its data deleted, through its recipe's restart verb, and check it again"
     )]
     Restart(system_start::StartArgs),

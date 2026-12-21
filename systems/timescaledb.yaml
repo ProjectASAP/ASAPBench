@@ -1,0 +1,14 @@
+adapter: postgresql
+started_by: benchmark
+recipe: systems/recipes/timescaledb.sh
+version:
+  image: timescale/timescaledb-ha@sha256:3143e29f69e0e68c25071dca76307fa66b5a98c0cc5f33d1f5c1f9b0b4e085d4
+placement:
+  machine: local
+  listen_address: 127.0.0.1
+  ports:
+    postgresql: 15432
+mounts:
+  table_files: "{table_files_directory}"
+settings:
+  database: bench

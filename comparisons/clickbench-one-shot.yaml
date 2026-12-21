@@ -9,9 +9,9 @@ arms:
       duckdb_storage_version: latest
   - system: systems/clickhouse.yaml
     arm: exact
-  - system: systems/postgresql.yaml
+  - system: systems/timescaledb.yaml
     arm: exact
-  - system: systems/postgresql.yaml
+  - system: systems/timescaledb.yaml
     arm: approximate
     query_variant: approximate
   - system: systems/druid.yaml

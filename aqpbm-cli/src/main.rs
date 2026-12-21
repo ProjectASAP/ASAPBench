@@ -84,6 +84,7 @@ fn main() -> Result<()> {
             SystemBenchCmd::ScoreAnswers(args) => system_bench::score_answers::score_answers(args),
             SystemBenchCmd::Systems(args) => system_file::systems_cmd(args),
             SystemBenchCmd::Start(args) => system_start::start_cmd(args),
+            SystemBenchCmd::Install(args) => system_start::install_cmd(args),
             SystemBenchCmd::Restart(args) => system_start::restart_cmd(args),
             SystemBenchCmd::Stop(args) => system_start::stop_cmd(args),
             SystemBenchCmd::Check(args) => system_start::check_cmd(args),

@@ -1,0 +1,19 @@
+adapter: victoriametrics
+started_by: benchmark
+recipe: systems/recipes/victoriametrics-cluster.sh
+version:
+  release: v1.154.1
+  asset_sha256: 590b16248260b7b703e042e020cfe62bdeff76f77c8b7fd69c603cb66ae0d8d2
+  vminsert_sha256: 0fdb7130fdca1dca0fc15116d5699c7dce5512d1ed3f46c5721a5e0fb91d5f49
+  vmselect_sha256: 34bd1fff295d53a4affb18b4c0ee630d32d2fd795db8358b6786f56f10b5854b
+  vmstorage_sha256: 847c691ac79a630e568c2069af8ef838c693e29a14d2085dfac91f5fac1ad212
+placement:
+  machine: local
+  listen_address: 127.0.0.1
+  components:
+    - machine this local -
+    - storage storage this 127.0.0.1 18482 18400 18401 -
+    - insert insert this 127.0.0.1 18480 -
+    - select select this 127.0.0.1 18481 * -
+settings:
+  tenant: "0"
