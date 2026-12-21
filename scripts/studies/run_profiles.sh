@@ -9,9 +9,9 @@
 # (algorithm, workload) in output/profiles/, plus a combined all.jsonl.
 #
 # Usage:
-#   scripts/sketch_runs/run_profiles.sh                          # approxbench from $APPROXBENCH, else PATH
-#   scripts/sketch_runs/run_profiles.sh --approxbench <path>     # this approxbench
-#   ALGORITHMS="hyperloglog kll" scripts/sketch_runs/run_profiles.sh  # subset of algorithms
+#   scripts/studies/run_profiles.sh                              # approxbench from $APPROXBENCH, else PATH
+#   scripts/studies/run_profiles.sh --approxbench <path>         # this approxbench
+#   ALGORITHMS="hyperloglog kll" scripts/studies/run_profiles.sh  # subset of algorithms
 #
 # ── Key JSONL fields for analysis ──────────────────────────────
 # Identity:

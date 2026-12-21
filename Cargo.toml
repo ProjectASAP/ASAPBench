@@ -74,8 +74,7 @@ opt-level = 3
 # entry #[inline(always)] so rows/cols literals propagate into the
 # Packed64 fold), this is enough to keep the FixedMatrix FastPath
 # hot loop fully unrolled in this monolithic binary without PGO.
-# Historical PGO machinery is archived under scripts/archive/
-# and docs/archive/PGO.md.
+# Historical PGO machinery is archived under docs/archive/PGO.md.
 lto = "thin"
 codegen-units = 1
 panic = "abort"
