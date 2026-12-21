@@ -10,3 +10,5 @@ placement:
   listen_address: 127.0.0.1
   ports:
     http: 18080
+settings:
+  plan_file: "{plan_file}"

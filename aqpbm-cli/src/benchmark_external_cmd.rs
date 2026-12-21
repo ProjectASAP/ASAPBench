@@ -88,6 +88,11 @@ pub struct PeriodicQueriesArgs {
     /// Only these arms (repeatable); every arm under plans/ by default.
     #[arg(long = "arm")]
     pub arms: Vec<String>,
+    #[arg(
+        long = "workload",
+        help = "Only this workload of the run directory's workloads/, by name (repeatable); every workload by default"
+    )]
+    pub workloads: Vec<String>,
     /// The core the harness pins each step to.
     #[arg(long, default_value_t = 0)]
     pub core: usize,
@@ -620,10 +625,12 @@ pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
     let mut probe = load_probe_for(&engine.cpu_accounting(), &ProcessCpuFiles::os())?;
     workloads(&run_directory)?;
     let only = (!args.arms.is_empty()).then_some(args.arms.as_slice());
+    let only_workloads = (!args.workloads.is_empty()).then_some(args.workloads.as_slice());
     let cells = run_engine(
         &run_directory,
         engine.as_ref(),
         only,
+        only_workloads,
         EngineRunSetup {
             data_root: &args.data_root,
             prepared: &PreparedDataLocation {

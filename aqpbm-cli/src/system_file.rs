@@ -319,6 +319,12 @@ impl SystemFile {
         Ok(())
     }
 
+    pub fn takes_plan_file(&self) -> bool {
+        self.settings
+            .values()
+            .any(|value| value.contains(crate::system_start::PLAN_FILE_PLACEHOLDER))
+    }
+
     pub fn component_addresses(&self) -> Vec<String> {
         self.placement
             .iter()

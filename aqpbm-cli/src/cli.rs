@@ -65,7 +65,7 @@ pub enum SketchBenchCmd {
 #[derive(Subcommand, Debug)]
 pub enum SystemBenchCmd {
     #[command(
-        about = "Run a comparison file: create the run directory, run every arm of every workload, then report; one-shot queries for now"
+        about = "Run a comparison file of one-shot or periodic queries: create the run directory, make each arm's plans, run every arm of every workload, then report"
     )]
     Run(Box<run_cmd::RunArgs>),
     /// Run every (workload, arm) cell of the run directory on one system.

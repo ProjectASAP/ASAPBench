@@ -230,7 +230,7 @@ fn a_comparison_run_cannot_take_is_refused_before_anything_runs() {
     let periodic = fixture.comparison("periodic-queries", "");
     let error = failure(&fixture.approxbench(&[periodic.to_str().unwrap()]));
     assert!(
-        error.contains("approxbench system-bench periodic-queries"),
+        error.contains("baselines: only a comparison of one-shot-queries has it"),
         "{error}"
     );
     let foreign = fixture.comparison("one-shot-queries", ", druid_url: http://127.0.0.1:8888");
@@ -318,4 +318,238 @@ fn an_arm_takes_its_system_from_a_system_file_and_its_own_options_after_it() {
         error.contains("system file") && error.contains("duckdb has no option druid_url"),
         "{error}"
     );
+}
+
+fn periodic_workload(name: &str) -> String {
+    use aqpbm_core::harness::data::DataRecord;
+    use aqpbm_core::harness::engine::{QueryLanguage, QueryText, WorkloadQuery, WorkloadSpec};
+    use aqpbm_datagen::{
+        DataDistribution, SeriesLabelSpec, TimeSeriesDescription, UniformParameter,
+    };
+    serde_json::to_string(&WorkloadSpec::periodic(
+        name.into(),
+        vec![WorkloadQuery {
+            id: "sum".into(),
+            texts: vec![QueryText {
+                language: QueryLanguage::PromQl,
+                text: "sum_over_time(m[10s])".into(),
+                dialect: None,
+            }],
+            window_ms: 10_000,
+            evaluation_interval_ms: 10_000,
+            truth: None,
+            threshold: None,
+            unit: None,
+            accuracy_metric: None,
+        }],
+        vec![DataRecord {
+            metric: "m".into(),
+            description: TimeSeriesDescription {
+                labels: vec![SeriesLabelSpec {
+                    name: "s".into(),
+                    cardinality: 2,
+                    skewness: 0.0,
+                }],
+                series_num: 2,
+                start_ms: 0,
+                sample_interval_ms: 1_000,
+                duration_ms: 60_000,
+                value_distribution: DataDistribution::Uniform(UniformParameter {
+                    lower_bound: 0.0,
+                    upper_bound: 10.0,
+                    seed: 0,
+                }),
+                counter: false,
+                seed: 1,
+            },
+        }],
+    ))
+    .unwrap()
+}
+
+const PERIODIC_ARMS: &str = "\
+\x20 - system: fake\n\
+\x20   arm: text\n\
+\x20 - system: fake\n\
+\x20   arm: from-file\n\
+\x20   plan: {source: file, file: \"{workload_directory}/w1.{plan_suffix}\"}\n\
+\x20 - system: fake\n\
+\x20   arm: by-command\n\
+\x20   plan:\n\
+\x20     source: command\n\
+\x20     command: [sh, -c, 'if [ -f \"$1\" ]; then cp \"$1\" \"$2\"; else echo \"error: nothing to plan $0\"; exit 1; fi', \"{workload}\", \"{workload_directory}/{workload}.{plan_suffix}\", \"{plan_file}\"]\n\
+\x20     substitutions_allowed: true\n";
+
+impl Fixture {
+    fn periodic_comparison(&self, arms: &str) -> PathBuf {
+        std::fs::create_dir_all(self.0.join("suite")).unwrap();
+        for name in ["w1", "w2"] {
+            std::fs::write(
+                self.0.join(format!("suite/{name}.workload.json")),
+                periodic_workload(name),
+            )
+            .unwrap();
+        }
+        std::fs::write(self.0.join("suite/w1.plan.json"), "{}").unwrap();
+        let path = self.0.join("periodic.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "name: stub-periodic\n\
+                 measurement: periodic-queries\n\
+                 workloads: [suite/w1.workload.json, suite/w2.workload.json]\n\
+                 placeholders: {{plan_suffix: plan.json}}\n\
+                 max_core_busy: 1.0\n\
+                 repetition: {{runs: 1, warmup_runs: 0}}\n\
+                 arms:\n{arms}\
+                 truth: fake/text\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+}
+
+#[test]
+fn a_periodic_comparison_makes_every_arms_plans_then_runs_each_cell_and_reports() {
+    let fixture = Fixture::new("periodic");
+    let comparison = fixture.periodic_comparison(PERIODIC_ARMS);
+    let output = fixture.approxbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    succeeded(&output);
+    let run = fixture.0.join("run");
+    assert_eq!(
+        json(&run.join("plans/text/variant.json")),
+        serde_json::json!({"substitutions_allowed": false, "plans": false})
+    );
+    assert_eq!(
+        json(&run.join("plans/by-command/variant.json")),
+        serde_json::json!({"substitutions_allowed": true})
+    );
+    for workload in ["w1", "w2"] {
+        assert!(run
+            .join(format!("plans/from-file/{workload}.plan.json"))
+            .is_file());
+    }
+    assert!(run.join("plans/by-command/w1.plan.json").is_file());
+    assert!(!run.join("plans/by-command/w2.plan.json").exists());
+    assert_eq!(
+        json(&run.join("plans/by-command/w2.no-plan.json")),
+        serde_json::json!({"reason": "error: nothing to plan w2"})
+    );
+    assert!(run.join("plan-logs/by-command/w2.log").is_file());
+    for (cell, outcome) in [
+        ("w1__text", serde_json::json!("Ran")),
+        ("w1__from-file", serde_json::json!("Ran")),
+        ("w2__from-file", serde_json::json!("Ran")),
+        ("w1__by-command", serde_json::json!("Ran")),
+        (
+            "w2__by-command",
+            serde_json::json!({"NoPlan": {"reason": "error: nothing to plan w2"}}),
+        ),
+    ] {
+        let read = json(&run.join(format!("results/fake/{cell}.cell.json")));
+        if cfg!(target_os = "linux") || outcome != "Ran" {
+            assert_eq!(read["outcome"], outcome, "{cell}: {read}");
+        }
+    }
+    let lines = std::fs::read_to_string(run.join("command-lines.txt")).unwrap();
+    let lines: Vec<&str> = lines.lines().collect();
+    assert!(lines[1].starts_with("sh -c "), "{}", lines[1]);
+    assert!(lines.iter().any(|line| line.starts_with(
+        "approxbench system-bench periodic-queries "
+    ) && line.contains("--workload w2 --system fake --arm by-command --runs 1 --warmup-runs 0 --max-core-busy 1")));
+    assert!(lines
+        .last()
+        .unwrap()
+        .starts_with("approxbench system-bench periodic-report "));
+    assert!(run.join("summary.csv").is_file());
+
+    let again = fixture.approxbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    succeeded(&again);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(stderr.contains("keeping its plan"), "{stderr}");
+    assert!(stderr.contains("keeping"), "{stderr}");
+}
+
+#[test]
+fn a_periodic_comparison_whose_plans_cannot_be_made_is_refused_before_anything_runs() {
+    let fixture = Fixture::new("periodic-refused");
+    std::fs::create_dir_all(fixture.0.join("systems")).unwrap();
+    std::fs::write(
+        fixture.0.join("systems/backend.yaml"),
+        "adapter: asapquery-backend\nstarted_by: benchmark\nrecipe: backend.sh\nversion: {commit: x}\n\
+         placement: {listen_address: 127.0.0.1, ports: {http: 1}}\nsettings: {plan_file: \"{plan_file}\"}\n",
+    )
+    .unwrap();
+    for (arms, expected) in [
+        (
+            "  - system: fake\n    arm: a\n    plan: {source: command, command: [\"{planner}\"]}\n",
+            "no placeholder {planner}",
+        ),
+        (
+            "  - system: fake\n    arm: a\n    plan: {source: file}\n",
+            "source file needs file",
+        ),
+        (
+            "  - system: fake\n    arm: a\n    plan: {source: file, file: x}\n  - system: victoriametrics\n    arm: a\n",
+            "share plans/a/",
+        ),
+        (
+            "  - system: systems/backend.yaml\n    arm: a\n",
+            "give the arm a plan",
+        ),
+        (
+            "  - system: fake\n    arm: a\n    query_variant: approximate\n",
+            "only an arm of one-shot-queries",
+        ),
+        #[cfg(not(feature = "planeval"))]
+        (
+            "  - system: asapplanner-in-process\n    arm: exact\n",
+            "cargo build --release -p aqpbm-cli --features planeval",
+        ),
+        #[cfg(feature = "planeval")]
+        (
+            "  - system: asapplanner-in-process\n    arm: exact\n    options: {output: x}\n",
+            "system-bench run sets it",
+        ),
+    ] {
+        let comparison = fixture.periodic_comparison(&format!("{arms}  - system: fake\n    arm: text\n"));
+        let error = failure(&fixture.approxbench(&[comparison.to_str().unwrap()]));
+        assert!(error.contains(expected), "{arms}: {error}");
+    }
+    let one_shot = fixture.comparison("one-shot-queries", "");
+    let text = std::fs::read_to_string(&one_shot).unwrap().replacen(
+        "    arm: exact\n",
+        "    arm: exact\n    plan: {source: none}\n",
+        1,
+    );
+    std::fs::write(&one_shot, text).unwrap();
+    let error = failure(&fixture.approxbench(&[one_shot.to_str().unwrap()]));
+    assert!(error.contains("only an arm of periodic-queries"), "{error}");
+    assert!(!fixture.0.join("runs").exists());
+}
+
+#[test]
+fn every_shipped_comparison_file_reads() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    for entry in std::fs::read_dir(repository.join("comparisons")).unwrap() {
+        let path = entry.unwrap().path();
+        let output = Command::new(env!("CARGO_BIN_EXE_approxbench"))
+            .current_dir(&repository)
+            .args(["system-bench", "run"])
+            .arg(&path)
+            .args(["--only", "none/none"])
+            .output()
+            .unwrap();
+        let error = failure(&output);
+        let in_process = std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("system: asapplanner-in-process");
+        let expected = if in_process && !cfg!(feature = "planeval") {
+            "cargo build --release -p aqpbm-cli --features planeval"
+        } else {
+            "--only none/none: the comparison has no such arm"
+        };
+        assert!(error.contains(expected), "{}: {error}", path.display());
+    }
 }
