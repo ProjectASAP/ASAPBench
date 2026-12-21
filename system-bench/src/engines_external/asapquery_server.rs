@@ -16,6 +16,7 @@ use aqpbm_core::harness::engine::{
 use aqpbm_core::harness::protocol::Protocol;
 use aqpbm_core::harness::server_machines::ServerComponent;
 
+use super::server_cgroup::{check_cpu_and_memory, NOT_MEASURED};
 use super::victoriametrics_server::{ServerMetrics, VictoriaMetricsConnection};
 use crate::prometheus_api::query_text_arm::{
     ask_every_query, connection_writers, queries_to_ask, request_senders, samples_in_time_order,
@@ -245,6 +246,13 @@ pub struct AsapqueryOptions {
     pub asapquery_raw_store_cgroup_directory: Option<PathBuf>,
     #[arg(
         long,
+        value_parser = clap::builder::PossibleValuesParser::new([NOT_MEASURED]),
+        conflicts_with_all = ["asapquery_query_engine_cgroup_directory", "asapquery_raw_store_cgroup_directory"],
+        help = "not-measured: run without measuring the query engine's and the raw store's CPU and memory, which the result records; without both control group directories, the run fails unless this is given"
+    )]
+    pub cpu_and_memory: Option<String>,
+    #[arg(
+        long,
         default_value_t = 600,
         help = "How long one HTTP request to ASAPQuery may take, in seconds: a write or a query"
     )]
@@ -273,9 +281,12 @@ pub fn periodic_queries(
     };
     if protocol.warmup_runs + protocol.measured_runs != 1 {
         anyhow::bail!(
-            "engine asapquery keeps every sample written to it: run one arm per server start with --warmup 0 --runs 1"
+            "engine asapquery keeps every sample written to it: run one arm per server start with --warmup-runs 0 --runs 1"
         );
     }
+    let measured = options.asapquery_query_engine_cgroup_directory.is_some()
+        && options.asapquery_raw_store_cgroup_directory.is_some();
+    check_cpu_and_memory("asapquery", measured, matches)?;
     if options.write_connections == 0 {
         anyhow::bail!("--write-connections must be at least 1");
     }

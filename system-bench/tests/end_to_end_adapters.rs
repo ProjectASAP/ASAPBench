@@ -374,7 +374,7 @@ fn asapquery_writes_every_sample_to_its_engine_and_its_raw_store_and_asks_its_en
 }
 
 #[test]
-fn asapquery_needs_its_three_addresses_and_one_run_per_server_start() {
+fn asapquery_needs_its_three_addresses_a_cpu_and_memory_source_and_one_run_per_server_start() {
     let protocol = |runs| Protocol {
         warmup_runs: 0,
         measured_runs: runs,
@@ -389,14 +389,22 @@ fn asapquery_needs_its_three_addresses_and_one_run_per_server_start() {
         refused.to_string().contains("--asapquery-raw-store-url"),
         "{refused}"
     );
-    let all = periodic_options::<AsapqueryOptions>(&[
+    let addresses = [
         "--asapquery-url",
-        &url,
+        url.as_str(),
         "--asapquery-ingest-url",
-        &url,
+        url.as_str(),
         "--asapquery-raw-store-url",
-        &url,
-    ]);
+        url.as_str(),
+    ];
+    let unmeasured = periodic_options::<AsapqueryOptions>(&addresses);
+    let refused = asapquery_server::periodic_queries(&unmeasured, &protocol(1))
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("not-measured"), "{refused}");
+    let all = periodic_options::<AsapqueryOptions>(
+        &[&addresses[..], &["--cpu-and-memory", "not-measured"]].concat(),
+    );
     assert!(asapquery_server::periodic_queries(&all, &protocol(2)).is_err());
     assert!(asapquery_server::periodic_queries(&all, &protocol(1)).is_ok());
 }

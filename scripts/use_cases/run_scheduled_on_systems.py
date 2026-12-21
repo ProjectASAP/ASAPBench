@@ -343,7 +343,7 @@ def run_engine(args, engine, server, flags, workload, path, env):
            *flags, *scheduled_flags(args)]
     if server.cgroup_directory:
         cmd += ["--server-cgroup-directory", server.cgroup_directory]
-    elif "--victoriametrics-deployment" not in flags:
+    elif "--victoriametrics-deployment" not in flags and "--asapquery-query-engine-cgroup-directory" not in flags:
         cmd += ["--cpu-and-memory", "not-measured"]
     run(cmd, env=env)
     results = os.path.join(path, "results", engine)
