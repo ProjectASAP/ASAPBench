@@ -99,8 +99,8 @@ The use-case study has five use cases. In each one, an application makes decisio
 ```sh
 python3 scripts/use_cases/run_use_case_on_systems.py 5 \
     --approxbench target/release/approxbench \
-    --victoriametrics ~/victoriametrics/victoria-metrics-prod \
-    --backend-dir system-install/asapquery-backend/target/release
+    --reference systems/victoriametrics.yaml \
+    --candidate systems/asapquery-backend.yaml
 ```
 
 What to expect: one directory per arm under `target/grafana-data/on-systems/runs/` (use case 5 has 4 arms, one per error target), which the phase 3 Grafana dashboards read (`tools/grafana/run.sh --phase on-systems`). It also prints, per arm, how many queries the backend supports and how many failed. Use case 5 takes about 10 minutes.

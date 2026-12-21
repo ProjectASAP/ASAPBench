@@ -188,6 +188,32 @@ fn start_restart_and_stop_run_the_recipe_and_keep_the_deployment_record() {
 }
 
 #[test]
+fn a_server_flag_given_to_start_follows_the_system_files_flags() {
+    let fixture = Fixture::new("server-flag");
+    let system = fixture.system_file("");
+    let system = system.to_str().unwrap();
+    let skip = "--skip-listening-socket-check";
+    let error = failure(&fixture.approxbench(&["start", system, skip, "--server-flag=-d\ne"], &[]));
+    assert!(error.contains("holds a line break"), "{error}");
+    succeeded(&fixture.approxbench(
+        &[
+            "start",
+            system,
+            skip,
+            "--server-flag",
+            "--stream-start-ms=5",
+            "--server-flag=-e f",
+        ],
+        &[],
+    ));
+    assert_eq!(
+        fixture.log().last().unwrap(),
+        "up stub-postgresql 127.0.0.1 5999 -a -b c --stream-start-ms=5 -e f"
+    );
+    succeeded(&fixture.approxbench(&["stop", system], &[]));
+}
+
+#[test]
 fn a_started_system_that_is_not_the_stated_one_is_stopped() {
     let fixture = Fixture::new("checks");
     let skip = "--skip-listening-socket-check";

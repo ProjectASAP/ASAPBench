@@ -452,7 +452,7 @@ Three rules act on the answers. Each follows a real product:
 ```sh
 approxbench system-bench install systems/asapquery-backend.yaml
 python3 scripts/use_cases/run_use_case_on_systems.py 5 --arm noraw-ignore-eps0.01 --trials 2 \
-    --backend-dir system-install/asapquery-backend/target/release --victoriametrics <victoria-metrics v1.154.1 binary>
+    --candidate systems/asapquery-backend.yaml --reference systems/victoriametrics.yaml
 ```
 
 The first command builds ASAPQuery-backend. The second plans the queries with ASAPQuery-backend's planner (its `control_plane` program), starts each system as its own process, and writes a run directory for each system. The arm's `plans/<variant>/variant.json` is `{"substitutions_allowed": true, "plans": false}`: ASAPQuery-backend already got its plan when it started. Then the script calls, for each system:

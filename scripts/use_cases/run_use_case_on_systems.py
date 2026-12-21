@@ -6,8 +6,6 @@ import json
 import os
 import re
 import shutil
-import signal
-import socket
 import statistics
 import subprocess
 import sys
@@ -36,10 +34,10 @@ PLANNED = {"asapquery-backend"}
 NOT_MEASURED = "not measured"
 SPEC_ARM = "noraw"
 REFERENCE_ARM = "noraw"
-BACKEND_ENV = "ASAPQUERY_BACKEND_DIR"
-BACKEND_SYSTEM_FILE = os.path.join(REPO, "systems", "asapquery-backend.yaml")
+SYSTEM_FILES = {"victoriametrics": os.path.join(REPO, "systems", "victoriametrics.yaml"),
+                "asapquery-backend": os.path.join(REPO, "systems", "asapquery-backend.yaml")}
+DATA_DIRECTORIES = {"victoriametrics": "storage", "asapquery-backend": "views"}
 BACKEND_BINARIES = ("control_plane", "data_plane")
-READY_SECONDS = 60
 
 
 def raw_retained(arm):
@@ -106,12 +104,6 @@ def workload(spec, queries, max_error, failure_probability):
     }
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def directory_bytes(path):
     total = 0
     for root, _, files in os.walk(path):
@@ -128,56 +120,62 @@ def get(url, timeout=5):
         return response.status, response.read().decode()
 
 
-def own_cgroup_available():
-    if sys.platform != "linux" or not shutil.which("systemd-run"):
-        return False
-    probe = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "true"], capture_output=True)
-    return probe.returncode == 0
+def system_file_adapter(path):
+    with open(path) as f:
+        found = re.search(r"^adapter:[ \t]*[\"']?([A-Za-z0-9_-]+)[\"']?[ \t]*$", f.read(), re.M)
+    return found.group(1) if found else None
 
 
-class Server:
-    def __init__(self, name, cmd, ready_url, log, own_cgroup, slice_=None):
-        self.name, self.ready_url = name, ready_url
-        self.companions, self.data_directories = [], []
-        if own_cgroup:
-            cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect"] + \
-                ([f"--slice={slice_}"] if slice_ else []) + cmd
-        print("$ " + " ".join(cmd), file=sys.stderr)
-        self.log = open(log, "w")
-        self.started = time.monotonic()
-        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + READY_SECONDS
-        while True:
-            if self.proc.poll() is not None:
-                self.log.close()
-                with open(log) as f:
-                    tail = f.read()[-2000:]
-                raise RuntimeError(f"{name} exited with {self.proc.returncode} before it was ready: {tail}")
-            try:
-                if get(ready_url, timeout=1)[0] == 200:
-                    break
-            except (urllib.error.URLError, ConnectionError, OSError):
-                pass
-            if time.monotonic() > deadline:
-                self.proc.kill()
-                raise RuntimeError(f"{name} was not ready within {READY_SECONDS} s")
-            time.sleep(0.1)
-        self.cgroup_directory = self.cgroup_of(self.proc.pid) if own_cgroup else None
+def recipe_output(lines):
+    end = next((at for at in range(len(lines) - 1, -1, -1) if lines[at].startswith("Error: ")), len(lines))
+    told = [line for line in lines[:end] if line.strip()] or lines
+    return "\n".join(told[-20:])
 
-    @staticmethod
-    def cgroup_of(pid):
-        with open(f"/proc/{pid}/cgroup") as f:
-            for line in f:
-                if line.startswith("0::"):
-                    return "/sys/fs/cgroup" + line[3:].strip()
-        raise RuntimeError(f"process {pid} is in no cgroup v2 group")
+
+def system_bench(args, verb, name, *flags):
+    cmd = [args.approxbench, "system-bench", verb, args.system_files[name], *flags]
+    print("$ " + " ".join(cmd), file=sys.stderr)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    lines = []
+    for line in proc.stderr:
+        sys.stderr.write(line)
+        lines.append(line.rstrip("\n"))
+    printed = proc.stdout.read().strip().splitlines()
+    if proc.wait() != 0:
+        raise RuntimeError(f"approxbench system-bench {verb} {args.system_files[name]} exited with "
+                           f"{proc.returncode}: {recipe_output(lines)}")
+    return printed[-1] if printed else None
+
+
+class StartedSystem:
+    def __init__(self, args, name, record_path):
+        self.args, self.name = args, name
+        self.record = read_json(record_path)
+
+    def data_directory(self):
+        if "url" not in self.record["reach"]:
+            return None
+        return os.path.join(self.record["state_directory"], DATA_DIRECTORIES[self.name])
 
     def stop(self):
-        self.proc.send_signal(signal.SIGTERM)
-        self.proc.wait()
-        self.log.close()
-        for companion in self.companions:
-            companion.stop()
+        system_bench(self.args, "stop", self.name)
+
+
+def start_system(args, name, plan_file=None, flags=()):
+    options = (["--plan-file", plan_file] if plan_file else []) + [f"--server-flag={flag}" for flag in flags]
+    return StartedSystem(args, name, system_bench(args, "start", name, *options))
+
+
+def installed_backend(args):
+    return os.path.join(system_bench(args, "install", "asapquery-backend"), "target", "release")
+
+
+def kept_or_deleted(args, data, kept_as):
+    if args.keep_data and os.path.exists(data):
+        shutil.rmtree(kept_as, ignore_errors=True)
+        shutil.move(data, kept_as)
+    else:
+        shutil.rmtree(data, ignore_errors=True)
 
 
 def use_case_label(spec):
@@ -222,14 +220,10 @@ def interval_groups(name, queries):
     return [(f"{name}-every-{interval}ms", members) for interval, members in by_interval.items()]
 
 
-def benchmark_external(args, engine, path, flags, server):
-    cmd = [args.approxbench, "system-bench", "periodic-queries", "--run-directory", path, "--system", engine,
-           "--warmup-runs", "0", "--runs", "1", "--max-core-busy", str(args.max_core_busy),
-           "--data-root", args.data_root] + flags
-    if server.cgroup_directory:
-        cmd += ["--server-cgroup-directory", server.cgroup_directory]
-    elif "--victoriametrics-deployment" not in flags:
-        cmd += ["--cpu-and-memory", "not-measured"]
+def benchmark_external(args, engine, path):
+    cmd = [args.approxbench, "system-bench", "periodic-queries", "--run-directory", path, "--system",
+           args.system_files[engine], "--warmup-runs", "0", "--runs", "1", "--max-core-busy", str(args.max_core_busy),
+           "--data-root", args.data_root]
     if args.speed is not None:
         cmd += ["--speed", str(args.speed)]
     print("$ " + " ".join(cmd), file=sys.stderr)
@@ -725,12 +719,6 @@ def backend_commit(backend_dir):
     return proc.stdout.strip() or None
 
 
-def pinned_backend_commit():
-    with open(BACKEND_SYSTEM_FILE) as f:
-        found = re.search(r"^\s*commit: ([0-9a-f]{40})$", f.read(), re.M)
-    return found.group(1) if found else None
-
-
 def backend_rev(backend_dir):
     repo = backend_source(backend_dir)
     commit = backend_commit(backend_dir)
@@ -743,58 +731,21 @@ def backend_rev(backend_dir):
     return (commit[:8] if commit else None), pin
 
 
-def check_backend_pin(parser, args):
-    if BACKEND not in (NAMES[args.reference], NAMES[args.candidate]):
-        return
-    unrecorded = recorded_build(args.backend_dir)[1]
-    if unrecorded:
-        parser.error(f"{os.path.join(args.backend_dir, unrecorded[0])} is not the {unrecorded[0]} "
-                     f"{backend_build_record(args.backend_dir)} records: build it again with "
-                     "approxbench system-bench install systems/asapquery-backend.yaml and pass --backend-dir "
-                     "<its install directory>/target/release")
-    pinned, commit = pinned_backend_commit(), backend_commit(args.backend_dir)
-    accepted = getattr(args, "accept_backend_commit", None)
-    if commit is None:
-        print(f"cannot tell which commit the {BACKEND} in {args.backend_dir} is; this script writes the planner "
-              f"input of {pinned[:8]}, the commit systems/asapquery-backend.yaml pins", file=sys.stderr)
-    elif commit != pinned and accepted and commit.startswith(accepted.lower()):
-        print(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, accepted by --accept-backend-commit; this script "
-              f"writes the planner input of {pinned[:8]}", file=sys.stderr)
-    elif commit != pinned:
-        parser.error(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, but this script writes the planner input "
-                     f"of {pinned[:8]}: build it with approxbench system-bench install systems/asapquery-backend.yaml "
-                     f"and pass --backend-dir <its install directory>/target/release, or accept {commit[:8]} with "
-                     "--accept-backend-commit")
+def start_backend(args, spec, plan):
+    return start_system(args, "asapquery-backend", plan, [f"--stream-start-ms={spec['start_ms']}",
+                                                          *(getattr(args, "backend_flag", None) or [])])
 
 
-def backend_pin_fields(args):
-    if not getattr(args, "accept_backend_commit", None):
-        return {}
-    return {"backend_rev_accepted": args.accept_backend_commit, "backend_pinned_rev": pinned_backend_commit()[:8]}
-
-
-def default_backend_dir():
-    return os.environ.get(BACKEND_ENV) or os.path.join(os.path.dirname(REPO), "ASAPQuery-backend", "target",
-                                                       "release")
-
-
-def start_victoriametrics(args, workdir, name, slice_=None):
-    data = os.path.join(workdir, f"{name}-data")
-    shutil.rmtree(data, ignore_errors=True)
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
-    server = Server(VICTORIAMETRICS, [args.victoriametrics, f"-storageDataPath={data}", "-retentionPeriod=100y",
-                                      f"-httpListenAddr=127.0.0.1:{port}", "-loggerLevel=ERROR",
-                                      *(getattr(args, "victoriametrics_flag", None) or [])],
-                    url + "/health", os.path.join(workdir, f"{name}.log"), args.own_cgroup, slice_)
-    return server, ["--victoriametrics-url", url], data
-
-
-class ClusterTarget:
-    cgroup_directory = None
-
-    def stop(self):
-        pass
+def victoriametrics_reference(args):
+    server = start_system(args, "victoriametrics", getattr(args, "victoriametrics_flag", None) or [])
+    reach = server.record["reach"]
+    if "deployment" not in reach:
+        return server, server.data_directory(), reach["url"]
+    try:
+        return server, None, cluster_select_base(reach["deployment"])
+    except BaseException:
+        server.stop()
+        raise
 
 
 def cluster_select_base(path, scope=None):
@@ -807,43 +758,6 @@ def cluster_select_base(path, scope=None):
     if entry is None:
         raise SystemExit(f"{path}: no select entry point answers scope {scope}")
     return f"{entry['url'].rstrip('/')}/select/{deployment.get('tenant', 0)}/prometheus"
-
-
-def victoriametrics_reference(args, workdir, name):
-    deployment = getattr(args, "victoriametrics_deployment", None)
-    if deployment:
-        return ClusterTarget(), ["--victoriametrics-deployment", deployment], None, cluster_select_base(deployment)
-    server, flags, data = start_victoriametrics(args, workdir, name)
-    return server, flags, data, flags[1]
-
-
-def start_backend(args, workdir, name, spec, plan, raw_store=False):
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
-    views = os.path.join(workdir, f"{name}-views")
-    shutil.rmtree(views, ignore_errors=True)
-    slice_ = f"asapbenchrawstore{port}.slice" if raw_store and args.own_cgroup else None
-    store = None
-    if raw_store:
-        store, store_flags, store_data = start_victoriametrics(args, workdir, f"{name}-raw-store", slice_)
-        forward = ["--raw-store-url", store_flags[1]]
-    else:
-        forward = ["--no-forward"]
-    try:
-        server = Server(BACKEND, [os.path.join(args.backend_dir, "data_plane"), "--plan", plan, *forward,
-                                  "--stream-start-ms", str(spec["start_ms"]), "--listen", f"127.0.0.1:{port}",
-                                  "--view-dir", views, *(getattr(args, "backend_flag", None) or [])],
-                        url + "/-/ready", os.path.join(workdir, f"{name}-data-plane.log"), args.own_cgroup, slice_)
-    except RuntimeError:
-        if store:
-            store.stop()
-        raise
-    if store:
-        server.companions.append(store)
-        server.data_directories.append(store_data)
-        if server.cgroup_directory:
-            server.cgroup_directory = os.path.dirname(server.cgroup_directory)
-    return server, ["--asapquery-backend-url", url], views
 
 
 def victoriametrics_text(query):
@@ -871,21 +785,20 @@ def refused_queries(url, queries, at_ms):
 def victoriametrics_cells(args, engine, workdir, name, spec, queries, alone=False):
     path = os.path.join(workdir, f"{name}-run")
     shutil.rmtree(path, ignore_errors=True)
-    server, flags, data, query_base = victoriametrics_reference(args, workdir, name)
+    server, data, query_base = victoriametrics_reference(args)
     try:
         refused = {} if alone else refused_queries(query_base, queries, spec.get("start_ms", 0))
         asked = [q for q in queries if q["id"] not in refused]
         groups = [(q["id"], [q]) for q in asked] if alone else interval_groups(name, asked)
         workloads = workloads_directory(path, spec, groups, "query-text") if asked else []
         if asked:
-            benchmark_external(args, engine, path, flags, server)
+            benchmark_external(args, engine, path)
         disk = directory_bytes(data) if data else None
     finally:
         server.stop()
     if data:
         disk = max(disk, directory_bytes(data))
-        if not args.keep_data:
-            shutil.rmtree(data, ignore_errors=True)
+        kept_or_deleted(args, data, os.path.join(workdir, f"{name}-data"))
     cells = [(members, cell_of(path, engine, workload_, "query-text")) for workload_, members in workloads]
     return refused, cells, disk, engine_run_record(path, engine)
 
@@ -921,20 +834,18 @@ def run_unplanned(args, system, spec_path, spec, workdir, truth_path):
     return document, summary
 
 
-def backend_cell(args, system, spec, planned, queries, name, workdir, raw_store=False):
+def backend_cell(args, system, spec, planned, queries, name, workdir):
     path = os.path.join(workdir, f"{name}-run")
     workload_ = run_directory(path, spec, queries, name, name)
-    server, flags, views = start_backend(args, workdir, name, spec, planned, raw_store=raw_store)
-    directories = [views] + getattr(server, "data_directories", [])
+    server = start_backend(args, spec, planned)
+    views = server.data_directory()
     try:
-        benchmark_external(args, system, path, flags, server)
-        disk = sum(map(directory_bytes, directories))
+        benchmark_external(args, system, path)
+        disk = directory_bytes(views)
     finally:
         server.stop()
-    disk = max(disk, sum(map(directory_bytes, directories)))
-    if not args.keep_data:
-        for directory in directories:
-            shutil.rmtree(directory, ignore_errors=True)
+    disk = max(disk, directory_bytes(views))
+    kept_or_deleted(args, views, os.path.join(workdir, f"{name}-views"))
     return cell_of(path, system, workload_, name), disk, engine_run_record(path, system)
 
 
@@ -943,11 +854,11 @@ def data_plane_refusal(refused):
     return f"the data plane did not start with the plan: {lines[-1] if lines else refused}"
 
 
-def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path, raw_store=False):
+def run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path):
     cells, together, disk, record = [], [], 0, None
     for part, queries in interval_groups(name, members):
         try:
-            outcome, used, record = backend_cell(args, system, spec, planned, queries, part, workdir, raw_store)
+            outcome, used, record = backend_cell(args, system, spec, planned, queries, part, workdir)
         except RuntimeError as refused:
             return None, data_plane_refusal(refused)
         disk = max(disk, used)
@@ -958,7 +869,7 @@ def run_group(args, system, spec_path, spec, planned, members, name, workdir, ex
         for q in queries:
             try:
                 outcome, used, record = backend_cell(args, system, spec, planned, [q],
-                                                     f"{part}-query-{workload_name(q['id'])}", workdir, raw_store)
+                                                     f"{part}-query-{workload_name(q['id'])}", workdir)
             except RuntimeError as refused:
                 outcome, used = (None, {"failed": data_plane_refusal(refused)}), 0
             disk = max(disk, used)
@@ -1027,8 +938,7 @@ def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     ran, installed = [], []
     for planned, plan, members in groups:
         name = arm if len(groups) == 1 else f"{arm}-{workload_name(members[0]['id'])}"
-        asked, summary = run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path,
-                                   raw_retained(arm) and args.forward_unplanned_queries)
+        asked, summary = run_group(args, system, spec_path, spec, planned, members, name, workdir, exact_path)
         if asked is None:
             for q in members:
                 unsupported[q["id"]] = summary
@@ -1116,13 +1026,7 @@ def arm_details(args, arm):
                 "ignore_guarantees": False}
     return {"max_error": in_process.max_error_of(arm), "failure_probability": 0.01,
             "raw_data_retained": raw_retained(arm), "ignore_guarantees": "ignore" in arm.split("-"),
-            "raw_store": raw_store_of(args, arm)}
-
-
-def raw_store_of(args, arm):
-    if args.candidate not in PLANNED or not raw_retained(arm) or not args.forward_unplanned_queries:
-        return None
-    return f"{VICTORIAMETRICS} {os.path.basename(args.victoriametrics)}"
+            "raw_store": None}
 
 
 def write_mode(args):
@@ -1181,8 +1085,8 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             "queries": len(spec["queries"]),
             f"supported by {names[1]}": sum(r[names[1]]["supported"] for r in queries.values()),
             f"{names[1]} deployment": {"raw_data_retained": arm_details(args, arm)["raw_data_retained"],
-                                       "forwards queries": raw_store_of(args, arm) is not None,
-                                       "raw store": raw_store_of(args, arm),
+                                       "forwards queries": False,
+                                       "raw store": None,
                                        "accuracy requirement": None if arm_details(args, arm)["max_error"] is None
                                        else {"max_error": in_process.max_error_of(arm),
                                              "failure_probability": 0.01}},
@@ -1191,7 +1095,6 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             "planner_rev": planner_pin,
             **harness_fields(approx, reference),
             "backend_rev": rev,
-            **backend_pin_fields(args),
             "systems": {names[0]: reference_summary, names[1]: candidate_summary},
             "cost comparison": cost_comparison(names, (reference, approx),
                                                (reference_summary, candidate_summary)),
@@ -1206,6 +1109,23 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
             [out], leaderboard_catalog.load_texts()))
 
 
+def system_files(parser, args):
+    files = {}
+    for role in ("reference", "candidate"):
+        path = os.path.abspath(getattr(args, role))
+        if not os.path.isfile(path):
+            parser.error(f"--{role}: no system file {path}")
+        adapter = system_file_adapter(path)
+        if adapter not in NAMES:
+            parser.error(f"--{role}: {path} is a system file of {adapter or 'no adapter'}; this script runs "
+                         f"{' and '.join(NAMES)}")
+        if adapter in files:
+            parser.error("--reference and --candidate name the same system")
+        files[adapter] = path
+        setattr(args, role, adapter)
+    return files
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Run a use case on a reference system, by default VictoriaMetrics, which keeps every raw "
@@ -1215,29 +1135,18 @@ def main(argv=None):
     parser.add_argument("use_case", nargs="?", choices=sorted(in_process.USE_CASES))
     parser.add_argument("--workload", help="run this workload file instead of a use case; the reference system's answers "
                                        "are the reference")
-    parser.add_argument("--reference", choices=sorted(NAMES), default="victoriametrics",
-                        help="the system whose answers are the exact arm")
-    parser.add_argument("--candidate", choices=sorted(NAMES), default="asapquery-backend",
-                        help="the system whose answers are the approx arm; asapquery-backend is planned per arm")
+    parser.add_argument("--reference", metavar="SYSTEM_FILE", default=SYSTEM_FILES["victoriametrics"],
+                        help="the system file of the system whose answers are the exact arm, a VictoriaMetrics "
+                             "(such as systems/victoriametrics-cluster.yaml, whose select entry point that lists no "
+                             f"scopes answers the queries) or {BACKEND} one; started with approxbench system-bench "
+                             "start and stopped after each run; default systems/victoriametrics.yaml")
+    parser.add_argument("--candidate", metavar="SYSTEM_FILE", default=SYSTEM_FILES["asapquery-backend"],
+                        help="the system file of the system whose answers are the approx arm; a "
+                             f"{BACKEND} is planned per arm with the control_plane approxbench system-bench install "
+                             "builds from its file; default systems/asapquery-backend.yaml")
     parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
                         help="the approxbench binary, built with --features planeval; default $APPROXBENCH, else "
                              "approxbench on PATH")
-    parser.add_argument("--backend-dir", default=default_backend_dir(),
-                        help=f"directory with {BACKEND}'s control_plane and data_plane binaries, built from the "
-                             "commit systems/asapquery-backend.yaml pins (approxbench system-bench install writes them "
-                             "to <install directory>/target/release); default "
-                             f"${BACKEND_ENV}, else ../ASAPQuery-backend/target/release beside this repository")
-    parser.add_argument("--accept-backend-commit", metavar="COMMIT",
-                        help=f"run a {BACKEND} built from this commit (a prefix of its hash, at least 8 characters) "
-                             "although systems/asapquery-backend.yaml pins another; the output records "
-                             "both; default refuses any commit but the pinned one")
-    parser.add_argument("--victoriametrics", default=shutil.which("victoria-metrics") or "victoria-metrics")
-    parser.add_argument("--victoriametrics-deployment", metavar="FILE",
-                        help=f"run {VICTORIAMETRICS} as the cluster this deployment file describes (as "
-                             "approxbench system-bench start systems/victoriametrics-cluster.yaml writes it, as "
-                             "<state directory>/cluster.json) instead of starting a "
-                             "single-node server; its select entry point that lists no scopes answers the queries; "
-                             "default a single-node server on this host")
     parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "on-systems"))
     parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "systems"))
     parser.add_argument("--arm", action="append", help="repeatable; default every arm of the use case that keeps "
@@ -1252,13 +1161,10 @@ def main(argv=None):
                         help="read the use case's recorded data from --data-root, as run_use_case.py does")
     parser.add_argument("--data-root", default=data_root.default(),
                         help=f"default ${data_root.ENV}, else datasets/ in the current directory")
-    parser.add_argument("--forward-unplanned-queries", action="store_true",
-                        help=f"give {BACKEND} a {VICTORIAMETRICS} raw store for arms that keep raw samples: the "
-                             "data plane copies its writes there and forwards the queries its plan does not answer; "
-                             "default runs those arms with --no-forward, and the data plane keeps the raw samples "
-                             "itself")
     parser.add_argument("--keep-data", action="store_true",
-                        help=f"keep {VICTORIAMETRICS}'s data directory and {BACKEND}'s view directories")
+                        help=f"move {VICTORIAMETRICS}'s data directory and {BACKEND}'s view directory out of the "
+                             "system's state directory into the run's directory after each run, as <name>-data and "
+                             "<name>-views; default deletes them")
     parser.add_argument("--joint-plan-timeout", type=float, default=1800, metavar="SECONDS",
                         help=f"how long {BACKEND}'s control_plane may take to plan several queries together; past "
                              "it the queries plan alone, one instance each [1800]")
@@ -1270,17 +1176,9 @@ def main(argv=None):
         parser.error("--trials must be at least 1")
     if (args.use_case is None) == (args.workload is None):
         parser.error("give either a use case or --workload")
-    if args.reference == args.candidate:
-        parser.error("--reference and --candidate name the same system")
-    if args.accept_backend_commit is not None and not re.fullmatch(r"[0-9a-fA-F]{8,40}",
-                                                                  args.accept_backend_commit):
-        parser.error("--accept-backend-commit needs 8 to 40 hexadecimal characters of a commit hash")
-    check_backend_pin(parser, args)
-    args.own_cgroup = own_cgroup_available()
-    if not args.own_cgroup:
-        print("the servers run without a cgroup v2 group of their own (systemd-run --user is not available "
-              "here), so their CPU and memory are not measured", file=sys.stderr)
+    args.system_files = system_files(parser, args)
     if args.workload:
+        args.backend_dir = installed_backend(args)
         run_spec(args)
         return
     case = in_process.USE_CASES[args.use_case]
@@ -1308,6 +1206,7 @@ def main(argv=None):
     workdir = os.path.join(args.runs_root, run_prefix)
     os.makedirs(workdir, exist_ok=True)
 
+    args.backend_dir = installed_backend(args)
     truth_path = os.path.join(workdir, "truth.json")
     truth = in_process.run_binary(args.approxbench, spec_path, truth_path,
                                   case.get("planeval_flags", []) + ["--data-root", args.data_root]
@@ -1350,7 +1249,6 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
             "planner_rev": planner_pin,
             **harness_fields(approx, reference),
             "backend_rev": rev,
-            **backend_pin_fields(args),
             "dashboard": case["dashboard"],
             "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in spec["queries"]},
             "write mode": write_mode(args),
