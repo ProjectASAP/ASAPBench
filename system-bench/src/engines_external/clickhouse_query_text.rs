@@ -211,7 +211,7 @@ impl OneShotQueryEngine for ClickHouseQueryTextEngine {
 
     fn run_query(&mut self, sql: &str) -> Result<QueryRun, EngineError> {
         let query_id = format!(
-            "approxbench-{}-{}",
+            "asapbench-{}-{}",
             std::process::id(),
             QUERY_COUNT.fetch_add(1, Ordering::Relaxed)
         );

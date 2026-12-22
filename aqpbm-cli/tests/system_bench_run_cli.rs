@@ -8,7 +8,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new(test: &str) -> Fixture {
         let root =
-            std::env::temp_dir().join(format!("approxbench-run-{}-{test}", std::process::id()));
+            std::env::temp_dir().join(format!("asapbench-run-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let tree = r#"[{"tree": {"error": false, "statements": [{"node": {"type": "SELECT_NODE", "modifiers": [], "select_list": [{"class": "COLUMN_REF", "type": "COLUMN_REF", "alias": "", "query_location": 7, "column_names": ["k"]}, {"class": "FUNCTION", "type": "FUNCTION", "alias": "", "query_location": 10, "function_name": "sum", "children": []}], "group_expressions": [{"class": "COLUMN_REF", "type": "COLUMN_REF", "alias": "", "query_location": 40, "column_names": ["k"]}], "group_sets": [[0]], "aggregate_handling": "STANDARD_HANDLING"}}]}}]"#;
@@ -82,8 +82,8 @@ impl Fixture {
         path
     }
 
-    fn approxbench(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_approxbench"))
+    fn asapbench(&self, arguments: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_asapbench"))
             .current_dir(&self.0)
             .arg("system-bench")
             .arg("run")
@@ -121,7 +121,7 @@ fn json(path: &Path) -> serde_json::Value {
 fn run_creates_the_run_directory_runs_the_kept_arms_and_reports() {
     let fixture = Fixture::new("runs");
     let comparison = fixture.comparison("one-shot-queries", "");
-    let output = fixture.approxbench(&[
+    let output = fixture.asapbench(&[
         comparison.to_str().unwrap(),
         "--only",
         "duckdb/exact,duckdb/approximate",
@@ -166,20 +166,20 @@ fn run_creates_the_run_directory_runs_the_kept_arms_and_reports() {
     let lines: Vec<&str> = lines.lines().collect();
     assert_eq!(lines.len(), 4, "{lines:?}");
     assert!(lines[0].contains(" system-bench run "), "{}", lines[0]);
-    assert!(lines[1].starts_with("approxbench system-bench one-shot-queries "));
+    assert!(lines[1].starts_with("asapbench system-bench one-shot-queries "));
     assert!(lines[1].contains(&format!(
         "--duckdb-database={}/events.duckdb",
         run.display()
     )));
     assert!(lines[2].contains("--runs 1 --query-variant approximate"));
     assert!(lines[2].contains("--duckdb-threads=2"));
-    assert!(lines[3].starts_with("approxbench system-bench one-shot-report "));
+    assert!(lines[3].starts_with("asapbench system-bench one-shot-report "));
     assert!(lines[3].ends_with("--truth duckdb/exact --baseline duckdb/exact"));
     let summary = std::fs::read_to_string(run.join("one-shot-summary.csv")).unwrap();
     assert_eq!(summary.lines().count(), 4, "{summary}");
     assert!(stdout.contains("Accuracy against duckdb/exact"), "{stdout}");
 
-    let again = fixture.approxbench(&[
+    let again = fixture.asapbench(&[
         comparison.to_str().unwrap(),
         "--only",
         "duckdb/exact,duckdb/approximate",
@@ -188,7 +188,7 @@ fn run_creates_the_run_directory_runs_the_kept_arms_and_reports() {
     ]);
     succeeded(&again);
     assert!(String::from_utf8_lossy(&again.stderr).contains("keeping"));
-    let different = fixture.approxbench(&[
+    let different = fixture.asapbench(&[
         comparison.to_str().unwrap(),
         "--run-directory",
         run.to_str().unwrap(),
@@ -200,7 +200,7 @@ fn run_creates_the_run_directory_runs_the_kept_arms_and_reports() {
 fn settings_on_the_command_line_replace_fields_of_the_comparison_file() {
     let fixture = Fixture::new("settings");
     let comparison = fixture.comparison("one-shot-queries", "");
-    let output = fixture.approxbench(&[
+    let output = fixture.asapbench(&[
         comparison.to_str().unwrap(),
         "--only",
         "duckdb/total-only",
@@ -228,13 +228,13 @@ fn settings_on_the_command_line_replace_fields_of_the_comparison_file() {
 fn a_comparison_run_cannot_take_is_refused_before_anything_runs() {
     let fixture = Fixture::new("refused");
     let periodic = fixture.comparison("periodic-queries", "");
-    let error = failure(&fixture.approxbench(&[periodic.to_str().unwrap()]));
+    let error = failure(&fixture.asapbench(&[periodic.to_str().unwrap()]));
     assert!(
         error.contains("baselines: only a comparison of one-shot-queries has it"),
         "{error}"
     );
     let foreign = fixture.comparison("one-shot-queries", ", druid_url: http://127.0.0.1:8888");
-    let error = failure(&fixture.approxbench(&[foreign.to_str().unwrap()]));
+    let error = failure(&fixture.asapbench(&[foreign.to_str().unwrap()]));
     assert!(error.contains("duckdb has no option druid_url"), "{error}");
     assert!(error.contains("duckdb_database"), "{error}");
     let comparison = fixture.comparison("one-shot-queries", "");
@@ -251,9 +251,8 @@ fn a_comparison_run_cannot_take_is_refused_before_anything_runs() {
         (&["--set", "arms=none"][..], "holds a list or a section"),
         (&["--set", "speed=2"][..], "unknown field `speed`"),
     ] {
-        let error = failure(
-            &fixture.approxbench(&[&[comparison.to_str().unwrap()][..], arguments].concat()),
-        );
+        let error =
+            failure(&fixture.asapbench(&[&[comparison.to_str().unwrap()][..], arguments].concat()));
         assert!(error.contains(expected), "{arguments:?}: {error}");
     }
     assert!(!fixture.0.join("runs").exists());
@@ -289,7 +288,7 @@ fn an_arm_takes_its_system_from_a_system_file_and_its_own_options_after_it() {
         ),
     )
     .unwrap();
-    let output = fixture.approxbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    let output = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
     succeeded(&output);
     let run = fixture.0.join("run");
     let resolved = json(&run.join("comparison.json"));
@@ -313,7 +312,7 @@ fn an_arm_takes_its_system_from_a_system_file_and_its_own_options_after_it() {
         "adapter: duckdb\nstarted_by: adapter\noptions: {druid_url: http://127.0.0.1:8888}\n",
     )
     .unwrap();
-    let error = failure(&fixture.approxbench(&[comparison.to_str().unwrap()]));
+    let error = failure(&fixture.asapbench(&[comparison.to_str().unwrap()]));
     assert!(
         error.contains("system file") && error.contains("duckdb has no option druid_url"),
         "{error}"
@@ -414,7 +413,7 @@ impl Fixture {
 fn a_periodic_comparison_makes_every_arms_plans_then_runs_each_cell_and_reports() {
     let fixture = Fixture::new("periodic");
     let comparison = fixture.periodic_comparison(PERIODIC_ARMS);
-    let output = fixture.approxbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    let output = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
     succeeded(&output);
     let run = fixture.0.join("run");
     assert_eq!(
@@ -456,15 +455,15 @@ fn a_periodic_comparison_makes_every_arms_plans_then_runs_each_cell_and_reports(
     let lines: Vec<&str> = lines.lines().collect();
     assert!(lines[1].starts_with("sh -c "), "{}", lines[1]);
     assert!(lines.iter().any(|line| line.starts_with(
-        "approxbench system-bench periodic-queries "
+        "asapbench system-bench periodic-queries "
     ) && line.contains("--workload w2 --system fake --arm by-command --runs 1 --warmup-runs 0 --max-core-busy 1")));
     assert!(lines
         .last()
         .unwrap()
-        .starts_with("approxbench system-bench periodic-report "));
+        .starts_with("asapbench system-bench periodic-report "));
     assert!(run.join("summary.csv").is_file());
 
-    let again = fixture.approxbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    let again = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
     succeeded(&again);
     let stderr = String::from_utf8_lossy(&again.stderr);
     assert!(stderr.contains("keeping its plan"), "{stderr}");
@@ -514,7 +513,7 @@ fn a_periodic_comparison_whose_plans_cannot_be_made_is_refused_before_anything_r
         ),
     ] {
         let comparison = fixture.periodic_comparison(&format!("{arms}  - system: fake\n    arm: text\n"));
-        let error = failure(&fixture.approxbench(&[comparison.to_str().unwrap()]));
+        let error = failure(&fixture.asapbench(&[comparison.to_str().unwrap()]));
         assert!(error.contains(expected), "{arms}: {error}");
     }
     let one_shot = fixture.comparison("one-shot-queries", "");
@@ -524,7 +523,7 @@ fn a_periodic_comparison_whose_plans_cannot_be_made_is_refused_before_anything_r
         1,
     );
     std::fs::write(&one_shot, text).unwrap();
-    let error = failure(&fixture.approxbench(&[one_shot.to_str().unwrap()]));
+    let error = failure(&fixture.asapbench(&[one_shot.to_str().unwrap()]));
     assert!(error.contains("only an arm of periodic-queries"), "{error}");
     assert!(!fixture.0.join("runs").exists());
 }
@@ -534,7 +533,7 @@ fn every_shipped_comparison_file_reads() {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     for entry in std::fs::read_dir(repository.join("comparisons")).unwrap() {
         let path = entry.unwrap().path();
-        let output = Command::new(env!("CARGO_BIN_EXE_approxbench"))
+        let output = Command::new(env!("CARGO_BIN_EXE_asapbench"))
             .current_dir(&repository)
             .args(["system-bench", "run"])
             .arg(&path)

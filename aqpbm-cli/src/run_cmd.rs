@@ -28,7 +28,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement (one-shot-queries or periodic-queries), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an approxbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries or periodic-queries), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -67,7 +67,7 @@ pub struct RunArgs {
     pub memory_type: Option<String>,
     #[arg(
         long,
-        help = "Leave the system the run started last (started_by: benchmark) running after the run, also when the run fails; a started system is still stopped before the next one starts. Stop it with approxbench system-bench stop <system file>"
+        help = "Leave the system the run started last (started_by: benchmark) running after the run, also when the run fails; a started system is still stopped before the next one starts. Stop it with asapbench system-bench stop <system file>"
     )]
     pub keep_running: bool,
     #[arg(
@@ -347,7 +347,7 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
         Measurement::OneShotQueries => false,
         Measurement::PeriodicQueries => true,
         Measurement::WriteThroughput => bail!(
-            "system-bench run reads comparisons of one-shot-queries and periodic-queries; for write-throughput run approxbench system-bench write-throughput on each system"
+            "system-bench run reads comparisons of one-shot-queries and periodic-queries; for write-throughput run asapbench system-bench write-throughput on each system"
         ),
     };
     if comparison.name.is_empty()
@@ -594,7 +594,7 @@ fn check_in_process_arm(arm: &Arm) -> Result<()> {
 #[cfg(not(feature = "planeval"))]
 fn check_in_process_arm(_arm: &Arm) -> Result<()> {
     bail!(
-        "{IN_PROCESS_SYSTEM} plans and runs each query in this process with ASAPPlanner, and this approxbench was built without it; build it with the planeval feature: cargo build --release -p aqpbm-cli --features planeval"
+        "{IN_PROCESS_SYSTEM} plans and runs each query in this process with ASAPPlanner, and this asapbench was built without it; build it with the planeval feature: cargo build --release -p aqpbm-cli --features planeval"
     )
 }
 
@@ -727,7 +727,7 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
         Some(system) if args.keep_running => {
             system.keep_running();
             eprintln!(
-                "{} keeps running; stop it with: approxbench system-bench stop {}",
+                "{} keeps running; stop it with: asapbench system-bench stop {}",
                 system.name,
                 system.path.display()
             );
@@ -750,7 +750,7 @@ fn periodic_report(run: &Path, comparison: &Comparison) -> Result<()> {
     }
     let Some(truth) = &comparison.truth else {
         eprintln!(
-            "no truth, so no report; report with: approxbench system-bench periodic-report --run-directory {} --truth <declared or system/arm>",
+            "no truth, so no report; report with: asapbench system-bench periodic-report --run-directory {} --truth <declared or system/arm>",
             run.display()
         );
         return Ok(());
@@ -1310,7 +1310,7 @@ fn parse_step<T: Parser>(step: &[String]) -> Result<T> {
 }
 
 fn step_command_line(step: &[String]) -> Vec<String> {
-    ["approxbench", "system-bench"]
+    ["asapbench", "system-bench"]
         .into_iter()
         .map(String::from)
         .chain(step.iter().cloned())
