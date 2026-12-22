@@ -22,15 +22,15 @@ data_dir=$ASAPBENCH_STATE_DIRECTORY
 
 built() {
   local source=$build_dir/source
-  [ -d "$source/.git" ] || { echo "no build in $build_dir; run: approxbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
+  [ -d "$source/.git" ] || { echo "no build in $build_dir; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
   [ "$(git -C "$source" rev-parse HEAD)" = "$commit" ] \
-    || { echo "$source is not at $commit; run: approxbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
+    || { echo "$source is not at $commit; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
   [ -f "$build_dir/build.txt" ] && [ "$(sed -n 's/^commit //p' "$build_dir/build.txt")" = "$commit" ] \
-    || { echo "$build_dir has no finished build of $commit; run: approxbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
+    || { echo "$build_dir has no finished build of $commit; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
   for binary in control_plane data_plane; do
-    [ -x "$build_dir/target/release/$binary" ] || { echo "no $binary in $build_dir; run: approxbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
+    [ -x "$build_dir/target/release/$binary" ] || { echo "no $binary in $build_dir; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
     [ "$(sha256sum "$build_dir/target/release/$binary" | cut -d' ' -f1)" = "$(sed -n "s/^${binary}_sha256 //p" "$build_dir/build.txt")" ] \
-      || { echo "$build_dir/target/release/$binary is not the $binary $build_dir/build.txt records; run: approxbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
+      || { echo "$build_dir/target/release/$binary is not the $binary $build_dir/build.txt records; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
   done
 }
 
@@ -74,7 +74,7 @@ down() {
 restart() {
   existing_state_directory
   views=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/views"}}{{.Source}}{{end}}{{end}}' "$container") \
-    || { echo "no container $container; start it with: approxbench system-bench start" >&2; exit 1; }
+    || { echo "no container $container; start it with: asapbench system-bench start" >&2; exit 1; }
   [ "$views" = "$data_dir/views" ] \
     || { echo "refused: container $container keeps its views in ${views:-no directory}, not $data_dir/views" >&2; exit 1; }
   docker stop "$container" >/dev/null

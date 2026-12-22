@@ -16,20 +16,20 @@ The benchmark has two levels:
 cargo build --release
 ```
 
-The binary is `target/release/approxbench`.
+The binary is `target/release/asapbench`.
 
 ### Sketch benchmark: HyperLogLog
 
 Compares: how fast a HyperLogLog from `asap_sketchlib` takes 1M Zipf keys, and how far its distinct count is from the exact count.
 
 ```sh
-./target/release/approxbench sketch-bench run \
+./target/release/asapbench sketch-bench run \
     --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
     --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
     --runs 10 --warmup-runs 3 \
     --operations insert --metrics throughput,memory --flat --pretty-print
 
-./target/release/approxbench sketch-bench run \
+./target/release/asapbench sketch-bench run \
     --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
     --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
     --operations query --metrics accuracy --flat --pretty-print
@@ -52,7 +52,7 @@ What to expect: one JSON record per command. The first has `insert_throughput_it
 Compares: the cost of Hydra with UnivMon cells, which keeps one UnivMon for every subset of a record's labels, on insert and on merging 8 shards.
 
 ```sh
-./target/release/approxbench sketch-bench run \
+./target/release/asapbench sketch-bench run \
     --variant hydra-univmon-cardinality --library asap_sketchlib \
     --generated-table configs/datagen/hydra_univmon_columns.yaml --dtype i64 \
     --config "rows=2 cols=8 cell_heap_size=1000 cell_sketch_row=5 cell_sketch_col=2048 cell_layer_size=8" \
@@ -75,7 +75,7 @@ Compares: the 43 queries of [ClickBench](https://github.com/ClickHouse/ClickBenc
 
 ```sh
 python3 scripts/dataset_tools/clickbench_workload.py ~/ClickBench --output workloads/clickbench-hits.json
-target/release/approxbench system-bench run comparisons/clickbench-one-shot.yaml \
+target/release/asapbench system-bench run comparisons/clickbench-one-shot.yaml \
     --table-files-directory /data/clickbench --set cpus=0-15 \
     --only duckdb/exact,clickhouse/exact,pilotdb/relative-error-0.05-failure-probability-0.05
 ```
@@ -85,12 +85,12 @@ What to expect: `runs/clickbench/one-shot-summary.md` (and `.csv`), one row per 
 Before the run:
 
 - **Get the data**: clone [ClickBench](https://github.com/ClickHouse/ClickBench), and download [`hits.parquet`](https://datasets.clickhouse.com/hits_compatible/athena/hits.parquet) (about 14 GB) into the data directory.
-- **Install DuckDB and PilotDB**: `approxbench system-bench install systems/duckdb.yaml` puts `duckdb` in `<dir>`; put it on `PATH` or set `DUCKDB` to it. `approxbench system-bench install systems/pilotdb.yaml` prints the `PILOTDB_PYTHON` to use. PilotDB also needs `libodbc.so.2` (Ubuntu: `apt install libodbc2`).
-- **Start ClickHouse**: a ClickHouse server whose `user_files_path` contains the data directory, since it loads `hits.parquet` with `file()`. Set `CLICKHOUSE_URL` if it does not listen on `http://127.0.0.1:8123`. (`approxbench system-bench start systems/clickhouse.yaml` starts one in Docker, but does not mount the data directory, so it cannot read `hits.parquet`.)
-- **Druid and TimescaleDB, if measured**: `approxbench system-bench start systems/druid.yaml` or `approxbench system-bench start systems/timescaledb.yaml`, with `DATA_DIRECTORY` set to the data directory so the server can read `hits.parquet`.
-- **Point to `approxbench`**: put it on `PATH`, or set `APPROXBENCH` to it, as the command above does.
+- **Install DuckDB and PilotDB**: `asapbench system-bench install systems/duckdb.yaml` puts `duckdb` in `<dir>`; put it on `PATH` or set `DUCKDB` to it. `asapbench system-bench install systems/pilotdb.yaml` prints the `PILOTDB_PYTHON` to use. PilotDB also needs `libodbc.so.2` (Ubuntu: `apt install libodbc2`).
+- **Start ClickHouse**: a ClickHouse server whose `user_files_path` contains the data directory, since it loads `hits.parquet` with `file()`. Set `CLICKHOUSE_URL` if it does not listen on `http://127.0.0.1:8123`. (`asapbench system-bench start systems/clickhouse.yaml` starts one in Docker, but does not mount the data directory, so it cannot read `hits.parquet`.)
+- **Druid and TimescaleDB, if measured**: `asapbench system-bench start systems/druid.yaml` or `asapbench system-bench start systems/timescaledb.yaml`, with `DATA_DIRECTORY` set to the data directory so the server can read `hits.parquet`.
+- **Point to `asapbench`**: put it on `PATH`, or set `ASAPBENCH` to it, as the command above does.
 - **Skip an engine**: set its variable empty, such as `CLICKHOUSE_URL=` or `PILOTDB_PYTHON=`. Druid and TimescaleDB run only when `DRUID_URL` or `POSTGRESQL_CONNECTION` is set.
-- **All options**: `approxbench system-bench run --help`. That script also runs any other workload file the same way.
+- **All options**: `asapbench system-bench run --help`. That script also runs any other workload file the same way.
 
 ### System benchmark: a use case on VictoriaMetrics and ASAPQuery-backend
 
@@ -98,7 +98,7 @@ The use-case study has five use cases. In each one, an application makes decisio
 
 ```sh
 python3 scripts/use_cases/run_use_case_on_systems.py 5 \
-    --approxbench target/release/approxbench \
+    --asapbench target/release/asapbench \
     --reference systems/victoriametrics.yaml \
     --candidate systems/asapquery-backend.yaml
 ```
@@ -110,7 +110,7 @@ Before the run:
 - **Build planeval**: the script uses `planeval` to compute the exact answers and score both systems. `cargo build --release -p aqpbm-cli --features planeval`.
 - **Download VictoriaMetrics v1.154.1**:
   `mkdir -p ~/victoriametrics && curl -L https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.154.1/victoria-metrics-linux-amd64-v1.154.1.tar.gz | tar xz -C ~/victoriametrics`
-- **Build ASAPQuery-backend**: `approxbench system-bench install systems/asapquery-backend.yaml` clones it at the pinned commit and builds it.
+- **Build ASAPQuery-backend**: `asapbench system-bench install systems/asapquery-backend.yaml` clones it at the pinned commit and builds it.
 - **No servers to start**: the script starts and stops both systems itself.
 - **All options**: `python3 scripts/use_cases/run_use_case_on_systems.py --help`.
 
@@ -146,7 +146,7 @@ Shared by both levels:
 
 - [aqpbm-core](./docs/aqpbm-core.md): metrics, ground truth, result records and the harness.
 - [aqpbm-datagen](./docs/aqpbm-datagen.md): data generation.
-- [aqpbm-cli](./docs/aqpbm-cli.md): the `approxbench` command.
+- [aqpbm-cli](./docs/aqpbm-cli.md): the `asapbench` command.
 
 Operator level:
 

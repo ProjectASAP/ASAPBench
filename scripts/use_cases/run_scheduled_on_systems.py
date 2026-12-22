@@ -64,7 +64,7 @@ def prepared_environment(args):
 
 def prepare(args, workload_path, workdir, env):
     facts = os.path.join(workdir, "metric-facts.json")
-    cmd = [args.approxbench, "system-bench", "prepare-data", "--workload", workload_path, "--data-root",
+    cmd = [args.asapbench, "system-bench", "prepare-data", "--workload", workload_path, "--data-root",
            args.data_root, "--facts-output", facts]
     window = None
     if args.facts_leading_ms is not None:
@@ -279,7 +279,7 @@ def scheduled_flags(args):
 
 
 def compare_scheduled(args, reference, candidates, workdir, name, not_answered_file=None):
-    cmd = [args.approxbench, "system-bench", "compare-scheduled", "--reference", reference,
+    cmd = [args.asapbench, "system-bench", "compare-scheduled", "--reference", reference,
            "--output-directory", workdir, "--name", name]
     for candidate in candidates:
         cmd += ["--candidate", candidate + ".requests.jsonl.zst"]
@@ -292,7 +292,7 @@ def compare_scheduled(args, reference, candidates, workdir, name, not_answered_f
 
 def run_engine(args, engine, flags, workload, path, env):
     run_directory(path, workload)
-    cmd = [args.approxbench, "system-bench", "periodic-queries", "--run-directory", path, "--system",
+    cmd = [args.asapbench, "system-bench", "periodic-queries", "--run-directory", path, "--system",
            args.system_files[engine], "--warmup-runs", "0", "--runs", "1", "--max-core-busy", args.max_core_busy,
            "--data-root", args.data_root, *flags, *scheduled_flags(args)]
     run(cmd, env=env)
@@ -345,7 +345,7 @@ def run_scope(args, spec, scope, env):
         workload["start_ms"], workload["duration_ms"] = first - 1, last - first + 1
         write_json(workload_path, workload)
     described_path = os.path.join(workdir, "schedule-described.json")
-    run([args.approxbench, "system-bench", "describe-schedule", "--workload", workload_path, "--data-root",
+    run([args.asapbench, "system-bench", "describe-schedule", "--workload", workload_path, "--data-root",
          args.data_root, "--output", described_path], env=env)
     described = read_json(described_path)
     if workload["schedule"].get("filter") and described["queries"]:
@@ -480,17 +480,17 @@ def main(argv=None):
     parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data"),
                         help="the Grafana data directory; scripts/use_cases/scheduled_records.py adds each run, "
                              "from its saved scope-result.json, to scheduled/records.json under it")
-    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
-                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary; default $ASAPBENCH, else asapbench on PATH")
     parser.add_argument("--reference", metavar="SYSTEM_FILE", default=systems.SYSTEM_FILES["victoriametrics"],
                         help="the system file of the VictoriaMetrics that runs each schedule first, started with "
-                             "approxbench system-bench start and stopped after each run; with a cluster's (such as "
+                             "asapbench system-bench start and stopped after each run; with a cluster's (such as "
                              "systems/victoriametrics-cluster.yaml) each schedule's requests go to the select entry "
                              "point that lists its name, and as ASAPQuery-backend has no distributed mode its arms "
                              "are recorded as not run; default systems/victoriametrics.yaml")
     parser.add_argument("--candidate", metavar="SYSTEM_FILE", default=systems.SYSTEM_FILES["asapquery-backend"],
                         help="the system file of the ASAPQuery-backend each arm is planned for (with the "
-                             "control_plane approxbench system-bench install builds from it) and started with; "
+                             "control_plane asapbench system-bench install builds from it) and started with; "
                              "default systems/asapquery-backend.yaml")
     parser.add_argument("--arm", action="append", help="repeatable backend arm, such as noraw-eps0.01; default "
                                                        "noraw-eps0.01")
@@ -545,7 +545,7 @@ def main(argv=None):
                              "on a backend instance of its own")
     parser.add_argument("--victoriametrics-flag", action="append", default=[],
                         help="repeatable; one more flag for VictoriaMetrics after its system file's flags "
-                             "(approxbench system-bench start --server-flag), such as -search.maxQueryDuration=5m "
+                             "(asapbench system-bench start --server-flag), such as -search.maxQueryDuration=5m "
                              "for a single-node server or 'select -search.maxQueryDuration=5m' for a cluster's "
                              "components; default the system file's own")
     parser.add_argument("--backend-flag", action="append", default=[],

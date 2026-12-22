@@ -3,7 +3,7 @@
 # the `hydra-univmon-*` rows. `hydra-kll` cannot read it — text carries no
 # order — and refuses the width by name.
 #
-#   approxbench sketch-bench run --variant hydra-hyperloglog --library asap_sketchlib \
+#   asapbench sketch-bench run --variant hydra-hyperloglog --library asap_sketchlib \
 #     --generated-table configs/datagen/hydra_columns_string.yaml --dtype string \
 #     --config "rows=3 cols=1024" \
 #     --operations query --metrics accuracy
