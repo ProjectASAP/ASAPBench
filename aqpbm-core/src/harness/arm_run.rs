@@ -300,6 +300,7 @@ pub fn run_arm(
                         server_cpu_ns_at_last_install.unwrap_or(before.reading.cpu.usage_ns),
                     )
             }),
+        cpu_and_memory_over_time: None,
         cpu_source: clock.cpu_source(),
         installs_held: installs.len() as u32,
     })

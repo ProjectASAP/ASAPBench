@@ -809,6 +809,7 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
                 harness_version: system_bench::HARNESS_VERSION.into(),
                 machine: None,
                 scheduled: Default::default(),
+                cpu_and_memory_sample_interval_ms: None,
             },
         )
         .unwrap();

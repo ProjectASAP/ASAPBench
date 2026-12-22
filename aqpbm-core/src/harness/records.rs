@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::harness::cgroup::CgroupMemory;
+use crate::harness::cpu_and_memory_over_time::CpuAndMemoryOverTime;
 use crate::harness::engine::{
     Answers, EngineDescription, Footprint, NodeProfile, PlanSummary, PredictedCost,
 };
@@ -62,6 +63,8 @@ pub struct ArmResult {
     /// group) to its last step (the last to after the footprint), so a
     /// server restarted at an install counts from its new group.
     pub server_cpu_ns_whole_arm: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_and_memory_over_time: Option<CpuAndMemoryOverTime>,
     /// Where the engine's CPU was read ([`crate::harness::protocol::EngineClock::cpu_source`]),
     /// such as `cgroup /sys/fs/cgroup/system.slice/docker-1a2b.scope/cpu.stat`
     /// or `schedstat`.

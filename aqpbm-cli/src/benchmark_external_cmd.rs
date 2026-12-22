@@ -191,6 +191,12 @@ pub struct PeriodicQueriesArgs {
     pub network_interfaces: Vec<String>,
     #[arg(
         long,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Sample the CPU and memory of the system under test once every this many milliseconds while it is measured, for example 1000, and record the samples (time, CPU seconds and cores used in each interval, memory in bytes) and their summary (CPU seconds, mean, median, 95th and 99th percentile and peak cores, median, percentiles and peak memory) with the result; read where cpu_and_memory says (a control group, here or over SSH, process ids, or the processes the adapter starts); omitted: no samples"
+    )]
+    pub cpu_and_memory_sample_interval_ms: Option<u64>,
+    #[arg(
+        long,
         help = "The machine's memory type recorded in the result, for example Registered-DDR4; omitted: read from the EDAC DIMM types, else unknown-memory"
     )]
     pub memory_type: Option<String>,
@@ -275,6 +281,12 @@ pub struct WriteThroughputArgs {
     pub stop_grace_seconds: u64,
     #[arg(
         long,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Sample the CPU and memory of the system under test once every this many milliseconds while it is measured, for example 1000, and record the samples (time, CPU seconds and cores used in each interval, memory in bytes) and their summary (CPU seconds, mean, median, 95th and 99th percentile and peak cores, median, percentiles and peak memory) with the result; read where cpu_and_memory says (a control group, here or over SSH, process ids, or the processes the adapter starts); omitted: no samples"
+    )]
+    pub cpu_and_memory_sample_interval_ms: Option<u64>,
+    #[arg(
+        long,
         help = "A CPU frequency governor held on every CPU during the measurement and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
     )]
     pub cpu_frequency_governor: Option<String>,
@@ -344,6 +356,12 @@ pub struct OneShotQueriesArgs {
         help = "The directory that holds each table's source file, named by the workload's file_name, for loading a table the system does not hold yet, for example /data/clickbench"
     )]
     pub table_files_directory: Option<PathBuf>,
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Sample the CPU and memory of the system under test once every this many milliseconds while it is measured, for example 1000, and record the samples (time, CPU seconds and cores used in each interval, memory in bytes) and their summary (CPU seconds, mean, median, 95th and 99th percentile and peak cores, median, percentiles and peak memory) with the result; read where cpu_and_memory says (a control group, here or over SSH, process ids, or the processes the adapter starts); omitted: no samples"
+    )]
+    pub cpu_and_memory_sample_interval_ms: Option<u64>,
     #[arg(
         long,
         help = "A CPU frequency governor held on every CPU during the run and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
@@ -463,6 +481,7 @@ pub fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
         schedule: &schedule,
         data_directory: args.table_files_directory.as_deref(),
         drop_caches: &args.drop_caches_file,
+        cpu_and_memory_sample_interval_ms: args.cpu_and_memory_sample_interval_ms,
     };
     let cpu_root = std::path::Path::new(LINUX_CPU_ROOT);
     let held = args
@@ -563,7 +582,14 @@ pub fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
     let in_effect = governors(cpu_root).unwrap_or_default();
     let machine = this_machine(args.memory_type.as_deref());
     let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
-    let measured = run_write_throughput(engine.as_ref(), &workload, &arm, &load, &clocks);
+    let measured = run_write_throughput(
+        engine.as_ref(),
+        &workload,
+        &arm,
+        &load,
+        &clocks,
+        args.cpu_and_memory_sample_interval_ms,
+    );
     let restored = held.map_or(Ok(()), HeldGovernor::restore);
     if let (Err(error), Err(_)) = (&restored, &measured) {
         eprintln!("restoring the CPU frequency governor: {error}");
@@ -595,6 +621,7 @@ pub fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSett
         write_batch_samples: args.write_batch_samples,
         write_flush_interval_ms: args.write_flush_interval_ms,
         network_interfaces: args.network_interfaces.clone(),
+        cpu_and_memory_sample_interval_ms: args.cpu_and_memory_sample_interval_ms,
     };
     check_write_batching(&settings)?;
     Ok(settings)
@@ -649,6 +676,7 @@ pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
             harness_version: system_bench::HARNESS_VERSION.to_string(),
             machine: this_machine(args.memory_type.as_deref()),
             scheduled,
+            cpu_and_memory_sample_interval_ms: args.cpu_and_memory_sample_interval_ms,
         },
     )?;
     for cell in cells {

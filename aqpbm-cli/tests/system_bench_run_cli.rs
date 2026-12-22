@@ -225,6 +225,48 @@ fn settings_on_the_command_line_replace_fields_of_the_comparison_file() {
 }
 
 #[test]
+fn a_sample_interval_records_cpu_and_memory_over_time_with_each_result_and_in_one_csv() {
+    let fixture = Fixture::new("over-time");
+    let comparison = fixture.comparison("one-shot-queries", "");
+    let output = fixture.asapbench(&[
+        comparison.to_str().unwrap(),
+        "--only",
+        "duckdb/total-only",
+        "--set",
+        "truth=",
+        "--set",
+        "cpu_and_memory_sample_interval_ms=5",
+        "--run-directory",
+        "sampled-run",
+    ]);
+    succeeded(&output);
+    let run = fixture.0.join("sampled-run");
+    let commands = std::fs::read_to_string(run.join("command-lines.txt")).unwrap_or_default();
+    let result = json(&run.join("results/duckdb/events__total-only.one-shot.json"));
+    let over_time = &result["cpu_and_memory_over_time"];
+    assert_eq!(over_time["interval_ms"], 5, "{result:#}\n{commands}");
+    assert!(!over_time["source"].as_str().unwrap().is_empty());
+    assert_eq!(
+        over_time["summary"]["samples"].as_u64().unwrap() as usize,
+        over_time["samples"].as_array().unwrap().len()
+    );
+    let csv = std::fs::read_to_string(run.join("cpu-and-memory-over-time.csv")).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert!(lines[0].starts_with("system,arm,workload,measurement,source,interval_ms,"));
+    assert_eq!(lines.len(), 2, "{csv}");
+    assert!(lines[1].starts_with("duckdb,total-only,events,,"), "{csv}");
+    let error = failure(&fixture.asapbench(&[
+        comparison.to_str().unwrap(),
+        "--set",
+        "cpu_and_memory_sample_interval_ms=0",
+    ]));
+    assert!(
+        error.contains("cpu_and_memory_sample_interval_ms"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_comparison_run_cannot_take_is_refused_before_anything_runs() {
     let fixture = Fixture::new("refused");
     let periodic = fixture.comparison("periodic-queries", "");
