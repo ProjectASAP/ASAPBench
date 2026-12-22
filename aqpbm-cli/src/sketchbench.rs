@@ -264,7 +264,7 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
             }
         }
         eprintln!(
-            "approxbench: merged {} repeats into {} record(s)",
+            "asapbench: merged {} repeats into {} record(s)",
             args.repeat_experiment,
             records.len()
         );
@@ -284,7 +284,7 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
             }
             let loaded = external::load(&spec, Path::new(&args.data_root))?;
             if loaded.is_none() {
-                eprintln!("approxbench: external workload window is empty; skipping");
+                eprintln!("asapbench: external workload window is empty; skipping");
                 return Ok(());
             }
             Some(loaded.expect("checked that the external window is non-empty"))
@@ -377,12 +377,12 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
 
     // An empty mask on either axis names no measurements.
     if want.is_empty() {
-        eprintln!("approxbench: {variant}/{library} selected no measurements; nothing to measure");
+        eprintln!("asapbench: {variant}/{library} selected no measurements; nothing to measure");
         return Ok(());
     }
 
     eprintln!(
-        "approxbench: {}/{} config={} runs={} warmup={}",
+        "asapbench: {}/{} config={} runs={} warmup={}",
         variant,
         library,
         params_pretty(&params),

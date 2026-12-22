@@ -4,7 +4,7 @@
 # The rule runs over the whole column, so every group's own samples are
 # non-decreasing too.
 #
-#   approxbench sketch-bench run --variant exact-increase --library exact \
+#   asapbench sketch-bench run --variant exact-increase --library exact \
 #     --generated-table configs/datagen/counter_columns.yaml --dtype i64 \
 #     --operations query --metrics accuracy
 
