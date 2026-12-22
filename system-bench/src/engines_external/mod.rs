@@ -15,6 +15,7 @@
 
 pub mod asapquery_backend_server;
 pub mod asapquery_precompute_engine_server;
+pub mod asapquery_server;
 pub mod clickhouse;
 pub mod clickhouse_connection;
 pub mod clickhouse_query_text;

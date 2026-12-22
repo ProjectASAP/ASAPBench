@@ -19,6 +19,9 @@ use system_bench::engines_external::asapquery_backend_server::{
 use system_bench::engines_external::asapquery_precompute_engine_server::{
     AsapqueryPrecomputeEngine, AsapqueryPrecomputeEngineServer,
 };
+use system_bench::engines_external::asapquery_server::{
+    self, AsapqueryEngine, AsapqueryOptions, AsapqueryServer,
+};
 use system_bench::engines_external::victoriametrics_cluster::ClusterDeployment;
 use system_bench::engines_external::victoriametrics_server::{
     self, VictoriaMetricsAddress, VictoriaMetricsEngine, VictoriaMetricsOptions,
@@ -319,6 +322,91 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     drop(requests);
     drop(arm);
     assert!(engine.install(&workload(), &query_text_arm()).is_err());
+}
+
+#[test]
+fn asapquery_writes_every_sample_to_its_engine_and_its_raw_store_and_asks_its_engine() {
+    let (engine_url, engine_seen) = recording_server();
+    let (store_url, store_seen) = recording_server();
+    let engine = AsapqueryEngine::new(
+        AsapqueryServer {
+            query_url: engine_url.clone(),
+            ingest_url: engine_url,
+            raw_store_url: store_url,
+            query_engine_cgroup: Some(cgroup()),
+            raw_store_cgroup: Some(cgroup()),
+            request_timeout: Duration::from_secs(5),
+            write_connections: 1,
+        },
+        1,
+    )
+    .unwrap();
+    let names: Vec<String> = engine
+        .server_components()
+        .into_iter()
+        .map(|component| component.name)
+        .collect();
+    assert_eq!(names, ["query engine", "raw store"]);
+    let with_plan = ArmSpec {
+        engine_options: json!({ "plan_file": "p.plan.json" }),
+        ..query_text_arm()
+    };
+    assert!(engine.install(&workload(), &with_plan).is_err());
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    arm.ingest(&chunk()).unwrap();
+    arm.flush().unwrap();
+    let (answers, _) = arm.evaluate(60_000).unwrap();
+    check_answers(&answers);
+    arm.footprint().unwrap();
+    let engine_requests = engine_seen.lock().unwrap();
+    let store_requests = store_seen.lock().unwrap();
+    check_writes(&engine_requests);
+    check_writes(&store_requests);
+    assert!(engine_requests
+        .iter()
+        .any(|r| r.target.starts_with("/api/v1/query?") && r.target.contains("time=60.000")));
+    assert!(!store_requests
+        .iter()
+        .any(|r| r.target.starts_with("/api/v1/query")));
+    assert!(store_requests
+        .iter()
+        .any(|r| r.target == "/internal/force_flush"));
+}
+
+#[test]
+fn asapquery_needs_its_three_addresses_a_cpu_and_memory_source_and_one_run_per_server_start() {
+    let protocol = |runs| Protocol {
+        warmup_runs: 0,
+        measured_runs: runs,
+        ..Protocol::default()
+    };
+    let (url, _) = recording_server();
+    let missing = periodic_options::<AsapqueryOptions>(&["--asapquery-url", &url]);
+    let refused = asapquery_server::periodic_queries(&missing, &protocol(1))
+        .err()
+        .unwrap();
+    assert!(
+        refused.to_string().contains("--asapquery-raw-store-url"),
+        "{refused}"
+    );
+    let addresses = [
+        "--asapquery-url",
+        url.as_str(),
+        "--asapquery-ingest-url",
+        url.as_str(),
+        "--asapquery-raw-store-url",
+        url.as_str(),
+    ];
+    let unmeasured = periodic_options::<AsapqueryOptions>(&addresses);
+    let refused = asapquery_server::periodic_queries(&unmeasured, &protocol(1))
+        .err()
+        .unwrap();
+    assert!(refused.to_string().contains("not-measured"), "{refused}");
+    let all = periodic_options::<AsapqueryOptions>(
+        &[&addresses[..], &["--cpu-and-memory", "not-measured"]].concat(),
+    );
+    assert!(asapquery_server::periodic_queries(&all, &protocol(2)).is_err());
+    assert!(asapquery_server::periodic_queries(&all, &protocol(1)).is_ok());
 }
 
 fn periodic_options<O: Args>(arguments: &[&str]) -> clap::ArgMatches {
