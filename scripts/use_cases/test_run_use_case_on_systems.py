@@ -808,7 +808,7 @@ class ReferenceBackendTest(unittest.TestCase):
 
     def args(self, root):
         return argparse.Namespace(reference="asapquery-backend", candidate="victoriametrics", backend_dir=root,
-                                  planeval="planeval", data_root="d", speed=None, keep_data=True, arm=None,
+                                  data_root="d", speed=None, keep_data=True, arm=None,
                                   trials=1, asapbench="asapbench", max_core_busy=0.1, own_cgroup=False,
                                   joint_plan_timeout=1800)
 

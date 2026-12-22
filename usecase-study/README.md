@@ -15,7 +15,7 @@ A `_real` file reads tables under `$ASAP_DATASETS/converted/`. They are made fro
 
 To run a use case:
 
-- in process, with ASAPPlanner's plans: `python3 scripts/use_cases/run_use_case.py <N>`, after `cargo build --release -p system-bench --features planeval`
+- in process, with ASAPPlanner's plans: `python3 scripts/use_cases/run_use_case.py <N> --asapbench target/release/asapbench`, after `cargo build --release -p aqpbm-cli --features planeval`
 - on VictoriaMetrics and ASAPQuery-backend: `python3 scripts/use_cases/run_use_case_on_systems.py <N>` (see the README's Quickstart)
 
 `<N>` is 1 to 5; `--real` reads the recorded data instead.

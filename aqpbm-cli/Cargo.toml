@@ -11,25 +11,26 @@ name = "asapbench"
 path = "src/main.rs"
 
 [features]
-default = ["heap-jemalloc", "heap-track"]
+default = ["sketch-bench", "heap-jemalloc", "heap-track"]
+sketch-bench = ["dep:sketch-bench"]
 # When on, asapbench links jemalloc as its global allocator and
 # sketch-bench samples `tikv-jemalloc-ctl::stats::allocated` into
-# `bench.heap_allocated_kb`. Turn off with `--no-default-features`
-# to fall back to the system allocator (heap_allocated_kb then
-# reports as absent in the JSONL record).
-heap-jemalloc = ["sketch-bench/heap-jemalloc", "dep:tikv-jemallocator"]
+# `bench.heap_allocated_kb`. Turn off with `--no-default-features
+# --features sketch-bench` to fall back to the system allocator
+# (heap_allocated_kb then reports as absent in the JSONL record).
+heap-jemalloc = ["sketch-bench", "sketch-bench/heap-jemalloc", "dep:tikv-jemallocator"]
 # Wraps the global allocator in a counting shim so the runner can
 # attribute heap usage to a specific sketch's lifetime. Composes
 # with `heap-jemalloc` (then jemalloc is the inner allocator).
 # `TrackingAllocator` now lives in aqpbm-core (the CLI installs it
 # as `#[global_allocator]` directly), so enable it there too.
-heap-track = ["sketch-bench/heap-track", "aqpbm-core/heap-track"]
+heap-track = ["sketch-bench", "sketch-bench/heap-track", "aqpbm-core/heap-track"]
 planeval = ["system-bench/planeval"]
 
 [dependencies]
 aqpbm-datagen = { workspace = true, features = ["import"] }
 aqpbm-core = { workspace = true, features = ["import"] }
-sketch-bench.workspace = true
+sketch-bench = { workspace = true, optional = true }
 system-bench.workspace = true
 clap.workspace = true
 serde.workspace = true
@@ -40,3 +41,19 @@ tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 csv.workspace = true
+
+[[test]]
+name = "hydra_grouping"
+required-features = ["sketch-bench"]
+
+[[test]]
+name = "measured_heap"
+required-features = ["sketch-bench"]
+
+[[test]]
+name = "merge_accuracy"
+required-features = ["sketch-bench"]
+
+[[test]]
+name = "trials"
+required-features = ["sketch-bench"]

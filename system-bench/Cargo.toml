@@ -9,7 +9,6 @@ description = "System level: runs ASAPPlanner's plans on its executor (feature p
 [features]
 default = []
 planeval = [
-    "dep:usecase-study",
     "aqpbm-core/import",
     "dep:asap-planner",
     "dep:asap-executor",
@@ -19,11 +18,6 @@ planeval = [
     "dep:futures",
     "dep:tokio",
 ]
-
-[[bin]]
-name = "planeval"
-path = "src/bin/planeval.rs"
-required-features = ["planeval"]
 
 [[test]]
 name = "uc1"
@@ -42,7 +36,7 @@ asap_sketchlib = { workspace = true, optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt", "macros"], optional = true }
 aqpbm-core.workspace = true
-usecase-study = { workspace = true, optional = true }
+usecase-study.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

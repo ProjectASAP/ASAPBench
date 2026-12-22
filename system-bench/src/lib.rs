@@ -5,6 +5,8 @@ pub mod engines_external;
 pub mod planeval;
 pub mod prometheus_api;
 pub mod registry;
+pub mod score_answers;
+pub mod workload_series;
 
 pub const HARNESS_VERSION: &str = env!("ASAPBENCH_HARNESS_VERSION");
 

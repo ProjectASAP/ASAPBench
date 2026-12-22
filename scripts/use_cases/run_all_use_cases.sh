@@ -8,8 +8,8 @@ usage() {
   cat >&2 <<EOF
 usage: $0 [--use-case 1,2,3,4,5] [--quick] [--no-grafana]
 
-Builds planeval, runs each use case on its synthetic workload one after another, writes the rows to
-target/grafana-data, then serves the dashboards at http://localhost:3000.
+Builds asapbench with the planeval feature, runs each use case on its synthetic workload one after
+another, writes the rows to target/grafana-data, then serves the dashboards at http://localhost:3000.
 
   --use-case LIST  comma-separated use cases to run; default all
   --quick          run one approximate arm per use case instead of every arm
@@ -61,7 +61,7 @@ if [ -z "$cases" ]; then
   cases=$(python3 -c "import sys; sys.path.insert(0, 'scripts/use_cases'); import cases; print(','.join(cases.load()))")
 fi
 
-cargo build --release -p system-bench --features planeval
+cargo build --release -p aqpbm-cli --features planeval
 
 for case_id in ${cases//,/ }; do
   arm=()
@@ -71,7 +71,7 @@ print(next(a for a in cases.load()['$case_id'].CASE['arms'] if a.startswith('nor
   fi
   echo "== use case $case_id ${arm[*]:-every arm}" >&2
   started=$SECONDS
-  python3 scripts/use_cases/run_use_case.py "$case_id" ${arm[@]+"${arm[@]}"}
+  python3 scripts/use_cases/run_use_case.py "$case_id" --asapbench target/release/asapbench ${arm[@]+"${arm[@]}"}
   echo "== use case $case_id took $((SECONDS - started)) s" >&2
 done
 

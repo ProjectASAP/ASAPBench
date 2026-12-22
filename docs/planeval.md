@@ -72,9 +72,9 @@ The output layout and the scoring are defined in the `usecase-study` crate.
 ## Scoring Another System's Answers
 
 `planeval` can also score answers it did not compute.
-With `--score-answers <file>`, it plans and runs nothing.
+With `asapbench system-bench score-answers --answers <file>`, it plans and runs nothing.
 It reads another system's answers (in `planeval`'s output layout) and scores them against `--exact` and each query's declared truth.
-`--score-answers` needs `--exact`.
+`score-answers` needs `--exact`.
 `scripts/use_cases/run_use_case_on_systems.py` uses this to score VictoriaMetrics and ASAPQuery-backend.
 
 `--samples-output <file>` also writes every generated series, so another system can be fed the same samples.
@@ -90,12 +90,12 @@ The relative error of each query result is also recorded.
 ## How to Run
 
 ```bash
-cargo build --release -p system-bench --features planeval
-python3 scripts/use_cases/run_use_case.py 4
+cargo build --release -p aqpbm-cli --features planeval
+python3 scripts/use_cases/run_use_case.py 4 --asapbench target/release/asapbench
 tools/grafana/run.sh
 ```
 
-The binary is `target/release/planeval`.
+The binary is `target/release/asapbench`.
 `run_use_case.py` runs the exact arm and every approx arm of one use case.
 The results go to `target/grafana-data`.
 Grafana shows one dashboard per application.

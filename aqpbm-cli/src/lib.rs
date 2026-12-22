@@ -4,10 +4,13 @@ pub mod benchmark_external_cmd;
 pub mod cli;
 pub mod derive_schedule_cmd;
 pub mod describe_schedule_cmd;
+#[cfg(feature = "sketch-bench")]
 pub mod external;
 pub mod flatten_cmd;
 pub mod prepare_data_cmd;
 pub mod repeat;
 pub mod report_sink;
+#[cfg(feature = "sketch-bench")]
 pub mod sketchbench;
+#[cfg(feature = "sketch-bench")]
 pub mod trials;
