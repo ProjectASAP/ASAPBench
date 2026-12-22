@@ -22,8 +22,8 @@
 # sketch-bench lookup (#524) — sketch-bench has no wrapper for it at all.
 #
 # Usage:
-#   scripts/studies/export_atomic_costs.sh                              # approxbench from $APPROXBENCH, else PATH
-#   scripts/studies/export_atomic_costs.sh --approxbench <path>         # this approxbench
+#   scripts/studies/export_atomic_costs.sh                              # asapbench from $ASAPBENCH, else PATH
+#   scripts/studies/export_atomic_costs.sh --asapbench <path>         # this asapbench
 #
 # Output: out/atomic_costs.json (the flat AtomicCostTable ASAPQuery loads),
 # plus out/atomic_costs_grid.jsonl (the flattened MergedRecord rows, kept for
@@ -33,13 +33,13 @@
 
 set -euo pipefail
 
-approxbench=${APPROXBENCH:-approxbench}
-if [[ "${1:-}" == "--approxbench" ]]; then
-    approxbench=$2
+asapbench=${ASAPBENCH:-asapbench}
+if [[ "${1:-}" == "--asapbench" ]]; then
+    asapbench=$2
     shift 2
 fi
-command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; give --approxbench or set APPROXBENCH" >&2; exit 1; }
-BINARY=$(command -v "$approxbench")
+command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
+BINARY=$(command -v "$asapbench")
 
 OUT_DIR=out
 RAW_JSONL="$OUT_DIR/atomic_costs_raw.jsonl"

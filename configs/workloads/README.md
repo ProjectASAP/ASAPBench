@@ -8,7 +8,7 @@ root of the data tree with `--data-root` (default: `$ASAP_DATASETS`, else
 For example:
 
 ```sh
-approxbench sketch-bench run \
+asapbench sketch-bench run \
   --external-table configs/workloads/google/task-usage-cpu.yaml \
   --data-root <data-dir> \
   --variant count-min-sketch --library sketch_oxide --config 'rows=5 cols=2048' --dtype f64 \
@@ -32,7 +32,7 @@ python3 scripts/dataset_tools/run_external_sweep.py \
      --metrics throughput --operations insert
 ```
 
-The sweep runs `approxbench` from `PATH`; `--approxbench` names another one.
+The sweep runs `asapbench` from `PATH`; `--asapbench` names another one.
 
 Keyed external workloads are intentionally separate from this first slice and
 are tracked in issue #122.

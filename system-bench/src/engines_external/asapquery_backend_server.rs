@@ -299,7 +299,7 @@ pub struct AsapqueryBackendOptions {
     pub server_cpu_by_thread_name: Vec<String>,
     #[arg(
         long,
-        help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `approxbench system-bench restart systems/asapquery-backend.yaml` (a system file with started_by: benchmark gives it from its deployment record; a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
+        help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `asapbench system-bench restart systems/asapquery-backend.yaml` (a system file with started_by: benchmark gives it from its deployment record; a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
     )]
     pub asapquery_backend_restart_command: Option<String>,
     #[arg(

@@ -885,7 +885,7 @@
           ]
         },
         {
-          "description": "Run produced by the `approxbench` CLI.",
+          "description": "Run produced by the `asapbench` CLI.",
           "type": "string",
           "const": "cli"
         },

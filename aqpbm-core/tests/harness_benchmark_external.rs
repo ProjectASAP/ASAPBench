@@ -267,7 +267,7 @@ fn an_engine_run_record_without_harness_version_and_machine_reads() {
   "cpu_accounting": "CallingThread",
   "protocol": {"warmup_runs": 1, "measured_runs": 3, "max_core_busy_fraction": 1.0},
   "core": 0,
-  "args": ["approxbench", "benchmark-external", "run"]
+  "args": ["asapbench", "benchmark-external", "run"]
 }"#,
     )
     .unwrap();

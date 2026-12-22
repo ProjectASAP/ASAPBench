@@ -292,9 +292,9 @@ def main(argv=None):
     parser.add_argument("--seeds", type=int, default=SEEDS,
                         help="random shape: runs with seeds 1 to this, each drawing its own errors")
     parser.add_argument("--exact", required=True,
-                        help="approxbench system-bench plan-in-process output of the exact run to inject into, such "
+                        help="asapbench system-bench plan-in-process output of the exact run to inject into, such "
                              "as the uc<N>-exact.json run_use_case.py writes")
-    parser.add_argument("--samples", help="samples of the same spec written by approxbench system-bench "
+    parser.add_argument("--samples", help="samples of the same spec written by asapbench system-bench "
                                           "plan-in-process --samples-output; needed when the use case has quantile "
                                           "queries")
     args = parser.parse_args(argv)
@@ -311,7 +311,7 @@ def main(argv=None):
     ranked = quantile_queries(spec)
     if ranked and not args.samples:
         parser.error(f"use case {args.use_case} has quantile queries {sorted(ranked)}: give --samples, such as "
-                     f"written with the exact answers by: approxbench system-bench plan-in-process --workload "
+                     f"written with the exact answers by: asapbench system-bench plan-in-process --workload "
                      f"{spec_path} --output <exact> --samples-output <samples> --runs 1 --warmup-runs 0 "
                      f"{' '.join(case.get('planeval_flags', []))}".rstrip())
     with open(args.exact) as f:
