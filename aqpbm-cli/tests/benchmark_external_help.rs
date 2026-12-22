@@ -24,7 +24,7 @@ fn every_flag_of_periodic_queries_write_throughput_and_one_shot_queries_has_help
     let command = Cli::command();
     let system_bench = command
         .find_subcommand("system-bench")
-        .expect("approxbench has system-bench");
+        .expect("asapbench has system-bench");
     let mut missing = Vec::new();
     for (name, from_registry) in [
         ("periodic-queries", registry_flags::<PeriodicQueries>()),

@@ -2,7 +2,7 @@
 
 `system-bench` is the crate for the system level.
 It makes external data processing systems measurable by the harness in `aqpbm-core`.
-User runs it through `approxbench system-bench`.
+User runs it through `asapbench system-bench`.
 
 There are three kinds of measurement at this moment:
 
@@ -30,14 +30,14 @@ User specify which system to measure and how to reach it by command line argumen
 For each kind of measurement, user can check the options by:
 
 ```sh
-approxbench system-bench periodic-queries --help
-approxbench system-bench one-shot-queries --help
-approxbench system-bench write-throughput --help
+asapbench system-bench periodic-queries --help
+asapbench system-bench one-shot-queries --help
+asapbench system-bench write-throughput --help
 ```
 
 What to run comes from a run directory: the workloads, and the plans if a system runs planned queries.
 `scripts/plan-suite.sh` prepares a run directory from a suite.
-`approxbench system-bench run` and `scripts/dataset_tools/clickbench_workload.py` prepare one and run every system for one-shot queries.
+`asapbench system-bench run` and `scripts/dataset_tools/clickbench_workload.py` prepare one and run every system for one-shot queries.
 `scripts/write-throughput-asapquery-precompute-engine.sh` measures the write throughput of an ASAPQuery precompute engine.
 
 ## Output
@@ -50,9 +50,9 @@ Each system's results are written to `results/<system>/` in the run directory:
 
 Reports join the results of every system:
 
-- `approxbench system-bench periodic-report` writes `summary.csv`, `summary.md`, `accuracy.csv` and `scores.csv`
+- `asapbench system-bench periodic-report` writes `summary.csv`, `summary.md`, `accuracy.csv` and `scores.csv`
   - `--truth` says what the answers are scored against: the answers of one system (`<engine>/<variant>`), or the ground truth each query declares (`declared`)
-- `approxbench system-bench one-shot-report` writes `one-shot-summary.csv`, `one-shot-summary.md` and `one-shot-tables.csv`
+- `asapbench system-bench one-shot-report` writes `one-shot-summary.csv`, `one-shot-summary.md` and `one-shot-tables.csv`
 
 ## Major Components
 
@@ -60,7 +60,7 @@ Reports join the results of every system:
 
 [registry](../system-bench/src/registry.rs) has one entry per system.
 Each entry declares which measurements the system supports, the command line options each one needs, and how to build the adapter from them.
-`approxbench system-bench` only knows a system through this registry.
+`asapbench system-bench` only knows a system through this registry.
 
 ### Adapters
 

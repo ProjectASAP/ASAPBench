@@ -223,10 +223,10 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     match comparison.measurement {
         Measurement::OneShotQueries => {}
         Measurement::PeriodicQueries => bail!(
-            "system-bench run reads comparisons of one-shot-queries only; for periodic-queries run approxbench system-bench periodic-queries on each system, then approxbench system-bench periodic-report"
+            "system-bench run reads comparisons of one-shot-queries only; for periodic-queries run asapbench system-bench periodic-queries on each system, then asapbench system-bench periodic-report"
         ),
         Measurement::WriteThroughput => bail!(
-            "system-bench run reads comparisons of one-shot-queries only; for write-throughput run approxbench system-bench write-throughput on each system"
+            "system-bench run reads comparisons of one-shot-queries only; for write-throughput run asapbench system-bench write-throughput on each system"
         ),
     }
     if comparison.name.is_empty()
@@ -492,7 +492,7 @@ fn parse_step<T: Parser>(step: &[String]) -> Result<T> {
 }
 
 fn step_command_line(step: &[String]) -> Vec<String> {
-    ["approxbench", "system-bench"]
+    ["asapbench", "system-bench"]
         .into_iter()
         .map(String::from)
         .chain(step.iter().cloned())
