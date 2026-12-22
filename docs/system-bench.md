@@ -20,6 +20,7 @@ Not every system supports every measurement:
 | `druid` | | yes | |
 | `pilotdb` (over DuckDB) | | yes | |
 | `victoriametrics` | yes | | |
+| `questdb` | yes | | |
 | `asapquery-backend` | yes | | |
 | `asapquery-precompute-engine` | | | yes |
 | `fake` (for tests) | yes | | |
@@ -38,6 +39,7 @@ approxbench benchmark-external write-throughput --help
 What to run comes from a run directory: the workloads, and the plans if a system runs planned queries.
 `scripts/plan-suite.sh` prepares a run directory from a suite.
 `scripts/one-shot-workload.sh` and `scripts/one-shot-clickbench.sh` prepare one and run every system for one-shot queries.
+`scripts/questdb_variants.py` adds QuestDB's variants (native SQL, materialized views, approximate functions) to a run directory.
 `scripts/write-throughput-asapquery-precompute-engine.sh` measures the write throughput of an ASAPQuery precompute engine.
 
 ## Output

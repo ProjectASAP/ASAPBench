@@ -25,6 +25,8 @@ mod kept_process;
 pub mod pilotdb;
 pub mod plan_file;
 pub mod postgresql_command_line;
+pub mod questdb;
+pub mod questdb_server;
 mod restart_command;
 pub mod server_cgroup;
 pub mod victoriametrics;
