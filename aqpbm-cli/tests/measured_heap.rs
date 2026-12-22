@@ -1,7 +1,7 @@
 use std::process::Command;
 
 fn insert_record(variant: &str, library: &str, config: &str) -> serde_json::Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
+    let out = Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args([
             "sketch-bench",
             "run",
@@ -24,7 +24,7 @@ fn insert_record(variant: &str, library: &str, config: &str) -> serde_json::Valu
         .args(["--dtype", "i64", "--size", "100000", "--seed", "7"])
         .args(["--cpu-warmup-seconds", "0"])
         .output()
-        .expect("approxbench runs");
+        .expect("asapbench runs");
     assert!(
         out.status.success(),
         "{}",

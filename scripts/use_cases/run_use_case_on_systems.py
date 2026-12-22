@@ -223,7 +223,7 @@ def interval_groups(name, queries):
 
 
 def benchmark_external(args, engine, path, flags, server):
-    cmd = [args.approxbench, "system-bench", "periodic-queries", "--run-directory", path, "--system", engine,
+    cmd = [args.asapbench, "system-bench", "periodic-queries", "--run-directory", path, "--system", engine,
            "--warmup-runs", "0", "--runs", "1", "--max-core-busy", str(args.max_core_busy),
            "--data-root", args.data_root] + flags
     if server.cgroup_directory:
@@ -361,7 +361,7 @@ def scored(args, spec_path, document, exact_path, out):
     answers = out.replace(".json", "-answers.json")
     with open(answers, "w") as f:
         json.dump(document, f)
-    cmd = [args.approxbench, "system-bench", "score-answers", "--workload", spec_path, "--answers", answers, "--exact",
+    cmd = [args.asapbench, "system-bench", "score-answers", "--workload", spec_path, "--answers", answers, "--exact",
            exact_path, "--output", out, "--data-root", args.data_root]
     print("$ " + " ".join(cmd), file=sys.stderr)
     subprocess.run(cmd, check=True)
@@ -1208,7 +1208,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Run a use case on a reference system, by default VictoriaMetrics, which keeps every raw "
                     "sample, and on a candidate system, by default ASAPQuery-backend planned to keep none, through "
-                    "approxbench system-bench periodic-queries, then score both"
+                    "asapbench system-bench periodic-queries, then score both"
     )
     parser.add_argument("use_case", nargs="?", choices=sorted(in_process.USE_CASES))
     parser.add_argument("--workload", help="run this workload file instead of a use case; the reference system's answers "
@@ -1217,9 +1217,9 @@ def main(argv=None):
                         help="the system whose answers are the exact arm")
     parser.add_argument("--candidate", choices=sorted(NAMES), default="asapquery-backend",
                         help="the system whose answers are the approx arm; asapquery-backend is planned per arm")
-    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
-                        help="the approxbench binary, built with --features planeval; default $APPROXBENCH, else "
-                             "approxbench on PATH")
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary, built with --features planeval; default $ASAPBENCH, else "
+                             "asapbench on PATH")
     parser.add_argument("--backend-dir", default=default_backend_dir(),
                         help=f"directory with {BACKEND}'s control_plane and data_plane binaries, built from the "
                              "commit scripts/extbench-up-asapquery-backend.sh pins (its build action writes them to "
@@ -1243,7 +1243,7 @@ def main(argv=None):
                         help="replay the data at this many times its own rate; default writes as fast as each "
                              "system accepts")
     parser.add_argument("--max-core-busy", type=float, default=0.1,
-                        help="passed to approxbench system-bench periodic-queries: a server core busier than this "
+                        help="passed to asapbench system-bench periodic-queries: a server core busier than this "
                              "fraction before a step refuses the step")
     parser.add_argument("--real", nargs="?", const="", metavar="DATASET",
                         help="read the use case's recorded data from --data-root, as run_use_case.py does")
@@ -1306,7 +1306,7 @@ def main(argv=None):
     os.makedirs(workdir, exist_ok=True)
 
     truth_path = os.path.join(workdir, "truth.json")
-    truth = in_process.run_binary(args.approxbench, spec_path, truth_path,
+    truth = in_process.run_binary(args.asapbench, spec_path, truth_path,
                                   case.get("planeval_flags", []) + ["--data-root", args.data_root]
                                   + in_process.ANSWERS_ONLY)
     for trial in range(1, args.trials + 1):

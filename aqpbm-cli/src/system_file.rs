@@ -407,7 +407,7 @@ mod tests {
 
     fn write(name: &str, text: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
-            "approxbench-system-file-{}-{name}",
+            "asapbench-system-file-{}-{name}",
             std::process::id()
         ));
         std::fs::create_dir_all(&directory).unwrap();

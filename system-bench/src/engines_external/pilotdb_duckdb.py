@@ -124,9 +124,9 @@ def serve(database, relative_error, failure_probability, threads, scratch_root):
         try:
             found = answer_with(database, columns, rows, json.loads(line)["sql"], relative_error,
                                 failure_probability)
-            reply = "approxbench-answer " + json.dumps(found, default=str)
+            reply = "asapbench-answer " + json.dumps(found, default=str)
         except Exception:
-            reply = "approxbench-error " + json.dumps(traceback.format_exc()[-4000:])
+            reply = "asapbench-error " + json.dumps(traceback.format_exc()[-4000:])
         finally:
             os.chdir(scratch_root)
             shutil.rmtree(scratch, ignore_errors=True)

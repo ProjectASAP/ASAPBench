@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Start (or stop) a single-node VictoriaMetrics server for
-# `approxbench system-bench periodic-queries --system victoriametrics` on this host: a
+# `asapbench system-bench periodic-queries --system victoriametrics` on this host: a
 # docker container pinned to given cores. The harness reads its cgroup and
 # replaces its stream-aggregation config over SSH (`--server-ssh-host`,
 # `--server-cgroup-directory`, `--victoriametrics-stream-aggregation-config`)
