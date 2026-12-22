@@ -1,4 +1,4 @@
-//! `approxbench flatten` — group raw (non-`--flat`) `Record` JSONL by
+//! `asapbench flatten` — group raw (non-`--flat`) `Record` JSONL by
 //! `(sketch, impl, sketch_config, dataset)` identity and fold each group into
 //! one `MergedRecord` line with `flatten_record`, the same reduction one
 //! `--flat` invocation applies to its own records. This is the "downstream
@@ -92,7 +92,7 @@ pub fn run(args: FlattenArgs) -> Result<()> {
     }
 
     eprintln!(
-        "approxbench flatten: {} record(s), {} row(s)",
+        "asapbench flatten: {} record(s), {} row(s)",
         groups.values().map(Vec::len).sum::<usize>(),
         order.len()
     );

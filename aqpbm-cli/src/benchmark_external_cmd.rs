@@ -1,8 +1,8 @@
-//! `approxbench system-bench`: run one system over a run directory, or join
+//! `asapbench system-bench`: run one system over a run directory, or join
 //! every system run's cells into the report.
 //!
-//! Example: `approxbench system-bench periodic-queries --run-directory R --system fake`, then
-//! `approxbench system-bench periodic-report --run-directory R --truth fake/v1`.
+//! Example: `asapbench system-bench periodic-queries --run-directory R --system fake`, then
+//! `asapbench system-bench periodic-report --run-directory R --truth fake/v1`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -73,7 +73,7 @@ pub struct CompareScheduledArgs {
 
 #[derive(Parser, Debug)]
 #[command(
-    after_help = "The system's own options are listed by approxbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
+    after_help = "The system's own options are listed by asapbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
 )]
 pub struct PeriodicQueriesArgs {
     /// The run directory: workloads/, plans/<arm>/, results/.
@@ -109,12 +109,12 @@ pub struct PeriodicQueriesArgs {
     pub data_root: PathBuf,
     #[arg(
         long,
-        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+        help = "Directory that asapbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
     )]
     pub prepared_root: Option<PathBuf>,
     #[arg(
         long,
-        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+        help = "The --block-samples asapbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
     )]
     pub block_samples: Option<usize>,
     #[arg(
@@ -202,7 +202,7 @@ pub enum WrittenThroughChoice {
 #[derive(Parser, Debug)]
 #[command(
     next_line_help = true,
-    after_help = "The system's own options are listed by approxbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
+    after_help = "The system's own options are listed by asapbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
 )]
 pub struct WriteThroughputArgs {
     #[arg(
@@ -281,7 +281,7 @@ pub struct WriteThroughputArgs {
 
 #[derive(Parser, Debug)]
 #[command(
-    after_help = "The system's own options are listed by approxbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
+    after_help = "The system's own options are listed by asapbench system-bench systems <name>, and shown in this help when --system <name or system file> is given"
 )]
 pub struct OneShotQueriesArgs {
     #[arg(
@@ -378,12 +378,12 @@ pub struct PeriodicReportArgs {
     pub data_root: PathBuf,
     #[arg(
         long,
-        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+        help = "Directory that asapbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
     )]
     pub prepared_root: Option<PathBuf>,
     #[arg(
         long,
-        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+        help = "The --block-samples asapbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
     )]
     pub block_samples: Option<usize>,
 }

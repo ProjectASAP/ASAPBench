@@ -5,7 +5,7 @@ if a query is approximated, does the application still make the same decisions.
 
 This is phase 2 of aqpbm.
 The query is planned and executed by `ASAPPlanner`.
-The use cases are described in `approx-bench-use-cases.md`.
+The use cases are described in `asapbench-use-cases.md`.
 
 This design doc of `planeval` contains the following contents:
 
@@ -72,7 +72,7 @@ The output layout and the scoring are defined in the `usecase-study` crate.
 ## Scoring Another System's Answers
 
 `planeval` can also score answers it did not compute.
-With `approxbench system-bench score-answers --answers <file>`, it plans and runs nothing.
+With `asapbench system-bench score-answers --answers <file>`, it plans and runs nothing.
 It reads another system's answers (in `planeval`'s output layout) and scores them against `--exact` and each query's declared truth.
 `score-answers` needs `--exact`.
 `scripts/use_cases/run_use_case_on_systems.py` uses this to score VictoriaMetrics and ASAPQuery-backend.
@@ -91,11 +91,11 @@ The relative error of each query result is also recorded.
 
 ```bash
 cargo build --release -p aqpbm-cli --features planeval
-python3 scripts/use_cases/run_use_case.py 4 --approxbench target/release/approxbench
+python3 scripts/use_cases/run_use_case.py 4 --asapbench target/release/asapbench
 tools/grafana/run.sh
 ```
 
-The binary is `target/release/approxbench`.
+The binary is `target/release/asapbench`.
 `run_use_case.py` runs the exact arm and every approx arm of one use case.
 The results go to `target/grafana-data`.
 Grafana shows one dashboard per application.

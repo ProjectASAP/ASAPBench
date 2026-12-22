@@ -7,8 +7,8 @@ Ideally, this document can help reduce potential confusion in other docs.
 
 The benchmark has two levels, and one study built on the system level.
 
-- **Operator level**: one sketch instance, measured on data the benchmark generates. Crate `sketch-bench`, run through `approxbench sketch-bench run`.
-- **System level**: queries run on a data processing system, measured by the harness. Crate `system-bench`, run through `approxbench system-bench`.
+- **Operator level**: one sketch instance, measured on data the benchmark generates. Crate `sketch-bench`, run through `asapbench sketch-bench run`.
+- **System level**: queries run on a data processing system, measured by the harness. Crate `system-bench`, run through `asapbench system-bench`.
 - **Use-case study**: five applications whose decisions depend on query answers, run on in-process plans (`planeval`) and on systems. Crate `usecase-study` and `scripts/use_cases/`.
 
 | Crate | What it holds |
@@ -16,13 +16,13 @@ The benchmark has two levels, and one study built on the system level.
 | `aqpbm-datagen` | Data generation from descriptions: distributions, columns, time series. |
 | `aqpbm-core` | Metrics, ground truth and comparators, result records, and the harness. |
 | `sketch-bench` | Sketch wrappers, rows and the registry of the operator level. |
-| `aqpbm-cli` | The `approxbench` binary. |
+| `aqpbm-cli` | The `asapbench` binary. |
 | `system-bench` | Engine adapters for external systems, plan file translation, and `planeval` (cargo feature `planeval`). |
 | `usecase-study` | The use cases' workloads and the scoring of answers to them. |
 
 ## Operator level
 
-Terms of the sketch benchmark (`sketch-bench`, `approxbench sketch-bench run`).
+Terms of the sketch benchmark (`sketch-bench`, `asapbench sketch-bench run`).
 
 ### Metrics
 
@@ -173,7 +173,7 @@ Sketch names follow the papers' names (`count-min-sketch`, `hyperloglog`, `ddske
 ### Row and registry
 
 - `row`: the function that builds a variant's wrapper and runs the asked operations on it (`sketch-bench/src/rows/`).
-- `registry`: the list of every `SketchId` (`sketch-bench/src/registry.rs`); `approxbench sketch-bench list` prints it.
+- `registry`: the list of every `SketchId` (`sketch-bench/src/registry.rs`); `asapbench sketch-bench list` prints it.
 
 ### Hydra and subpopulation
 
@@ -188,12 +188,12 @@ Sketch names follow the papers' names (`count-min-sketch`, `hyperloglog`, `ddske
 
 ### Record
 
-- `record`: one JSON result of `approxbench sketch-bench run`; `schema_version` names its layout.
+- `record`: one JSON result of `asapbench sketch-bench run`; `schema_version` names its layout.
 - `flat record`: every measurement of one run in one JSON object (`--flat`).
 
 ## System level
 
-Terms of the harness (`aqpbm_core::harness`) and of `approxbench system-bench`.
+Terms of the harness (`aqpbm_core::harness`) and of `asapbench system-bench`.
 
 ### Workload
 

@@ -1,4 +1,4 @@
-# Approx-bench: Five Use Cases
+# ASAPBench: Five Use Cases
 
 ## Two stages
 

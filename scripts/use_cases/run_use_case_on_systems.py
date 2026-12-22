@@ -223,7 +223,7 @@ def interval_groups(name, queries):
 
 
 def benchmark_external(args, engine, path, flags, server):
-    cmd = [args.approxbench, "system-bench", "periodic-queries", "--run-directory", path, "--system", engine,
+    cmd = [args.asapbench, "system-bench", "periodic-queries", "--run-directory", path, "--system", engine,
            "--warmup-runs", "0", "--runs", "1", "--max-core-busy", str(args.max_core_busy),
            "--data-root", args.data_root] + flags
     if server.cgroup_directory:
@@ -361,7 +361,7 @@ def scored(args, spec_path, document, exact_path, out):
     answers = out.replace(".json", "-answers.json")
     with open(answers, "w") as f:
         json.dump(document, f)
-    cmd = [args.approxbench, "system-bench", "score-answers", "--workload", spec_path, "--answers", answers, "--exact",
+    cmd = [args.asapbench, "system-bench", "score-answers", "--workload", spec_path, "--answers", answers, "--exact",
            exact_path, "--output", out, "--data-root", args.data_root]
     print("$ " + " ".join(cmd), file=sys.stderr)
     subprocess.run(cmd, check=True)
@@ -750,7 +750,7 @@ def check_backend_pin(parser, args):
     if unrecorded:
         parser.error(f"{os.path.join(args.backend_dir, unrecorded[0])} is not the {unrecorded[0]} "
                      f"{backend_build_record(args.backend_dir)} records: build it again with "
-                     "approxbench system-bench install systems/asapquery-backend.yaml and pass --backend-dir "
+                     "asapbench system-bench install systems/asapquery-backend.yaml and pass --backend-dir "
                      "<its install directory>/target/release")
     pinned, commit = pinned_backend_commit(), backend_commit(args.backend_dir)
     accepted = getattr(args, "accept_backend_commit", None)
@@ -762,7 +762,7 @@ def check_backend_pin(parser, args):
               f"writes the planner input of {pinned[:8]}", file=sys.stderr)
     elif commit != pinned:
         parser.error(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, but this script writes the planner input "
-                     f"of {pinned[:8]}: build it with approxbench system-bench install systems/asapquery-backend.yaml "
+                     f"of {pinned[:8]}: build it with asapbench system-bench install systems/asapquery-backend.yaml "
                      f"and pass --backend-dir <its install directory>/target/release, or accept {commit[:8]} with "
                      "--accept-backend-commit")
 
@@ -1210,7 +1210,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Run a use case on a reference system, by default VictoriaMetrics, which keeps every raw "
                     "sample, and on a candidate system, by default ASAPQuery-backend planned to keep none, through "
-                    "approxbench system-bench periodic-queries, then score both"
+                    "asapbench system-bench periodic-queries, then score both"
     )
     parser.add_argument("use_case", nargs="?", choices=sorted(in_process.USE_CASES))
     parser.add_argument("--workload", help="run this workload file instead of a use case; the reference system's answers "
@@ -1219,12 +1219,12 @@ def main(argv=None):
                         help="the system whose answers are the exact arm")
     parser.add_argument("--candidate", choices=sorted(NAMES), default="asapquery-backend",
                         help="the system whose answers are the approx arm; asapquery-backend is planned per arm")
-    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
-                        help="the approxbench binary, built with --features planeval; default $APPROXBENCH, else "
-                             "approxbench on PATH")
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary, built with --features planeval; default $ASAPBENCH, else "
+                             "asapbench on PATH")
     parser.add_argument("--backend-dir", default=default_backend_dir(),
                         help=f"directory with {BACKEND}'s control_plane and data_plane binaries, built from the "
-                             "commit systems/asapquery-backend.yaml pins (approxbench system-bench install writes them "
+                             "commit systems/asapquery-backend.yaml pins (asapbench system-bench install writes them "
                              "to <install directory>/target/release); default "
                              f"${BACKEND_ENV}, else ../ASAPQuery-backend/target/release beside this repository")
     parser.add_argument("--accept-backend-commit", metavar="COMMIT",
@@ -1234,7 +1234,7 @@ def main(argv=None):
     parser.add_argument("--victoriametrics", default=shutil.which("victoria-metrics") or "victoria-metrics")
     parser.add_argument("--victoriametrics-deployment", metavar="FILE",
                         help=f"run {VICTORIAMETRICS} as the cluster this deployment file describes (as "
-                             "approxbench system-bench start systems/victoriametrics-cluster.yaml writes it, as "
+                             "asapbench system-bench start systems/victoriametrics-cluster.yaml writes it, as "
                              "<state directory>/cluster.json) instead of starting a "
                              "single-node server; its select entry point that lists no scopes answers the queries; "
                              "default a single-node server on this host")
@@ -1246,7 +1246,7 @@ def main(argv=None):
                         help="replay the data at this many times its own rate; default writes as fast as each "
                              "system accepts")
     parser.add_argument("--max-core-busy", type=float, default=0.1,
-                        help="passed to approxbench system-bench periodic-queries: a server core busier than this "
+                        help="passed to asapbench system-bench periodic-queries: a server core busier than this "
                              "fraction before a step refuses the step")
     parser.add_argument("--real", nargs="?", const="", metavar="DATASET",
                         help="read the use case's recorded data from --data-root, as run_use_case.py does")
@@ -1309,7 +1309,7 @@ def main(argv=None):
     os.makedirs(workdir, exist_ok=True)
 
     truth_path = os.path.join(workdir, "truth.json")
-    truth = in_process.run_binary(args.approxbench, spec_path, truth_path,
+    truth = in_process.run_binary(args.asapbench, spec_path, truth_path,
                                   case.get("planeval_flags", []) + ["--data-root", args.data_root]
                                   + in_process.ANSWERS_ONLY)
     for trial in range(1, args.trials + 1):

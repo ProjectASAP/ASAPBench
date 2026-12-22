@@ -63,7 +63,7 @@ pub struct RunArgs {
     pub memory_type: Option<String>,
     #[arg(
         long,
-        help = "Leave the system the run started last (started_by: benchmark) running after the run, also when the run fails; a started system is still stopped before the next one starts. Stop it with approxbench system-bench stop <system file>"
+        help = "Leave the system the run started last (started_by: benchmark) running after the run, also when the run fails; a started system is still stopped before the next one starts. Stop it with asapbench system-bench stop <system file>"
     )]
     pub keep_running: bool,
     #[arg(
@@ -268,10 +268,10 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     match comparison.measurement {
         Measurement::OneShotQueries => {}
         Measurement::PeriodicQueries => bail!(
-            "system-bench run reads comparisons of one-shot-queries only; for periodic-queries run approxbench system-bench periodic-queries on each system, then approxbench system-bench periodic-report"
+            "system-bench run reads comparisons of one-shot-queries only; for periodic-queries run asapbench system-bench periodic-queries on each system, then asapbench system-bench periodic-report"
         ),
         Measurement::WriteThroughput => bail!(
-            "system-bench run reads comparisons of one-shot-queries only; for write-throughput run approxbench system-bench write-throughput on each system"
+            "system-bench run reads comparisons of one-shot-queries only; for write-throughput run asapbench system-bench write-throughput on each system"
         ),
     }
     if comparison.name.is_empty()
@@ -407,7 +407,7 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
         Some(system) if args.keep_running => {
             system.keep_running();
             eprintln!(
-                "{} keeps running; stop it with: approxbench system-bench stop {}",
+                "{} keeps running; stop it with: asapbench system-bench stop {}",
                 system.name,
                 system.path.display()
             );
@@ -602,7 +602,7 @@ fn parse_step<T: Parser>(step: &[String]) -> Result<T> {
 }
 
 fn step_command_line(step: &[String]) -> Vec<String> {
-    ["approxbench", "system-bench"]
+    ["asapbench", "system-bench"]
         .into_iter()
         .map(String::from)
         .chain(step.iter().cloned())

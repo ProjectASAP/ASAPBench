@@ -11,7 +11,7 @@ or as Grafana dashboards, without running any system again.
   scripts/leaderboard-data.sh web     <archive.tar.xz | data-directory> [<port>]
   scripts/leaderboard-data.sh grafana <archive.tar.xz | data-directory>
 
-pack      --one-shot   a run directory of approxbench system-bench run after one-shot-report;
+pack      --one-shot   a run directory of asapbench system-bench run after one-shot-report;
                        its reports, results/ and workloads/ are kept, a DuckDB database is not
           --use-cases  the runs/ directory scripts/use_cases/run_use_case_on_systems.py writes
                        under its --data, holding index.json

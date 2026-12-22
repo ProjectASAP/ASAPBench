@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one external workload spec over complete tumbling time windows.
 
-Preparation happens independently in each approxbench process and is excluded
+Preparation happens independently in each asapbench process and is excluded
 from the measured sketch operation. The output report is append-only, so all
 windows can share one JSONL destination.
 """
@@ -28,8 +28,8 @@ def wire_time(value: dt.datetime) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
-                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary; default $ASAPBENCH, else asapbench on PATH")
     parser.add_argument("--external-table", required=True)
     parser.add_argument("--data-root", default=data_root.default())
     parser.add_argument("--start", required=True, help="UTC/RFC3339 sweep start")
@@ -57,7 +57,7 @@ def main() -> int:
     while cursor + dt.timedelta(seconds=args.window_seconds) <= end:
         window_end = cursor + dt.timedelta(seconds=args.window_seconds)
         command = [
-            args.approxbench,
+            args.asapbench,
             "sketch-bench",
             "run",
             "--external-table",
