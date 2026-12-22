@@ -58,8 +58,8 @@ fn answers(values: &[(i64, f64)]) -> Value {
     })
 }
 
-fn approxbench(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_approxbench"))
+fn asapbench(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args(args)
         .output()
         .unwrap()
@@ -78,7 +78,7 @@ fn score_answers_scores_each_answer_against_the_exact_run_and_keeps_the_rest_of_
         &root.join("answers.json"),
         &answers(&[(1767225610000, 110.0), (1767225615000, 50.0)]),
     );
-    let output = approxbench(&[
+    let output = asapbench(&[
         "system-bench",
         "score-answers",
         "--workload",
@@ -117,7 +117,7 @@ fn score_answers_scores_each_answer_against_the_exact_run_and_keeps_the_rest_of_
 
 #[test]
 fn score_answers_needs_the_exact_run() {
-    let output = approxbench(&[
+    let output = asapbench(&[
         "system-bench",
         "score-answers",
         "--workload",
@@ -134,7 +134,7 @@ fn score_answers_needs_the_exact_run() {
 #[cfg(not(feature = "planeval"))]
 #[test]
 fn plan_in_process_without_the_planeval_feature_gives_the_build_command() {
-    let output = approxbench(&[
+    let output = asapbench(&[
         "system-bench",
         "plan-in-process",
         "--workload",
@@ -161,7 +161,7 @@ fn sketch_bench_run_without_the_sketch_libraries_gives_the_build_command() {
             "sketchlib-rust",
         ][..],
     ] {
-        let output = approxbench(args);
+        let output = asapbench(args);
         assert!(!output.status.success());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("cargo build --release -p aqpbm-cli")
@@ -188,7 +188,7 @@ fn score_answers_scores_a_plan_in_process_run_as_plan_in_process_does_with_exact
         let workload = path("workload.json");
         let output = path(out);
         args.extend_from_slice(&["--workload", &workload, "--output", &output]);
-        let result = approxbench(&args);
+        let result = asapbench(&args);
         assert!(
             result.status.success(),
             "{}",
@@ -199,7 +199,7 @@ fn score_answers_scores_a_plan_in_process_run_as_plan_in_process_does_with_exact
     run(&[], "exact.json");
     let exact = path("exact.json");
     let scored_in_process = run(&["--exact", &exact], "exact-scored.json");
-    let output = approxbench(&[
+    let output = asapbench(&[
         "system-bench",
         "score-answers",
         "--workload",

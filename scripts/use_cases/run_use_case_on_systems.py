@@ -131,7 +131,7 @@ def recipe_output(lines):
 
 
 def system_bench(args, verb, name, *flags):
-    cmd = [args.approxbench, "system-bench", verb, args.system_files[name], *flags]
+    cmd = [args.asapbench, "system-bench", verb, args.system_files[name], *flags]
     print("$ " + " ".join(cmd), file=sys.stderr)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     lines = []
@@ -140,7 +140,7 @@ def system_bench(args, verb, name, *flags):
         lines.append(line.rstrip("\n"))
     printed = proc.stdout.read().strip().splitlines()
     if proc.wait() != 0:
-        raise RuntimeError(f"approxbench system-bench {verb} {args.system_files[name]} exited with "
+        raise RuntimeError(f"asapbench system-bench {verb} {args.system_files[name]} exited with "
                            f"{proc.returncode}: {recipe_output(lines)}")
     return printed[-1] if printed else None
 
@@ -221,7 +221,7 @@ def interval_groups(name, queries):
 
 
 def benchmark_external(args, engine, path):
-    cmd = [args.approxbench, "system-bench", "periodic-queries", "--run-directory", path, "--system",
+    cmd = [args.asapbench, "system-bench", "periodic-queries", "--run-directory", path, "--system",
            args.system_files[engine], "--warmup-runs", "0", "--runs", "1", "--max-core-busy", str(args.max_core_busy),
            "--data-root", args.data_root]
     if args.speed is not None:
@@ -355,7 +355,7 @@ def scored(args, spec_path, document, exact_path, out):
     answers = out.replace(".json", "-answers.json")
     with open(answers, "w") as f:
         json.dump(document, f)
-    cmd = [args.approxbench, "system-bench", "score-answers", "--workload", spec_path, "--answers", answers, "--exact",
+    cmd = [args.asapbench, "system-bench", "score-answers", "--workload", spec_path, "--answers", answers, "--exact",
            exact_path, "--output", out, "--data-root", args.data_root]
     print("$ " + " ".join(cmd), file=sys.stderr)
     subprocess.run(cmd, check=True)
@@ -1049,7 +1049,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Run a use case on a reference system, by default VictoriaMetrics, which keeps every raw "
                     "sample, and on a candidate system, by default ASAPQuery-backend planned to keep none, through "
-                    "approxbench system-bench periodic-queries, then score both"
+                    "asapbench system-bench periodic-queries, then score both"
     )
     parser.add_argument("use_case", nargs="?", choices=sorted(in_process.USE_CASES))
     parser.add_argument("--workload", help="run this workload file instead of a use case; the reference system's answers "
@@ -1057,15 +1057,15 @@ def main(argv=None):
     parser.add_argument("--reference", metavar="SYSTEM_FILE", default=SYSTEM_FILES["victoriametrics"],
                         help="the system file of the system whose answers are the exact arm, a VictoriaMetrics "
                              "(such as systems/victoriametrics-cluster.yaml, whose select entry point that lists no "
-                             f"scopes answers the queries) or {BACKEND} one; started with approxbench system-bench "
+                             f"scopes answers the queries) or {BACKEND} one; started with asapbench system-bench "
                              "start and stopped after each run; default systems/victoriametrics.yaml")
     parser.add_argument("--candidate", metavar="SYSTEM_FILE", default=SYSTEM_FILES["asapquery-backend"],
                         help="the system file of the system whose answers are the approx arm; a "
-                             f"{BACKEND} is planned per arm with the control_plane approxbench system-bench install "
+                             f"{BACKEND} is planned per arm with the control_plane asapbench system-bench install "
                              "builds from its file; default systems/asapquery-backend.yaml")
-    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
-                        help="the approxbench binary, built with --features planeval; default $APPROXBENCH, else "
-                             "approxbench on PATH")
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary, built with --features planeval; default $ASAPBENCH, else "
+                             "asapbench on PATH")
     parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "on-systems"),
                         help="where scripts/use_cases/apply_rules.py writes the rows, from the answers saved in "
                              "each run directory under --runs-root")
@@ -1076,7 +1076,7 @@ def main(argv=None):
                         help="replay the data at this many times its own rate; default writes as fast as each "
                              "system accepts")
     parser.add_argument("--max-core-busy", type=float, default=0.1,
-                        help="passed to approxbench system-bench periodic-queries: a server core busier than this "
+                        help="passed to asapbench system-bench periodic-queries: a server core busier than this "
                              "fraction before a step refuses the step")
     parser.add_argument("--real", nargs="?", const="", metavar="DATASET",
                         help="read the use case's recorded data from --data-root, as run_use_case.py does")
@@ -1129,7 +1129,7 @@ def main(argv=None):
 
     args.backend_dir = installed_backend(args)
     truth_path = os.path.join(workdir, "truth.json")
-    truth = in_process.run_binary(args.approxbench, spec_path, truth_path,
+    truth = in_process.run_binary(args.asapbench, spec_path, truth_path,
                                   case.get("planeval_flags", []) + ["--data-root", args.data_root]
                                   + in_process.ANSWERS_ONLY)
     for trial in range(1, args.trials + 1):

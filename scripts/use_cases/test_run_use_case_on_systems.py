@@ -70,11 +70,11 @@ class ArmsTest(unittest.TestCase):
                 run_use_case_on_systems.main(["2", "--arm", "raw-eps0.5", "--runs-root", root])
 
 
-def fake_approxbench(directory, stdout, stderr, status):
+def fake_asapbench(directory, stdout, stderr, status):
     for name, text in (("stdout", stdout), ("stderr", stderr)):
         with open(os.path.join(directory, name), "w") as f:
             f.write(text)
-    path = os.path.join(directory, "approxbench")
+    path = os.path.join(directory, "asapbench")
     with open(path, "w") as f:
         f.write(f"#!/bin/sh\ncat '{directory}/stderr' >&2\ncat '{directory}/stdout'\nexit {status}\n")
     os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
@@ -112,10 +112,10 @@ class SystemFilesTest(unittest.TestCase):
     def test_the_record_start_prints_is_read_and_a_failed_start_tells_the_recipes_last_line(self):
         with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"):
             args = argparse.Namespace(system_files={"asapquery-backend": "backend.yaml"})
-            args.approxbench = fake_approxbench(root, "/state/deployment.json\n", "install\n", 0)
+            args.asapbench = fake_asapbench(root, "/state/deployment.json\n", "install\n", 0)
             self.assertEqual(run_use_case_on_systems.system_bench(args, "start", "asapquery-backend"),
                              "/state/deployment.json")
-            args.approxbench = fake_approxbench(
+            args.asapbench = fake_asapbench(
                 root, "", "the server did not start\nunknown sketch in the plan\nError: up of the recipe exited\n"
                           "\nCaused by:\n    the system was stopped\n", 1)
             with self.assertRaises(RuntimeError) as raised:
@@ -161,7 +161,7 @@ class SystemFilesTest(unittest.TestCase):
 
     def test_periodic_queries_is_given_the_system_file(self):
         ran = []
-        args = argparse.Namespace(approxbench="approxbench", system_files={"victoriametrics": "/s/vm.yaml"},
+        args = argparse.Namespace(asapbench="asapbench", system_files={"victoriametrics": "/s/vm.yaml"},
                                   max_core_busy=0.1, data_root="d", speed=None)
         with mock.patch.object(run_use_case_on_systems.subprocess, "run", lambda cmd, **k: ran.append(cmd)), \
                 mock.patch("sys.stderr"):
@@ -789,7 +789,7 @@ class ReferenceBackendTest(unittest.TestCase):
     def args(self, root):
         return argparse.Namespace(reference="asapquery-backend", candidate="victoriametrics", backend_dir=root,
                                   data_root="d", speed=None, keep_data=True, arm=None,
-                                  trials=1, approxbench="approxbench", max_core_busy=0.1, joint_plan_timeout=1800)
+                                  trials=1, asapbench="asapbench", max_core_busy=0.1, joint_plan_timeout=1800)
 
     def test_a_spec_runs_with_the_backend_as_reference_and_is_scored_against_its_answers(self):
         spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}

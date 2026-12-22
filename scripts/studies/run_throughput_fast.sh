@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run approxbench's slim throughput path on the canonical four
+# Run asapbench's slim throughput path on the canonical four
 # algorithms (kll/count-min-sketch/count-sketch/hyperloglog):
 #
 #   kll-cumulative-distribution            k=200
@@ -28,12 +28,12 @@
 
 set -euo pipefail
 
-approxbench=${APPROXBENCH:-approxbench}
-if [[ "${1:-}" == "--approxbench" ]]; then
-    approxbench=$2
+asapbench=${ASAPBENCH:-asapbench}
+if [[ "${1:-}" == "--asapbench" ]]; then
+    asapbench=$2
     shift 2
 fi
-command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; give --approxbench or set APPROXBENCH" >&2; exit 1; }
+command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
 
 PIN_CORE="${PIN_CORE:-2}"
 LOCK_FREQUENCY="${LOCK_FREQUENCY:-0}"
@@ -65,7 +65,7 @@ config_for() {
 # docs/archive/PGO.md; with
 # asap_sketchlib 0.2.2 the inline hint inside the hash dispatch
 # delivers the same FixedMatrix specialization without PGO.
-BIN_PATH="$(command -v "$approxbench")"
+BIN_PATH="$(command -v "$asapbench")"
 
 # --- environment lock-down ---
 restore=()

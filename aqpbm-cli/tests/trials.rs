@@ -26,8 +26,8 @@ const PARETO_F64: &[&str] = &[
     "f64",
 ];
 
-fn approxbench(variant: &str, config: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_approxbench"))
+fn asapbench(variant: &str, config: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args([
             "sketch-bench",
             "run",
@@ -41,11 +41,11 @@ fn approxbench(variant: &str, config: &str, args: &[&str]) -> Output {
         .args(["--runs", "1", "--warmup-runs", "0"])
         .args(args)
         .output()
-        .expect("approxbench runs")
+        .expect("asapbench runs")
 }
 
 fn records(variant: &str, config: &str, args: &[&str]) -> Vec<serde_json::Value> {
-    let out = approxbench(variant, config, args);
+    let out = asapbench(variant, config, args);
     assert!(
         out.status.success(),
         "{}",
@@ -142,7 +142,7 @@ fn reseed_varies_the_sketch_and_reruns_the_same() {
 
 #[test]
 fn reseed_on_a_row_without_a_seed_names_the_rows_with_one() {
-    let out = approxbench(
+    let out = asapbench(
         "count-min-sketch-fastpath-vector2d",
         "rows=3 cols=256",
         &[ZIPF_I64, &["--trials", "2", "--trial-mode", "reseed"]].concat(),
@@ -157,7 +157,7 @@ fn reseed_on_a_row_without_a_seed_names_the_rows_with_one() {
 
 #[test]
 fn a_fresh_trial_reruns_from_its_own_descriptor() {
-    let dir = std::env::temp_dir().join(format!("approxbench-trials-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("asapbench-trials-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (variant, config, dtype) in [
         (
