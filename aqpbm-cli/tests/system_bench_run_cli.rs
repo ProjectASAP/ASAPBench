@@ -459,7 +459,13 @@ impl Fixture {
 fn a_periodic_comparison_makes_every_arms_plans_then_runs_each_cell_and_reports() {
     let fixture = Fixture::new("periodic");
     let comparison = fixture.periodic_comparison(PERIODIC_ARMS);
-    let output = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    let output = fixture.asapbench(&[
+        comparison.to_str().unwrap(),
+        "--run-directory",
+        "run",
+        "--set",
+        "series_missing_points=drop-points",
+    ]);
     succeeded(&output);
     let run = fixture.0.join("run");
     assert_eq!(
@@ -507,9 +513,23 @@ fn a_periodic_comparison_makes_every_arms_plans_then_runs_each_cell_and_reports(
         .last()
         .unwrap()
         .starts_with("asapbench system-bench periodic-report "));
+    assert!(lines
+        .last()
+        .unwrap()
+        .contains("--series-missing-points=drop-points"));
     assert!(run.join("summary.csv").is_file());
+    if cfg!(target_os = "linux") {
+        let fidelity = std::fs::read_to_string(run.join("fidelity.csv")).unwrap();
+        assert!(fidelity.contains(",drop-points,"), "{fidelity}");
+    }
 
-    let again = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    let again = fixture.asapbench(&[
+        comparison.to_str().unwrap(),
+        "--run-directory",
+        "run",
+        "--set",
+        "series_missing_points=drop-points",
+    ]);
     succeeded(&again);
     let stderr = String::from_utf8_lossy(&again.stderr);
     assert!(stderr.contains("keeping its plan"), "{stderr}");
@@ -582,6 +602,7 @@ data_root: scheduled
 max_core_busy: 1.0
 repetition: {runs: 1, warmup_runs: 0}
 schedule: {written_through: data-end, query_data_age_bounds_ms: [0]}
+series_missing_points: drop-points
 arms:
   - {system: fake, arm: reference}
   - {system: fake, arm: candidate}
@@ -665,6 +686,10 @@ fn a_scheduled_comparison_prepares_and_describes_each_workload_runs_each_arm_onc
     if cfg!(target_os = "linux") {
         assert!(lines.contains("compare-scheduled --reference "), "{lines}");
         assert!(lines.contains("--query-data-age-bounds-ms=0"), "{lines}");
+        assert!(
+            lines.contains("--series-missing-points=drop-points"),
+            "{lines}"
+        );
         assert!(run
             .join("scheduled-comparisons/w__fake__candidate.comparison.json")
             .is_file());

@@ -353,6 +353,8 @@ def compare_scheduled(args, reference, candidates, workdir, name, not_answered_f
         cmd += ["--not-answered", not_answered_file]
     if args.query_data_age_bounds_ms:
         cmd += ["--query-data-age-bounds-ms", args.query_data_age_bounds_ms]
+    if args.series_missing_points:
+        cmd += ["--series-missing-points", args.series_missing_points]
     return json.loads(run(cmd, capture=True))
 
 
@@ -603,6 +605,9 @@ def main(argv=None):
                              "VictoriaMetrics' own run is then compared against it too")
     parser.add_argument("--victoriametrics-only", action="store_true",
                         help="run only VictoriaMetrics, such as to make a reference for --reference-requests")
+    parser.add_argument("--series-missing-points", choices=["drop-series", "drop-points"],
+                        help="passed to compare-scheduled: how series fidelity takes a series that lacks points on "
+                             "either side; omitted, that command's default")
     parser.add_argument("--query-data-age-bounds-ms",
                         help="comma-separated increasing bounds, in ms, that split compared requests by how far "
                              "their query's end is behind their send time; default the comparison's own")

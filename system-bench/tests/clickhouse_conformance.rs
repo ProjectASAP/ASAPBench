@@ -823,6 +823,7 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
         },
         std::path::Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        aqpbm_core::harness::series_fidelity::SeriesMissingPoints::DropSeries,
     )
     .unwrap();
     println!("{}", report.summary_markdown());

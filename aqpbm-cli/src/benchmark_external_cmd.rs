@@ -28,12 +28,29 @@ use aqpbm_core::harness::protocol::{
 use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
 use aqpbm_core::harness::scheduled_run::check_write_batching;
+use aqpbm_core::harness::series_fidelity::SeriesMissingPoints;
 use aqpbm_core::harness::write_throughput::{run_write_throughput, VisibilityProbe, WriteLoad};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::Parser;
 use system_bench::engines_external::server_cgroup::check_cpu_and_memory;
 use system_bench::registry::{
     self, OneShotQueries, PeriodicQueries, SystemOptions, WriteThroughput,
 };
+
+const SERIES_MISSING_POINTS_HELP: &str = "How series fidelity takes a series that lacks a point on either side: drop-series leaves it unscored, as calculate_fidelity.py does; drop-points scores it on the points both sides answered (l1 and l2 sum over those points alone), and a query's values are the mean over its scored series. truth_points and answered_points are given either way";
+
+fn series_missing_points() -> impl TypedValueParser<Value = SeriesMissingPoints> {
+    let settings = [
+        SeriesMissingPoints::DropSeries,
+        SeriesMissingPoints::DropPoints,
+    ];
+    PossibleValuesParser::new(settings.map(SeriesMissingPoints::name)).map(move |name| {
+        settings
+            .into_iter()
+            .find(|setting| setting.name() == name)
+            .expect("a listed value")
+    })
+}
 
 #[derive(Parser, Debug)]
 #[command(next_line_help = true)]
@@ -62,6 +79,13 @@ pub struct CompareScheduledArgs {
         help = "Increasing bounds, in ms, that split requests by how far their query's end is behind their send time; each group gets its own agreement in by_query_data_age"
     )]
     pub query_data_age_bounds_ms: Vec<i64>,
+    #[arg(
+        long,
+        default_value = SeriesMissingPoints::DropSeries.name(),
+        value_parser = series_missing_points(),
+        help = SERIES_MISSING_POINTS_HELP
+    )]
+    pub series_missing_points: SeriesMissingPoints,
     #[arg(
         long,
         help = "Directory that gets <name>.comparison.json, <name>.queries.json and <name>.compared.jsonl.zst"
@@ -408,6 +432,13 @@ pub struct PeriodicReportArgs {
     pub truth: String,
     #[arg(
         long,
+        default_value = SeriesMissingPoints::DropSeries.name(),
+        value_parser = series_missing_points(),
+        help = SERIES_MISSING_POINTS_HELP
+    )]
+    pub series_missing_points: SeriesMissingPoints,
+    #[arg(
+        long,
         env = "ASAP_DATASETS",
         default_value = "datasets",
         help = "Directory that imported tables' dataset paths are relative to"
@@ -437,6 +468,7 @@ pub fn compare_scheduled_cmd(args: CompareScheduledArgs) -> Result<()> {
                 &args.candidate,
                 &not_answered,
                 &args.query_data_age_bounds_ms,
+                args.series_missing_points,
                 &args.output_directory,
                 &args.name,
             )?
@@ -449,6 +481,7 @@ pub fn compare_scheduled_cmd(args: CompareScheduledArgs) -> Result<()> {
                 &args.reference,
                 candidate,
                 &args.query_data_age_bounds_ms,
+                args.series_missing_points,
                 &args.output_directory,
                 &args.name,
             )?
@@ -745,7 +778,13 @@ pub fn periodic_report_cmd(args: PeriodicReportArgs) -> Result<()> {
         root: args.prepared_root.clone(),
         block_samples: args.block_samples,
     };
-    let report = report(&run_directory, &truth, &args.data_root, &prepared)?;
+    let report = report(
+        &run_directory,
+        &truth,
+        &args.data_root,
+        &prepared,
+        args.series_missing_points,
+    )?;
     write_report(&run_directory, &report)?;
     print!("{}", report.summary_markdown());
     Ok(())

@@ -11,6 +11,7 @@ use aqpbm_core::harness::cpu_and_memory_over_time::{
 };
 use aqpbm_core::harness::engine::{QueryLanguage, SqlDialect, WorkloadSpec};
 use aqpbm_core::harness::run_directory::RunDirectory;
+use aqpbm_core::harness::series_fidelity::SeriesMissingPoints;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,7 +36,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds, visibility_probe_interval_ms, visibility_timeout_ms: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: series_missing_points (drop-series or drop-points: the --series-missing-points of periodic-report and compare-scheduled); speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds, visibility_probe_interval_ms, visibility_timeout_ms: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -119,6 +120,8 @@ pub struct Comparison {
     pub load: Option<Load>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_and_memory_sample_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_missing_points: Option<SeriesMissingPoints>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -442,7 +445,7 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     use Measurement::{
         OneShotQueries as OneShot, PeriodicQueries as Periodic, WriteThroughput as Write,
     };
-    let fields: [(&str, bool, &[Measurement]); 12] = [
+    let fields: [(&str, bool, &[Measurement]); 13] = [
         ("baselines", !comparison.baselines.is_empty(), &[OneShot]),
         (
             "cpu_frequency_governor",
@@ -472,6 +475,11 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
         ),
         ("speed", comparison.speed.is_some(), &[Periodic]),
         ("schedule", comparison.schedule.is_some(), &[Periodic]),
+        (
+            "series_missing_points",
+            comparison.series_missing_points.is_some(),
+            &[Periodic],
+        ),
         ("load", comparison.load.is_some(), &[Write]),
         ("truth", comparison.truth.is_some(), &[OneShot, Periodic]),
         (
@@ -1207,6 +1215,9 @@ fn compare_scheduled(
                         .join(",")
                 ));
             }
+            if let Some(setting) = comparison.series_missing_points {
+                step.push(format!("--series-missing-points={}", setting.name()));
+            }
             append_command_line(run, &step_command_line(&step))?;
             compare_scheduled_cmd(parse_step::<CompareScheduledArgs>(&step)?)?;
         }
@@ -1403,6 +1414,9 @@ fn periodic_report(run: &Path, comparison: &Comparison) -> Result<()> {
     ];
     if let Some(directory) = &comparison.data_root {
         report.extend(["--data-root".to_string(), directory.display().to_string()]);
+    }
+    if let Some(setting) = comparison.series_missing_points {
+        report.push(format!("--series-missing-points={}", setting.name()));
     }
     append_command_line(run, &step_command_line(&report))?;
     periodic_report_cmd(parse_step::<PeriodicReportArgs>(&report)?)

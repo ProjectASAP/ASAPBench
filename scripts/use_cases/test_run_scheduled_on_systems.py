@@ -20,7 +20,8 @@ def arguments(directory):
     return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", runs_root=directory,
                               grafana_data=directory, keep_data=True, asapbench="asapbench", data_root=directory,
                               written_through="send-time", reference_requests=None,
-                              query_data_age_bounds_ms=None, victoriametrics_flag=[], backend_dir="/b",
+                              query_data_age_bounds_ms=None, series_missing_points=None,
+                              victoriametrics_flag=[], backend_dir="/b",
                               reuse_victoriametrics_run=False, asapquery=None,
                               system_files={"victoriametrics": scheduled.systems.SYSTEM_FILES["victoriametrics"]})
 

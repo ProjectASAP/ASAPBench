@@ -483,6 +483,7 @@ fn several_senders_record_answers_in_request_order() {
         &out.join(&summary.requests_file),
         &out.join(&summary.requests_file),
         &aqpbm_core::harness::scheduled_compare::QUERY_DATA_AGE_BOUNDS_MS,
+        aqpbm_core::harness::series_fidelity::SeriesMissingPoints::DropSeries,
         &out,
         "self",
     )

@@ -23,6 +23,7 @@ use aqpbm_core::harness::protocol::{
 };
 use aqpbm_core::harness::records::ArmResult;
 use aqpbm_core::harness::run_directory::RunDirectory;
+use aqpbm_core::harness::series_fidelity::SeriesMissingPoints;
 use aqpbm_datagen::{DataDistribution, SeriesLabelSpec, TimeSeriesDescription, UniformParameter};
 
 struct TempDir(PathBuf);
@@ -601,6 +602,7 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
         },
         std::path::Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap();
     let csv = report.summary_csv();
@@ -636,9 +638,9 @@ fn the_summary_has_absolute_numbers_and_errors_against_the_truth() {
     assert_eq!(
         fidelity.lines().collect::<Vec<_>>(),
         [
-            "workload,engine,variant,query,truth_series,scored_series,correlation,l1,l2,mean_absolute_percentage_error,root_mean_square_percentage_error",
-            "w1,a,v1,q,2,2,,0,0,0,0",
-            "w1,b,v1,q,2,2,,0.05,0.05,5,5",
+            "workload,engine,variant,query,series_missing_points,truth_series,scored_series,truth_points,answered_points,correlation,l1,l2,mean_absolute_percentage_error,root_mean_square_percentage_error",
+            "w1,a,v1,q,drop-series,2,2,2,2,,0,0,0,0",
+            "w1,b,v1,q,drop-series,2,2,2,2,,0.05,0.05,5,5",
         ],
         "{fidelity}"
     );
@@ -676,6 +678,7 @@ fn the_server_cpu_by_thread_name_is_one_line_per_group_of_each_arm_that_has_it()
         },
         std::path::Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap();
     assert_eq!(
@@ -737,6 +740,7 @@ fn cpu_min_and_max_are_the_cheapest_and_dearest_whole_run() {
         },
         Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap();
     let row = &report.rows[0];
@@ -801,6 +805,7 @@ fn the_median_whole_run_lies_between_the_cheapest_and_dearest_run() {
         },
         Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap();
     let row = &report.rows[0];
@@ -852,6 +857,7 @@ fn without_harness_cpu_the_engine_counter_is_the_median_of_its_own_values() {
         },
         Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap();
     let row = &report.rows[0];
@@ -874,6 +880,7 @@ fn report_error(run: &RunDirectory, engine: &str, variant: &str) -> String {
         },
         std::path::Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap_err()
     .to_string()
@@ -1105,6 +1112,7 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
         &ReportTruth::Declared,
         std::path::Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap();
     assert_eq!(report.truth, "declared");
@@ -1155,6 +1163,7 @@ fn answers_are_scored_against_each_queries_declared_statistic() {
         &ReportTruth::Declared,
         std::path::Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap_err()
     .to_string();
@@ -1217,6 +1226,7 @@ fn the_summary_has_a_processes_engine_memory_in_its_own_columns() {
         },
         std::path::Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap()
     .summary_csv();
@@ -1362,6 +1372,7 @@ fn a_workload_asking_each_query_from_its_own_window_answers_as_its_one_query_wor
         &ReportTruth::Declared,
         Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap();
     let scored = |workload: &str, query: &str| {
@@ -1435,6 +1446,7 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
         },
         Path::new("."),
         &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        SeriesMissingPoints::DropSeries,
     )
     .unwrap()
     .summary_csv();
