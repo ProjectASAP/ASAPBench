@@ -13,9 +13,9 @@
 # before the bench fires.
 #
 # Usage:
-#   scripts/sketch_runs/run_throughput_fast.sh                       # all four
-#   scripts/sketch_runs/run_throughput_fast.sh kll count-min-sketch  # subset
-#   PIN_CORE=2 LOCK_FREQUENCY=1 scripts/sketch_runs/run_throughput_fast.sh
+#   scripts/studies/run_throughput_fast.sh                           # all four
+#   scripts/studies/run_throughput_fast.sh kll count-min-sketch      # subset
+#   PIN_CORE=2 LOCK_FREQUENCY=1 scripts/studies/run_throughput_fast.sh
 #
 # Env knobs:
 #   PIN_CORE         core to taskset to              (default 2)
@@ -62,7 +62,7 @@ config_for() {
 }
 
 # Use the plain release binary. The PGO machinery is archived under
-# scripts/archive/build_pgo.sh and docs/archive/PGO.md; with
+# docs/archive/PGO.md; with
 # asap_sketchlib 0.2.2 the inline hint inside the hash dispatch
 # delivers the same FixedMatrix specialization without PGO.
 BIN_PATH="$(command -v "$asapbench")"

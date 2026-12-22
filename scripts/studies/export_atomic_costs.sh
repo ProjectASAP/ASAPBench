@@ -22,8 +22,8 @@
 # sketch-bench lookup (#524) — sketch-bench has no wrapper for it at all.
 #
 # Usage:
-#   scripts/sketch_runs/export_atomic_costs.sh                          # asapbench from $ASAPBENCH, else PATH
-#   scripts/sketch_runs/export_atomic_costs.sh --asapbench <path>     # this asapbench
+#   scripts/studies/export_atomic_costs.sh                              # asapbench from $ASAPBENCH, else PATH
+#   scripts/studies/export_atomic_costs.sh --asapbench <path>         # this asapbench
 #
 # Output: out/atomic_costs.json (the flat AtomicCostTable ASAPQuery loads),
 # plus out/atomic_costs_grid.jsonl (the flattened MergedRecord rows, kept for

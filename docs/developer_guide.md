@@ -254,7 +254,7 @@ What exists:
 
 - `scripts/studies/plot_saturation_*.py`: the figures of the saturation study, from its own CSV files
 - `tools/grafana/`: dashboards for the use cases (`tools/grafana/run.sh`)
-- `scripts/sketch_runs/`: batch runs of many sketches (`run_throughput_fast.sh`, `run_profiles.sh`) and of the atomic-cost table (`export_atomic_costs.sh`); they write JSONL, not plots
+- `scripts/studies/`: batch runs of many sketches (`run_throughput_fast.sh`, `run_profiles.sh`) and of the atomic-cost table (`export_atomic_costs.sh`); they write JSONL, not plots
 
 ## Check the Output
 
