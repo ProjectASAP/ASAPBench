@@ -16,7 +16,7 @@ use crate::prepare_data_cmd;
 // `max_term_width` is pinned so `--help` renders identically under any
 // terminal.
 #[command(
-    name = "approxbench",
+    name = "asapbench",
     version,
     about = "Approximate query processing benchmark suite",
     max_term_width = 96
@@ -101,7 +101,7 @@ pub enum SystemBenchCmd {
 #[derive(Parser, Debug)]
 #[command(
     disable_help_flag = true,
-    override_usage = "approxbench sketch-bench run [OPTIONS] --variant <VARIANT> --library <LIBRARY>"
+    override_usage = "asapbench sketch-bench run [OPTIONS] --variant <VARIANT> --library <LIBRARY>"
 )]
 pub struct SketchbenchArgs {
     /// Accumulator variant, structural detail included: `count-min-sketch` and

@@ -16,20 +16,20 @@ The benchmark has two levels:
 cargo build --release
 ```
 
-The binary is `target/release/approxbench`.
+The binary is `target/release/asapbench`.
 
 ### Sketch benchmark: HyperLogLog
 
 Compares: how fast a HyperLogLog from `asap_sketchlib` takes 1M Zipf keys, and how far its distinct count is from the exact count.
 
 ```sh
-./target/release/approxbench sketch-bench run \
+./target/release/asapbench sketch-bench run \
     --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
     --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
     --runs 10 --warmup-runs 3 \
     --operations insert --metrics throughput,memory --flat --pretty-print
 
-./target/release/approxbench sketch-bench run \
+./target/release/asapbench sketch-bench run \
     --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
     --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
     --operations query --metrics accuracy --flat --pretty-print
@@ -52,7 +52,7 @@ What to expect: one JSON record per command. The first has `insert_throughput_it
 Compares: the cost of Hydra with UnivMon cells, which keeps one UnivMon for every subset of a record's labels, on insert and on merging 8 shards.
 
 ```sh
-./target/release/approxbench sketch-bench run \
+./target/release/asapbench sketch-bench run \
     --variant hydra-univmon-cardinality --library asap_sketchlib \
     --generated-table configs/datagen/hydra_univmon_columns.yaml --dtype i64 \
     --config "rows=2 cols=8 cell_heap_size=1000 cell_sketch_row=5 cell_sketch_col=2048 cell_layer_size=8" \
@@ -74,7 +74,7 @@ What to expect: `insert_throughput_items_per_sec` (about 2.3×10^5 records/s), `
 Compares: the 43 queries of [ClickBench](https://github.com/ClickHouse/ClickBench) (each engine's `queries.sql`, one query per line), exact on DuckDB and ClickHouse, and 7 of them approximate through PilotDB's sampling over DuckDB, against DuckDB's exact answers. With `POSTGRESQL_CONNECTION` and `DRUID_URL` set, the same run adds TimescaleDB (exact, and its `COUNT(DISTINCT)` variant) and Druid (exact, and its approximate defaults).
 
 ```sh
-APPROXBENCH=$PWD/target/release/approxbench \
+ASAPBENCH=$PWD/target/release/asapbench \
 ENGINE_CPUS=0-15 THREADS=16 PILOTDB_PYTHON=~/pilotdb/venv/bin/python \
     scripts/one-shot-clickbench.sh ~/ClickBench /data/clickbench runs/clickbench
 ```
@@ -87,7 +87,7 @@ Before the run:
 - **Install DuckDB and PilotDB**: `scripts/install-duckdb.sh <dir>` puts `duckdb` in `<dir>`; put it on `PATH` or set `DUCKDB` to it. `scripts/install-pilotdb.sh <dir>` prints the `PILOTDB_PYTHON` to use. PilotDB also needs `libodbc.so.2` (Ubuntu: `apt install libodbc2`).
 - **Start ClickHouse**: a ClickHouse server whose `user_files_path` contains the data directory, since it loads `hits.parquet` with `file()`. Set `CLICKHOUSE_URL` if it does not listen on `http://127.0.0.1:8123`. (`scripts/extbench-up.sh clickhouse up` starts one in Docker, but does not mount the data directory, so it cannot read `hits.parquet`.)
 - **Druid and TimescaleDB, if measured**: `scripts/extbench-up-druid.sh up ...` or `scripts/extbench-up-timescaledb.sh up ...`, with `DATA_DIRECTORY` set to the data directory so the server can read `hits.parquet`.
-- **Point to `approxbench`**: put it on `PATH`, or set `APPROXBENCH` to it, as the command above does.
+- **Point to `asapbench`**: put it on `PATH`, or set `ASAPBENCH` to it, as the command above does.
 - **Skip an engine**: set its variable empty, such as `CLICKHOUSE_URL=` or `PILOTDB_PYTHON=`. Druid and TimescaleDB run only when `DRUID_URL` or `POSTGRESQL_CONNECTION` is set.
 - **All options**: `scripts/one-shot-workload.sh --help`. That script also runs any other workload file the same way.
 
@@ -144,7 +144,7 @@ Shared by both levels:
 
 - [aqpbm-core](./docs/aqpbm-core.md): metrics, ground truth, result records and the harness.
 - [aqpbm-datagen](./docs/aqpbm-datagen.md): data generation.
-- [aqpbm-cli](./docs/aqpbm-cli.md): the `approxbench` command.
+- [aqpbm-cli](./docs/aqpbm-cli.md): the `asapbench` command.
 
 Operator level:
 

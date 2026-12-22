@@ -15,7 +15,7 @@ use aqpbm_core::benchmark_result::welford::Welford;
 /// Marks a child so it runs exactly one repeat and writes to stdout, whatever
 /// its argv says. The argv is byte-identical to the parent's — provably the same
 /// measurement — and reading this variable is what stops it recursing.
-const CHILD_ENV: &str = "APPROXBENCH_REPEAT_CHILD";
+const CHILD_ENV: &str = "ASAPBENCH_REPEAT_CHILD";
 
 pub fn is_child() -> bool {
     std::env::var_os(CHILD_ENV).is_some()
@@ -56,7 +56,7 @@ pub fn run_repeats(repeats: usize) -> Result<Vec<Record>> {
     let mut groups: BTreeMap<GroupKey, Vec<Record>> = BTreeMap::new();
 
     for i in 0..repeats {
-        eprintln!("approxbench: repeat {}/{repeats}", i + 1);
+        eprintln!("asapbench: repeat {}/{repeats}", i + 1);
         let out = Command::new(&exe)
             .args(&argv)
             .env(CHILD_ENV, "1")

@@ -15,7 +15,7 @@ fn run_merge_accuracy(
     config: &[&str],
     dataset: &[&str],
 ) -> serde_json::Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
+    let out = Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args([
             "sketch-bench",
             "run",
@@ -31,7 +31,7 @@ fn run_merge_accuracy(
         .args(dataset)
         .args(["--cpu-warmup-seconds", "0"])
         .output()
-        .expect("approxbench runs");
+        .expect("asapbench runs");
     assert!(
         out.status.success(),
         "{}",

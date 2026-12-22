@@ -4,13 +4,13 @@
 # Runs the four sketch families (hyperloglog, kll, count-min-sketch, count-sketch) from
 # asap_sketchlib across two workloads (zipf, uniform), each at the three
 # configs in grid() below. Each config is run twice: insert throughput,
-# CPU and memory, then query accuracy (approxbench crosses operations with
+# CPU and memory, then query accuracy (asapbench crosses operations with
 # metrics, and insert has no accuracy). Emits one JSONL file per
 # (algorithm, workload) in output/profiles/, plus a combined all.jsonl.
 #
 # Usage:
-#   scripts/sketch_runs/run_profiles.sh                          # approxbench from $APPROXBENCH, else PATH
-#   scripts/sketch_runs/run_profiles.sh --approxbench <path>     # this approxbench
+#   scripts/sketch_runs/run_profiles.sh                          # asapbench from $ASAPBENCH, else PATH
+#   scripts/sketch_runs/run_profiles.sh --asapbench <path>     # this asapbench
 #   ALGORITHMS="hyperloglog kll" scripts/sketch_runs/run_profiles.sh  # subset of algorithms
 #
 # ── Key JSONL fields for analysis ──────────────────────────────
@@ -56,13 +56,13 @@
 
 set -euo pipefail
 
-approxbench=${APPROXBENCH:-approxbench}
-if [[ "${1:-}" == "--approxbench" ]]; then
-    approxbench=$2
+asapbench=${ASAPBENCH:-asapbench}
+if [[ "${1:-}" == "--asapbench" ]]; then
+    asapbench=$2
     shift 2
 fi
-command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; give --approxbench or set APPROXBENCH" >&2; exit 1; }
-BINARY=$(command -v "$approxbench")
+command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
+BINARY=$(command -v "$asapbench")
 ALGORITHMS_DEFAULT="hyperloglog kll count-min-sketch count-sketch"
 
 # The variant and the three configs each algorithm is profiled at.

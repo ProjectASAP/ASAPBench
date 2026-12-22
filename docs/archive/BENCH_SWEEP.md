@@ -2,11 +2,11 @@
 
 all-commented out
 
-<!-- # `approxbench bench` — config-sweep extension
+<!-- # `asapbench bench` — config-sweep extension
 
 > Status: **landed**. See the "Changed for the user" section of the PR for the final surface.
 
-Extends the existing `approxbench bench` command so it can sweep a sketch algorithm's configuration space in one invocation — instead of hard-coding params in `sketch-cli/src/params.rs`, rebuilding, and looping by hand.
+Extends the existing `asapbench bench` command so it can sweep a sketch algorithm's configuration space in one invocation — instead of hard-coding params in `sketch-cli/src/params.rs`, rebuilding, and looping by hand.
 
 Scope is deliberately small:
 - **No new subcommand.** Sweep is the default behaviour of `bench`.
@@ -17,7 +17,7 @@ Scope is deliberately small:
 
 ## 1. Why
 
-Today `approxbench bench --sketch hll --impl oxide` bakes `HLL_PRECISION=14` (from `params.rs`) into the wrapper. To compare HLL across `lg_k ∈ {10, 12, 14, 16}` you must edit, rebuild, and re-run — per value, by hand. Same for every other algorithm.
+Today `asapbench bench --sketch hll --impl oxide` bakes `HLL_PRECISION=14` (from `params.rs`) into the wrapper. To compare HLL across `lg_k ∈ {10, 12, 14, 16}` you must edit, rebuild, and re-run — per value, by hand. Same for every other algorithm.
 
 ---
 
@@ -26,7 +26,7 @@ Today `approxbench bench --sketch hll --impl oxide` bakes `HLL_PRECISION=14` (fr
 The existing flags stay. Two new things:
 
 ```
-approxbench bench \
+asapbench bench \
     --sketch hll \                                # required
     [--impl oxide | oxide,datasketches | all]     # NEW — optional, default = all
     --workload zipf --size 1000000 --zipf-s 1.1 \

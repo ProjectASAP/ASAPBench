@@ -82,12 +82,12 @@ struct Args {
     data_root: PathBuf,
     #[arg(
         long,
-        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+        help = "Directory that asapbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
     )]
     prepared_root: Option<PathBuf>,
     #[arg(
         long,
-        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+        help = "The --block-samples asapbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
     )]
     block_samples: Option<usize>,
 

@@ -38,8 +38,8 @@ pub struct PilotDbEngine {
     session_process: SessionProcess,
 }
 
-const ANSWER: &str = "approxbench-answer ";
-const FAILURE: &str = "approxbench-error ";
+const ANSWER: &str = "asapbench-answer ";
+const FAILURE: &str = "asapbench-error ";
 
 #[derive(Debug, Deserialize)]
 pub struct DriverAnswer {

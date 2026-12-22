@@ -14,7 +14,7 @@ import leaderboard_catalog  # noqa: E402
 
 SCHEMA_VERSION = 3
 
-DESCRIPTION = "Write the system leaderboard's data files from saved approxbench system-bench outputs."
+DESCRIPTION = "Write the system leaderboard's data files from saved asapbench system-bench outputs."
 
 EPILOG = """\
 --data          a data directory as scripts/leaderboard-data.sh packs it: one-shot/<run>/ for each
@@ -103,7 +103,7 @@ def one_shot(run_directory, query_sets):
     tables = os.path.join(run_directory, "one-shot-tables.csv")
     for path in (summary, tables):
         if not os.path.isfile(path):
-            sys.exit(f"no {path}; run approxbench system-bench one-shot-report first")
+            sys.exit(f"no {path}; run asapbench system-bench one-shot-report first")
     results = {}
     for path in sorted(glob.glob(os.path.join(run_directory, "results", "*", "*.one-shot.json"))):
         with open(path) as file:

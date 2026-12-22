@@ -5,7 +5,7 @@ if a query is approximated, does the application still make the same decisions.
 
 This is phase 2 of aqpbm.
 The query is planned and executed by `ASAPPlanner`.
-The use cases are described in `approx-bench-use-cases.md`.
+The use cases are described in `asapbench-use-cases.md`.
 
 This design doc of `planeval` contains the following contents:
 
