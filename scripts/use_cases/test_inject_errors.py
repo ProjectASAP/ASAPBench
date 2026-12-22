@@ -6,6 +6,8 @@ import os
 import random
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 
 import inject_errors
 import rules
@@ -15,7 +17,7 @@ from cases import uc4_canary_release
 from inject_errors import (HIGH, LEGEND, LOW, RANDOM, Windows, approx_document, first_changes, flagged_queries, inject,
                            injections_of, not_in_table, queries_of_signals, rank_distance, reached_rows,
                            shifted_by_rank, write_injected)
-from run_use_case import USE_CASES
+from apply_rules import USE_CASES
 
 WINDOW = [float(v) for v in range(100)]
 
@@ -244,6 +246,19 @@ class ReadSamplesTest(unittest.TestCase):
                     f.write(json.dumps(series) + "\n")
             loaded = inject_errors.read_samples(samples_path, [spec()["queries"][0]["truth"]])
             self.assertEqual(len(loaded), 1)
+
+
+class SavedAnswersTest(unittest.TestCase):
+    def test_it_reads_saved_exact_answers_and_runs_nothing(self):
+        stderr = StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit):
+            inject_errors.main(["5"])
+        self.assertIn("--exact", stderr.getvalue())
+        stderr = StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit):
+            inject_errors.main(["4", "--exact", "exact.json"])
+        self.assertIn("give --samples", stderr.getvalue())
+        self.assertIn("asapbench system-bench plan-in-process --workload ", stderr.getvalue())
 
 
 if __name__ == "__main__":

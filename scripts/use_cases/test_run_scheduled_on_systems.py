@@ -80,8 +80,8 @@ class RunScopeTest(unittest.TestCase):
                     mock.patch.object(scheduled, "run", side_effect=run), \
                     mock.patch.object(scheduled, "run_engine", side_effect=run_engine), \
                     mock.patch.object(scheduled, "settings_of", return_value={}), \
-                    mock.patch.object(scheduled, "records_of", return_value=[]), \
-                    mock.patch.object(scheduled, "append_records", appended), \
+                    mock.patch.object(scheduled.scheduled_records, "scope_result_records", return_value=[]), \
+                    mock.patch.object(scheduled.scheduled_records, "append_records", appended), \
                     mock.patch.object(scheduled, "planner_workload", return_value=({}, {}, skipped, ["q1"])), \
                     mock.patch.object(scheduled, "plan_with_fallback", return_value=(parts, not_planned, [])), \
                     mock.patch.object(scheduled.systems, "start_system", side_effect=start_system or started), \
@@ -200,7 +200,8 @@ class RunScopeTest(unittest.TestCase):
         self.assertEqual(self.result["reference"]["summary"], {"requests": 1})
         self.assertTrue(self.result_written)
         self.assertEqual(self.records_appended, 1)
-        record, = scheduled.records_of({"name": "w"}, {**self.result, "reference": {"summary": None}}, "now")
+        record, = scheduled.scheduled_records.records_of(
+            "w", {**self.result, "reference": {"system": "VictoriaMetrics", "summary": None}}, "now")
         self.assertEqual(record["totals"][1]["stopped_because"],
                          "did not run: ASAPQuery-backend has no distributed mode")
 
@@ -264,61 +265,6 @@ class ScheduledFlagsTest(unittest.TestCase):
         self.assertNotIn("--network-interface", self.flags())
         self.assertEqual(self.flags(network_interface=["lo", "eth1"])[-4:],
                          ["--network-interface", "lo", "--network-interface", "eth1"])
-
-
-class RecordsTest(unittest.TestCase):
-    def test_a_system_that_did_not_run_is_a_row_not_a_crash(self):
-        not_run = {"NotRun": {"error": "the server did not start"}}
-        result = {"scope": "r", "settings": {}, "requests": 3, "reference": {"summary": not_run},
-                  "arms": {"noraw-eps0.01": {"planning": {}, "not_planned": 0,
-                                             "candidate": {"summary": not_run, "parts": None}}}}
-        record, = scheduled.records_of({"name": "w"}, result, "now")
-        self.assertEqual((record["latency"], record["writes"]), ([], []))
-        self.assertEqual([row["system"] for row in record["totals"]],
-                         [scheduled.systems.VICTORIAMETRICS, scheduled.systems.BACKEND])
-        self.assertTrue(all(row["stopped_because"].startswith("did not run: ") for row in record["totals"]))
-
-
-    def test_each_part_has_its_own_latency_and_write_rows(self):
-        def ran(requests):
-            group = {"class": "rule", "kind": "instant", "requests": requests, "answered": requests, "failed": 0,
-                     "wall_ms_median": 1, "wall_ms_p90": 2, "wall_ms_p99": 3, "wall_ms_max": 4}
-            writes = {"writes": 1, "samples": 10, "wall_ns": 1e9}
-            return {"requests": requests, "answered": requests, "failed": 0, "wall_seconds": 1.0,
-                    "samples_not_written": 0, "by_class_and_kind": [group],
-                    "writes_before_first_request": writes, "writes_after_first_request": writes}
-
-        parts = [ran(2), {"NotRun": {"error": "the plan was refused"}}, ran(5)]
-        result = {"scope": "r", "settings": {}, "requests": 8, "reference": {"summary": ran(8)},
-                  "arms": {"noraw-eps0.01": {"planning": {}, "not_planned": 0,
-                                             "candidate": {"summary": None, "parts": parts}}}}
-        record, = scheduled.records_of({"name": "w"}, result, "now")
-        backend = scheduled.systems.BACKEND
-        self.assertEqual([(row["system"], row["requests"]) for row in record["latency"]],
-                         [(scheduled.systems.VICTORIAMETRICS, 8), (f"{backend} part 1", 2), (f"{backend} part 3", 5)])
-        self.assertEqual([row["system"] for row in record["writes"]],
-                         [scheduled.systems.VICTORIAMETRICS] * 2 + [f"{backend} part 1"] * 2 +
-                         [f"{backend} part 3"] * 2)
-        self.assertEqual(record["totals"][2], {"system": f"{backend} part 2",
-                                               "stopped_because": "did not run: the plan was refused"})
-
-
-    def test_network_rows_carry_each_interface_and_the_harness_bytes(self):
-        writes = {"writes": 1, "samples": 10, "wall_ns": 1e9, "sent_bytes": 400, "received_bytes": 0}
-        summary = {"requests": 2, "answered": 2, "failed": 0, "wall_seconds": 2.0, "samples_not_written": 0,
-                   "by_class_and_kind": [], "writes_before_first_request": writes,
-                   "writes_after_first_request": {"writes": 0, "samples": 0, "wall_ns": 0},
-                   "request_bytes": {"sent_bytes": 100, "received_bytes": 300},
-                   "network": [{"machine": "a", "interface": "eth1", "received_bytes": 10, "sent_bytes": 20,
-                                "seconds": 2.0, "received_bytes_per_second": 5.0, "sent_bytes_per_second": 10.0}]}
-        result = {"scope": "r", "settings": {}, "requests": 2, "reference": {"summary": summary},
-                  "arms": {"noraw-eps0.01": {"planning": {}, "not_planned": 0,
-                                             "candidate": {"summary": None, "parts": None}}}}
-        record, = scheduled.records_of({"name": "w"}, result, "now")
-        rows = [(r["machine"], r["interface"], r["received_bytes"], r["sent_bytes"], r["sent_bytes_per_second"])
-                for r in record["network"]]
-        self.assertEqual(rows, [("a", "eth1", 10, 20, 10.0), ("harness", "query requests", 300, 100, 50.0),
-                                ("harness", "writes before first request", 0, 400, 200.0)])
 
 
 class PredictabilityTest(unittest.TestCase):

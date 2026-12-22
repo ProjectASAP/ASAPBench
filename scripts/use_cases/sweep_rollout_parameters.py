@@ -7,14 +7,14 @@ import os
 import sys
 from functools import partial
 
+import apply_rules
 import bounds
 import cases
 import rollout
-import run_use_case as in_process
 from approx_rows import read_index
 from cases import uc4_canary_release as uc4
 
-REPO = in_process.REPO
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 USE_CASE = uc4.ID
 PREFIX = f"uc{USE_CASE}"
 THRESHOLDS = (0.8, 0.9, 1.0, 1.1, 1.25)
@@ -42,12 +42,12 @@ def read(path):
 
 
 def sweep(data, case, exact, approx, arm, trial, policies, groups, spec):
-    max_error = in_process.max_error_of(arm)
+    max_error = apply_rules.max_error_of(arm)
     widen = bounds.Widen(approx, max_error) if max_error is not None else None
     written = []
     for policy in policies:
         if policy != bounds.PLAIN and not (widen and widen.bounded_queries()):
-            print(f"{in_process.run_name(PREFIX, arm, trial, policy)}: no plan has an error bound; not written",
+            print(f"{apply_rules.run_name(PREFIX, arm, trial, policy)}: no plan has an error bound; not written",
                   file=sys.stderr)
             continue
         for threshold, count in groups:
@@ -55,9 +55,9 @@ def sweep(data, case, exact, approx, arm, trial, policies, groups, spec):
             label = arm + parameter_suffix(threshold, count)
             extra = None if threshold == 1 and count == 1 else {
                 "rule_parameters": changed, "rule_multipliers": {"threshold": threshold, "count": count}}
-            in_process.write_arm(data, swept_case(case, changed), PREFIX, label, exact, approx, trial, policy,
+            apply_rules.write_arm(data, swept_case(case, changed), PREFIX, label, exact, approx, trial, policy,
                                  widen if policy != bounds.PLAIN else None, spec, extra)
-            written.append({"run_id": in_process.run_name(PREFIX, label, trial, policy), "arm": arm,
+            written.append({"run_id": apply_rules.run_name(PREFIX, label, trial, policy), "arm": arm,
                             "trial": trial, "policy": policy, "threshold": threshold, "count": count})
     return written
 
@@ -112,7 +112,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if any(t <= 0 for t in args.threshold or []) or any(c <= 0 for c in args.count or []):
         parser.error("multipliers must be positive")
-    case = in_process.USE_CASES[USE_CASE]
+    case = apply_rules.USE_CASES[USE_CASE]
     exact_path = os.path.join(args.runs_root, f"{PREFIX}-exact.json")
     if not os.path.exists(exact_path):
         parser.error(f"no {exact_path}: run run_use_case.py {USE_CASE} first")

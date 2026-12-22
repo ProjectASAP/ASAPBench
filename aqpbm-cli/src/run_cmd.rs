@@ -32,7 +32,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load; periodic queries: speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load; periodic queries: speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -1233,7 +1233,7 @@ fn run_write_throughput_arms(
                 if let Some(system) = running.take() {
                     stop_system(run, &system)?;
                 }
-                start_system(run, arm, comparison, args, running, None)?;
+                start_system(run, arm, comparison, args, running, None, Some(workload))?;
                 let mut step = vec![
                     "write-throughput".to_string(),
                     "--run-directory".to_string(),
@@ -1377,15 +1377,21 @@ fn start_system(
     args: &RunArgs,
     running: &mut Option<StartedSystem>,
     plan_file: Option<&Path>,
+    workload: Option<&WorkloadSpec>,
 ) -> Result<()> {
     let started = arm
         .system_file
         .as_ref()
         .filter(|file| file.started_by == StartedBy::Benchmark);
+    let data_start_ms = started
+        .filter(|file| file.takes_data_start())
+        .and(workload)
+        .and_then(WorkloadSpec::data_start_ms);
     if running.as_ref().is_some_and(|system| {
         started.is_some()
             && system.path == Path::new(&arm.system)
             && system.plan_file.as_deref() == plan_file
+            && system.data_start_ms == data_start_ms
     }) {
         return Ok(());
     }
@@ -1398,6 +1404,7 @@ fn start_system(
     let mut system = StartedSystem::new(Path::new(&arm.system), file.clone())?;
     system.table_files_directory = comparison.table_files_directory.clone();
     system.plan_file = plan_file.map(Path::to_path_buf);
+    system.data_start_ms = data_start_ms;
     let mut start = vec!["start".to_string(), system.path.display().to_string()];
     if args.skip_listening_socket_check {
         start.push("--skip-listening-socket-check".to_string());
@@ -1410,6 +1417,9 @@ fn start_system(
     }
     if let Some(plan) = &system.plan_file {
         start.extend(["--plan-file".to_string(), plan.display().to_string()]);
+    }
+    if let Some(ms) = system.data_start_ms {
+        start.push(format!("--data-start-ms={ms}"));
     }
     append_command_line(run, &step_command_line(&start))?;
     system
@@ -1443,7 +1453,7 @@ fn run_arms(
                 continue;
             }
             install_system(run, arm, &mut installed)?;
-            start_system(run, arm, comparison, args, running, None)?;
+            start_system(run, arm, comparison, args, running, None, None)?;
             let placeholders = |text: &str| substitute(text, run, &workload.name);
             let mut step = vec![
                 "one-shot-queries".to_string(),
@@ -1742,7 +1752,15 @@ fn run_periodic_arms(
                 }
             };
             install_system(run, arm, &mut installed)?;
-            start_system(run, arm, comparison, args, running, plan_file.as_deref())?;
+            start_system(
+                run,
+                arm,
+                comparison,
+                args,
+                running,
+                plan_file.as_deref(),
+                Some(workload),
+            )?;
             let mut step = vec![
                 "periodic-queries".to_string(),
                 "--run-directory".to_string(),

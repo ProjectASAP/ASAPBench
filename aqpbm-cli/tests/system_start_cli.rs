@@ -514,3 +514,143 @@ down() { [ ! -f "$ASAPBENCH_STATE_DIRECTORY/pid" ] || kill "$(cat "$ASAPBENCH_ST
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
+
+fn periodic_workload(name: &str, start_ms: i64) -> String {
+    use aqpbm_core::harness::data::DataRecord;
+    use aqpbm_core::harness::engine::{QueryLanguage, QueryText, WorkloadQuery, WorkloadSpec};
+    use aqpbm_datagen::{
+        DataDistribution, SeriesLabelSpec, TimeSeriesDescription, UniformParameter,
+    };
+    serde_json::to_string(&WorkloadSpec::periodic(
+        name.into(),
+        vec![WorkloadQuery {
+            id: "sum".into(),
+            texts: vec![QueryText {
+                language: QueryLanguage::PromQl,
+                text: "sum_over_time(m[10s])".into(),
+                dialect: None,
+            }],
+            window_ms: 10_000,
+            evaluation_interval_ms: 10_000,
+            truth: None,
+            threshold: None,
+            unit: None,
+            accuracy_metric: None,
+        }],
+        vec![DataRecord {
+            metric: "m".into(),
+            description: TimeSeriesDescription {
+                labels: vec![SeriesLabelSpec {
+                    name: "s".into(),
+                    cardinality: 1,
+                    skewness: 0.0,
+                }],
+                series_num: 1,
+                start_ms,
+                sample_interval_ms: 1_000,
+                duration_ms: 30_000,
+                value_distribution: DataDistribution::Uniform(UniformParameter {
+                    lower_bound: 0.0,
+                    upper_bound: 10.0,
+                    seed: 0,
+                }),
+                counter: false,
+                seed: 1,
+            },
+        }],
+    ))
+    .unwrap()
+}
+
+#[test]
+fn the_data_start_replaces_its_placeholder_and_run_starts_the_system_with_each_workloads_own() {
+    let fixture = Fixture::new("data-start");
+    std::fs::write(
+        fixture.0.join("streaming.sh"),
+        r#"
+log() { echo "$*" >> "$ASAPBENCH_STATE_DIRECTORY.log"; }
+up() {
+  log up "${server_flags[@]}"
+  new_state_directory
+  cat > "$ASAPBENCH_DEPLOYMENT_RECORD" <<RECORD
+{"reach": {"url": "http://127.0.0.1:9"}, "version": {"image": "stub@sha256:1"},
+ "state_directory": $(json_string "$ASAPBENCH_STATE_DIRECTORY")}
+RECORD
+}
+down() { log down; }
+"#,
+    )
+    .unwrap();
+    let system = fixture.0.join("streaming.yaml");
+    std::fs::write(
+        &system,
+        format!(
+            "adapter: victoriametrics\n\
+             started_by: benchmark\n\
+             recipe: {}\n\
+             version: {{image: \"stub@sha256:1\"}}\n\
+             flags: [-a, \"--stream-start-ms={{data_start_ms}}\"]\n\
+             placement: {{listen_address: 127.0.0.1, state_directory: {}}}\n\
+             cpu_and_memory: not-measured\n",
+            fixture.0.join("streaming.sh").display(),
+            fixture.state().display()
+        ),
+    )
+    .unwrap();
+    let system = system.to_str().unwrap();
+    let skip = "--skip-listening-socket-check";
+    let started = fixture.asapbench(&["start", system, skip], &[]);
+    succeeded(&started);
+    assert!(
+        String::from_utf8_lossy(&started.stderr).contains(
+            "the flag --stream-start-ms={data_start_ms} is left out: no data start was given"
+        ),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    succeeded(&fixture.asapbench(&["stop", system], &[]));
+    succeeded(&fixture.asapbench(&["start", system, skip, "--data-start-ms", "-5"], &[]));
+    succeeded(&fixture.asapbench(&["stop", system], &[]));
+    assert_eq!(
+        fixture.log(),
+        ["up -a", "down", "up -a --stream-start-ms=-5", "down"]
+    );
+
+    std::fs::remove_file(fixture.0.join("state.log")).unwrap();
+    std::fs::write(fixture.0.join("w.json"), periodic_workload("w", 60_000)).unwrap();
+    let comparison = fixture.0.join("comparison.yaml");
+    std::fs::write(
+        &comparison,
+        format!(
+            "name: streaming\n\
+             measurement: periodic-queries\n\
+             workloads: [w.json]\n\
+             max_core_busy: 1.0\n\
+             repetition: {{runs: 1, warmup_runs: 0}}\n\
+             arms:\n\
+             \x20 - system: {system}\n\
+             \x20   arm: streaming\n"
+        ),
+    )
+    .unwrap();
+    let error = failure(&fixture.asapbench(
+        &[
+            "run",
+            comparison.to_str().unwrap(),
+            "--run-directory",
+            "run",
+            skip,
+        ],
+        &[],
+    ));
+    assert!(error.contains("arm victoriametrics/streaming"), "{error}");
+    assert_eq!(fixture.log(), ["up -a --stream-start-ms=60000", "down"]);
+    let lines = std::fs::read_to_string(fixture.0.join("run/command-lines.txt")).unwrap();
+    assert!(
+        lines
+            .lines()
+            .any(|line| line.contains("system-bench start")
+                && line.ends_with("--data-start-ms=60000")),
+        "{lines}"
+    );
+}

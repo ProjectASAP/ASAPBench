@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import run_use_case as in_process
 import run_use_case_on_systems as systems
+import scheduled_records
 
 REPO = in_process.REPO
 VARIANT = "query-text"
@@ -423,7 +424,7 @@ def run_scope(args, spec, scope, env):
             if output:
                 outputs.append(output)
             else:
-                why = f"not sent: part {number} did not run: {why_not_run(summary)}"
+                why = f"not sent: part {number} did not run: {scheduled_records.why_not_run(summary)}"
                 absent.update({q: why for q in members})
             summaries.append(summary)
             if isinstance(summary, dict) and summary.get("stopped"):
@@ -437,147 +438,12 @@ def run_scope(args, spec, scope, env):
                 write_json(not_answered, absent)
             arm_result["comparison"] = compare_scheduled(args, reference_requests, outputs, workdir, arm,
                                                          not_answered)
-    write_json(os.path.join(workdir, "scope-result.json"), result)
+    saved = os.path.join(workdir, scheduled_records.SCOPE_RESULT)
+    write_json(saved, result)
     if result["reference"]["summary"]:
-        append_records(os.path.join(args.grafana_data, "scheduled", "records.json"),
-                       records_of(spec, result, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        scheduled_records.append_records(os.path.join(args.grafana_data, scheduled_records.RECORDS),
+                                         scheduled_records.scope_result_records(saved))
     return result
-
-
-def is_summary(summary):
-    return isinstance(summary, dict) and "requests" in summary
-
-
-def latency_rows(system, summary):
-    if not is_summary(summary):
-        return []
-    return [{"system": system, "class": g["class"], "kind": g["kind"], "requests": g["requests"],
-             "answered": g["answered"], "failed": g["failed"], "median_ms": g["wall_ms_median"],
-             "p90_ms": g["wall_ms_p90"], "p99_ms": g["wall_ms_p99"], "max_ms": g["wall_ms_max"],
-             "server_cpu_ms": g.get("server_cpu_ms_sum")} for g in summary["by_class_and_kind"]]
-
-
-def write_rows(system, summary):
-    if not is_summary(summary):
-        return []
-    return [{"system": system, "phase": phase, "writes": totals["writes"], "samples": totals["samples"],
-             "wall_s": totals["wall_ns"] / 1e9,
-             "server_cpu_s": None if totals.get("server_cpu_ns") is None else totals["server_cpu_ns"] / 1e9}
-            for phase, totals in (("before the first request", summary["writes_before_first_request"]),
-                                  ("after the first request", summary["writes_after_first_request"]))]
-
-
-def network_rows(system, summary):
-    if not is_summary(summary):
-        return []
-    rows = [{"system": system, "machine": n["machine"], "interface": n["interface"],
-             "received_bytes": n["received_bytes"], "sent_bytes": n["sent_bytes"],
-             "received_bytes_per_second": n["received_bytes_per_second"],
-             "sent_bytes_per_second": n["sent_bytes_per_second"]} for n in summary.get("network", [])]
-    seconds = summary["wall_seconds"]
-    per_second = (lambda b: None if b is None or not seconds else b / seconds)
-    harness = [("query requests", summary.get("request_bytes") or {})]
-    for phase in ("writes_before_first_request", "writes_after_first_request"):
-        totals = summary[phase]
-        harness.append((phase.replace("_", " "), {"sent_bytes": totals.get("sent_bytes"),
-                                                   "received_bytes": totals.get("received_bytes")}))
-    for name, moved in harness:
-        if moved.get("sent_bytes") is None and moved.get("received_bytes") is None:
-            continue
-        rows.append({"system": system, "machine": "harness", "interface": name,
-                     "received_bytes": moved.get("received_bytes"), "sent_bytes": moved.get("sent_bytes"),
-                     "received_bytes_per_second": per_second(moved.get("received_bytes")),
-                     "sent_bytes_per_second": per_second(moved.get("sent_bytes"))})
-    return rows
-
-
-def why_not_run(summary):
-    if isinstance(summary, dict) and len(summary) == 1:
-        detail = next(iter(summary.values()))
-        if isinstance(detail, dict) and ("error" in detail or "reason" in detail):
-            return detail.get("error", detail.get("reason"))
-    return summary
-
-
-def total_row(system, summary):
-    if not is_summary(summary):
-        return {"system": system, "stopped_because": f"did not run: {why_not_run(summary)}"}
-    memory = (summary.get("server_memory_after") or {}).get("current_bytes")
-    cpu = summary.get("server_cpu_ns_whole_run")
-    footprint = summary.get("footprint")
-    return {"system": system, "requests": summary["requests"], "answered": summary["answered"],
-            "failed": summary["failed"], "wall_s": summary["wall_seconds"],
-            "server_cpu_s": None if cpu is None else cpu / 1e9, "server_memory_after_bytes": memory,
-            "held_bytes": None if footprint is None else footprint["view_bytes"] + footprint["raw_retained_bytes"],
-            "samples_not_written": summary["samples_not_written"], "not_sent": summary.get("not_sent", 0),
-            "stopped_through_ms": (summary.get("stopped") or {}).get("written_through_ms"),
-            "stopped_because": (summary.get("stopped") or {}).get("error"),
-            "harness_kept_time": summary.get("harness_kept_time"),
-            "harness_write_late_p99_ms": summary.get("harness_write_late_ms_p99"),
-            "harness_request_late_p99_ms": summary.get("harness_request_late_ms_p99"),
-            "queued_p99_ms": summary.get("queued_ms_p99"),
-            "data_behind_requests": summary.get("data_behind_requests"),
-            "data_behind_p99_ms": summary.get("data_behind_ms_p99")}
-
-
-def agreement_row(group, a):
-    return {"group": group, "requests": a["requests"], "both_answered": a["both_answered"],
-            "identical": a["identical_answers"], "candidate_failed": a["candidate_failed"],
-            "reference_failed": a["reference_failed"], "points": a["points"], "exact_points": a["exact_points"],
-            "missing_points": a["missing_points"], "extra_points": a["extra_points"],
-            "unbounded_error_points": a["unbounded_error_points"], "median_relative_error": a["relative_error_median"], "p99_relative_error": a["relative_error_p99"],
-            "max_relative_error": a["relative_error_max"], "window_before_data": a["window_before_data"]}
-
-
-def part_system(number):
-    return f"{systems.BACKEND} part {number}"
-
-
-def part_rows(parts):
-    rows = []
-    for number, summary in enumerate(parts or [], start=1):
-        system = part_system(number)
-        if isinstance(summary, dict) and "skipped" in summary:
-            rows.append({"system": system, "stopped_because": summary["skipped"]})
-        else:
-            rows.append(total_row(system, summary))
-    return rows
-
-
-def records_of(spec, result, started):
-    out = []
-    reference = result["reference"]["summary"]
-    for arm, arm_result in result["arms"].items():
-        candidate = (arm_result.get("candidate") or {}).get("summary")
-        parts = (arm_result.get("candidate") or {}).get("parts") or []
-        systems_run = ([(systems.VICTORIAMETRICS, reference), (systems.BACKEND, candidate)] +
-                       [(part_system(number), summary) for number, summary in enumerate(parts, start=1)])
-        comparison = arm_result.get("comparison") or {}
-        record = {"benchmark": "scheduled", "workload": spec["name"], "scope": result["scope"], "arm": arm,
-                  "run_id": f"{spec['name']}-{result['scope']}-{arm}-{started}", "start": started,
-                  "settings": result["settings"], "requests": result["requests"], "planning": arm_result["planning"],
-                  "not_planned": arm_result["not_planned"],
-                  "latency": [row for system, summary in systems_run for row in latency_rows(system, summary)],
-                  "writes": [row for system, summary in systems_run for row in write_rows(system, summary)],
-                  "network": [row for system, summary in systems_run for row in network_rows(system, summary)],
-                  "totals": [total_row(systems.VICTORIAMETRICS, reference)] +
-                            ([total_row(systems.BACKEND, candidate)] if candidate else []) + part_rows(parts),
-                  "agreement": ([agreement_row("all", comparison["overall"]),
-                                 agreement_row("windows inside the data", comparison["without_window_before_data"])] +
-                                [agreement_row(group, a) for group, a in comparison["by_class_and_kind"].items()])
-                  if comparison else [],
-                  "failures": [{"side": side, "kind": kind, "requests": count}
-                               for side, kinds in comparison.get("failures", {}).items()
-                               for kind, count in kinds.items()]}
-        out.append(record)
-    return out
-
-
-def append_records(path, records):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    existing = read_json(path) if os.path.exists(path) else []
-    ids = {r["run_id"] for r in records}
-    write_json(path, [r for r in existing if r["run_id"] not in ids] + records)
 
 
 def settings_of(args):
@@ -612,7 +478,8 @@ def main(argv=None):
                                                 "<data-root>/.asapbench-prepared")
     parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "scheduled"))
     parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data"),
-                        help="the Grafana data directory; each run is added to scheduled/records.json under it")
+                        help="the Grafana data directory; scripts/use_cases/scheduled_records.py adds each run, "
+                             "from its saved scope-result.json, to scheduled/records.json under it")
     parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
                         help="the asapbench binary; default $ASAPBENCH, else asapbench on PATH")
     parser.add_argument("--reference", metavar="SYSTEM_FILE", default=systems.SYSTEM_FILES["victoriametrics"],

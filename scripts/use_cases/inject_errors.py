@@ -10,14 +10,14 @@ import random
 import sys
 from array import array
 
+import apply_rules
 import bounds
 import cases
-import run_use_case as in_process
 import scenario
 import topk_set
 from approx_rows import write_run
 
-REPO = in_process.REPO
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SIZES = (0.001, 0.005, 0.01, 0.05, 0.1, 0.2, 0.5, 1.0)
 HIGH, LOW, RANDOM = "high", "low", "random"
 SHAPES = (HIGH, LOW, RANDOM)
@@ -212,16 +212,16 @@ def write_injected(data, case, prefix, exact, approx, spec):
     rows, errors, relative = [], [], []
     for q in approx["queries"]:
         signal = case["signal"](q["id"])
-        rows += in_process.query_rows(run_id, use_case, signal, exact_by_id[q["id"]], q)
-        errors += in_process.rank_errors(run_id, use_case, signal, q)
-        relative += in_process.relative_errors(run_id, use_case, signal, q)
+        rows += apply_rules.query_rows(run_id, use_case, signal, exact_by_id[q["id"]], q)
+        errors += apply_rules.rank_errors(run_id, use_case, signal, q)
+        relative += apply_rules.relative_errors(run_id, use_case, signal, q)
     derived = case["derive"](rows, approx["queries"], bounds.PLAIN, None) + relative + errors
     scored_rows, scored = scenario.derive(run_id, spec, case.get("scenario_entity"), derived,
                                           case.get("signals", case["signal"]))
     derived += scored_rows
     details = {
         "arm": arm,
-        "exact_plans": {q["id"]: in_process.describe_plan(q["plan"]) for q in exact["queries"] if "plan" in q},
+        "exact_plans": {q["id"]: apply_rules.describe_plan(q["plan"]) for q in exact["queries"] if "plan" in q},
         "promql": {q["id"]: q["promql"] for q in exact["queries"]},
         "planner_rev": exact.get("planner_rev"),
         "harness_version": exact.get("harness_version"),
@@ -230,16 +230,16 @@ def write_injected(data, case, prefix, exact, approx, spec):
         "dashboard": case["dashboard"],
         "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in exact["queries"]},
         "scenario": scored,
-        "max_relative_error": in_process.max_relative_errors(derived),
+        "max_relative_error": apply_rules.max_relative_errors(derived),
         "max_rank_error": max_rank_errors(errors),
-        "fidelity": in_process.headlines(derived),
+        "fidelity": apply_rules.headlines(derived),
     }
     if "rules" in case:
         details["rules"] = {name: rule["description"] for name, rule in case["rules"].items()}
         details["signal_dashboards"] = {name: "rules" for name in case["rules"]}
     for signal, by_arm in scored.items():
         if signal in details["fidelity"]:
-            details["fidelity"][signal]["fidelity"] += in_process.caught_text(by_arm)
+            details["fidelity"][signal]["fidelity"] += apply_rules.caught_text(by_arm)
     if "stage2" in case:
         details["stage2"] = case["stage2"](derived, errors)
     excluded = not_in_table(details["fidelity"])
@@ -277,15 +277,12 @@ def first_changes(table, sizes):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Add error of chosen sizes and shapes to the exact answers of a use case, without any sketch, "
-                    "and score each use case rule's decisions on them against the exact decisions"
+        description="Add error of chosen sizes and shapes to the saved exact answers of a use case, without any "
+                    "sketch, and score each use case rule's decisions on them against the exact decisions; it runs "
+                    "no query"
     )
-    parser.add_argument("use_case", choices=sorted(in_process.USE_CASES))
-    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
-                        help="the asapbench binary, built with --features planeval; default $ASAPBENCH, else "
-                             "asapbench on PATH")
+    parser.add_argument("use_case", choices=sorted(apply_rules.USE_CASES))
     parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "injected"))
-    parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "planeval"))
     parser.add_argument("--size", type=float, action="append",
                         help="repeatable; error size: rank error for quantile queries, relative error for the "
                              f"others; default {', '.join(f'{s:g}' for s in SIZES)}")
@@ -294,9 +291,10 @@ def main(argv=None):
                              "drawn uniformly from minus to plus the size for each answer; default every shape")
     parser.add_argument("--seeds", type=int, default=SEEDS,
                         help="random shape: runs with seeds 1 to this, each drawing its own errors")
-    parser.add_argument("--exact", help="asapbench system-bench plan-in-process output of the exact run to inject "
-                                        "into, instead of running it")
-    parser.add_argument("--samples", help="with --exact: samples of the same spec written by asapbench system-bench "
+    parser.add_argument("--exact", required=True,
+                        help="asapbench system-bench plan-in-process output of the exact run to inject into, such "
+                             "as the uc<N>-exact.json run_use_case.py writes")
+    parser.add_argument("--samples", help="samples of the same spec written by asapbench system-bench "
                                           "plan-in-process --samples-output; needed when the use case has quantile "
                                           "queries")
     args = parser.parse_args(argv)
@@ -305,25 +303,20 @@ def main(argv=None):
         parser.error("--size must not be negative")
     if args.seeds < 1:
         parser.error("--seeds must be at least 1")
-    case = in_process.USE_CASES[args.use_case]
+    case = apply_rules.USE_CASES[args.use_case]
     prefix = f"uc{args.use_case}"
     spec_path = os.path.join(cases.WORKLOADS, case["spec"])
     with open(spec_path) as f:
         spec = json.load(f)
     ranked = quantile_queries(spec)
-    if args.exact:
-        if ranked and not args.samples:
-            parser.error(f"use case {args.use_case} has quantile queries {sorted(ranked)}: give --samples")
-        with open(args.exact) as f:
-            exact = json.load(f)
-        samples_path = args.samples
-    else:
-        os.makedirs(args.runs_root, exist_ok=True)
-        samples_path = os.path.join(args.runs_root, f"{prefix}-samples.jsonl") if ranked else None
-        exact_out = os.path.join(args.runs_root, f"{prefix}-injected-exact.json")
-        exact = in_process.run_binary(args.asapbench, spec_path, exact_out, case.get("planeval_flags", [])
-                                      + (["--samples-output", samples_path] if samples_path else [])
-                                      + in_process.ANSWERS_ONLY)
+    if ranked and not args.samples:
+        parser.error(f"use case {args.use_case} has quantile queries {sorted(ranked)}: give --samples, such as "
+                     f"written with the exact answers by: asapbench system-bench plan-in-process --workload "
+                     f"{spec_path} --output <exact> --samples-output <samples> --runs 1 --warmup-runs 0 "
+                     f"{' '.join(case.get('planeval_flags', []))}".rstrip())
+    with open(args.exact) as f:
+        exact = json.load(f)
+    samples_path = args.samples
     for q in exact["queries"]:
         if "unsupported" in q:
             sys.exit(f"the exact plan of {q['id']} is unsupported: {q['unsupported']}")

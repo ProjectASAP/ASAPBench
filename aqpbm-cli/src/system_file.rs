@@ -320,9 +320,18 @@ impl SystemFile {
     }
 
     pub fn takes_plan_file(&self) -> bool {
+        self.uses_placeholder(crate::system_start::PLAN_FILE_PLACEHOLDER)
+    }
+
+    pub fn takes_data_start(&self) -> bool {
+        self.uses_placeholder(crate::system_start::DATA_START_PLACEHOLDER)
+    }
+
+    fn uses_placeholder(&self, placeholder: &str) -> bool {
         self.settings
             .values()
-            .any(|value| value.contains(crate::system_start::PLAN_FILE_PLACEHOLDER))
+            .chain(&self.flags)
+            .any(|value| value.contains(placeholder))
     }
 
     pub fn component_addresses(&self) -> Vec<String> {
