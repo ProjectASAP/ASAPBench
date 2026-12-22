@@ -214,6 +214,11 @@ class ScheduledFlagsTest(unittest.TestCase):
         self.assertEqual(flags[-8:], ["--flush-each-write", "false", "--write-batch-samples", "10000",
                                       "--write-flush-interval-ms", "1000", "--write-connections", "8"])
 
+    def test_the_speed_is_passed_as_speed(self):
+        self.assertNotIn("--speed", self.flags())
+        flags = self.flags(speed=4.0)
+        self.assertEqual(flags[flags.index("--speed") + 1], "4.0")
+
     def test_each_network_interface_is_passed(self):
         self.assertNotIn("--network-interface", self.flags())
         self.assertEqual(self.flags(network_interface=["lo", "eth1"])[-4:],

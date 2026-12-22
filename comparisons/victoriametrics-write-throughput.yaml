@@ -1,0 +1,14 @@
+name: victoriametrics-write-throughput
+measurement: write-throughput
+workloads: [workloads/series-100k.json]
+arms:
+  - system: systems/victoriametrics.yaml
+    arm: open-loop
+repetition:
+  runs: 3
+load:
+  writers: 16
+  samples_per_request: 2000
+  max_event_time_lead_ms: 2000
+  warmup_seconds: 15
+  measure_seconds: 30

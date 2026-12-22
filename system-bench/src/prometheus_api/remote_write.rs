@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use aqpbm_core::harness::data::{Sample as HarnessSample, SeriesLabels};
-use aqpbm_core::harness::engine::TransferredBytes;
+use aqpbm_core::harness::engine::{EngineError, SampleWriter, TransferredBytes};
 use prost::Message;
 
 #[derive(Clone, PartialEq, Message)]
@@ -236,6 +236,36 @@ impl RemoteWriteEncoder {
         self.snappy
             .compress_vec(&self.buffer)
             .expect("snappy compresses any buffer")
+    }
+}
+
+pub struct RemoteWriteSampleWriter {
+    agent: ureq::Agent,
+    url: String,
+    encoder: RemoteWriteEncoder,
+}
+
+impl RemoteWriteSampleWriter {
+    pub fn new(agent: ureq::Agent, base: &str) -> RemoteWriteSampleWriter {
+        RemoteWriteSampleWriter {
+            agent,
+            url: write_url(base),
+            encoder: RemoteWriteEncoder::default(),
+        }
+    }
+}
+
+impl SampleWriter for RemoteWriteSampleWriter {
+    fn write(&mut self, samples: &[HarnessSample]) -> Result<(), EngineError> {
+        let body = self.encoder.encode(samples);
+        match send_to(&self.agent, &self.url, &body) {
+            Ok(Sent::Accepted) => Ok(()),
+            Ok(Sent::Busy) => Err(EngineError(format!(
+                "{} answered busy, so it refused a write of the load",
+                self.url
+            ))),
+            Err(error) => Err(EngineError(format!("{error:#}"))),
+        }
     }
 }
 

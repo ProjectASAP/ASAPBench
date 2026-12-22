@@ -1,0 +1,17 @@
+name: victoriametrics-scheduled-replay
+measurement: periodic-queries
+workloads: [workloads/cpu-usage/cpu-usage.json]
+data_root: workloads/cpu-usage
+repetition:
+  runs: 1
+  warmup_runs: 0
+speed: 10
+schedule:
+  written_through: send-time
+  senders: 1
+arms:
+  - system: systems/victoriametrics.yaml
+    arm: single-node
+  - system: systems/victoriametrics-cluster.yaml
+    arm: cluster
+truth: victoriametrics/single-node

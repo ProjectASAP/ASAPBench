@@ -274,7 +274,7 @@ def scheduled_flags(args):
     flags = ["--written-through", args.written_through, "--written-through-lag-ms", args.written_through_lag_ms,
              "--senders", args.senders, "--idle-check-interval-ms", args.idle_check_interval_ms]
     if args.speed is not None:
-        flags += ["--schedule-speed", args.speed]
+        flags += ["--speed", args.speed]
     if args.request_timeout_seconds is not None:
         flags += ["--request-timeout-seconds", args.request_timeout_seconds]
     if args.harness_late_limit_ms is not None:

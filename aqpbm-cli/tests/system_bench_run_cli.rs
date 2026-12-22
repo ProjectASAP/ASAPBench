@@ -249,7 +249,11 @@ fn a_comparison_run_cannot_take_is_refused_before_anything_runs() {
             "runs must be at least 1",
         ),
         (&["--set", "arms=none"][..], "holds a list or a section"),
-        (&["--set", "speed=2"][..], "unknown field `speed`"),
+        (
+            &["--set", "speed=2"][..],
+            "speed: only a comparison of periodic-queries has it",
+        ),
+        (&["--set", "pace=2"][..], "unknown field `pace`"),
     ] {
         let error =
             failure(&fixture.asapbench(&[&[comparison.to_str().unwrap()][..], arguments].concat()));
@@ -525,6 +529,315 @@ fn a_periodic_comparison_whose_plans_cannot_be_made_is_refused_before_anything_r
     std::fs::write(&one_shot, text).unwrap();
     let error = failure(&fixture.asapbench(&[one_shot.to_str().unwrap()]));
     assert!(error.contains("only an arm of periodic-queries"), "{error}");
+    assert!(!fixture.0.join("runs").exists());
+}
+
+const SCHEDULED_COMPARISON: &str = "\
+name: stub-scheduled
+measurement: periodic-queries
+workloads: [scheduled/w.workload.json]
+data_root: scheduled
+max_core_busy: 1.0
+repetition: {runs: 1, warmup_runs: 0}
+schedule: {written_through: data-end, query_data_age_bounds_ms: [0]}
+arms:
+  - {system: fake, arm: reference}
+  - {system: fake, arm: candidate}
+truth: fake/reference
+";
+
+impl Fixture {
+    fn scheduled_comparison(&self, text: &str) -> PathBuf {
+        let directory = self.0.join("scheduled");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("data.jsonl"),
+            concat!(
+                r#"{"metric":{"__name__":"m","job":"a"},"values":[1,2,3,4,5],"timestamps":[1000,2000,3000,4000,5000]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("queries.jsonl"),
+            concat!(
+                r#"{"id":"q","kind":"instant","texts":[{"language":"PromQl","text":"m"}],"lookback_ms":2000}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("requests.jsonl"),
+            concat!(
+                r#"{"send_ms":2000,"query":"q","class":"rule","time_ms":2000}"#,
+                "\n",
+                r#"{"send_ms":4000,"query":"q","class":"rule","time_ms":4000}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("w.workload.json"),
+            serde_json::json!({
+                "name": "w",
+                "start_ms": 0,
+                "duration_ms": 6000,
+                "data_files": [{"format": "victoriametrics-json-lines", "path": "data.jsonl"}],
+                "schedule": {"queries": "queries.jsonl", "requests": "requests.jsonl"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let path = self.0.join("scheduled.yaml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+#[test]
+fn a_scheduled_comparison_prepares_and_describes_each_workload_runs_each_arm_once_and_compares() {
+    let fixture = Fixture::new("scheduled");
+    let comparison = fixture.scheduled_comparison(SCHEDULED_COMPARISON);
+    let output = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    succeeded(&output);
+    let run = fixture.0.join("run");
+    assert!(run.join("prepared-data/w.metric-facts.json").is_file());
+    assert_eq!(json(&run.join("schedules/w.json"))["requests"], 2);
+    let lines = std::fs::read_to_string(run.join("command-lines.txt")).unwrap();
+    for step in ["prepare-data", "describe-schedule"] {
+        assert!(
+            lines.contains(&format!("asapbench system-bench {step} --workload ")),
+            "{lines}"
+        );
+    }
+    assert!(lines
+        .lines()
+        .any(|line| line.contains("periodic-queries --run-directory")
+            && line.contains("--arm candidate --runs 1 --warmup-runs 0")
+            && line.contains("--written-through data-end")));
+    for arm in ["reference", "candidate"] {
+        assert!(run
+            .join(format!("results/fake/w__{arm}.cell.json"))
+            .is_file());
+    }
+    if cfg!(target_os = "linux") {
+        assert!(lines.contains("compare-scheduled --reference "), "{lines}");
+        assert!(lines.contains("--query-data-age-bounds-ms=0"), "{lines}");
+        assert!(run
+            .join("scheduled-comparisons/w__fake__candidate.comparison.json")
+            .is_file());
+    }
+    let again = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    succeeded(&again);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(stderr.contains("metric-facts.json"), "{stderr}");
+}
+
+#[test]
+fn a_scheduled_or_paced_comparison_run_cannot_take_is_refused_before_anything_runs() {
+    let fixture = Fixture::new("scheduled-refused");
+    for (from, to, expected) in [
+        (
+            "schedule: {written_through: data-end, query_data_age_bounds_ms: [0]}\n",
+            "",
+            "has a schedule: give the comparison a schedule block",
+        ),
+        (
+            "repetition: {runs: 1, warmup_runs: 0}",
+            "repetition: {runs: 3, warmup_runs: 0}",
+            "sends each workload's schedule once per arm",
+        ),
+        (
+            "truth: fake/reference",
+            "truth: declared",
+            "the truth declared",
+        ),
+        ("written_through: data-end,", "senders: 2,", "needs a speed"),
+        (
+            "written_through: data-end,",
+            "written_through: sometime,",
+            "schedule",
+        ),
+    ] {
+        let comparison = fixture.scheduled_comparison(&SCHEDULED_COMPARISON.replace(from, to));
+        let error = failure(&fixture.asapbench(&[comparison.to_str().unwrap()]));
+        assert!(error.contains(expected), "{to}: {error}");
+    }
+    let paced = fixture.periodic_comparison("  - system: fake\n    arm: text\n");
+    let error = failure(&fixture.asapbench(&[paced.to_str().unwrap(), "--set", "speed=2"]));
+    assert!(error.contains("which system fake does not do"), "{error}");
+    assert!(error.contains("victoriametrics"), "{error}");
+}
+
+fn write_throughput_workload() -> String {
+    serde_json::json!({
+        "name": "series",
+        "data": [{
+            "metric": "m",
+            "description": {
+                "labels": [{"name": "s", "cardinality": 8, "skewness": 0.0}],
+                "series_num": 8,
+                "start_ms": 1_700_000_000_000_i64,
+                "sample_interval_ms": 1000,
+                "duration_ms": 10_000_000_000_i64,
+                "value_distribution": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 10.0, "seed": 0},
+                "counter": false,
+                "seed": 1
+            }
+        }]
+    })
+    .to_string()
+}
+
+fn answer_like_victoriametrics(stream: std::net::TcpStream, writes: &std::sync::atomic::AtomicU64) {
+    use std::io::{BufRead, Read, Write};
+    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+    let mut stream = stream;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut length = 0;
+        let mut header = String::new();
+        while reader.read_line(&mut header).unwrap_or(0) > 0 && header.trim() != "" {
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            header.clear();
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or("");
+        let (status, answer) = if path.starts_with("/metrics") {
+            (
+                "200 OK",
+                "vm_app_version{version=\"stub\", short_version=\"stub\"} 1\n",
+            )
+        } else if path.starts_with("/api/v1/write") {
+            writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ("204 No Content", "")
+        } else {
+            ("200 OK", "")
+        };
+        if write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{answer}",
+            answer.len()
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn stub_victoriametrics() -> (String, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let writes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = std::sync::Arc::clone(&writes);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let counted = std::sync::Arc::clone(&counted);
+            std::thread::spawn(move || answer_like_victoriametrics(stream.unwrap(), &counted));
+        }
+    });
+    (url, writes)
+}
+
+impl Fixture {
+    fn write_throughput_comparison(&self, arms: &str, rest: &str) -> PathBuf {
+        std::fs::write(self.0.join("series.json"), write_throughput_workload()).unwrap();
+        let path = self.0.join("write-throughput.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "name: stub-write-throughput\n\
+                 measurement: write-throughput\n\
+                 workloads: [series.json]\n\
+                 arms:\n{arms}\
+                 {rest}"
+            ),
+        )
+        .unwrap();
+        path
+    }
+}
+
+#[test]
+fn a_write_throughput_comparison_measures_each_arm_and_keeps_measurements_when_resumed() {
+    let fixture = Fixture::new("write-throughput");
+    let (url, writes) = stub_victoriametrics();
+    let comparison = fixture.write_throughput_comparison(
+        &format!(
+            "  - system: victoriametrics\n    arm: two-writers\n    options: {{victoriametrics_url: \"{url}\", cpu_and_memory: not-measured}}\n"
+        ),
+        "repetition: {runs: 1}\n\
+         load: {writers: 2, max_event_time_lead_ms: 2000, samples_per_request: 4, warmup_seconds: 0, measure_seconds: 1, stop_grace_seconds: 5}\n",
+    );
+    let output = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    let stdout = succeeded(&output);
+    assert!(
+        stdout.contains("victoriametrics/two-writers series: "),
+        "{stdout}"
+    );
+    assert!(writes.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    let run = fixture.0.join("run");
+    let results =
+        std::fs::read_to_string(run.join("results/victoriametrics/write-throughput.jsonl"))
+            .unwrap();
+    assert_eq!(results.lines().count(), 1);
+    let result: serde_json::Value = serde_json::from_str(results.lines().next().unwrap()).unwrap();
+    assert_eq!(result["load"]["writers"], 2);
+    assert_eq!(result["arm"], "two-writers");
+    let lines = std::fs::read_to_string(run.join("command-lines.txt")).unwrap();
+    assert!(
+        lines.contains("asapbench system-bench write-throughput --run-directory ")
+            && lines.contains("--writers 2 --max-event-time-lead-ms 2000 --samples-per-request 4"),
+        "{lines}"
+    );
+
+    let again = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    succeeded(&again);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(stderr.contains("keeping 1 of 1 measurements"), "{stderr}");
+}
+
+#[test]
+fn a_write_throughput_comparison_run_cannot_take_is_refused_before_anything_runs() {
+    let fixture = Fixture::new("write-throughput-refused");
+    let arm = "  - system: victoriametrics\n    arm: a\n    options: {victoriametrics_url: \"http://127.0.0.1:1\", cpu_and_memory: not-measured}\n";
+    let load = "load: {writers: 2, max_event_time_lead_ms: 2000}\n";
+    for (arms, rest, expected) in [
+        (
+            arm,
+            "",
+            "load: a comparison of write-throughput says the load",
+        ),
+        (
+            "  - system: fake\n    arm: a\n",
+            load,
+            "unknown system 'fake' for write throughput",
+        ),
+        (
+            arm,
+            "repetition: {runs: 2}\nload: {writers: 2, max_event_time_lead_ms: 2000}\n",
+            "each needs a freshly started system",
+        ),
+        (
+            arm,
+            "truth: victoriametrics/a\nload: {writers: 2, max_event_time_lead_ms: 2000}\n",
+            "truth: only a comparison of one-shot-queries or periodic-queries has it",
+        ),
+        (arm, "load: {writers: 2}\n", "max_event_time_lead_ms"),
+    ] {
+        let comparison = fixture.write_throughput_comparison(arms, rest);
+        let error = failure(&fixture.asapbench(&[comparison.to_str().unwrap()]));
+        assert!(error.contains(expected), "{rest}: {error}");
+    }
     assert!(!fixture.0.join("runs").exists());
 }
 

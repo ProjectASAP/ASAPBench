@@ -138,13 +138,13 @@ pub struct PeriodicQueriesArgs {
     pub written_through_lag_ms: i64,
     #[arg(
         long,
-        help = "A workload with a schedule: send each request no earlier than its send time after the first divided by this; omitted sends each request as soon as the previous one is answered"
+        help = "Run the workload's time this many times faster than it passed: a workload with a schedule sends each request no earlier than its send time after the first divided by this, and writes its data on the same clock; a workload without a schedule has its data replayed at this many times its own rate (systems victoriametrics and asapquery-backend), each step's queries asked once its data is written. Omitted: requests are sent as soon as the previous one is answered, and data is written as fast as the system accepts"
     )]
-    pub schedule_speed: Option<f64>,
+    pub speed: Option<f64>,
     #[arg(
         long,
         default_value_t = ScheduledRunSettings::default().senders,
-        help = "A workload with a schedule: requests in flight at once; more than 1 sends at the schedule's times (needs --schedule-speed, unless --written-through data-end, where omitting it sends every request as soon as a sender is free) and reports latency and server totals per second instead of each request's server CPU"
+        help = "A workload with a schedule: requests in flight at once; more than 1 sends at the schedule's times (needs --speed, unless --written-through data-end, where omitting it sends every request as soon as a sender is free) and reports latency and server totals per second instead of each request's server CPU"
     )]
     pub senders: usize,
     #[arg(
@@ -198,7 +198,10 @@ pub struct PeriodicQueriesArgs {
     pub systems: SystemOptions<PeriodicQueries>,
 }
 
-#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum WrittenThroughChoice {
     SendTime,
     DataEnd,
@@ -217,7 +220,7 @@ pub struct WriteThroughputArgs {
     pub run_directory: PathBuf,
     #[arg(
         long,
-        help = "The system to load: a system file (YAML), whose fields become this system's options, which options given after it override; or a name: asapquery-precompute-engine"
+        help = "The system to load: a system file (YAML), whose fields become this system's options, which options given after it override; or a name: asapquery-precompute-engine or victoriametrics"
     )]
     pub system: String,
     #[arg(
@@ -575,7 +578,7 @@ pub fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
     Ok(())
 }
 
-fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSettings> {
+pub fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSettings> {
     let settings = ScheduledRunSettings {
         written_through: match args.written_through {
             WrittenThroughChoice::SendTime => WrittenThrough::SendTime {
@@ -583,7 +586,7 @@ fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSettings
             },
             WrittenThroughChoice::DataEnd => WrittenThrough::DataEnd,
         },
-        speed: args.schedule_speed,
+        speed: args.speed,
         senders: args.senders,
         idle_check_interval_ms: args.idle_check_interval_ms,
         samples_per_write: args.samples_per_write,
@@ -611,6 +614,8 @@ pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
             registry::names::<PeriodicQueries>().join(", ")
         );
     };
+    let run_directory = RunDirectory::open(&args.run_directory)?;
+    check_speed_replays(&args, system, &workloads(&run_directory)?)?;
     let engine = (system.build)(&args.systems.matches, &protocol)?;
     check_cpu_and_memory(
         &args.system,
@@ -618,7 +623,6 @@ pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
             || !engine.server_components().is_empty(),
         &args.systems.matches,
     )?;
-    let run_directory = RunDirectory::open(&args.run_directory)?;
     let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
     // The idle check watches the server's cores for an external server, the
     // harness core for an in-process engine.
@@ -649,6 +653,39 @@ pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
     )?;
     for cell in cells {
         println!("{} {} {:?}", cell.workload, cell.variant, cell.outcome);
+    }
+    Ok(())
+}
+
+pub fn replays_data(system: &PeriodicQueries) -> bool {
+    (system.options)(clap::Command::new("options"))
+        .get_arguments()
+        .any(|option| option.get_id() == "speed")
+}
+
+fn check_speed_replays(
+    args: &PeriodicQueriesArgs,
+    system: &PeriodicQueries,
+    workloads: &BTreeMap<String, WorkloadSpec>,
+) -> Result<()> {
+    if args.speed.is_none() || replays_data(system) {
+        return Ok(());
+    }
+    if let Some(name) = workloads
+        .iter()
+        .filter(|(name, _)| args.workloads.is_empty() || args.workloads.contains(name))
+        .find(|(_, workload)| workload.schedule.is_none())
+        .map(|(name, _)| name)
+    {
+        bail!(
+            "--speed paces a workload without a schedule by replaying its data, which system {} does not do, and workload {name} has no schedule; the systems that replay data: {}",
+            args.system,
+            registry::names::<PeriodicQueries>()
+                .into_iter()
+                .filter(|name| registry::find::<PeriodicQueries>(name).is_some_and(replays_data))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     Ok(())
 }

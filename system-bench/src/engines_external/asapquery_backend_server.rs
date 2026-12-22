@@ -192,6 +192,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
             replay: self
                 .server
                 .speed
+                .filter(|_| workload.schedule.is_none())
                 .map(|speed| Replay::new(speed, workload.data_start_ms().unwrap_or(0))),
             encoders: connection_writers(self.server.write_connections),
         }))
@@ -278,7 +279,7 @@ pub struct AsapqueryBackendOptions {
     pub asapquery_backend_url: Option<String>,
     #[arg(
         long,
-        help = "Replay the data at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); omitted writes as fast as the server accepts"
+        help = "Replay the data of a workload without a schedule at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); a workload with a schedule is paced by its schedule at the same speed instead; omitted writes as fast as the server accepts"
     )]
     pub speed: Option<f64>,
     #[command(flatten)]

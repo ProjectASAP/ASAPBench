@@ -1,0 +1,3 @@
+{"id":"average","kind":"instant","texts":[{"language":"PromQl","text":"avg(cpu_usage_percent)"}],"lookback_ms":300000}
+{"id":"peak-1m","kind":"instant","texts":[{"language":"PromQl","text":"max(max_over_time(cpu_usage_percent[1m]))"}],"lookback_ms":60000}
+{"id":"by-host","kind":"range","texts":[{"language":"PromQl","text":"avg by (host) (cpu_usage_percent)"}],"lookback_ms":300000}

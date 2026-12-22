@@ -907,6 +907,28 @@ pub fn check_write_batching(settings: &ScheduledRunSettings) -> Result<(), Sched
     Ok(())
 }
 
+pub fn check_scheduled_settings(settings: &ScheduledRunSettings) -> Result<(), ScheduledRunError> {
+    if settings.senders == 0 {
+        return Err(setup("senders must be at least 1"));
+    }
+    if settings.senders > 1
+        && settings.speed.is_none()
+        && settings.written_through != WrittenThrough::DataEnd
+    {
+        return Err(setup(
+            "more than one sender sends at the schedule's times, so it needs a speed; only with all data written before the first request may they send as fast as they can",
+        ));
+    }
+    check_write_batching(settings)?;
+    if settings
+        .speed
+        .is_some_and(|speed| speed <= 0.0 || !speed.is_finite())
+    {
+        return Err(setup("the speed must be a positive number"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_scheduled(
     engine: &dyn EngineUnderTest,
@@ -930,24 +952,7 @@ pub fn run_scheduled(
             "a scheduled run installs the arm once: pass --warmup-runs 0 --runs 1",
         ));
     }
-    if settings.senders == 0 {
-        return Err(setup("senders must be at least 1"));
-    }
-    if settings.senders > 1
-        && settings.speed.is_none()
-        && settings.written_through != WrittenThrough::DataEnd
-    {
-        return Err(setup(
-            "more than one sender sends at the schedule's times, so it needs a speed; only with all data written before the first request may they send as fast as they can",
-        ));
-    }
-    check_write_batching(settings)?;
-    if settings
-        .speed
-        .is_some_and(|speed| speed <= 0.0 || !speed.is_finite())
-    {
-        return Err(setup("the speed must be a positive number"));
-    }
+    check_scheduled_settings(settings)?;
     let requests = read_schedule(files, data_root).map_err(setup)?;
     let (Some(after_ms), Some(duration_ms)) = (workload.start_ms, workload.duration_ms) else {
         return Err(setup(format!(
