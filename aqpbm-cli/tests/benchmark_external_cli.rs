@@ -1,4 +1,4 @@
-//! `approxbench system-bench periodic-queries` and `periodic-report` on the fake engine.
+//! `asapbench system-bench periodic-queries` and `periodic-report` on the fake engine.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,7 +56,7 @@ fn write(path: &Path, text: &str) {
 
 fn fixture(test: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
-        "approxbench-benchmark-external-{}-{test}",
+        "asapbench-benchmark-external-{}-{test}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
@@ -86,8 +86,8 @@ fn fixture(test: &str) -> PathBuf {
     run.path().to_path_buf()
 }
 
-fn approxbench(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_approxbench"))
+fn asapbench(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args(args)
         .output()
         .unwrap()
@@ -98,7 +98,7 @@ fn approxbench(args: &[&str]) -> std::process::Output {
 fn a_fake_engine_runs_and_reports() {
     let run = fixture("x1");
     let run_directory = run.to_str().unwrap();
-    let out = approxbench(&[
+    let out = asapbench(&[
         "system-bench",
         "periodic-queries",
         "--run-directory",
@@ -135,7 +135,7 @@ fn a_fake_engine_runs_and_reports() {
         record["machine"]["logical_cores"].as_u64().unwrap() > 0,
         "{record}"
     );
-    let out = approxbench(&[
+    let out = asapbench(&[
         "system-bench",
         "periodic-report",
         "--run-directory",
@@ -169,7 +169,7 @@ fn a_fake_engine_runs_and_reports() {
 #[test]
 fn an_unknown_engine_names_the_known_engines() {
     let run = fixture("x2");
-    let out = approxbench(&[
+    let out = asapbench(&[
         "system-bench",
         "periodic-queries",
         "--run-directory",
@@ -190,7 +190,7 @@ fn an_unknown_engine_names_the_known_engines() {
 #[test]
 fn the_clickhouse_engine_needs_its_server() {
     let run = fixture("x3");
-    let out = approxbench(&[
+    let out = asapbench(&[
         "system-bench",
         "periodic-queries",
         "--run-directory",
@@ -224,7 +224,7 @@ fn the_victoriametrics_engine_needs_its_server() {
         "--system",
         "victoriametrics",
     ];
-    let out = approxbench(&base);
+    let out = asapbench(&base);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--victoriametrics-url"), "{stderr}");
@@ -237,7 +237,7 @@ fn the_victoriametrics_engine_needs_its_server() {
         "--victoriametrics-stream-aggregation-config",
         "/data/victoriametrics/config/stream-aggregation.yaml",
     ]);
-    let out = approxbench(&with_server);
+    let out = asapbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -246,7 +246,7 @@ fn the_victoriametrics_engine_needs_its_server() {
         "{stderr}"
     );
     with_server.extend(["--victoriametrics-restart-command", "true"]);
-    let out = approxbench(&with_server);
+    let out = asapbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("--warmup-runs 0 --runs 1"), "{stderr}");
@@ -265,7 +265,7 @@ fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
         "--system",
         "asapquery-backend",
     ];
-    let out = approxbench(&base);
+    let out = asapbench(&base);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--asapquery-backend-url"), "{stderr}");
@@ -276,12 +276,12 @@ fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
         "--server-cgroup-directory",
         "/sys/fs/cgroup/system.slice/docker-1.scope",
     ]);
-    let out = approxbench(&with_server);
+    let out = asapbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--warmup-runs 0 --runs 1"), "{stderr}");
     with_server.extend(["--asapquery-backend-restart-command", "true"]);
-    let out = approxbench(&with_server);
+    let out = asapbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("--warmup-runs 0 --runs 1"), "{stderr}");
@@ -292,7 +292,7 @@ fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
 #[test]
 fn the_fake_engine_refuses_server_flags() {
     let run = fixture("x6");
-    let out = approxbench(&[
+    let out = asapbench(&[
         "system-bench",
         "periodic-queries",
         "--run-directory",
@@ -311,7 +311,7 @@ fn the_fake_engine_refuses_server_flags() {
 #[test]
 fn the_clickhouse_engine_refuses_speed() {
     let run = fixture("clickhouse-speed");
-    let out = approxbench(&[
+    let out = asapbench(&[
         "system-bench",
         "periodic-queries",
         "--run-directory",
@@ -358,7 +358,7 @@ fn the_fake_and_clickhouse_engines_refuse_the_restart_commands() {
             ];
             args.extend_from_slice(engine);
             args.extend([flag, "true"]);
-            let out = approxbench(&args);
+            let out = asapbench(&args);
             assert!(!out.status.success(), "{engine:?} {flag}");
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
@@ -387,12 +387,12 @@ fn write_throughput_names_its_engines_and_needs_the_precompute_engine_url() {
         "2000",
         "--system",
     ];
-    let out = approxbench(&[&base[..], &["fake"]].concat());
+    let out = asapbench(&[&base[..], &["fake"]].concat());
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("asapquery-precompute-engine"), "{stderr}");
 
-    let out = approxbench(&[&base[..], &["asapquery-precompute-engine"]].concat());
+    let out = asapbench(&[&base[..], &["asapquery-precompute-engine"]].concat());
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -407,7 +407,7 @@ fn a_system_file_names_the_system_and_its_options() {
     let run = fixture("system-file");
     let system = run.parent().unwrap().join("fake.yaml");
     write(&system, "adapter: fake\nstarted_by: adapter\n");
-    let out = approxbench(&[
+    let out = asapbench(&[
         "system-bench",
         "periodic-queries",
         "--run-directory",
@@ -433,7 +433,7 @@ fn a_system_file_names_the_system_and_its_options() {
         &system,
         "adapter: fake\nstarted_by: adapter\noptions: {clickhouse_url: \"http://127.0.0.1:1\"}\n",
     );
-    let out = approxbench(&[
+    let out = asapbench(&[
         "system-bench",
         "periodic-queries",
         "--run-directory",
@@ -469,12 +469,12 @@ fn a_server_system_says_where_its_cpu_and_memory_are_read() {
         &system,
         "adapter: victoriametrics\nstarted_by: someone-else\nreach: {url: \"http://127.0.0.1:1\"}\n",
     );
-    let out = approxbench(&[&base[..], &[system.to_str().unwrap()]].concat());
+    let out = asapbench(&[&base[..], &[system.to_str().unwrap()]].concat());
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("cpu_and_memory: not-measured"), "{stderr}");
     assert!(!stderr.contains("127.0.0.1:1"), "{stderr}");
-    let out = approxbench(
+    let out = asapbench(
         &[
             &base[..],
             &[

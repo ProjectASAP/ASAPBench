@@ -35,7 +35,7 @@ import subprocess
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-BIN = os.environ.get("APPROXBENCH", "approxbench")
+BIN = os.environ.get("ASAPBENCH", "asapbench")
 
 # Which accuracy metric to show per algorithm. Each algorithm is scored by its
 # own comparator, so there is no one column that means the same thing across them.
@@ -271,7 +271,7 @@ library made, and the footprint column reports it instead of hiding it. The
     ):
         show(variant, impl, config, args)
     print()
-    print("  `approxbench sketch-bench list` prints every pair, grouped by algorithm.")
+    print("  `asapbench sketch-bench list` prints every pair, grouped by algorithm.")
 
 
 SECTIONS = [section_1, section_2, section_3, section_4, section_5]
@@ -280,7 +280,7 @@ SECTIONS = [section_1, section_2, section_3, section_4, section_5]
 def main() -> int:
     global BIN
     parser = argparse.ArgumentParser(
-        description="A guided tour of approxbench's --config surface.",
+        description="A guided tour of asapbench's --config surface.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("sections", nargs="*", type=int,
@@ -289,10 +289,10 @@ def main() -> int:
                         help="workload size (default: 200000)")
     parser.add_argument("--cardinality", type=int, default=50_000,
                         help="distinct keys in the workload (default: 50000)")
-    parser.add_argument("--approxbench", default=BIN,
-                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
+    parser.add_argument("--asapbench", default=BIN,
+                        help="the asapbench binary; default $ASAPBENCH, else asapbench on PATH")
     args = parser.parse_args()
-    BIN = args.approxbench
+    BIN = args.asapbench
 
     chosen = args.sections or range(1, len(SECTIONS) + 1)
     for n in chosen:

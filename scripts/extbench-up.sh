@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start (or stop) one measured server for `approxbench system-bench periodic-queries` on
+# Start (or stop) one measured server for `asapbench system-bench periodic-queries` on
 # this host: a docker container pinned to given cores. The harness reads its
 # cgroup over SSH (`--server-ssh-host`, `--server-cgroup-directory`).
 #

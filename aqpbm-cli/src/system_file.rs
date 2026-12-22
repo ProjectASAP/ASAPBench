@@ -591,7 +591,7 @@ mod tests {
 
     fn write(name: &str, text: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
-            "approxbench-system-file-{}-{name}",
+            "asapbench-system-file-{}-{name}",
             std::process::id()
         ));
         std::fs::create_dir_all(&directory).unwrap();
@@ -787,7 +787,7 @@ mod tests {
     #[test]
     fn a_system_the_benchmark_started_is_reached_through_its_deployment_record() {
         let directory = std::env::temp_dir().join(format!(
-            "approxbench-system-file-{}-record",
+            "asapbench-system-file-{}-record",
             std::process::id()
         ));
         let state = directory.join("state");
@@ -812,12 +812,12 @@ mod tests {
             .err()
             .unwrap()
             .to_string();
-        assert!(error.contains("approxbench system-bench start"), "{error}");
+        assert!(error.contains("asapbench system-bench start"), "{error}");
         std::fs::write(
             state.join("deployment.json"),
             r#"{"reach": {"url": "http://127.0.0.1:18428", "stream_aggregation_config": "/s/config/stream-aggregation.yaml", "other": "x"},
                 "cpu_and_memory": {"cgroup": {"directory": "/sys/fs/cgroup/system.slice/docker-1.scope"}},
-                "state_directory": "/s", "restart": "approxbench system-bench restart v.yaml"}"#,
+                "state_directory": "/s", "restart": "asapbench system-bench restart v.yaml"}"#,
         )
         .unwrap();
         expand_system::<PeriodicQueries>(&mut words, "periodic-queries").unwrap();
@@ -829,7 +829,7 @@ mod tests {
                 "--victoriametrics-stream-aggregation-config=/s/config/stream-aggregation.yaml",
                 "--victoriametrics-url=http://127.0.0.1:18428",
                 "--server-cgroup-directory=/sys/fs/cgroup/system.slice/docker-1.scope",
-                "--victoriametrics-restart-command=approxbench system-bench restart v.yaml",
+                "--victoriametrics-restart-command=asapbench system-bench restart v.yaml",
             ]
             .map(OsString::from)
         );

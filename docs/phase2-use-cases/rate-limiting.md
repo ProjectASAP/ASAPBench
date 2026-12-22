@@ -109,7 +109,7 @@ Every exact and approximate plan comes from ASAPPlanner and runs in `planeval`.
 
 ```bash
 cargo build --release -p aqpbm-cli --features planeval
-python3 scripts/use_cases/run_use_case.py 5 --approxbench target/release/approxbench
+python3 scripts/use_cases/run_use_case.py 5 --asapbench target/release/asapbench
 python3 tools/grafana/generate_dashboards.py
 tools/grafana/run.sh
 ```

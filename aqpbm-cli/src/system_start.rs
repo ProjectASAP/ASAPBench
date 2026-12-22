@@ -311,7 +311,7 @@ impl StartedSystem {
     pub fn running_record(&self) -> Result<DeploymentRecord> {
         self.read_record()?.ok_or_else(|| {
             anyhow!(
-                "system file {}: the benchmark starts this system, and it is not running: no deployment record at {} on {}; start it with: approxbench system-bench start {}",
+                "system file {}: the benchmark starts this system, and it is not running: no deployment record at {} on {}; start it with: asapbench system-bench start {}",
                 self.path.display(),
                 self.record_path.display(),
                 self.machine.name(),
@@ -449,7 +449,7 @@ impl StartedSystem {
     }
 
     fn command_line(&self, verb: &str, sockets: SocketCheck) -> Result<String> {
-        let program = std::env::current_exe().context("finding approxbench")?;
+        let program = std::env::current_exe().context("finding asapbench")?;
         let mut words = vec![
             program.display().to_string(),
             "system-bench".to_string(),
@@ -469,7 +469,7 @@ impl StartedSystem {
     pub fn start(&self, sockets: SocketCheck) -> Result<DeploymentRecord> {
         if self.read_record()?.is_some() {
             bail!(
-                "system file {}: the system is running, its deployment record {} exists on {}; stop it first: approxbench system-bench stop {}",
+                "system file {}: the system is running, its deployment record {} exists on {}; stop it first: asapbench system-bench stop {}",
                 self.path.display(),
                 self.record_path.display(),
                 self.machine.name(),
@@ -615,7 +615,7 @@ impl StartedSystem {
         let sockets = listening_sockets(&String::from_utf8_lossy(&output.stdout), &ids);
         if sockets.is_empty() {
             bail!(
-                "ss on {} shows no listening socket of the system's processes {ids:?}; ss shows the processes of another user only to root: run approxbench as the user the system runs as, or as root",
+                "ss on {} shows no listening socket of the system's processes {ids:?}; ss shows the processes of another user only to root: run asapbench as the user the system runs as, or as root",
                 self.machine.name()
             );
         }

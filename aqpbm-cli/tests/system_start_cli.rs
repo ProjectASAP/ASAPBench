@@ -28,7 +28,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new(test: &str) -> Fixture {
         let root = std::env::temp_dir().join(format!(
-            "approxbench-system-start-{}-{test}",
+            "asapbench-system-start-{}-{test}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -69,8 +69,8 @@ impl Fixture {
             .collect()
     }
 
-    fn approxbench(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_approxbench"))
+    fn asapbench(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_asapbench"))
             .current_dir(&self.0)
             .arg("system-bench")
             .args(arguments)
@@ -135,12 +135,12 @@ fn start_restart_and_stop_run_the_recipe_and_keep_the_deployment_record() {
     let fixture = Fixture::new("lifecycle");
     let system = fixture.system_file("");
     let system = system.to_str().unwrap();
-    let error = failure(&fixture.approxbench(&["start", system], &[]));
+    let error = failure(&fixture.asapbench(&["start", system], &[]));
     assert!(error.contains("--skip-listening-socket-check"), "{error}");
     assert!(!fixture.state().join("deployment.json").exists());
 
     let skip = "--skip-listening-socket-check";
-    let printed = succeeded(&fixture.approxbench(&["start", system, skip], &[]));
+    let printed = succeeded(&fixture.asapbench(&["start", system, skip], &[]));
     let record_path = fixture.state().join("deployment.json");
     assert_eq!(printed.trim(), record_path.to_str().unwrap());
     let log = fixture.log();
@@ -166,23 +166,23 @@ fn start_restart_and_stop_run_the_recipe_and_keep_the_deployment_record() {
         .unwrap()
         .contains("system-bench stop"));
 
-    let error = failure(&fixture.approxbench(&["start", system, skip], &[]));
+    let error = failure(&fixture.asapbench(&["start", system, skip], &[]));
     assert!(error.contains("stop it first"), "{error}");
 
-    succeeded(&fixture.approxbench(&["restart", system, skip], &[]));
+    succeeded(&fixture.asapbench(&["restart", system, skip], &[]));
     assert_eq!(fixture.log().last().unwrap(), "restart");
 
-    let check = fixture.approxbench(&["check", system], &[]);
+    let check = fixture.asapbench(&["check", system], &[]);
     let report = String::from_utf8_lossy(&check.stdout);
     assert!(
         report.contains("listen address") && report.contains("the system is running"),
         "{report}"
     );
 
-    succeeded(&fixture.approxbench(&["stop", system], &[]));
+    succeeded(&fixture.asapbench(&["stop", system], &[]));
     assert_eq!(fixture.log().last().unwrap(), "down");
     assert!(!record_path.exists());
-    let error = failure(&fixture.approxbench(&["restart", system, skip], &[]));
+    let error = failure(&fixture.asapbench(&["restart", system, skip], &[]));
     assert!(error.contains("is not running"), "{error}");
 }
 
@@ -191,7 +191,7 @@ fn a_started_system_that_is_not_the_stated_one_is_stopped() {
     let fixture = Fixture::new("checks");
     let skip = "--skip-listening-socket-check";
     let system = fixture.system_file("");
-    let error = failure(&fixture.approxbench(
+    let error = failure(&fixture.asapbench(
         &["start", system.to_str().unwrap(), skip],
         &[("STUB_REPORTED_IMAGE", "stub@sha256:2")],
     ));
@@ -204,7 +204,7 @@ fn a_started_system_that_is_not_the_stated_one_is_stopped() {
     assert!(!fixture.state().join("deployment.json").exists());
 
     let system = fixture.system_file("resources: {cores: \"1,2\"}\n");
-    let error = failure(&fixture.approxbench(
+    let error = failure(&fixture.asapbench(
         &["start", system.to_str().unwrap(), skip],
         &[("STUB_APPLIED_CORES", "1")],
     ));
@@ -213,11 +213,11 @@ fn a_started_system_that_is_not_the_stated_one_is_stopped() {
         "{error}"
     );
     assert_eq!(fixture.log().last().unwrap(), "down");
-    succeeded(&fixture.approxbench(
+    succeeded(&fixture.asapbench(
         &["start", system.to_str().unwrap(), skip],
         &[("STUB_APPLIED_CORES", "1-2")],
     ));
-    succeeded(&fixture.approxbench(&["stop", system.to_str().unwrap()], &[]));
+    succeeded(&fixture.asapbench(&["stop", system.to_str().unwrap()], &[]));
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn a_state_directory_the_benchmark_did_not_make_is_never_deleted() {
     std::fs::create_dir_all(fixture.state()).unwrap();
     std::fs::write(fixture.state().join("keep"), "data").unwrap();
     let system = fixture.system_file("");
-    let error = failure(&fixture.approxbench(
+    let error = failure(&fixture.asapbench(
         &[
             "start",
             system.to_str().unwrap(),
@@ -237,7 +237,7 @@ fn a_state_directory_the_benchmark_did_not_make_is_never_deleted() {
     assert!(error.contains("was not made by the benchmark"), "{error}");
     assert!(fixture.state().join("keep").is_file());
     assert_eq!(fixture.log().last().unwrap(), "down");
-    let check = fixture.approxbench(&["check", system.to_str().unwrap()], &[]);
+    let check = fixture.asapbench(&["check", system.to_str().unwrap()], &[]);
     assert!(!check.status.success());
     let report = String::from_utf8_lossy(&check.stdout);
     assert!(report.contains("start refuses it"), "{report}");
@@ -285,7 +285,7 @@ fn run_starts_a_system_before_its_arms_and_stops_it_after_them_also_on_failure()
     let comparison = comparison.to_str().unwrap();
     let skip = "--skip-listening-socket-check";
     let error =
-        failure(&fixture.approxbench(&["run", comparison, "--run-directory", "run", skip], &[]));
+        failure(&fixture.asapbench(&["run", comparison, "--run-directory", "run", skip], &[]));
     assert!(error.contains("arm postgresql/exact"), "{error}");
     assert_eq!(
         fixture.log(),
@@ -310,7 +310,7 @@ fn run_starts_a_system_before_its_arms_and_stops_it_after_them_also_on_failure()
     );
     assert!(lines[3].contains("system-bench stop"), "{lines:?}");
 
-    failure(&fixture.approxbench(
+    failure(&fixture.asapbench(
         &[
             "run",
             comparison,
@@ -326,7 +326,7 @@ fn run_starts_a_system_before_its_arms_and_stops_it_after_them_also_on_failure()
         "up stub-postgresql 127.0.0.1 5999 -a -b c"
     );
     assert!(fixture.state().join("deployment.json").is_file());
-    succeeded(&fixture.approxbench(&["stop", system.to_str().unwrap()], &[]));
+    succeeded(&fixture.asapbench(&["stop", system.to_str().unwrap()], &[]));
 }
 
 #[cfg(target_os = "linux")]
@@ -375,14 +375,14 @@ down() { [ ! -f "$ASAPBENCH_STATE_DIRECTORY/pid" ] || kill "$(cat "$ASAPBENCH_ST
     )
     .unwrap();
     let system = system.to_str().unwrap();
-    succeeded(&fixture.approxbench(&["start", system], &[]));
+    succeeded(&fixture.asapbench(&["start", system], &[]));
     let record = json(&fixture.state().join("deployment.json"));
     assert_eq!(record["listening_sockets_checked"], true);
     assert_eq!(
         record["listening_sockets"],
         serde_json::json!([format!("127.0.0.1:{port}")])
     );
-    succeeded(&fixture.approxbench(&["stop", system], &[]));
+    succeeded(&fixture.asapbench(&["stop", system], &[]));
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
