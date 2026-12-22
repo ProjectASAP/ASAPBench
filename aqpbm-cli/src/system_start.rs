@@ -1088,6 +1088,13 @@ pub struct StartArgs {
         help = "The plan the system starts with, for example a plan file of ASAPQuery-backend's control_plane: it replaces {plan_file} in the system file's settings; without it such a setting is left out"
     )]
     pub plan_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "FLAG",
+        allow_hyphen_values = true,
+        help = "Repeatable; one more flag after the system file's flags, for this start only, such as --server-flag=--stream-start-ms=0"
+    )]
+    pub server_flag: Vec<String>,
 }
 
 #[derive(clap::Parser, Debug)]
@@ -1112,6 +1119,10 @@ pub fn start_cmd(args: StartArgs) -> Result<()> {
         .map(std::path::absolute)
         .transpose()?;
     system.plan_file = args.plan_file.map(std::path::absolute).transpose()?;
+    if let Some(flag) = args.server_flag.iter().find(|flag| flag.contains('\n')) {
+        bail!("--server-flag {flag:?} holds a line break");
+    }
+    system.file.flags.extend(args.server_flag);
     let started = system.start(SocketCheck::from_skip_flag(
         args.skip_listening_socket_check,
     ));
