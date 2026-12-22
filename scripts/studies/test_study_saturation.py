@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from study_saturation import (  # noqa: E402
     HYDRA_COLUMNS, HYDRA_DATAGEN, HYDRA_SWEEPS, check_filters, checkpoints, covered_max,
-    filtered_configs, hydra_groupings,
+    filtered_configs, hll_switch_counts, hll_tail_ranges, hll_tail_worst, hydra_groupings, measured_accuracy_table,
+    univmon_measured_accuracy_table, univmon_shapes, univmon_tail_worst,
     hydra_jobs, hydra_labels, hydra_spec, n_saturation, n_star, read_curve, read_per_group)
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "study_saturation.py")
@@ -856,6 +857,83 @@ class FilterTest(unittest.TestCase):
             check_filters(self.args("kll"))
         with self.assertRaises(SystemExit):
             check_filters(self.args(None, "k=26"))
+
+
+def hll_record(lg_k, n, panes, errors, trials=1000, deltas=(0.01, 0.05)):
+    return {"lg_k": lg_k, "n": n, "panes": panes, "trials": trials, "deltas": list(deltas),
+            "errors_at": list(errors), "max_error": max(errors), "mean_error": 0.0,
+            "state": "dense"}
+
+
+class HllTailTest(unittest.TestCase):
+    RECORDS = [
+        hll_record(12, 10, 1, [0.1, 0.0]),
+        hll_record(12, 10_000, 1, [0.06, 0.045]),
+        hll_record(12, 10_000, 360, [0.05, 0.048]),
+        hll_record(14, 10, 1, [0.0, 0.0]),
+        hll_record(14, 10_000, 60, [0.015, 0.012], trials=500),
+    ]
+
+    def test_worst_is_over_counts_and_panes(self):
+        worst = hll_tail_worst(self.RECORDS, [0.01, 0.05])
+        self.assertEqual(worst[12], (1000, {0.01: (0.1, 10, 1), 0.05: (0.048, 10_000, 360)}))
+        self.assertEqual(worst[14][0], 500)  # the fewest trials any point ran
+
+    def test_table_is_the_planners_format(self):
+        table = measured_accuracy_table(hll_tail_worst(self.RECORDS, [0.01, 0.05]), [0.01, 0.05])
+        self.assertEqual(table["entries"][0], {
+            "sketch": {"Hll": {"precision": 12}}, "statistic": "Cardinality",
+            "accuracy_metric": "relative", "trials": 1000,
+            "error_at": [{"failure_probability": 0.01, "error": 0.1},
+                         {"failure_probability": 0.05, "error": 0.048}]})
+
+    def test_table_drops_deltas_below_three_over_trials(self):
+        # 500 trials record δ >= 0.006 only.
+        records = [hll_record(14, 10, 1, [0.02, 0.01], trials=500, deltas=(0.005, 0.01))]
+        table = measured_accuracy_table(hll_tail_worst(records, [0.005, 0.01]), [0.005, 0.01])
+        self.assertEqual(table["entries"][0]["error_at"],
+                         [{"failure_probability": 0.01, "error": 0.01}])
+
+    def test_table_error_never_grows_with_delta(self):
+        records = [hll_record(12, 10, 1, [0.02, 0.03])]
+        table = measured_accuracy_table(hll_tail_worst(records, [0.01, 0.05]), [0.01, 0.05])
+        self.assertEqual([p["error"] for p in table["entries"][0]["error_at"]], [0.02, 0.02])
+
+    def test_ranges_name_the_least_passing_precision(self):
+        rows = hll_tail_ranges(self.RECORDS, 0.05, 0.047, ranges=((1, 100), (100, 100_001)))
+        self.assertEqual(rows[0], (1, 100, {12: 0.0, 14: 0.0}, 12))
+        self.assertEqual(rows[1], (100, 100_001, {12: 0.048, 14: 0.012}, 14))
+
+
+class HllSwitchBandTest(unittest.TestCase):
+    def test_band_covers_the_switch_finely(self):
+        counts = hll_switch_counts(12)
+        self.assertEqual((counts[0], counts[-1]), (8192, 13107))
+        self.assertIn(9748, counts)  # 2.38 * 4096, where p12's worst sits
+        fine = [n for n in counts if 2.25 * 4096 <= n <= 2.6 * 4096]
+        self.assertTrue(all(b - a <= 41 for a, b in zip(fine, fine[1:])))
+
+
+class UnivMonTailTest(unittest.TestCase):
+    def test_shapes_are_the_planners_forty(self):
+        shapes = univmon_shapes()
+        self.assertEqual(len(shapes), 40)
+        self.assertEqual(shapes[0], (1, 5, 624, 1))
+        self.assertEqual(shapes[-1], (256, 5, 1024, 16))
+
+    def test_table_entry_is_worst_over_distributions(self):
+        shape = {"heap_size": 256, "sketch_rows": 5, "sketch_cols": 1024, "layers": 16}
+        records = [dict(hll_record(0, n, 1, errors), shape=shape, statistic="FrequencyEntropy",
+                        accuracy_metric="absolute", distribution=dist)
+                   for n, errors, dist in [(10, [0.2, 0.05], "uniform"),
+                                           (1000, [0.1, 0.08], "zipf1.1")]]
+        table = univmon_measured_accuracy_table(univmon_tail_worst(records, [0.01, 0.05]),
+                                                [0.01, 0.05])
+        self.assertEqual(table["entries"], [{
+            "sketch": {"UnivMon": shape}, "statistic": "FrequencyEntropy",
+            "accuracy_metric": "absolute", "trials": 1000,
+            "error_at": [{"failure_probability": 0.01, "error": 0.2},
+                         {"failure_probability": 0.05, "error": 0.08}]}])
 
 
 if __name__ == "__main__":

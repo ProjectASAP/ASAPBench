@@ -1,0 +1,29 @@
+# Per-value tail error of the HLL state the ASAPPlanner executor keeps
+# (study_saturation.py --phase hll-tail). Its own workspace: it pins the
+# asap_sketchlib commit the executor runs, not the benchmark's pin.
+[workspace]
+
+[package]
+name = "hll-tail-study"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[features]
+# Measure the classic dense registers (`HyperLogLogImpl<Classic, _>`, the
+# executor's state before the sparse phase) instead of `HyperLogLogSparse`.
+dense = []
+
+[dependencies]
+# The commit the executor pins (its `HllRegisters`); move with it.
+asap_sketchlib = { git = "https://github.com/ProjectASAP/asap_sketchlib", rev = "d28d5a65cede6486aa32f778c5edebad123f463d" }
+rand = "0.9"
+rand_distr = "0.5"
+rand_xoshiro = "0.7"
+rayon = "1"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
