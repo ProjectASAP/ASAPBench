@@ -21,6 +21,8 @@ pub mod clickhouse_query_text;
 pub mod clickhouse_server;
 pub mod druid_sql;
 pub mod duckdb_command_line;
+pub mod influxdb3_query;
+pub mod influxdb3_server;
 mod kept_process;
 pub mod pilotdb;
 pub mod plan_file;

@@ -15,6 +15,7 @@ use crate::engines_external::clickhouse_query_text::{self, ClickHouseQueryTextOp
 use crate::engines_external::clickhouse_server::{self, ClickHouseServerOptions};
 use crate::engines_external::druid_sql::{self, DruidOptions};
 use crate::engines_external::duckdb_command_line::{self, DuckDbOptions};
+use crate::engines_external::influxdb3_server::{self, InfluxDb3Options};
 use crate::engines_external::pilotdb::{self, PilotDbOptions};
 use crate::engines_external::postgresql_command_line::{self, PostgreSqlOptions};
 use crate::engines_external::victoriametrics_server::{self, VictoriaMetricsOptions};
@@ -89,6 +90,15 @@ pub const SYSTEMS: &[System] = &[
         periodic_queries: Some(PeriodicQueries {
             options: AsapqueryBackendOptions::augment_args,
             build: asapquery_backend_server::periodic_queries,
+        }),
+        write_throughput: None,
+        one_shot_queries: None,
+    },
+    System {
+        name: "influxdb3",
+        periodic_queries: Some(PeriodicQueries {
+            options: InfluxDb3Options::augment_args,
+            build: influxdb3_server::periodic_queries,
         }),
         write_throughput: None,
         one_shot_queries: None,
@@ -256,12 +266,13 @@ fn fake_engine(matches: &ArgMatches, _: &Protocol) -> Result<Box<dyn EngineUnder
         "speed",
         "victoriametrics_restart_command",
         "asapquery_backend_restart_command",
+        "influxdb3_url",
     ]
     .into_iter()
     .any(given)
     {
         bail!(
-            "--clickhouse-url, --victoriametrics-url, --victoriametrics-stream-aggregation-config, --asapquery-backend-url, --server-cgroup-directory, --server-ssh-host, --speed, --victoriametrics-restart-command and --asapquery-backend-restart-command are for the server engines only"
+            "--clickhouse-url, --victoriametrics-url, --victoriametrics-stream-aggregation-config, --asapquery-backend-url, --influxdb3-url, --server-cgroup-directory, --server-ssh-host, --speed, --victoriametrics-restart-command and --asapquery-backend-restart-command are for the server engines only"
         );
     }
     Ok(Box::new(FakeEngine::default()))
