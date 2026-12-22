@@ -1,7 +1,7 @@
 # `aqpbm-cli` Design
 
 `aqpbm-cli` is the frontend.
-It builds the `approxbench` binary.
+It builds the `asapbench` binary.
 This is where user interact with the benchmark.
 
 Different crates are orchestrated by the CLI (this crate).
@@ -12,19 +12,19 @@ User specify benchmark requirement by providing command line arguments.
 For supported flag, user can check the full list by:
 
 ```sh
-approxbench --help
+asapbench --help
 ```
 
 or to check `sketch-bench run` related helper message:
 
 ```sh
-approxbench sketch-bench run --help
+asapbench sketch-bench run --help
 ```
 
 If user want to know what sketches are supported, user can do:
 
 ```sh
-approxbench sketch-bench list
+asapbench sketch-bench list
 ```
 
 Besides `sketch-bench run`, the binary has three more subcommands:
@@ -69,7 +69,7 @@ With `--flat`, the whole invocation is one line.
 Example is:
 
 ```sh
-approxbench sketch-bench run \
+asapbench sketch-bench run \
     --variant count-min-sketch-fastpath-vector2d --library asap_sketchlib \
     --config 'rows=5 cols=2048' \
     --dataset uniform --size 1000000 --cardinality 100000 \
@@ -89,7 +89,7 @@ CLI will process that spec and call corresponding functions in `aqpbm-datagen`, 
 External traces can be selected with `--external-table` and `--data-root`:
 
 ```sh
-approxbench sketch-bench run \
+asapbench sketch-bench run \
     --external-table configs/workloads/google/task-usage-cpu.yaml \
     --data-root <dataset-dir> \
     --variant hyperloglog --library sketch_oxide --config 'lg_k=12' --dtype f64 \

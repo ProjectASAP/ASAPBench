@@ -16,7 +16,7 @@ use crate::prepare_data_cmd;
 // `max_term_width` is pinned so `--help` renders identically under any
 // terminal.
 #[command(
-    name = "approxbench",
+    name = "asapbench",
     version,
     about = "Approximate query processing benchmark suite",
     max_term_width = 96
@@ -94,7 +94,7 @@ pub enum SystemBenchCmd {
     )]
     DeriveSchedule(derive_schedule_cmd::DeriveScheduleArgs),
     #[command(
-        about = "Plan each query of a workload with ASAPPlanner and run the plan with its executor in this process at every evaluation time; needs approxbench built with --features planeval"
+        about = "Plan each query of a workload with ASAPPlanner and run the plan with its executor in this process at every evaluation time; needs asapbench built with --features planeval"
     )]
     PlanInProcess(PlanInProcessArgs),
     #[command(
@@ -126,7 +126,7 @@ pub struct NotInThisBuildArgs {
 #[derive(Parser, Debug)]
 #[command(
     disable_help_flag = true,
-    override_usage = "approxbench sketch-bench run [OPTIONS] --variant <VARIANT> --library <LIBRARY>"
+    override_usage = "asapbench sketch-bench run [OPTIONS] --variant <VARIANT> --library <LIBRARY>"
 )]
 pub struct SketchbenchArgs {
     /// Accumulator variant, structural detail included: `count-min-sketch` and

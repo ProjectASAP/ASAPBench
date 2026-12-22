@@ -117,7 +117,7 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Source {
-    /// Run produced by the `approxbench` CLI.
+    /// Run produced by the `asapbench` CLI.
     Cli,
     /// Run produced by an embedded sampler in one of the downstream apps.
     /// No producer in this workspace emits these; they are read, not written.

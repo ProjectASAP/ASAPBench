@@ -1,4 +1,4 @@
-//! `approxbench`, the approximate query processing benchmark suite.
+//! `asapbench`, the approximate query processing benchmark suite.
 //!
 //! `sketch-bench run` measures one row of the sketch bundle, and `sketch-bench
 //! list` enumerates that bundle's `(variant, library)` pairs.
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
             SketchBenchCmd::List => sketchbench::list_impls(),
             #[cfg(not(feature = "sketch-bench"))]
             SketchBenchCmd::Run(_) | SketchBenchCmd::List => anyhow::bail!(
-                "this approxbench was built without the sketch libraries; build it with them: cargo build --release -p aqpbm-cli"
+                "this asapbench was built without the sketch libraries; build it with them: cargo build --release -p aqpbm-cli"
             ),
             SketchBenchCmd::AtomicCosts(args) => atomic_costs_cmd::run(args),
             SketchBenchCmd::Flatten(args) => flatten_cmd::run(args),
@@ -79,7 +79,7 @@ fn main() -> Result<()> {
             }
             #[cfg(not(feature = "planeval"))]
             SystemBenchCmd::PlanInProcess(_) => anyhow::bail!(
-                "this approxbench was built without ASAPPlanner; build it with the planeval feature: cargo build --release -p aqpbm-cli --features planeval"
+                "this asapbench was built without ASAPPlanner; build it with the planeval feature: cargo build --release -p aqpbm-cli --features planeval"
             ),
             SystemBenchCmd::ScoreAnswers(args) => system_bench::score_answers::score_answers(args),
         },

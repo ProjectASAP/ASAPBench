@@ -4,16 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Unified `approxbench` CLI: `sketch-bench` and `system-bench` subcommand groups."
+description = "Unified `asapbench` CLI: `sketch-bench` and `system-bench` subcommand groups."
 
 [[bin]]
-name = "approxbench"
+name = "asapbench"
 path = "src/main.rs"
 
 [features]
 default = ["sketch-bench", "heap-jemalloc", "heap-track"]
 sketch-bench = ["dep:sketch-bench"]
-# When on, approxbench links jemalloc as its global allocator and
+# When on, asapbench links jemalloc as its global allocator and
 # sketch-bench samples `tikv-jemalloc-ctl::stats::allocated` into
 # `bench.heap_allocated_kb`. Turn off with `--no-default-features
 # --features sketch-bench` to fall back to the system allocator

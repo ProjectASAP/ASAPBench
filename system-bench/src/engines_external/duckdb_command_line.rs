@@ -114,7 +114,7 @@ impl DuckDbEngine {
             self.start_session()?;
         }
         self.queries_sent += 1;
-        let marker = format!("approxbench-end-of-answer-{}", self.queries_sent);
+        let marker = format!("asapbench-end-of-answer-{}", self.queries_sent);
         let sql = sql.trim();
         let terminator = if sql.ends_with(';') { "" } else { "\n;" };
         let session = self.session.as_mut().expect("just started");

@@ -115,10 +115,10 @@ fn one_kept_read_only_csv_session_gets_threads_the_timer_and_each_query() {
             ".timer on",
             "SELECT k, COUNT(*) FROM t GROUP BY k",
             ";",
-            ".print approxbench-end-of-answer-1",
+            ".print asapbench-end-of-answer-1",
             "SELECT k, COUNT(*) FROM t GROUP BY k",
             ";",
-            ".print approxbench-end-of-answer-2",
+            ".print asapbench-end-of-answer-2",
         ]
     );
     assert_eq!(std::fs::read_to_string(&starts).unwrap().lines().count(), 1);

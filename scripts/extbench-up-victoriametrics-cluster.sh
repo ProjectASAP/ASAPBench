@@ -8,7 +8,7 @@ usage() {
   scripts/extbench-up-victoriametrics-cluster.sh check-listen-host <address>
 
 Starts a VictoriaMetrics v1.154.1 cluster for
-`approxbench system-bench periodic-queries --system victoriametrics --victoriametrics-deployment <state-dir>/deployment.json`:
+`asapbench system-bench periodic-queries --system victoriametrics --victoriametrics-deployment <state-dir>/deployment.json`:
 vmstorage, vminsert and vmselect processes on the machines the layout file names, on this host or over SSH,
 each in a `systemd-run --user --scope` unit of its own so its control group can be read. `down` stops exactly
 the units `up` started (listed in <state-dir>/started.txt). The state dir has the same absolute path on every
