@@ -422,11 +422,75 @@ fn repeated_runs_install_one_after_another_and_a_plan_file_runs_once() {
     let engine =
         asapquery_backend_server::periodic_queries(&with_restart, &Protocol::default()).unwrap();
     assert!(engine.holds_one_install_at_a_time());
+    assert!(engine.cpu_by_thread_name().is_empty());
     drop(engine.install(&workload(), &query_text_arm()).unwrap());
     assert!(!restarted.exists());
     drop(engine.install(&workload(), &query_text_arm()).unwrap());
     assert!(restarted.exists());
     let _ = std::fs::remove_file(&restarted);
+
+    let one_run = Protocol {
+        warmup_runs: 0,
+        measured_runs: 1,
+        ..Protocol::default()
+    };
+    let split = periodic_options::<AsapqueryBackendOptions>(&[
+        "--asapquery-backend-url",
+        &url,
+        "--server-cgroup-directory",
+        group,
+        "--server-cpu-by-thread-name",
+        "query=query-",
+        "--server-cpu-by-thread-name",
+        "precompute=precompute,ingest",
+    ]);
+    let engine = asapquery_backend_server::periodic_queries(&split, &one_run).unwrap();
+    let groups: Vec<(String, Vec<String>)> = engine
+        .cpu_by_thread_name()
+        .into_iter()
+        .map(|group| (group.name, group.prefixes))
+        .collect();
+    assert_eq!(
+        groups,
+        vec![
+            ("query".to_string(), vec!["query-".to_string()]),
+            (
+                "precompute".to_string(),
+                vec!["precompute".to_string(), "ingest".to_string()]
+            ),
+        ]
+    );
+    for (arguments, refusal) in [
+        (
+            vec![
+                "--asapquery-backend-url",
+                &url,
+                "--cpu-and-memory",
+                "not-measured",
+                "--server-cpu-by-thread-name",
+                "query=query-",
+            ],
+            "--server-cgroup-directory",
+        ),
+        (
+            vec![
+                "--asapquery-backend-url",
+                &url,
+                "--server-cgroup-directory",
+                group,
+                "--server-cpu-by-thread-name",
+                "other=query-",
+            ],
+            "other",
+        ),
+    ] {
+        let options = periodic_options::<AsapqueryBackendOptions>(&arguments);
+        let refused = asapquery_backend_server::periodic_queries(&options, &one_run)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(refused.contains(refusal), "{refused}");
+    }
 }
 
 #[test]

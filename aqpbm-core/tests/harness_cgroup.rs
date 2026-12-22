@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use aqpbm_core::harness::arm_run::{run_arm, ArmSchedule};
 use aqpbm_core::harness::cgroup::{CgroupCpu, CgroupError, CgroupMemory, CgroupSource};
+use aqpbm_core::harness::cpu_by_thread_name::{ServerThreads, ThreadGroup};
 use aqpbm_core::harness::data::DataRecord;
 use aqpbm_core::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, InstalledArm,
@@ -728,4 +729,250 @@ fn a_group_without_cpuset_files_runs_on_its_nearest_ancestors_cores() {
         CgroupSource::Local(scope).cpus_effective().unwrap(),
         "2-3\n"
     );
+}
+
+fn thread_stat(id: u32, name: &str, ticks: u64) -> String {
+    format!("{id} ({name}) S 1 1 1 0 -1 4194560 0 0 0 0 {ticks} 0 0 0 20 0 1 0 1 0 0\n")
+}
+
+fn write_process(proc_root: &Path, pid: u32, ticks: u64, threads: &[(u32, &str, u64)]) {
+    let process = proc_root.join(pid.to_string());
+    std::fs::create_dir_all(&process).unwrap();
+    std::fs::write(process.join("stat"), thread_stat(pid, "data_plane", ticks)).unwrap();
+    for (tid, name, ticks) in threads {
+        let task = process.join("task").join(tid.to_string());
+        std::fs::create_dir_all(&task).unwrap();
+        std::fs::write(task.join("stat"), thread_stat(*tid, name, *ticks)).unwrap();
+    }
+}
+
+fn split_groups() -> Vec<ThreadGroup> {
+    ThreadGroup::parse_all(&["ingest=ingest".into(), "query=query-".into()]).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn threads_of_the_groups_processes_are_read_locally_and_over_ssh() {
+    let temp = TempDir::new("threads");
+    let proc_root = temp.0.join("proc 'root'");
+    let group = temp.0.join("group");
+    std::fs::create_dir_all(&group).unwrap();
+    write_process(
+        &proc_root,
+        41,
+        30,
+        &[
+            (41, "data_plane", 2),
+            (42, "ingest-0", 20),
+            (43, "query-0", 5),
+        ],
+    );
+    write_process(&proc_root, 50, 1, &[(50, "other process", 1)]);
+    std::fs::write(group.join("cgroup.procs"), "41\n49\n").unwrap();
+    let local = ServerThreads {
+        source: CgroupSource::Local(group.clone()),
+        proc_root: proc_root.clone(),
+        groups: split_groups(),
+    };
+    let reading = local.read().unwrap();
+    assert_eq!(reading.processes.keys().collect::<Vec<_>>(), vec![&41]);
+    let process = &reading.processes[&41];
+    assert_eq!(process.cpu_ticks, 30);
+    assert_eq!(process.threads[&42], ("ingest-0".to_string(), 20));
+    assert_eq!(process.threads.len(), 3);
+    let remote = ServerThreads {
+        source: CgroupSource::Remote {
+            ssh_program: fake_ssh(&temp.0),
+            host: "bench@192.0.2.1".into(),
+            cgroup_directory: group.clone(),
+        },
+        ..local.clone()
+    };
+    assert_eq!(remote.read().unwrap(), reading);
+    let arguments = std::fs::read_to_string(temp.0.join("ssh-arguments")).unwrap();
+    assert!(arguments.contains("BatchMode=yes"), "{arguments}");
+
+    write_process(
+        &proc_root,
+        41,
+        80,
+        &[
+            (41, "data_plane", 2),
+            (42, "ingest-0", 45),
+            (43, "query-0", 15),
+        ],
+    );
+    let split = local.between(&reading, &local.read().unwrap());
+    let by_group: Vec<(&str, u64)> = split
+        .groups
+        .iter()
+        .map(|group| (group.group.as_str(), group.cpu_ns))
+        .collect();
+    let per_tick_ns = 1_000_000_000 / reading.clock_ticks_per_second;
+    assert_eq!(
+        by_group,
+        vec![
+            ("ingest", 25 * per_tick_ns),
+            ("query", 10 * per_tick_ns),
+            ("other", 15 * per_tick_ns),
+        ]
+    );
+    assert_eq!(split.process_cpu_ns, 50 * per_tick_ns);
+
+    std::fs::remove_file(group.join("cgroup.procs")).unwrap();
+    assert!(matches!(local.read(), Err(CgroupError::NotFound(_))));
+    assert!(matches!(remote.read(), Err(CgroupError::NotFound(_))));
+}
+
+struct SplitByThreadName {
+    engine: FakeEngine,
+    proc_root: PathBuf,
+    pid: u32,
+    one_install_at_a_time: bool,
+}
+
+impl EngineUnderTest for SplitByThreadName {
+    fn description(&self) -> EngineDescription {
+        self.engine.description()
+    }
+    fn cpu_accounting(&self) -> CpuAccounting {
+        self.engine.cpu_accounting()
+    }
+    fn install(
+        &self,
+        workload: &WorkloadSpec,
+        arm: &ArmSpec,
+    ) -> Result<Box<dyn InstalledArm>, EngineError> {
+        let n = u64::from(self.engine.installs.get()) + 1;
+        write_process(
+            &self.proc_root,
+            self.pid,
+            10 * n,
+            &[
+                (self.pid, "data_plane", n),
+                (self.pid + 1, "ingest-0", 3 * n),
+                (self.pid + 2, "query-0", 2 * n),
+            ],
+        );
+        self.engine.install(workload, arm)
+    }
+    fn holds_one_install_at_a_time(&self) -> bool {
+        self.one_install_at_a_time
+    }
+    fn cpu_by_thread_name(&self) -> Vec<ThreadGroup> {
+        split_groups()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_arm_splits_the_server_cpu_by_thread_name_over_the_same_window_as_the_group() {
+    for (one_install_at_a_time, installs_counted) in [(false, 3), (true, 1)] {
+        let temp = TempDir::new(&format!("split-{one_install_at_a_time}"));
+        let proc_root = temp.0.join("proc");
+        let group = temp.0.join("group");
+        let pid = 4300;
+        let server = FakeServer::start_in_cgroup(&proc_root, pid, &group).unwrap();
+        write_process(&proc_root, pid, 0, &[]);
+        std::fs::write(group.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+        let engine = SplitByThreadName {
+            engine: FakeEngine {
+                server: Some(server),
+                ns_per_install: 500_000,
+                ..FakeEngine::default()
+            },
+            proc_root: proc_root.clone(),
+            pid,
+            one_install_at_a_time,
+        };
+        let protocol = Protocol {
+            warmup_runs: if one_install_at_a_time { 1 } else { 0 },
+            measured_runs: 3,
+            max_core_busy_fraction: 1.0,
+        };
+        let mut clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
+        clocks.process_cpu_files.proc_root = proc_root.clone();
+        let result = run_arm(
+            &engine,
+            &two_series_workload(),
+            std::path::Path::new("."),
+            &aqpbm_core::harness::data::PreparedDataLocation::default(),
+            &ArmSpec {
+                name: "exact".into(),
+                raw_data_retained: true,
+                engine_options: serde_json::Value::Null,
+            },
+            &ArmSchedule {
+                refresh_ms: 10_000,
+                evaluate_at_ms: vec![61_000],
+            },
+            &protocol,
+            0,
+            &mut IdleProbe,
+            &clocks,
+        )
+        .unwrap();
+        let split = result.server_cpu_by_thread_name_whole_arm.unwrap();
+        let ticks = |group: &str| {
+            split
+                .groups
+                .iter()
+                .find(|cpu| cpu.group == group)
+                .map(|cpu| cpu.cpu_ns)
+                .unwrap()
+                / 10_000_000
+        };
+        assert_eq!(
+            (ticks("ingest"), ticks("query"), ticks("other")),
+            (
+                3 * installs_counted,
+                2 * installs_counted,
+                5 * installs_counted
+            ),
+            "one install at a time: {one_install_at_a_time}"
+        );
+        assert_eq!(split.process_cpu_ns, installs_counted * 100_000_000);
+        assert_eq!(
+            split.groups[2].thread_names,
+            ["data_plane".to_string()].into()
+        );
+    }
+}
+
+#[test]
+fn an_arm_without_groups_has_no_split() {
+    let temp = TempDir::new("no-split");
+    let server =
+        FakeServer::start_in_cgroup(&temp.0.join("proc"), 4301, &temp.0.join("group")).unwrap();
+    let engine = FakeEngine {
+        server: Some(server),
+        ..FakeEngine::default()
+    };
+    let result = run_arm(
+        &engine,
+        &two_series_workload(),
+        std::path::Path::new("."),
+        &aqpbm_core::harness::data::PreparedDataLocation::default(),
+        &ArmSpec {
+            name: "exact".into(),
+            raw_data_retained: true,
+            engine_options: serde_json::Value::Null,
+        },
+        &ArmSchedule {
+            refresh_ms: 10_000,
+            evaluate_at_ms: vec![61_000],
+        },
+        &Protocol {
+            warmup_runs: 0,
+            measured_runs: 1,
+            max_core_busy_fraction: 1.0,
+        },
+        0,
+        &mut IdleProbe,
+        &MeasurementClocks::with_calling_thread(&OsCpuClock),
+    )
+    .unwrap();
+    assert!(result.server_cpu_by_thread_name_whole_arm.is_none());
+    let text = serde_json::to_string(&result).unwrap();
+    assert!(!text.contains("by_thread_name"), "{text}");
 }

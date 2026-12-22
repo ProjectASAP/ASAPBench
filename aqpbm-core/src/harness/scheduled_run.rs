@@ -12,6 +12,7 @@ use crate::harness::cgroup::CgroupMemory;
 use crate::harness::cpu_and_memory_over_time::{
     CpuAndMemoryOverTime, CpuAndMemorySampler, SampledSource,
 };
+use crate::harness::cpu_by_thread_name::{CpuByThreadName, ServerThreads};
 use crate::harness::data::{PreparedDataLocation, SampleChunk};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestAnswer, RequestError,
@@ -192,6 +193,8 @@ pub struct ScheduledSummary {
     pub data_behind_ms_max: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cpu_ns_whole_run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_cpu_by_thread_name_whole_run: Option<CpuByThreadName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_memory_before: Option<CgroupMemory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -992,6 +995,16 @@ pub fn run_scheduled(
             components: named_components.clone(),
         })
     };
+    let threads = match engine.cpu_accounting() {
+        CpuAccounting::Cgroup(source) if !engine.cpu_by_thread_name().is_empty() => {
+            Some(ServerThreads {
+                source,
+                proc_root: crate::harness::protocol::ProcessCpuFiles::os().proc_root,
+                groups: engine.cpu_by_thread_name(),
+            })
+        }
+        _ => None,
+    };
     let mut network = open_network_sampler(engine, settings)?;
     let memory_before = cgroup.as_ref().and_then(ServerCgroups::memory);
     let components_before: Vec<(Option<u64>, Option<CgroupMemory>)> =
@@ -1014,6 +1027,11 @@ pub fn run_scheduled(
             .map(|(interval_ms, source)| {
                 CpuAndMemorySampler::start(Duration::from_millis(interval_ms), source)
             });
+    let threads_at_start = threads
+        .as_ref()
+        .map(ServerThreads::read)
+        .transpose()
+        .map_err(|error| setup(format!("{error:#}")))?;
     let network_at_start = network
         .as_mut()
         .map(|sampler| (Instant::now(), sampler.read()));
@@ -1132,6 +1150,7 @@ pub fn run_scheduled(
                 settings,
                 sender,
                 cgroup.as_ref(),
+                threads.as_ref(),
                 network.as_mut(),
                 &window_before,
                 &out_directory.join(&by_second),
@@ -1180,6 +1199,10 @@ pub fn run_scheduled(
     let server_cpu_ns_whole_run = cpu_at_start
         .zip(cgroup_cpu(cgroup.as_ref()))
         .map(|(a, b)| b.saturating_sub(a));
+    let server_cpu_by_thread_name_whole_run = threads
+        .as_ref()
+        .zip(threads_at_start)
+        .and_then(|(threads, start)| Some(threads.between(&start, &threads.read().ok()?)));
     let server_components = named_components
         .iter()
         .zip(components_before)
@@ -1259,6 +1282,7 @@ pub fn run_scheduled(
         data_behind_ms_p99,
         data_behind_ms_max,
         server_cpu_ns_whole_run,
+        server_cpu_by_thread_name_whole_run,
         server_memory_before: memory_before,
         server_memory_after: memory_after,
         server_components,
@@ -1289,6 +1313,8 @@ struct SecondRecord {
     server_cpu_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server_memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_cpu_by_thread_name: Option<CpuByThreadName>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     network: Vec<InterfaceSecond>,
 }
@@ -1372,6 +1398,7 @@ fn concurrent(
     settings: &ScheduledRunSettings,
     sender: RequestSender,
     cgroup: Option<&ServerCgroups>,
+    threads: Option<&ServerThreads>,
     mut network: Option<&mut NetworkSampler>,
     window_before: &(dyn Fn(&ScheduledRequest) -> bool + Sync),
     by_second_path: &Path,
@@ -1497,6 +1524,7 @@ fn concurrent(
                 let mut interval_started = collector_started;
                 let mut next_second = collector_started + Duration::from_secs(1);
                 let mut cpu_mark = cgroup_cpu(cgroup);
+                let mut threads_mark = threads.and_then(|threads| threads.read().ok());
                 let mut network_mark: Vec<Option<InterfaceCounters>> = network
                     .as_mut()
                     .map(|sampler| sampler.read().into_iter().map(Result::ok).collect())
@@ -1513,6 +1541,7 @@ fn concurrent(
                     }
                     if Instant::now() >= next_second {
                         let now_cpu = cgroup_cpu(cgroup);
+                        let now_threads = threads.and_then(|threads| threads.read().ok());
                         let mut interfaces = Vec::new();
                         if let Some(sampler) = network.as_mut() {
                             let now_network: Vec<Option<InterfaceCounters>> =
@@ -1546,10 +1575,14 @@ fn concurrent(
                                     .map(|(a, b)| b.saturating_sub(a)),
                                 server_memory_bytes: cgroup
                                     .and_then(ServerCgroups::memory_current_bytes),
+                                server_cpu_by_thread_name: threads
+                                    .zip(threads_mark.as_ref().zip(now_threads.as_ref()))
+                                    .map(|(threads, (start, end))| threads.between(start, end)),
                                 network: interfaces,
                             },
                         )?;
                         cpu_mark = now_cpu;
+                        threads_mark = now_threads;
                         interval_started = now;
                         next_second += Duration::from_secs(1);
                         if next_second <= now {
