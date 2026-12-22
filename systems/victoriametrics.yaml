@@ -1,0 +1,13 @@
+adapter: victoriametrics
+started_by: benchmark
+recipe: systems/recipes/victoriametrics.sh
+version:
+  image: victoriametrics/victoria-metrics@sha256:c7884f32920dd45a9d86542a717227e63af03e060e53bbf8031e6e6fd0e1e05d
+flags:
+  - -search.latencyOffset=0
+  - -search.disableCache=true
+placement:
+  machine: local
+  listen_address: 127.0.0.1
+  ports:
+    http: 18428

@@ -15,8 +15,9 @@ use crate::benchmark_external_cmd::{
     one_shot_queries_cmd, one_shot_report_cmd, OneShotQueriesArgs, OneShotReportArgs,
 };
 use crate::system_file::{
-    expand_system, is_system_file, option_arguments, parse_measurement, SystemFile,
+    expand_system, is_system_file, option_arguments, parse_measurement, StartedBy, SystemFile,
 };
+use crate::system_start::{SocketCheck, StartedSystem};
 
 #[derive(Parser, Debug)]
 pub struct RunArgs {
@@ -58,6 +59,16 @@ pub struct RunArgs {
         help = "The machine's memory type, recorded in each result and in the run directory's machine key, for example Registered-DDR4; omitted: read from the EDAC DIMM types, else unknown-memory"
     )]
     pub memory_type: Option<String>,
+    #[arg(
+        long,
+        help = "Leave the system the run started last (started_by: benchmark) running after the run, also when the run fails; a started system is still stopped before the next one starts. Stop it with asapbench system-bench stop <system file>"
+    )]
+    pub keep_running: bool,
+    #[arg(
+        long,
+        help = "Start the systems the run starts without listing their listening sockets, as system-bench start --skip-listening-socket-check"
+    )]
+    pub skip_listening_socket_check: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -289,7 +300,7 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
             );
         };
         if let Some(file) = &arm.system_file {
-            file.arguments(measurement)
+            file.arguments(measurement, None)
                 .with_context(|| format!("arm {name}: system file {}", arm.system))?;
         }
         if !result_name(&arm.arm) {
@@ -366,12 +377,12 @@ pub fn run(args: RunArgs) -> Result<()> {
     };
     let run = std::path::absolute(run_directory.path())?;
     println!("{}", run.display());
-    let measured = run_in(&run, &comparison, args.memory_type.as_deref());
+    let measured = run_in(&run, &comparison, &args);
     give_back_to_sudo_user(&run, &created, &comparison);
     measured
 }
 
-fn run_in(run: &Path, comparison: &Comparison, memory_type: Option<&str>) -> Result<()> {
+fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
     write_comparison(run, comparison)?;
     append_command_line(run, &std::env::args().collect::<Vec<_>>())?;
     let mut workloads = Vec::new();
@@ -386,7 +397,21 @@ fn run_in(run: &Path, comparison: &Comparison, memory_type: Option<&str>) -> Res
         workloads.push(workload);
     }
     check_arms_against_workloads(comparison, &workloads)?;
-    run_arms(run, comparison, &workloads, memory_type)?;
+    let mut running = None;
+    let ran = run_arms(run, comparison, &workloads, args, &mut running);
+    let stopped = match running {
+        Some(system) if args.keep_running => {
+            eprintln!(
+                "{} keeps running; stop it with: asapbench system-bench stop {}",
+                system.name,
+                system.path.display()
+            );
+            Ok(())
+        }
+        Some(system) => stop_system(run, &system),
+        None => Ok(()),
+    };
+    ran.and(stopped)?;
     report(run, comparison)
 }
 
@@ -411,12 +436,59 @@ fn substitute(text: &str, run: &Path, workload: &str) -> String {
         .replace("{workload}", workload)
 }
 
+fn stop_system(run: &Path, system: &StartedSystem) -> Result<()> {
+    append_command_line(
+        run,
+        &step_command_line(&["stop".to_string(), system.path.display().to_string()]),
+    )?;
+    system.stop()
+}
+
+fn start_system(
+    run: &Path,
+    arm: &Arm,
+    args: &RunArgs,
+    running: &mut Option<StartedSystem>,
+) -> Result<()> {
+    let started = arm
+        .system_file
+        .as_ref()
+        .filter(|file| file.started_by == StartedBy::Benchmark);
+    if running
+        .as_ref()
+        .is_some_and(|system| started.is_some() && system.path == Path::new(&arm.system))
+    {
+        return Ok(());
+    }
+    if let Some(system) = running.take() {
+        stop_system(run, &system)?;
+    }
+    let Some(file) = started else {
+        return Ok(());
+    };
+    let system = StartedSystem::new(Path::new(&arm.system), file.clone())?;
+    let mut start = vec!["start".to_string(), system.path.display().to_string()];
+    if args.skip_listening_socket_check {
+        start.push("--skip-listening-socket-check".to_string());
+    }
+    append_command_line(run, &step_command_line(&start))?;
+    system
+        .start(SocketCheck::from_skip_flag(
+            args.skip_listening_socket_check,
+        ))
+        .with_context(|| format!("starting the system of arm {}", arm.name()))?;
+    *running = Some(system);
+    Ok(())
+}
+
 fn run_arms(
     run: &Path,
     comparison: &Comparison,
     workloads: &[WorkloadSpec],
-    memory_type: Option<&str>,
+    args: &RunArgs,
+    running: &mut Option<StartedSystem>,
 ) -> Result<()> {
+    let memory_type = args.memory_type.as_deref();
     for arm in &comparison.arms {
         let measurement = registry::find::<OneShotQueries>(arm.adapter())
             .ok_or_else(|| anyhow!("unknown system {}", arm.adapter()))?;
@@ -429,6 +501,7 @@ fn run_arms(
                 eprintln!("keeping {}", result.display());
                 continue;
             }
+            start_system(run, arm, args, running)?;
             let placeholders = |text: &str| substitute(text, run, &workload.name);
             let mut step = vec![
                 "one-shot-queries".to_string(),
