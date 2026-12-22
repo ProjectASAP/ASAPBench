@@ -24,7 +24,7 @@ Start a system whose system file says started_by: benchmark: run its recipe's in
 
 Before the start, placement.listen_address and every address in placement.components must be a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) address. After it: the listening sockets of the system's processes (the record's control groups or process ids, listed with ss -ltunp on their machines) and every listening socket on a port of placement.ports (such as a port Docker publishes for a container with a network of its own) are on one of those addresses or a loopback one; the record's control groups are readable (unless the system file says cpu_and_memory: not-measured); the cores, memory node and memory limit of resources are the ones applied; every field of version equals the one the record reports. If any check fails, the system is stopped and start fails. Interrupted (SIGINT, SIGTERM) or failing, start and run stop every system they started.
 
-The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it with its data deleted and writes the record again; reach and cpu_and_memory must not change), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory and thread_siblings. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only: approxbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
+The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it with its data deleted and writes the record again; reach and cpu_and_memory must not change), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory and thread_siblings. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only: asapbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
 
 Settings reach the recipe as environment variables:
   ASAPBENCH_SYSTEM_NAME              the system file's name without extension
@@ -355,7 +355,7 @@ impl StartedSystem {
     pub fn running_record(&self) -> Result<DeploymentRecord> {
         self.read_record()?.ok_or_else(|| {
             anyhow!(
-                "system file {}: the benchmark starts this system, and it is not running: no deployment record at {} on {}; start it with: approxbench system-bench start {}",
+                "system file {}: the benchmark starts this system, and it is not running: no deployment record at {} on {}; start it with: asapbench system-bench start {}",
                 self.path.display(),
                 self.record_path.display(),
                 self.machine.name(),
@@ -556,7 +556,7 @@ impl StartedSystem {
     }
 
     fn command_line(&self, verb: &str, sockets: SocketCheck) -> Result<String> {
-        let program = std::env::current_exe().context("finding approxbench")?;
+        let program = std::env::current_exe().context("finding asapbench")?;
         let mut words = vec![
             program.display().to_string(),
             "system-bench".to_string(),
@@ -576,7 +576,7 @@ impl StartedSystem {
     pub fn start(&self, sockets: SocketCheck) -> Result<DeploymentRecord> {
         if self.read_record()?.is_some() {
             bail!(
-                "system file {}: the system is running, its deployment record {} exists on {}; stop it first: approxbench system-bench stop {}",
+                "system file {}: the system is running, its deployment record {} exists on {}; stop it first: asapbench system-bench stop {}",
                 self.path.display(),
                 self.record_path.display(),
                 self.machine.name(),
@@ -799,7 +799,7 @@ impl StartedSystem {
         }
         if sockets.is_empty() {
             bail!(
-                "ss shows no listening socket of the system's processes {:?} nor on its ports {ports:?}; ss shows the processes of another user only to root: run approxbench as the user the system runs as, or as root, or give --skip-listening-socket-check to start without the check",
+                "ss shows no listening socket of the system's processes {:?} nor on its ports {ports:?}; ss shows the processes of another user only to root: run asapbench as the user the system runs as, or as root, or give --skip-listening-socket-check to start without the check",
                 machines.iter().map(|(_, ids)| ids).collect::<Vec<_>>()
             );
         }

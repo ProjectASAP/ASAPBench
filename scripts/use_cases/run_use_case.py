@@ -56,10 +56,10 @@ POLICY_TEXT = {
 }
 
 
-def run_binary(approxbench, spec, out, flags):
-    """Run approxbench system-bench plan-in-process and return its output, with the process's peak resident memory
+def run_binary(asapbench, spec, out, flags):
+    """Run asapbench system-bench plan-in-process and return its output, with the process's peak resident memory
     and CPU time."""
-    cmd = [approxbench, "system-bench", "plan-in-process", "--workload", spec, "--output", out] + flags
+    cmd = [asapbench, "system-bench", "plan-in-process", "--workload", spec, "--output", out] + flags
     print("$ " + " ".join(cmd), file=sys.stderr)
     started = time.monotonic()
     proc = subprocess.Popen(cmd)
@@ -368,9 +368,9 @@ def main(argv=None):
         description="Run a use case through ASAPPlanner in process: the exact plan, then each approximate arm"
     )
     parser.add_argument("use_case", choices=sorted(USE_CASES))
-    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
-                        help="the approxbench binary, built with --features planeval; default $APPROXBENCH, else "
-                             "approxbench on PATH")
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary, built with --features planeval; default $ASAPBENCH, else "
+                             "asapbench on PATH")
     parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data"))
     parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "planeval"))
     parser.add_argument("--arm", action="append", help="repeatable; default every arm of the use case")
@@ -420,7 +420,7 @@ def main(argv=None):
               "--max-core-busy", str(args.max_core_busy)]
     if args.core is not None:
         extra += ["--core", str(args.core)]
-    exact = run_binary(args.approxbench, spec, exact_out, extra)
+    exact = run_binary(args.asapbench, spec, exact_out, extra)
     for q in exact["queries"]:
         if "unsupported" in q:
             sys.exit(f"the exact plan of {q['id']} is unsupported: {q['unsupported']}")
@@ -437,7 +437,7 @@ def main(argv=None):
                 json.dump(widened, f)
         for trial in range(1, args.trials + 1):
             name = arm if trial == 1 else f"{arm}-trial{trial}"
-            approx = run_binary(args.approxbench, arm_spec, os.path.join(args.runs_root, f"{prefix}-{name}.json"),
+            approx = run_binary(args.asapbench, arm_spec, os.path.join(args.runs_root, f"{prefix}-{name}.json"),
                                 arm_flags(arm) + extra + ["--exact", exact_out])
             approx["process"]["includes_bound_queries"] = arm_spec != spec
             widen = bounds.Widen(approx, max_error) if max_error is not None else None
