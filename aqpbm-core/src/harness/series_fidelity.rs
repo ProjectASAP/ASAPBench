@@ -9,11 +9,31 @@ pub enum SeriesValue {
     Number(f64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SeriesMissingPoints {
+    #[default]
+    DropSeries,
+    DropPoints,
+}
+
+impl SeriesMissingPoints {
+    pub fn name(self) -> &'static str {
+        match self {
+            SeriesMissingPoints::DropSeries => "drop-series",
+            SeriesMissingPoints::DropPoints => "drop-points",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeriesFidelity {
+    pub series_missing_points: SeriesMissingPoints,
     pub truth_series: u64,
     pub scored_series: u64,
+    pub truth_points: u64,
+    pub answered_points: u64,
     #[serde(with = "number_or_infinity")]
     pub correlation: Option<f64>,
     #[serde(with = "number_or_infinity")]
@@ -26,15 +46,18 @@ pub struct SeriesFidelity {
     pub root_mean_square_percentage_error: Option<f64>,
 }
 
-pub const SERIES_FIDELITY_CSV_HEADER: &str = "truth_series,scored_series,correlation,l1,l2,mean_absolute_percentage_error,root_mean_square_percentage_error";
+pub const SERIES_FIDELITY_CSV_HEADER: &str = "series_missing_points,truth_series,scored_series,truth_points,answered_points,correlation,l1,l2,mean_absolute_percentage_error,root_mean_square_percentage_error";
 
 impl SeriesFidelity {
     pub fn csv_fields(&self) -> String {
         let field = |value: Option<f64>| value.map(|v| v.to_string()).unwrap_or_default();
         format!(
-            "{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{}",
+            self.series_missing_points.name(),
             self.truth_series,
             self.scored_series,
+            self.truth_points,
+            self.answered_points,
             field(self.correlation),
             field(self.l1),
             field(self.l2),
@@ -46,7 +69,7 @@ impl SeriesFidelity {
 
 #[derive(Debug, Clone, Default)]
 struct SeriesSums {
-    in_truth: bool,
+    truth_points: u64,
     gap: bool,
     last_slot: u64,
     slots_answered: u64,
@@ -107,8 +130,12 @@ impl SeriesSums {
         }
     }
 
-    fn scores(&self, slots: u64) -> Option<SeriesScores> {
-        if !self.in_truth || self.gap || self.points == 0 || self.slots_answered != slots {
+    fn scores(&self, slots: u64, missing_points: SeriesMissingPoints) -> Option<SeriesScores> {
+        if self.truth_points == 0 || self.points == 0 {
+            return None;
+        }
+        let complete = !self.gap && self.slots_answered == slots;
+        if missing_points == SeriesMissingPoints::DropSeries && !complete {
             return None;
         }
         let correlation =
@@ -174,7 +201,7 @@ impl<K: Ord> SeriesFidelityTally<K> {
         let slot = self.slots;
         let sums = self.series.entry(key).or_default();
         if truth != SeriesValue::Absent {
-            sums.in_truth = true;
+            sums.truth_points += 1;
         }
         match (truth, answer) {
             (SeriesValue::Number(truth), SeriesValue::Number(answer)) => {
@@ -184,28 +211,35 @@ impl<K: Ord> SeriesFidelityTally<K> {
         }
     }
 
-    pub fn finish(&self) -> Option<SeriesFidelity> {
-        let truth_series = self.series.values().filter(|s| s.in_truth).count();
+    pub fn finish(&self, missing_points: SeriesMissingPoints) -> Option<SeriesFidelity> {
+        let truth_series = self.series.values().filter(|s| s.truth_points > 0).count();
         if truth_series == 0 {
             return None;
         }
         let scored: Vec<SeriesScores> = self
             .series
             .values()
-            .filter_map(|s| s.scores(self.slots))
+            .filter_map(|s| s.scores(self.slots, missing_points))
             .collect();
+        let divisor = match missing_points {
+            SeriesMissingPoints::DropSeries => truth_series,
+            SeriesMissingPoints::DropPoints => scored.len(),
+        };
         let mean = |score: fn(&SeriesScores) -> f64| -> Option<f64> {
             if scored.is_empty() {
                 return None;
             }
             let total = scored
                 .iter()
-                .fold(0.0, |total, s| total + score(s) / truth_series as f64);
+                .fold(0.0, |total, s| total + score(s) / divisor as f64);
             (!total.is_nan()).then_some(total)
         };
         Some(SeriesFidelity {
+            series_missing_points: missing_points,
             truth_series: truth_series as u64,
             scored_series: scored.len() as u64,
+            truth_points: self.series.values().map(|s| s.truth_points).sum(),
+            answered_points: self.series.values().map(|s| s.points).sum(),
             correlation: mean(|s| s.correlation),
             l1: mean(|s| s.l1),
             l2: mean(|s| s.l2),
@@ -270,7 +304,9 @@ mod tests {
             tally.start_slot();
             tally.add("s", SeriesValue::Number(*t), SeriesValue::Number(*a));
         }
-        tally.finish().expect("a truth series")
+        tally
+            .finish(SeriesMissingPoints::DropSeries)
+            .expect("a truth series")
     }
 
     #[test]
@@ -356,7 +392,7 @@ mod tests {
         tally.add("b", n(3.0), n(6.0));
         tally.add("late", n(6.0), n(6.0));
         tally.add("text", SeriesValue::WithoutNumber, n(1.0));
-        let f = tally.finish().unwrap();
+        let f = tally.finish(SeriesMissingPoints::DropSeries).unwrap();
         assert_eq!((f.truth_series, f.scored_series), (4, 1));
         let b = one_series(&[1.0, 2.0, 3.0], &[2.0, 2.0, 6.0]);
         close(f.correlation, b.correlation.unwrap() / 4.0);
@@ -374,7 +410,7 @@ mod tests {
             tally.add("flat", n(flat), n(flat));
             tally.add("moving", n(moving), n(moving * 2.0));
         }
-        let f = tally.finish().unwrap();
+        let f = tally.finish(SeriesMissingPoints::DropSeries).unwrap();
         assert_eq!(f.correlation, None);
         close(f.l1, (0.0 + 1.0 + 1.0) / 2.0);
     }
@@ -388,7 +424,7 @@ mod tests {
         tally.add("s", n(2.0), n(3.0));
         tally.start_slot();
         tally.add("s", n(4.0), n(4.0));
-        let f = tally.finish().unwrap();
+        let f = tally.finish(SeriesMissingPoints::DropSeries).unwrap();
         assert_eq!(f.scored_series, 1);
         close(f.l1, 0.5);
     }
@@ -404,7 +440,7 @@ mod tests {
         tally.start_slot();
         tally.add("s", n(2.0), n(4.0));
         tally.start_slot();
-        let f = tally.finish().unwrap();
+        let f = tally.finish(SeriesMissingPoints::DropSeries).unwrap();
         assert_eq!(f.scored_series, 1);
         close(f.l1, 1.0);
         close(f.correlation, 1.0);
@@ -415,7 +451,7 @@ mod tests {
         let mut tally = SeriesFidelityTally::default();
         tally.start_slot();
         tally.add("s", SeriesValue::Number(1.0), SeriesValue::Absent);
-        let f = tally.finish().unwrap();
+        let f = tally.finish(SeriesMissingPoints::DropSeries).unwrap();
         assert_eq!((f.truth_series, f.scored_series), (1, 0));
         assert_eq!(f.l1, None);
         assert_eq!(f.correlation, None);
@@ -423,8 +459,70 @@ mod tests {
         let mut tally = SeriesFidelityTally::default();
         tally.start_slot();
         tally.add("s", SeriesValue::Absent, SeriesValue::Number(1.0));
-        assert_eq!(tally.finish(), None);
-        assert_eq!(SeriesFidelityTally::<&str>::default().finish(), None);
+        assert_eq!(tally.finish(SeriesMissingPoints::DropSeries), None);
+        assert_eq!(
+            SeriesFidelityTally::<&str>::default().finish(SeriesMissingPoints::DropSeries),
+            None
+        );
+    }
+
+    #[test]
+    fn dropping_missing_points_scores_a_series_on_the_points_both_sides_answered() {
+        let mut tally = SeriesFidelityTally::default();
+        let n = SeriesValue::Number;
+        for (slot, (truth, a, b)) in [
+            (1.0, Some(1.0), None),
+            (2.0, None, None),
+            (4.0, Some(6.0), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tally.start_slot();
+            tally.add("a", n(truth), a.map_or(SeriesValue::Absent, n));
+            tally.add("never-answered", n(truth), b.map_or(SeriesValue::Absent, n));
+            tally.add("complete", n(truth), n(truth + 1.0));
+            if slot == 0 {
+                tally.add("only-answer", SeriesValue::Absent, n(9.0));
+            }
+        }
+        let kept = tally.finish(SeriesMissingPoints::DropPoints).unwrap();
+        assert_eq!(kept.series_missing_points, SeriesMissingPoints::DropPoints);
+        assert_eq!((kept.truth_series, kept.scored_series), (3, 2));
+        assert_eq!((kept.truth_points, kept.answered_points), (9, 5));
+        close(kept.correlation, 1.0);
+        close(kept.l1, (0.5 + 1.75) / 2.0);
+        close(kept.l2, (1.0 + 1.75) / 2.0);
+        close(
+            kept.mean_absolute_percentage_error,
+            (25.0 + 175.0 / 3.0) / 2.0,
+        );
+
+        let whole = tally.finish(SeriesMissingPoints::DropSeries).unwrap();
+        assert_eq!((whole.truth_series, whole.scored_series), (3, 1));
+        assert_eq!((whole.truth_points, whole.answered_points), (9, 5));
+        close(whole.l1, 1.75 / 3.0);
+    }
+
+    #[test]
+    fn without_missing_points_both_settings_score_alike() {
+        let mut tally = SeriesFidelityTally::default();
+        let n = SeriesValue::Number;
+        for (truth, answer) in [(1.0, 3.0), (2.0, 2.0), (3.0, 1.0)] {
+            tally.start_slot();
+            tally.add("a", n(truth), n(answer));
+            tally.add("b", n(truth), n(truth));
+        }
+        let whole = tally.finish(SeriesMissingPoints::DropSeries).unwrap();
+        let kept = tally.finish(SeriesMissingPoints::DropPoints).unwrap();
+        assert_eq!(whole.truth_points, whole.answered_points);
+        assert_eq!(
+            SeriesFidelity {
+                series_missing_points: SeriesMissingPoints::DropSeries,
+                ..kept
+            },
+            whole
+        );
     }
 
     #[test]
@@ -435,6 +533,6 @@ mod tests {
         assert!(text.contains("\"correlation\":"), "{text}");
         let back: SeriesFidelity = serde_json::from_str(&text).unwrap();
         assert_eq!(back, f);
-        assert_eq!(f.csv_fields().split(',').nth(3), Some("inf"));
+        assert_eq!(f.csv_fields().split(',').nth(6), Some("inf"));
     }
 }

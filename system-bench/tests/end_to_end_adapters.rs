@@ -19,6 +19,9 @@ use system_bench::engines_external::asapquery_backend_server::{
 use system_bench::engines_external::asapquery_precompute_engine_server::{
     AsapqueryPrecomputeEngine, AsapqueryPrecomputeEngineServer,
 };
+use system_bench::engines_external::asapquery_server::{
+    self, AsapqueryEngine, AsapqueryOptions, AsapqueryServer,
+};
 use system_bench::engines_external::victoriametrics_cluster::ClusterDeployment;
 use system_bench::engines_external::victoriametrics_server::{
     self, VictoriaMetricsAddress, VictoriaMetricsEngine, VictoriaMetricsOptions,
@@ -319,6 +322,160 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
     drop(requests);
     drop(arm);
     assert!(engine.install(&workload(), &query_text_arm()).is_err());
+}
+
+#[test]
+fn asapquery_writes_every_sample_to_its_engine_and_its_raw_store_and_asks_its_engine() {
+    let (engine_url, engine_seen) = recording_server();
+    let (store_url, store_seen) = recording_server();
+    let engine = AsapqueryEngine::new(
+        AsapqueryServer {
+            query_url: engine_url.clone(),
+            ingest_url: engine_url,
+            raw_store_url: store_url,
+            server_cgroup: None,
+            query_engine_cgroup: Some(cgroup()),
+            raw_store_cgroup: Some(cgroup()),
+            request_timeout: Duration::from_secs(5),
+            write_connections: 1,
+        },
+        1,
+    )
+    .unwrap();
+    let names: Vec<String> = engine
+        .server_components()
+        .into_iter()
+        .map(|component| component.name)
+        .collect();
+    assert_eq!(names, ["query engine", "raw store"]);
+    let with_plan = ArmSpec {
+        engine_options: json!({ "plan_file": "p.plan.json" }),
+        ..query_text_arm()
+    };
+    assert!(engine.install(&workload(), &with_plan).is_err());
+    let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    arm.ingest(&chunk()).unwrap();
+    arm.flush().unwrap();
+    let (answers, _) = arm.evaluate(60_000).unwrap();
+    check_answers(&answers);
+    arm.footprint().unwrap();
+    let engine_requests = engine_seen.lock().unwrap();
+    let store_requests = store_seen.lock().unwrap();
+    check_writes(&engine_requests);
+    check_writes(&store_requests);
+    assert!(engine_requests
+        .iter()
+        .any(|r| r.target.starts_with("/api/v1/query?") && r.target.contains("time=60.000")));
+    assert!(!store_requests
+        .iter()
+        .any(|r| r.target.starts_with("/api/v1/query")));
+    assert!(store_requests
+        .iter()
+        .any(|r| r.target == "/internal/force_flush"));
+}
+
+#[test]
+fn asapquery_needs_its_three_addresses_and_one_run_per_server_start() {
+    let protocol = |runs| Protocol {
+        warmup_runs: 0,
+        measured_runs: runs,
+        ..Protocol::default()
+    };
+    let (url, _) = recording_server();
+    let missing = periodic_options::<AsapqueryOptions>(&["--asapquery-url", &url]);
+    let refused = asapquery_server::periodic_queries(&missing, &protocol(1))
+        .err()
+        .unwrap();
+    assert!(
+        refused.to_string().contains("--asapquery-raw-store-url"),
+        "{refused}"
+    );
+    let all = periodic_options::<AsapqueryOptions>(&[
+        "--asapquery-url",
+        &url,
+        "--asapquery-ingest-url",
+        &url,
+        "--asapquery-raw-store-url",
+        &url,
+    ]);
+    assert!(asapquery_server::periodic_queries(&all, &protocol(2)).is_err());
+    assert!(asapquery_server::periodic_queries(&all, &protocol(1)).is_ok());
+}
+
+#[test]
+fn asapquery_reads_both_component_cgroups_or_one_server_cgroup_over_ssh_too() {
+    let (url, _) = recording_server();
+    let reach = [
+        "--asapquery-url",
+        &url,
+        "--asapquery-ingest-url",
+        &url,
+        "--asapquery-raw-store-url",
+        &url,
+    ];
+    let with = |more: &[&str]| -> Vec<String> {
+        reach
+            .iter()
+            .chain(more)
+            .map(|word| word.to_string())
+            .collect()
+    };
+    let one_component = with(&["--asapquery-query-engine-cgroup-directory", "/e"]);
+    assert!(AsapqueryOptions::augment_args(clap::Command::new("run"))
+        .try_get_matches_from(std::iter::once("run".to_string()).chain(one_component))
+        .is_err());
+    let words = with(&[
+        "--asapquery-query-engine-cgroup-directory",
+        "/e",
+        "--asapquery-raw-store-cgroup-directory",
+        "/s",
+        "--server-ssh-host",
+        "bench@10.0.0.2",
+    ]);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let protocol = Protocol {
+        warmup_runs: 0,
+        measured_runs: 1,
+        ..Protocol::default()
+    };
+    let engine = asapquery_server::periodic_queries(
+        &periodic_options::<AsapqueryOptions>(&words),
+        &protocol,
+    )
+    .unwrap();
+    let components: Vec<(String, bool)> = engine
+        .server_components()
+        .into_iter()
+        .map(|component| {
+            let remote = matches!(
+                component.cgroup,
+                aqpbm_core::harness::cgroup::CgroupSource::Remote { ref host, .. }
+                    if host == "bench@10.0.0.2"
+            );
+            (component.name, remote)
+        })
+        .collect();
+    assert_eq!(
+        components,
+        [
+            ("query engine".to_string(), true),
+            ("raw store".to_string(), true)
+        ]
+    );
+    let both = with(&[
+        "--asapquery-query-engine-cgroup-directory",
+        "/e",
+        "--asapquery-raw-store-cgroup-directory",
+        "/s",
+        "--server-cgroup-directory",
+        "/all",
+    ]);
+    let both: Vec<&str> = both.iter().map(String::as_str).collect();
+    assert!(asapquery_server::periodic_queries(
+        &periodic_options::<AsapqueryOptions>(&both),
+        &protocol
+    )
+    .is_err());
 }
 
 fn periodic_options<O: Args>(arguments: &[&str]) -> clap::ArgMatches {

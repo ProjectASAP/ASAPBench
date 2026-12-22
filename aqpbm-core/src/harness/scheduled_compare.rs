@@ -14,7 +14,9 @@ use serde_json::value::RawValue;
 use crate::harness::benchmark_external::relative_error;
 use crate::harness::data::SeriesLabels;
 use crate::harness::engine::Response;
-use crate::harness::series_fidelity::{SeriesFidelity, SeriesFidelityTally, SeriesValue};
+use crate::harness::series_fidelity::{
+    SeriesFidelity, SeriesFidelityTally, SeriesMissingPoints, SeriesValue,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 struct RequestLine {
@@ -789,6 +791,7 @@ pub fn compare_scheduled(
     reference: &Path,
     candidate: &Path,
     age_bounds_ms: &[i64],
+    series_missing_points: SeriesMissingPoints,
     out_directory: &Path,
     name: &str,
 ) -> Result<ScheduledComparison> {
@@ -799,6 +802,7 @@ pub fn compare_scheduled(
         candidate.display().to_string(),
         Vec::new(),
         age_bounds_ms,
+        series_missing_points,
         out_directory,
         name,
         comparison_threads(),
@@ -810,6 +814,7 @@ pub fn compare_scheduled_parts(
     parts: &[PathBuf],
     not_answered: &BTreeMap<String, String>,
     age_bounds_ms: &[i64],
+    series_missing_points: SeriesMissingPoints,
     out_directory: &Path,
     name: &str,
 ) -> Result<ScheduledComparison> {
@@ -820,6 +825,7 @@ pub fn compare_scheduled_parts(
         paths.first().cloned().unwrap_or_default(),
         if paths.len() > 1 { paths } else { Vec::new() },
         age_bounds_ms,
+        series_missing_points,
         out_directory,
         name,
         comparison_threads(),
@@ -840,6 +846,7 @@ fn compare_with(
     candidate_name: String,
     candidate_parts: Vec<String>,
     age_bounds_ms: &[i64],
+    series_missing_points: SeriesMissingPoints,
     out_directory: &Path,
     name: &str,
     workers: usize,
@@ -998,7 +1005,7 @@ fn compare_with(
             kinds: kinds.into_iter().collect(),
             agreement: tally.finish(),
             first_candidate_error: error,
-            fidelity: fidelity.finish(),
+            fidelity: fidelity.finish(series_missing_points),
         })
         .collect();
     per_query.sort_by(|a, b| a.query.cmp(&b.query));
@@ -1093,6 +1100,7 @@ mod tests {
             &reference,
             &candidate,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "x",
         )
@@ -1162,6 +1170,7 @@ mod tests {
             &written(&directory, "r.zst", &reference),
             &written(&directory, "c.zst", &candidate),
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "x",
         )
@@ -1202,6 +1211,30 @@ mod tests {
         let g = fidelity("g");
         assert_eq!((g.truth_series, g.scored_series), (1, 0));
         assert_eq!((g.correlation, g.l1), (None, None));
+        assert_eq!((g.truth_points, g.answered_points), (1, 0));
+
+        compare_scheduled(
+            &directory.join("r.zst"),
+            &directory.join("c.zst"),
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropPoints,
+            &directory,
+            "answered",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(directory.join("answered.queries.json")).unwrap();
+        assert!(
+            text.contains(r#""series_missing_points": "drop-points""#),
+            "{text}"
+        );
+        let queries: Vec<QueryAgreement> = serde_json::from_str(&text).unwrap();
+        let of = |query: &str| queries.iter().find(|q| q.query == query).unwrap();
+        let q = of("q").fidelity.clone().unwrap();
+        assert_eq!((q.truth_series, q.scored_series), (2, 2));
+        assert_eq!((q.truth_points, q.answered_points), (6, 5));
+        close(q.l1, 8.0 / 3.0 / 2.0);
+        let g = of("g").fidelity.clone().unwrap();
+        assert_eq!((g.scored_series, g.l1), (0, None));
     }
 
     #[test]
@@ -1256,6 +1289,7 @@ mod tests {
                 "c".into(),
                 Vec::new(),
                 &QUERY_DATA_AGE_BOUNDS_MS,
+                SeriesMissingPoints::DropSeries,
                 &directory,
                 name,
                 workers,
@@ -1290,6 +1324,7 @@ mod tests {
             &reference,
             &candidate,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "x",
         )
@@ -1309,6 +1344,7 @@ mod tests {
             &reference,
             &candidate,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "x",
         )
@@ -1332,6 +1368,7 @@ mod tests {
             &reference,
             &candidate,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "once",
         )
@@ -1418,6 +1455,7 @@ mod tests {
             &reference,
             &whole,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "whole",
         )
@@ -1427,6 +1465,7 @@ mod tests {
             &[first, second],
             &BTreeMap::new(),
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "parts",
         )
@@ -1461,6 +1500,7 @@ mod tests {
             &[part],
             &not_answered,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "x",
         )
@@ -1501,6 +1541,7 @@ mod tests {
             &[part],
             &BTreeMap::new(),
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "x",
         )
@@ -1529,6 +1570,7 @@ mod tests {
             &reference,
             &failed,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "failed",
         )
@@ -1539,6 +1581,7 @@ mod tests {
             &reference,
             &answered,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "answered"
         )
@@ -1578,6 +1621,7 @@ mod tests {
             &reference,
             &candidate,
             &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
             &directory,
             "x",
         )
@@ -1597,10 +1641,25 @@ mod tests {
             ]
         );
         assert_eq!(age_group(&[], 7), "all");
-        assert!(compare_scheduled(&reference, &candidate, &[10, 10], &directory, "x").is_err());
+        assert!(compare_scheduled(
+            &reference,
+            &candidate,
+            &[10, 10],
+            SeriesMissingPoints::DropSeries,
+            &directory,
+            "x"
+        )
+        .is_err());
         let old = written(&directory, "old.zst", &[ANSWERED_1]);
-        let without =
-            compare_scheduled(&old, &old, &QUERY_DATA_AGE_BOUNDS_MS, &directory, "o").unwrap();
+        let without = compare_scheduled(
+            &old,
+            &old,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
+            &directory,
+            "o",
+        )
+        .unwrap();
         assert!(without.by_query_data_age.is_empty());
         assert!(!serde_json::to_string(&without)
             .unwrap()

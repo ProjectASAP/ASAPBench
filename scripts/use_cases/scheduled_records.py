@@ -121,11 +121,22 @@ def part_rows(candidate, parts):
     return rows
 
 
+def asapquery_arm(asapquery):
+    planning = asapquery.get("planning")
+    return {"planning": planning,
+            "not_planned": None if planning is None else sum(outcome != "planned" for outcome in planning.values()),
+            "candidate": {"system": asapquery["system"], "summary": asapquery["summary"], "parts": None},
+            "comparison": asapquery.get("comparison"), "destinations": asapquery.get("destinations")}
+
+
 def records_of(workload, result, started):
     out = []
     reference_system = result["reference"]["system"]
     reference = result["reference"]["summary"]
-    for arm, arm_result in result["arms"].items():
+    arms = list(result["arms"].items())
+    if result.get("asapquery"):
+        arms.append(("asapquery", asapquery_arm(result["asapquery"])))
+    for arm, arm_result in arms:
         candidate_system = (arm_result.get("candidate") or {}).get("system")
         candidate = (arm_result.get("candidate") or {}).get("summary")
         parts = (arm_result.get("candidate") or {}).get("parts") or []
@@ -150,6 +161,8 @@ def records_of(workload, result, started):
                   "failures": [{"side": side, "kind": kind, "requests": count}
                                for side, kinds in comparison.get("failures", {}).items()
                                for kind, count in kinds.items()]}
+        if "destinations" in arm_result:
+            record["destinations"] = arm_result["destinations"]
         out.append(record)
     return out
 

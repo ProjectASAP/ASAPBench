@@ -10,7 +10,8 @@ pub struct ServerCgroupOptions {
     /// The server's control group (cgroup v2) directory, for example
     /// `/sys/fs/cgroup/system.slice/docker-<id>.scope`, from which the harness
     /// reads the server's CPU and memory (server engines: `clickhouse`,
-    /// `victoriametrics`, `asapquery-backend`, `postgresql` and `druid`).
+    /// `victoriametrics`, `asapquery-backend`, `asapquery`, `postgresql` and
+    /// `druid`).
     /// Omitted: the run fails unless `--cpu-and-memory not-measured` is
     /// given; engine `clickhouse` of `periodic-queries` needs it.
     #[arg(long)]

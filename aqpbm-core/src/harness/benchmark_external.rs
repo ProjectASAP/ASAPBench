@@ -48,7 +48,8 @@ use crate::harness::run_directory::{
     check_result_name, write_json, RunDirectory, RunDirectoryError,
 };
 use crate::harness::series_fidelity::{
-    SeriesFidelity, SeriesFidelityTally, SeriesValue, SERIES_FIDELITY_CSV_HEADER,
+    SeriesFidelity, SeriesFidelityTally, SeriesMissingPoints, SeriesValue,
+    SERIES_FIDELITY_CSV_HEADER,
 };
 
 /// `plans/<variant>/variant.json`.
@@ -742,6 +743,7 @@ pub fn report(
     truth: &ReportTruth,
     data_root: &Path,
     prepared: &PreparedDataLocation,
+    series_missing_points: SeriesMissingPoints,
 ) -> Result<Report, BenchmarkExternalError> {
     let results = run_directory.path().join("results");
     let mut cells: Vec<(EngineRunCell, Option<ArmResult>)> = Vec::new();
@@ -871,7 +873,7 @@ pub fn report(
                         cell.workload, cell.workload, cell.engine, cell.variant, result.ingested_samples
                     )));
                 }
-                let per_query = declared_scores(workload, series, result)
+                let per_query = declared_scores(workload, series, result, series_missing_points)
                     .map_err(BenchmarkExternalError::Report)?;
                 if per_query.is_empty() {
                     row.no_truth = true;
@@ -914,7 +916,7 @@ pub fn report(
                             errors.extra_points,
                         ),
                         scores: BTreeMap::new(),
-                        fidelity: errors.fidelity.finish(),
+                        fidelity: errors.fidelity.finish(series_missing_points),
                     });
                 }
                 row.accuracy = Some(point_errors(&all, missing, extra));
@@ -1001,6 +1003,7 @@ fn declared_scores(
     workload: &WorkloadSpec,
     series: &[Series],
     result: &ArmResult,
+    series_missing_points: SeriesMissingPoints,
 ) -> Result<BTreeMap<String, DeclaredQuery>, String> {
     let mut per_query = BTreeMap::new();
     for query in &workload.queries {
@@ -1052,7 +1055,7 @@ fn declared_scores(
                 }
             }
         }
-        summary.fidelity = declared_fidelity(&ends, &cells, &answered);
+        summary.fidelity = declared_fidelity(&ends, &cells, &answered, series_missing_points);
         if !matches!(declared.statistic, Statistic::TopK { .. }) {
             summary.extra_points = answered
                 .iter()
@@ -1085,6 +1088,7 @@ fn declared_fidelity(
     ends: &[i64],
     cells: &[Cell],
     answered: &[AnswerAt],
+    series_missing_points: SeriesMissingPoints,
 ) -> Option<SeriesFidelity> {
     let pair = |scores: &Scores| Some((*scores.get("truth")?, *scores.get("estimate")?));
     if !cells
@@ -1134,7 +1138,7 @@ fn declared_fidelity(
             }
         }
     }
-    tally.finish()
+    tally.finish(series_missing_points)
 }
 
 fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {

@@ -46,6 +46,18 @@ class RecordsTest(unittest.TestCase):
                          [VICTORIAMETRICS, BACKEND])
         self.assertTrue(all(row["stopped_because"].startswith("did not run: ") for row in record["totals"]))
 
+    def test_asapquery_has_a_record_of_its_own(self):
+        not_run = {"NotRun": {"error": "the server did not start"}}
+        result = {"scope": "r", "settings": {}, "requests": 3,
+                  "reference": {"system": VICTORIAMETRICS, "summary": summary(3)}, "arms": {},
+                  "asapquery": {"system": "ASAPQuery", "planning": {"q1": "planned", "q2": "no config"},
+                                "summary": not_run, "destinations": {"q1": {"asap": 3}}}}
+        record, = scheduled_records.records_of("w", result, "now")
+        self.assertEqual((record["arm"], record["not_planned"], record["destinations"]),
+                         ("asapquery", 1, {"q1": {"asap": 3}}))
+        self.assertEqual([row["system"] for row in record["totals"]], [VICTORIAMETRICS, "ASAPQuery"])
+        self.assertTrue(record["totals"][1]["stopped_because"].startswith("did not run: "))
+
     def test_each_part_has_its_own_latency_and_write_rows(self):
         def ran(requests):
             group = {"class": "rule", "kind": "instant", "requests": requests, "answered": requests, "failed": 0,

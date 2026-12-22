@@ -65,7 +65,7 @@ fn every_shipped_system_file_reads_and_its_recipe_parses_with_the_helpers() {
         );
         recipes += 1;
     }
-    assert_eq!(recipes, 8);
+    assert_eq!(recipes, 9);
 }
 
 #[test]
