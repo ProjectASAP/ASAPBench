@@ -17,7 +17,7 @@
 //! cells into one row per cell, with absolute CPU, memory and accuracy
 //! against a truth (one engine run's cells, or each query's declared
 //! statistic), and [`write_report`] writes `summary.csv`, `summary.md`,
-//! `accuracy.csv` and `scores.csv`.
+//! `accuracy.csv`, `scores.csv` and `fidelity.csv`.
 //!
 //! Example: engine `clickhouse` over variants `clickhouse.equivalent-only` and
 //! `clickhouse.with-substitutes`, engine `asap` over both, report with truth
@@ -30,7 +30,9 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::accuracy::declared_truth::{without_name, AnswerAt, QueryTruth, Series, Statistic};
+use crate::accuracy::declared_truth::{
+    without_name, AnswerAt, Cell, Labels, QueryTruth, Scores, Series, Statistic,
+};
 use crate::harness::arm_run::{run_arm, ArmSchedule};
 use crate::harness::cpu_and_memory_over_time::{
     write_over_time_csv, CpuAndMemoryOverTime, CpuAndMemorySampler, OverTimeRow, SampledSource,
@@ -44,6 +46,9 @@ use crate::harness::protocol::{JobRecord, LoadProbe, MeasurementClocks, Protocol
 use crate::harness::records::ArmResult;
 use crate::harness::run_directory::{
     check_result_name, write_json, RunDirectory, RunDirectoryError,
+};
+use crate::harness::series_fidelity::{
+    SeriesFidelity, SeriesFidelityTally, SeriesValue, SERIES_FIDELITY_CSV_HEADER,
 };
 
 /// `plans/<variant>/variant.json`.
@@ -570,6 +575,7 @@ pub struct QueryAccuracy {
     pub query: String,
     pub errors: PointErrors,
     pub scores: BTreeMap<String, ScoreSummary>,
+    pub fidelity: Option<SeriesFidelity>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -664,6 +670,7 @@ struct QueryErrors {
     errors: Vec<f64>,
     missing_points: u64,
     extra_points: u64,
+    fidelity: SeriesFidelityTally<SeriesLabels>,
 }
 
 /// Per query, the errors of `result`'s answers against `truth`'s. The two
@@ -692,16 +699,32 @@ fn errors_against(
             let empty = BTreeMap::new();
             let got = answers.0.get(query).unwrap_or(&empty);
             let want = truth_answers.0.get(query).unwrap_or(&empty);
+            entry.fidelity.start_slot();
             for (series, truth_value) in want {
-                match got.get(series) {
-                    Some(value) => entry.errors.push(relative_error(*value, *truth_value)),
-                    None => entry.missing_points += 1,
+                let answer = match got.get(series) {
+                    Some(value) => {
+                        entry.errors.push(relative_error(*value, *truth_value));
+                        SeriesValue::Number(*value)
+                    }
+                    None => {
+                        entry.missing_points += 1;
+                        SeriesValue::Absent
+                    }
+                };
+                entry
+                    .fidelity
+                    .add(series.clone(), SeriesValue::Number(*truth_value), answer);
+            }
+            for (series, value) in got {
+                if !want.contains_key(series) {
+                    entry.extra_points += 1;
+                    entry.fidelity.add(
+                        series.clone(),
+                        SeriesValue::Absent,
+                        SeriesValue::Number(*value),
+                    );
                 }
             }
-            entry.extra_points += got
-                .keys()
-                .filter(|series| !want.contains_key(*series))
-                .count() as u64;
         }
     }
     Ok(per_query)
@@ -867,6 +890,7 @@ pub fn report(
                             query,
                             errors: declared.point_errors(),
                             scores: declared.scores,
+                            fidelity: declared.fidelity,
                         });
                     }
                     row.accuracy = Some(all.point_errors());
@@ -890,6 +914,7 @@ pub fn report(
                             errors.extra_points,
                         ),
                         scores: BTreeMap::new(),
+                        fidelity: errors.fidelity.finish(),
                     });
                 }
                 row.accuracy = Some(point_errors(&all, missing, extra));
@@ -957,6 +982,7 @@ struct DeclaredQuery {
     missing_points: u64,
     extra_points: u64,
     scores: BTreeMap<String, ScoreSummary>,
+    fidelity: Option<SeriesFidelity>,
 }
 
 impl DeclaredQuery {
@@ -1026,6 +1052,7 @@ fn declared_scores(
                 }
             }
         }
+        summary.fidelity = declared_fidelity(&ends, &cells, &answered);
         if !matches!(declared.statistic, Statistic::TopK { .. }) {
             summary.extra_points = answered
                 .iter()
@@ -1052,6 +1079,62 @@ fn declared_scores(
         per_query.insert(query.id.clone(), summary);
     }
     Ok(per_query)
+}
+
+fn declared_fidelity(
+    ends: &[i64],
+    cells: &[Cell],
+    answered: &[AnswerAt],
+) -> Option<SeriesFidelity> {
+    let pair = |scores: &Scores| Some((*scores.get("truth")?, *scores.get("estimate")?));
+    if !cells
+        .iter()
+        .any(|(_, _, scores)| scores.as_ref().and_then(pair).is_some())
+    {
+        return None;
+    }
+    let mut truth_at: BTreeMap<i64, Vec<(&Labels, SeriesValue, SeriesValue)>> = BTreeMap::new();
+    for (end, labels, scores) in cells {
+        let values = match scores.as_ref().map(pair) {
+            None => (SeriesValue::WithoutNumber, SeriesValue::Absent),
+            Some(None) => (SeriesValue::WithoutNumber, SeriesValue::WithoutNumber),
+            Some(Some((truth, estimate))) => {
+                (SeriesValue::Number(truth), SeriesValue::Number(estimate))
+            }
+        };
+        truth_at
+            .entry(*end)
+            .or_default()
+            .push((labels, values.0, values.1));
+    }
+    let mut answers_at: BTreeMap<i64, Vec<(Labels, f64)>> = BTreeMap::new();
+    for (time, labels, value) in answered {
+        answers_at
+            .entry(*time)
+            .or_default()
+            .push((without_name(labels), *value));
+    }
+    let mut tally = SeriesFidelityTally::default();
+    for end in ends {
+        tally.start_slot();
+        let truths = truth_at.get(end).map(Vec::as_slice).unwrap_or_default();
+        for (labels, truth, answer) in truths {
+            tally.add((*labels).clone(), *truth, *answer);
+        }
+        for (labels, value) in answers_at.get(end).into_iter().flatten() {
+            if !truths
+                .iter()
+                .any(|(truth_labels, _, _)| *truth_labels == labels)
+            {
+                tally.add(
+                    labels.clone(),
+                    SeriesValue::Absent,
+                    SeriesValue::Number(*value),
+                );
+            }
+        }
+    }
+    tally.finish()
 }
 
 fn fill_measurements(row: &mut ReportRow, result: &ArmResult) {
@@ -1299,6 +1382,24 @@ impl Report {
         text
     }
 
+    pub fn fidelity_csv(&self) -> String {
+        let mut text = format!("workload,engine,variant,query,{SERIES_FIDELITY_CSV_HEADER}\n");
+        for row in &self.accuracy {
+            let Some(fidelity) = &row.fidelity else {
+                continue;
+            };
+            text.push_str(&format!(
+                "{},{},{},{},{}\n",
+                csv_text(&row.workload),
+                csv_text(&row.engine),
+                csv_text(&row.variant),
+                csv_text(&row.query),
+                fidelity.csv_fields()
+            ));
+        }
+        text
+    }
+
     /// `summary.md`: rows = workloads, columns = `engine/variant`, sorted.
     /// A ran cell reads `q 2.000 ms, i 2000.0 ns/sample, err 0.100 [cgroup]`.
     pub fn summary_markdown(&self) -> String {
@@ -1371,6 +1472,7 @@ pub fn write_report(
         ("summary.md", report.summary_markdown()),
         ("accuracy.csv", report.accuracy_csv()),
         ("scores.csv", report.scores_csv()),
+        ("fidelity.csv", report.fidelity_csv()),
     ] {
         let path = run_directory.path().join(name);
         std::fs::write(&path, text).map_err(|e| io(&path, e))?;
