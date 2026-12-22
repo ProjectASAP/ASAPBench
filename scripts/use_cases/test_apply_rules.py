@@ -167,7 +167,7 @@ class SavedAnswersTest(unittest.TestCase):
             apply_rules.main([root, "--grafana-data", root])
 
     def test_the_in_process_runner_saves_each_arms_answers_and_record_then_applies_the_rules(self):
-        def run_binary(approxbench, spec, out, flags, includes_bound_queries=None):
+        def run_binary(asapbench, spec, out, flags, includes_bound_queries=None):
             document = canary_document(EXACT) if "--exact" not in flags else canary_document(APPROX, EXACT)
             document["process"] = {"cpu_seconds": 1.0}
             if includes_bound_queries is not None:

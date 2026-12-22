@@ -256,7 +256,7 @@ def main(argv=None):
                     f"{RECORDS} under --grafana-data; it starts no system and runs no query"
     )
     parser.add_argument("saved", nargs="+",
-                        help="a run directory approxbench system-bench run wrote for a comparison of workloads with "
+                        help="a run directory asapbench system-bench run wrote for a comparison of workloads with "
                              "a schedule (its truth arm is the reference), or a schedule's directory, or its "
                              f"{SCOPE_RESULT}, that run_scheduled_on_systems.py wrote")
     parser.add_argument("--grafana-data", required=True, help=f"the Grafana data directory; {RECORDS} is under it")

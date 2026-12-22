@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts a VictoriaMetrics cluster for
-# `approxbench system-bench periodic-queries --system systems/victoriametrics-cluster.yaml`:
+# `asapbench system-bench periodic-queries --system systems/victoriametrics-cluster.yaml`:
 # vmstorage, vminsert and vmselect processes on the machines placement.components names, on this
 # host or over SSH, each in a `systemd-run --user --scope` unit of its own so its control group can be
 # read. `down` stops exactly the units `up` started (listed in <state directory>/started.txt). The

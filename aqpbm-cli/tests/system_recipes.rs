@@ -12,7 +12,7 @@ fn repository() -> PathBuf {
 
 fn scratch(name: &str) -> PathBuf {
     let directory =
-        std::env::temp_dir().join(format!("approxbench-recipe-{name}-{}", std::process::id()));
+        std::env::temp_dir().join(format!("asapbench-recipe-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     directory

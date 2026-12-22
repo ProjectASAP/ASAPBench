@@ -22,7 +22,7 @@ recorded_sha256() {
 
 built() {
   local source=$build_dir/source binary
-  local again="run: approxbench system-bench install $ASAPBENCH_SYSTEM_FILE"
+  local again="run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE"
   [ -d "$source/.git" ] || { echo "no build in $build_dir; $again" >&2; return 1; }
   [ "$(git -C "$source" rev-parse HEAD)" = "$commit" ] || { echo "$source is not at $commit; $again" >&2; return 1; }
   [ -f "$build_dir/build.txt" ] && [ "$(sed -n 's/^commit //p' "$build_dir/build.txt")" = "$commit" ] \

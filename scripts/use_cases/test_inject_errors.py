@@ -258,7 +258,7 @@ class SavedAnswersTest(unittest.TestCase):
         with redirect_stderr(stderr), self.assertRaises(SystemExit):
             inject_errors.main(["4", "--exact", "exact.json"])
         self.assertIn("give --samples", stderr.getvalue())
-        self.assertIn("approxbench system-bench plan-in-process --workload ", stderr.getvalue())
+        self.assertIn("asapbench system-bench plan-in-process --workload ", stderr.getvalue())
 
 
 if __name__ == "__main__":
