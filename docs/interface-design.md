@@ -495,7 +495,7 @@ A workload is one JSON file in the format of `WorkloadSpec`. It describes its da
   - `counter`: if true, each value is added to the previous one, so the series only goes up.
   - `seed`: fixes the label values and, together with the distribution's seed, every value.
 
-A workload for one-shot queries has `tables` and `one_shot_queries` instead of `queries` and `data`; their fields are described under [One-shot queries](#one-shot-queries). `scripts/one-shot-clickbench.sh` builds one from ClickBench.
+A workload for one-shot queries has `tables` and `one_shot_queries` instead of `queries` and `data`; their fields are described under [One-shot queries](#one-shot-queries). `scripts/dataset_tools/clickbench_workload.py` builds one from ClickBench.
 
 ### Arms
 

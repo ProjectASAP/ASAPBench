@@ -33,7 +33,7 @@ leaderboard.json holds
 The names and descriptions come from scripts/leaderboard-catalog.json and the --texts files;
 an existing leaderboard.json is merged, later entries winning, participant by participant.
 
-one-shot   a run directory of scripts/one-shot-workload.sh: results/<system>/*.one-shot.json;
+one-shot   a run directory of asapbench system-bench run: results/<system>/*.one-shot.json;
            exact is the configuration named exact, every other one is approximate and compared
            with its own system's exact, or with --truth when its system has none
 use-cases  the runs/ directory scripts/use_cases/run_use_case_on_systems.py writes, holding index.json

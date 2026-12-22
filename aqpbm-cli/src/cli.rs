@@ -11,6 +11,7 @@ use crate::derive_schedule_cmd;
 use crate::describe_schedule_cmd;
 use crate::flatten_cmd;
 use crate::prepare_data_cmd;
+use crate::run_cmd;
 
 #[derive(Parser, Debug)]
 // `max_term_width` is pinned so `--help` renders identically under any
@@ -61,6 +62,10 @@ pub enum SketchBenchCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum SystemBenchCmd {
+    #[command(
+        about = "Run a comparison file: create the run directory, run every arm of every workload, then report; one-shot queries for now"
+    )]
+    Run(Box<run_cmd::RunArgs>),
     /// Run every (workload, arm) cell of the run directory on one system.
     PeriodicQueries(Box<benchmark_external_cmd::PeriodicQueriesArgs>),
     /// Join every system run's cells into summary.csv, summary.md, accuracy.csv and scores.csv.

@@ -74,9 +74,10 @@ What to expect: `insert_throughput_items_per_sec` (about 2.3×10^5 records/s), `
 Compares: the 43 queries of [ClickBench](https://github.com/ClickHouse/ClickBench) (each engine's `queries.sql`, one query per line), exact on DuckDB and ClickHouse, and 7 of them approximate through PilotDB's sampling over DuckDB, against DuckDB's exact answers. With `POSTGRESQL_CONNECTION` and `DRUID_URL` set, the same run adds TimescaleDB (exact, and its `COUNT(DISTINCT)` variant) and Druid (exact, and its approximate defaults).
 
 ```sh
-ASAPBENCH=$PWD/target/release/asapbench \
-ENGINE_CPUS=0-15 THREADS=16 PILOTDB_PYTHON=~/pilotdb/venv/bin/python \
-    scripts/one-shot-clickbench.sh ~/ClickBench /data/clickbench runs/clickbench
+python3 scripts/dataset_tools/clickbench_workload.py ~/ClickBench --output workloads/clickbench-hits.json
+target/release/asapbench system-bench run comparisons/clickbench-one-shot.yaml \
+    --table-files-directory /data/clickbench --set cpus=0-15 \
+    --only duckdb/exact,clickhouse/exact,pilotdb/relative-error-0.05-failure-probability-0.05
 ```
 
 What to expect: `runs/clickbench/one-shot-summary.md` (and `.csv`), one row per configuration and query, with its accuracy against `duckdb/exact` and its speedup over each exact run. On a 64-core machine with the data in memory, this takes about 15 minutes.
@@ -89,7 +90,7 @@ Before the run:
 - **Druid and TimescaleDB, if measured**: `scripts/extbench-up-druid.sh up ...` or `scripts/extbench-up-timescaledb.sh up ...`, with `DATA_DIRECTORY` set to the data directory so the server can read `hits.parquet`.
 - **Point to `asapbench`**: put it on `PATH`, or set `ASAPBENCH` to it, as the command above does.
 - **Skip an engine**: set its variable empty, such as `CLICKHOUSE_URL=` or `PILOTDB_PYTHON=`. Druid and TimescaleDB run only when `DRUID_URL` or `POSTGRESQL_CONNECTION` is set.
-- **All options**: `scripts/one-shot-workload.sh --help`. That script also runs any other workload file the same way.
+- **All options**: `asapbench system-bench run --help`. That script also runs any other workload file the same way.
 
 ### System benchmark: a use case on VictoriaMetrics and ASAPQuery-backend
 
