@@ -14,11 +14,14 @@ use system_bench::registry::{self, OneShotQueries};
 use crate::benchmark_external_cmd::{
     one_shot_queries_cmd, one_shot_report_cmd, OneShotQueriesArgs, OneShotReportArgs,
 };
+use crate::system_file::{
+    expand_system, is_system_file, option_arguments, parse_measurement, SystemFile,
+};
 
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement, workloads, arms (system, arm, options, query_variant, queries, runs), repetition (runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, cpus, cpu_frequency_governor; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement, workloads, arms (system, arm, options, query_variant, queries, runs), repetition (runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, cpus, cpu_frequency_governor; an arm's system is a system file (YAML) or a system's name, and an arm is named <system's adapter or name>/<arm>; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -119,11 +122,27 @@ pub struct Arm {
     pub queries: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs: Option<u32>,
+    #[serde(skip)]
+    pub system_file: Option<SystemFile>,
 }
 
 impl Arm {
+    fn adapter(&self) -> &str {
+        self.system_file
+            .as_ref()
+            .map_or(&self.system, |file| &file.adapter)
+    }
+
     fn name(&self) -> String {
-        format!("{}/{}", self.system, self.arm)
+        format!("{}/{}", self.adapter(), self.arm)
+    }
+
+    fn option(&self, key: &str) -> Option<&Value> {
+        self.options.get(key).or_else(|| {
+            self.system_file
+                .as_ref()
+                .and_then(|file| file.options.get(key))
+        })
     }
 }
 
@@ -151,6 +170,13 @@ pub fn read_comparison(args: &RunArgs) -> Result<Comparison> {
     }
     let mut comparison: Comparison = serde_json::from_value(fields)
         .with_context(|| format!("{} after --set {}", path.display(), sets.join(" --set ")))?;
+    for arm in &mut comparison.arms {
+        if is_system_file(&arm.system) {
+            let file = std::path::absolute(&arm.system)?;
+            arm.system_file = Some(SystemFile::read(&file)?);
+            arm.system = file.display().to_string();
+        }
+    }
     check_comparison(&comparison)?;
     if !args.only.is_empty() {
         let names: Vec<String> = comparison.arms.iter().map(Arm::name).collect();
@@ -174,6 +200,12 @@ pub fn read_comparison(args: &RunArgs) -> Result<Comparison> {
             .filter(|truth| !args.only.contains(truth))
         {
             bail!("--only leaves out the truth {truth}; keep it, or report without accuracy with --set truth=");
+        }
+    }
+    for arm in &comparison.arms {
+        if let Some(file) = &arm.system_file {
+            file.check_cpu_and_memory_written()
+                .with_context(|| format!("arm {}: system file {}", arm.name(), arm.system))?;
         }
     }
     for workload in &mut comparison.workloads {
@@ -249,13 +281,17 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     let mut names = Vec::new();
     for arm in &comparison.arms {
         let name = arm.name();
-        let Some(measurement) = registry::find::<OneShotQueries>(&arm.system) else {
+        let Some(measurement) = registry::find::<OneShotQueries>(arm.adapter()) else {
             bail!(
                 "arm {name}: unknown system '{}' for one-shot queries; known systems: {}",
-                arm.system,
+                arm.adapter(),
                 registry::names::<OneShotQueries>().join(", ")
             );
         };
+        if let Some(file) = &arm.system_file {
+            file.arguments(measurement)
+                .with_context(|| format!("arm {name}: system file {}", arm.system))?;
+        }
         if !result_name(&arm.arm) {
             bail!("arm {name}: an arm is letters, digits, '.', '-' and '_', not starting with '.' and without '__'");
         }
@@ -265,9 +301,12 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
         if arm.runs.unwrap_or(comparison.repetition.runs) == 0 {
             bail!("arm {name}: runs must be at least 1");
         }
-        option_arguments(&arm.system, measurement, &arm.options, &|text| {
-            text.to_string()
-        })
+        option_arguments(
+            arm.adapter(),
+            &(measurement.options)(clap::Command::new("options")),
+            &arm.options,
+            &|text| text.to_string(),
+        )
         .with_context(|| format!("arm {name}"))?;
         names.push(name);
     }
@@ -294,54 +333,6 @@ fn result_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-}
-
-fn option_arguments(
-    system: &str,
-    measurement: &OneShotQueries,
-    options: &BTreeMap<String, Value>,
-    substitute: &dyn Fn(&str) -> String,
-) -> Result<Vec<String>> {
-    let declared = (measurement.options)(clap::Command::new("options"));
-    let known = || {
-        declared
-            .get_arguments()
-            .filter_map(|option| option.get_long())
-            .map(|long| long.replace('-', "_"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut arguments = Vec::new();
-    for (key, value) in options {
-        let long = key.replace('_', "-");
-        let Some(option) = declared
-            .get_arguments()
-            .find(|option| option.get_long() == Some(long.as_str()))
-        else {
-            bail!("{system} has no option {key}; its options: {}", known());
-        };
-        let switch = !option.get_action().takes_values();
-        let text = |value: &Value| match value {
-            Value::String(text) => Ok(substitute(text)),
-            Value::Number(number) => Ok(number.to_string()),
-            Value::Bool(flag) => Ok(flag.to_string()),
-            _ => Err(anyhow!(
-                "option {key}: a value is a string, a number or true/false"
-            )),
-        };
-        match (value, switch) {
-            (Value::Bool(true), true) => arguments.push(format!("--{long}")),
-            (Value::Bool(false), true) => {}
-            (_, true) => bail!("option {key} is a switch: write true or false"),
-            (Value::Array(values), false) => {
-                for value in values {
-                    arguments.push(format!("--{long}={}", text(value)?));
-                }
-            }
-            (value, false) => arguments.push(format!("--{long}={}", text(value)?)),
-        }
-    }
-    Ok(arguments)
 }
 
 pub fn run(args: RunArgs) -> Result<()> {
@@ -427,12 +418,12 @@ fn run_arms(
     memory_type: Option<&str>,
 ) -> Result<()> {
     for arm in &comparison.arms {
-        let measurement = registry::find::<OneShotQueries>(&arm.system)
-            .ok_or_else(|| anyhow!("unknown system {}", arm.system))?;
+        let measurement = registry::find::<OneShotQueries>(arm.adapter())
+            .ok_or_else(|| anyhow!("unknown system {}", arm.adapter()))?;
         for workload in workloads {
             let result = run
                 .join("results")
-                .join(&arm.system)
+                .join(arm.adapter())
                 .join(format!("{}__{}.one-shot.json", workload.name, arm.arm));
             if result.is_file() {
                 eprintln!("keeping {}", result.display());
@@ -474,14 +465,22 @@ fn run_arms(
                 step.extend(["--memory-type".to_string(), memory_type.to_string()]);
             }
             step.extend(option_arguments(
-                &arm.system,
-                measurement,
+                arm.adapter(),
+                &(measurement.options)(clap::Command::new("options")),
                 &arm.options,
                 &placeholders,
             )?);
+            let mut words = step.iter().map(std::ffi::OsString::from).collect();
+            expand_system::<OneShotQueries>(&mut words, "one-shot-queries")?;
+            let step: Vec<String> = words
+                .into_iter()
+                .map(|word| word.to_string_lossy().into_owned())
+                .collect();
             append_command_line(run, &step_command_line(&step))?;
-            one_shot_queries_cmd(parse_step::<OneShotQueriesArgs>(&step)?)
-                .with_context(|| format!("arm {} on workload {}", arm.name(), workload.name))?;
+            one_shot_queries_cmd(parse_measurement::<OneShotQueriesArgs, OneShotQueries>(
+                &step,
+            )?)
+            .with_context(|| format!("arm {} on workload {}", arm.name(), workload.name))?;
         }
     }
     Ok(())
@@ -797,7 +796,7 @@ fn give_back_to_sudo_user(run: &Path, created: &[PathBuf], comparison: &Comparis
         })
         .collect();
     for arm in &comparison.arms {
-        let Some(Value::String(database)) = arm.options.get("duckdb_database") else {
+        let Some(Value::String(database)) = arm.option("duckdb_database") else {
             continue;
         };
         for workload in &workloads {

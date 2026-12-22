@@ -1,11 +1,11 @@
 use std::marker::PhantomData;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use aqpbm_core::harness::engine::EngineUnderTest;
 use aqpbm_core::harness::fake::FakeEngine;
 use aqpbm_core::harness::one_shot::OneShotQueryEngine;
 use aqpbm_core::harness::protocol::Protocol;
-use clap::{ArgMatches, Args, Command, FromArgMatches};
+use clap::{ArgAction, ArgMatches, Args, Command, FromArgMatches};
 
 use crate::engines_external::asapquery_backend_server::{self, AsapqueryBackendOptions};
 use crate::engines_external::asapquery_precompute_engine_server::{
@@ -217,53 +217,49 @@ impl<M: Measurement> FromArgMatches for SystemOptions<M> {
 }
 
 impl<M: Measurement> Args for SystemOptions<M> {
-    fn augment_args(mut command: Command) -> Command {
-        for system in SYSTEMS {
-            let Some(measurement) = M::of(system) else {
-                continue;
-            };
-            let declared = (measurement.options())(Command::new(system.name));
-            for option in declared.get_arguments() {
-                if command
-                    .get_arguments()
-                    .all(|known| known.get_id() != option.get_id())
-                {
-                    command = command.arg(option.clone().display_order(None));
-                }
-            }
-        }
+    fn augment_args(command: Command) -> Command {
         command
     }
 
     fn augment_args_for_update(command: Command) -> Command {
-        Self::augment_args(command)
+        command
     }
+}
+
+pub fn with_system_options<M: Measurement>(mut command: Command, measurement: &M) -> Command {
+    let declared = (measurement.options())(Command::new("options"));
+    for option in declared.get_arguments() {
+        if command
+            .get_arguments()
+            .all(|known| known.get_id() != option.get_id())
+        {
+            let option = option.clone().display_order(None);
+            command = command.arg(match option.get_action() {
+                ArgAction::Append => option,
+                _ => option.clone().overrides_with(option.get_id().clone()),
+            });
+        }
+    }
+    command
+}
+
+pub fn measurements(system: &'static System) -> Vec<&'static str> {
+    [
+        ("periodic-queries", system.periodic_queries.is_some()),
+        ("one-shot-queries", system.one_shot_queries.is_some()),
+        ("write-throughput", system.write_throughput.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, supported)| *supported)
+    .map(|(name, _)| name)
+    .collect()
 }
 
 fn no_options(command: Command) -> Command {
     command
 }
 
-fn fake_engine(matches: &ArgMatches, _: &Protocol) -> Result<Box<dyn EngineUnderTest>> {
-    let given = |id: &str| matches!(matches.try_get_raw(id), Ok(Some(_)));
-    if [
-        "clickhouse_url",
-        "asapquery_backend_url",
-        "victoriametrics_url",
-        "victoriametrics_stream_aggregation_config",
-        "server_cgroup_directory",
-        "server_ssh_host",
-        "speed",
-        "victoriametrics_restart_command",
-        "asapquery_backend_restart_command",
-    ]
-    .into_iter()
-    .any(given)
-    {
-        bail!(
-            "--clickhouse-url, --victoriametrics-url, --victoriametrics-stream-aggregation-config, --asapquery-backend-url, --server-cgroup-directory, --server-ssh-host, --speed, --victoriametrics-restart-command and --asapquery-backend-restart-command are for the server engines only"
-        );
-    }
+fn fake_engine(_: &ArgMatches, _: &Protocol) -> Result<Box<dyn EngineUnderTest>> {
     Ok(Box::new(FakeEngine::default()))
 }
 
@@ -309,7 +305,11 @@ mod tests {
                 }
             }
         }
-        SystemOptions::<M>::augment_args(Command::new("measurement")).debug_assert();
+        for system in SYSTEMS {
+            if let Some(measurement) = M::of(system) {
+                with_system_options(Command::new(system.name), measurement).debug_assert();
+            }
+        }
     }
 
     #[test]

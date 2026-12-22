@@ -1,0 +1,4 @@
+adapter: clickhouse
+started_by: someone-else
+reach:
+  url: http://127.0.0.1:8123

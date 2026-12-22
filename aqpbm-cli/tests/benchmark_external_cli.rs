@@ -401,3 +401,94 @@ fn write_throughput_names_its_engines_and_needs_the_precompute_engine_url() {
     );
     let _ = std::fs::remove_dir_all(run.parent().unwrap());
 }
+
+#[test]
+fn a_system_file_names_the_system_and_its_options() {
+    let run = fixture("system-file");
+    let system = run.parent().unwrap().join("fake.yaml");
+    write(&system, "adapter: fake\nstarted_by: adapter\n");
+    let out = asapbench(&[
+        "system-bench",
+        "periodic-queries",
+        "--run-directory",
+        run.to_str().unwrap(),
+        "--system",
+        system.to_str().unwrap(),
+        "--warmup-runs",
+        "0",
+        "--runs",
+        "1",
+        "--max-core-busy",
+        "1.0",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("w1 v1"), "{stdout}");
+    assert!(run.join("results/fake/w1__v1.cell.json").is_file());
+    write(
+        &system,
+        "adapter: fake\nstarted_by: adapter\noptions: {clickhouse_url: \"http://127.0.0.1:1\"}\n",
+    );
+    let out = asapbench(&[
+        "system-bench",
+        "periodic-queries",
+        "--run-directory",
+        run.to_str().unwrap(),
+        "--system",
+        system.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fake has no option clickhouse_url"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(run.parent().unwrap());
+}
+
+#[test]
+fn a_server_system_says_where_its_cpu_and_memory_are_read() {
+    let run = fixture("not-measured");
+    let base = [
+        "system-bench",
+        "periodic-queries",
+        "--run-directory",
+        run.to_str().unwrap(),
+        "--warmup-runs",
+        "0",
+        "--runs",
+        "1",
+        "--system",
+    ];
+    let system = run.parent().unwrap().join("victoriametrics.yaml");
+    write(
+        &system,
+        "adapter: victoriametrics\nstarted_by: someone-else\nreach: {url: \"http://127.0.0.1:1\"}\n",
+    );
+    let out = asapbench(&[&base[..], &[system.to_str().unwrap()]].concat());
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cpu_and_memory: not-measured"), "{stderr}");
+    assert!(!stderr.contains("127.0.0.1:1"), "{stderr}");
+    let out = asapbench(
+        &[
+            &base[..],
+            &[
+                "victoriametrics",
+                "--server-cgroup-directory",
+                "/sys/fs/cgroup/x.scope",
+                "--cpu-and-memory",
+                "not-measured",
+            ],
+        ]
+        .concat(),
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+    let _ = std::fs::remove_dir_all(run.parent().unwrap());
+}

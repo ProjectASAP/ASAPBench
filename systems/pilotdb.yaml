@@ -1,0 +1,4 @@
+adapter: pilotdb
+started_by: adapter
+options:
+  pilotdb_python: python3
