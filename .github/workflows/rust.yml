@@ -116,12 +116,12 @@ jobs:
       env:
         RUSTC_WRAPPER: sccache
 
-    - name: Run approxbench plan-in-process and score-answers tests with planeval
+    - name: Run asapbench plan-in-process and score-answers tests with planeval
       run: cargo test -p aqpbm-cli --features planeval --test score_answers_cli --locked
       env:
         RUSTC_WRAPPER: sccache
 
-    - name: Lint approxbench without the sketch libraries
+    - name: Lint asapbench without the sketch libraries
       run: cargo clippy -p aqpbm-cli --no-default-features --all-targets --locked -- -D warnings
       env:
         RUSTC_WRAPPER: sccache

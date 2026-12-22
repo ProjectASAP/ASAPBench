@@ -135,7 +135,7 @@ Some queries are asked again and again over a sliding window, such as the querie
 A query of a workload can also declare its ground-truth (`truth`): a quantile, entropy, distinct count or top-k of one metric.
 Its answers are then scored against that declared ground-truth, without parsing the query text.
 `usecase-study` scores the answers of the use cases this way.
-`approxbench system-bench periodic-report --truth declared` also scores each system's answers against the declared ground-truth.
+`asapbench system-bench periodic-report --truth declared` also scores each system's answers against the declared ground-truth.
 
 ## Results
 

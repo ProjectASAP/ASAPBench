@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Recipe of one measured ClickHouse server for
-# `approxbench system-bench start <system file>` (systems/clickhouse.yaml): a
+# `asapbench system-bench start <system file>` (systems/clickhouse.yaml): a
 # docker container pinned to the system file's cores. The harness reads its
 # cgroup over SSH (`--server-ssh-host`, `--server-cgroup-directory`).
 #

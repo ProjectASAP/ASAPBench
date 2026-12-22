@@ -38,7 +38,7 @@ fn write_schedule(root: &std::path::Path) {
 fn derive(root: &std::path::Path, extra: &[&str]) -> serde_json::Value {
     let root_text = root.display().to_string();
     let file = |name: &str| root.join(name).display().to_string();
-    let output = Command::new(env!("CARGO_BIN_EXE_approxbench"))
+    let output = Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args([
             "system-bench",
             "derive-schedule",

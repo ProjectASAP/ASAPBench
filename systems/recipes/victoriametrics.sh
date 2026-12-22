@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Recipe of a single-node VictoriaMetrics server for
-# `approxbench system-bench start <system file>` (systems/victoriametrics.yaml):
+# `asapbench system-bench start <system file>` (systems/victoriametrics.yaml):
 # a docker container pinned to the system file's cores. The harness reads its cgroup and
 # replaces its stream-aggregation config over SSH (`--server-ssh-host`,
 # `--server-cgroup-directory`, `--victoriametrics-stream-aggregation-config`)
@@ -50,7 +50,7 @@ down() {
 restart() {
   existing_state_directory
   storage=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/storage"}}{{.Source}}{{end}}{{end}}' "$container") \
-    || { echo "no container $container; start it with: approxbench system-bench start" >&2; exit 1; }
+    || { echo "no container $container; start it with: asapbench system-bench start" >&2; exit 1; }
   [ -n "$storage" ] && [ "$(realpath "$storage")" = "$(realpath "$data_dir/storage")" ] \
     || { echo "refused: container $container keeps its data in ${storage:-no directory}, not $data_dir/storage" >&2; exit 1; }
   docker stop "$container" >/dev/null

@@ -32,7 +32,7 @@ engine arm; core's `benchmark_result` records stay per sketch.
 | `machine`, `records`, `run_directory` | The machine key, the JSON records of a run, and the run directory they are written to. |
 | `gate`, `sweep` | The gate verdict (selected arm against exact) and sweep arithmetic (regret, ranking agreement). |
 | `fake`, `conformance` | A deterministic fake engine on a fake clock, and the checks every engine adapter must pass. |
-| `benchmark_external` | Engine runs over one run directory (`approxbench system-bench periodic-queries`), and the report that joins them. |
+| `benchmark_external` | Engine runs over one run directory (`asapbench system-bench periodic-queries`), and the report that joins them. |
 | `one_shot`, `one_shot_report` | One-shot queries: the `OneShotQueryEngine` trait, `run_one_shot_queries`, and the report that compares each configuration with the truth and the baselines. |
 | `write_throughput` | `run_write_throughput`: concurrent sample writers against one engine, and the acknowledged samples per second. |
 | `cgroup`, `cpu_frequency` | CPU and memory of a server in its own cgroup v2 group, on this host or over SSH; holding a CPU frequency governor during a run. |
@@ -126,7 +126,7 @@ A run directory is
 `workloads/`, `data/<metric>.datagen.json`, `plans/`,
 `results/<engine>/<workload>__<arm>.json` (one-shot queries:
 `<workload>__<configuration>.one-shot.json`) and `status.log`; an existing directory or result file is never overwritten.
-`approxbench system-bench periodic-queries` also writes
+`asapbench system-bench periodic-queries` also writes
 `results/<engine>/<workload>__<variant>.cell.json` per cell and
 `results/<engine>/engine-run-<UTC>.json` per run; write throughput appends to
 `results/<engine>/write-throughput.jsonl`.
