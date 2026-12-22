@@ -18,7 +18,7 @@ queries read Pareto data (`--dataset pareto`, at `--dtype f64` or `i64`).
 ## Definition of N_sat
 
 Accuracy is scored once, after the full stream, so each checkpoint N is a
-separate `approxbench sketch-bench run --size N` run. For checkpoints
+separate `asapbench sketch-bench run --size N` run. For checkpoints
 `N_1 < ... < N_m` (log-spaced, `--per-decade` per decade) the error at each
 N is averaged over `--seeds` seeds, giving `e_1 .. e_m` with standard errors
 `se_1 .. se_m`.
@@ -79,7 +79,7 @@ query CPU seconds (user + sys) and `memory_bytes`. `--cpu-warmup-seconds`
 defaults to 0, so these costs are indicative. The optimizer's costs come
 from `--phase optimizer-cost`: each configuration once, serially, at Zipf
 θ = 1.1 over 1e4 keys (Pareto `a` = 2 for quantiles) and 1e6 items, with 5
-runs after 3 warm-ups and one accuracy pass, reduced by `approxbench
+runs after 3 warm-ups and one accuracy pass, reduced by `asapbench
 sketch-bench atomic-costs` to `rqe_atomic_costs.json` (#174). Top-k configs are measured at heaps 32, 128, 512 and
 2048 (`TOPK_HEAPS`, `heap=`): a deployment merging `m` windows keeps `m · k`
 and rqe-optimizer interpolates between them. The accuracy grid measures top-k
@@ -154,7 +154,7 @@ computes over the structure it keeps: the sketch's counters or registers, and
 for polars the buffered stream (`Vec` capacity x 8 bytes, so up to 2x N x 8
 from doubling) plus the count table. `heap_bytes_peak` (the tracking
 allocator) is not comparable here: it only exists with the `heap-track`
-feature, which the default `approxbench` build does not enable, and it counts
+feature, which the default `asapbench` build does not enable, and it counts
 allocations inside the timed pass only. A sketch allocates its table at build
 time, outside the pass, so its peak would read near zero, while the polars
 buffer grows inside the insert pass and polars' transient group_by/sort
@@ -640,7 +640,7 @@ Crossover at theta = 1, K = 1e5 (frequency, top-k, HLL) and Pareto alpha 1.5
 - **Accuracy after merging** is measured (`--operations merge --metrics
   accuracy --merge-shards m`, or `--merge-shards-list 1,4,16,64` here, into
   `saturation_merge_curve.csv`): the N-item stream is split into m contiguous
-  shards (approxbench `--merge-split interleaved` deals it round-robin), one
+  shards (asapbench `--merge-split interleaved` deals it round-robin), one
   sketch per shard is folded into one, and it is scored with the
   query's comparator against the whole-stream truth. A bounded run (first
   config per sketch, N up to 1e7, 3 seeds, theta 0.5/1.0/1.5, K 1e3/1e5/1e7,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Find the stream length N at which each sketch's accuracy stops changing.
 
-For every (sketch, config, distribution point) the study runs approxbench once
+For every (sketch, config, distribution point) the study runs asapbench once
 per checkpoint N and seed (a fresh `--size N` stream each time, since accuracy
 is only scored after the full stream), averages the error over seeds, and
 reports N_sat (see `n_saturation`). At the final N it adds one cost run for
@@ -37,7 +37,7 @@ generic hierarchy (HYDRA_SWEEPS) into hydra_saturation.csv; see `hydra`.
 
 Writes, under --out:
   saturation_accuracy.jsonl, saturation_cost.jsonl,
-  exact_cost.jsonl                                   raw approxbench records
+  exact_cost.jsonl                                   raw asapbench records
                                                      (cost ones keyed by point)
   saturation_curve.csv                               seed-mean error per N
   saturation.csv                                     one row per point (cost
@@ -375,7 +375,7 @@ def mean_and_se(values):
 
 
 def run(binary, args):
-    """Run approxbench sketch-bench run and return the last JSONL record it prints."""
+    """Run asapbench sketch-bench run and return the last JSONL record it prints."""
     out = subprocess.run(
         [binary, "sketch-bench", "run", "--cpu-warmup-seconds", "0"] + args,
         check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
@@ -412,7 +412,7 @@ def cpu_secs(record, op):
 
 
 def cost_dataset(family):
-    """The approxbench data arguments of --phase optimizer-cost's shape."""
+    """The asapbench data arguments of --phase optimizer-cost's shape."""
     if family == "quantile":
         return ["--dataset", "pareto", "--pareto-alpha", str(COST_PARETO_ALPHA),
                 "--pareto-scale", "1000", "--cardinality", "1", "--dtype", "i64",
@@ -424,7 +424,7 @@ def cost_dataset(family):
 def optimizer_cost(args, families):
     """The optimizer's cost table: one serial cost pass and one accuracy pass
     per (sketch, config) at the COST_* shape, plus the exact accumulators,
-    reduced by `approxbench sketch-bench atomic-costs` to --out/COST_TABLE. Each sketch
+    reduced by `asapbench sketch-bench atomic-costs` to --out/COST_TABLE. Each sketch
     row's accuracy is then the mean over seeds 1..--seeds at COST_N, the
     same measurement as the curve's point there when --seeds matches the
     accuracy run's, so check_cost_table compares like with like. Exact rows
@@ -493,7 +493,7 @@ def optimizer_cost(args, families):
 
     def sketchbench(variant, library, config, data, passes):
         subprocess.run(
-            [args.approxbench, "sketch-bench", "run", "--variant", variant, "--library", library]
+            [args.asapbench, "sketch-bench", "run", "--variant", variant, "--library", library]
             + config + passes + data + ["--seed", str(COST_SEED), "--output", raw],
             check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
@@ -516,9 +516,9 @@ def optimizer_cost(args, families):
             "--operations", "query", "--metrics", "accuracy", "--runs", "1",
             "--warmup-runs", "0"] + (["--comparator", comparator] if comparator else []))
 
-    subprocess.run([args.approxbench, "sketch-bench", "flatten", raw, "--output", grid], check=True)
+    subprocess.run([args.asapbench, "sketch-bench", "flatten", raw, "--output", grid], check=True)
     reduce = subprocess.run(
-        [args.approxbench, "sketch-bench", "atomic-costs", grid, "--output", table]
+        [args.asapbench, "sketch-bench", "atomic-costs", grid, "--output", table]
         + [arg for variant, metric in sorted(metrics.items())
            for arg in ("--accuracy-metric", f"{variant}={metric}")],
         capture_output=True, text=True)
@@ -528,7 +528,7 @@ def optimizer_cost(args, families):
     # A skipped row is a failed measurement; a short table must not pass.
     lines = reduce.stderr.strip().splitlines()
     summary = lines[-1] if lines else ""
-    expected = f"approxbench atomic-costs: {len(rows)} row(s), 0 skipped"
+    expected = f"asapbench atomic-costs: {len(rows)} row(s), 0 skipped"
     if summary != expected:
         sys.exit(f"atomic-costs did not keep all {len(rows)} rows: {summary!r}")
     seed_mean_accuracy(args, table, rows, metrics)
@@ -561,7 +561,7 @@ def seed_mean_accuracy(args, table, rows, metrics):
         if library == "exact" or variant.startswith("hydra-") or \
                 float(params(config[1]).get("heap", TOPK_HEAPS[0])) != TOPK_HEAPS[0]:
             continue
-        errors = [error(run(args.approxbench, [
+        errors = [error(run(args.asapbench, [
             "--variant", variant, "--library", library, *config,
             "--operations", "query", "--metrics", "accuracy", "--comparator", comparator,
             "--runs", "1", "--warmup-runs", "0", "--seed", str(seed)] + data),
@@ -783,7 +783,7 @@ def hydra(args):
         need = hydra_mem_bytes(job)
         budget.acquire(need)
         try:
-            record = run(args.approxbench, [
+            record = run(args.asapbench, [
                 "--variant", variant, "--library", "asap_sketchlib", "--config", config,
                 "--generated-table", os.path.join(spec_dir, f"{stem}_n{n}_s{seed}.yaml"),
                 "--dtype", dtype,
@@ -834,8 +834,8 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--approxbench", default=os.environ.get("APPROXBENCH", "approxbench"),
-                        help="the approxbench binary; default $APPROXBENCH, else approxbench on PATH")
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary; default $ASAPBENCH, else asapbench on PATH")
     parser.add_argument("--out", default="out")
     parser.add_argument("--families", default="frequency,topk,cardinality,quantile,hydra",
                         help="hydra: --phase optimizer-cost's Hydra rows")
@@ -972,7 +972,7 @@ def main():
         _, variant, config, comparator, metric, dataset, *_ = point
         # One shard is the plain query; more score the sketch merged from them.
         operation = ["query"] if shards == 1 else ["merge", "--merge-shards", str(shards)]
-        return run(args.approxbench, [
+        return run(args.asapbench, [
             "--variant", variant, "--library", "asap_sketchlib", "--config", config,
             "--operations", *operation, "--metrics", "accuracy",
             "--comparator", comparator, "--runs", "1", "--warmup-runs", "0",
@@ -1111,7 +1111,7 @@ def main():
             record = saved_record(saved, point_key(variant, config, dist, param, k),
                                   cost_path)
         elif cost and not skip:
-            record = run(args.approxbench, [
+            record = run(args.asapbench, [
                 "--variant", variant, "--library", "asap_sketchlib", "--config", config,
                 "--operations", "insert,query,merge",
                 "--metrics", "throughput,cpu,memory",
@@ -1178,9 +1178,9 @@ def main():
                     timed, prepared = (saved_record(saved_exact, key + (op,), exact_path)
                                        for op in ("timed", "prepared"))
                 else:
-                    timed = run(args.approxbench, base + [
+                    timed = run(args.asapbench, base + [
                         "--operations", "insert,query", "--metrics", "throughput,cpu,memory"])
-                    prepared = run(args.approxbench, base + [
+                    prepared = run(args.asapbench, base + [
                         "--operations", "prepare", "--metrics", "latency,cpu,memory"])
                     for op, r in (("timed", timed), ("prepared", prepared)):
                         exact_raw.write(json.dumps(

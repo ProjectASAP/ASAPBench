@@ -5,7 +5,7 @@ This is a roadmap about how `sketch-bench` is executed.
 In this document, the following is the example usage:
 
 ```sh
-% ./target/release/approxbench sketch-bench run \
+% ./target/release/asapbench sketch-bench run \
       --variant hyperloglog --library asap_sketchlib --config 'lg_k=14' \
       --dataset zipf --size 1000000 --zipf-s 1.1 --cardinality 100000 --dtype i64 \
       --runs 10 --warmup-runs 3 \

@@ -8,7 +8,7 @@ import sys
 QUERY_FILES = ("duckdb/queries.sql", "clickhouse/queries.sql", "timescaledb/queries.sql", "druid/queries.sql")
 CREATE_FILES = ("duckdb/create.sql", "clickhouse/create.sql", "timescaledb/create.sql")
 DESCRIPTION = """Write ClickBench's hits table and its 43 queries as the one-shot workload clickbench-hits,
-for approxbench system-bench run comparisons/clickbench-one-shot.yaml.
+for asapbench system-bench run comparisons/clickbench-one-shot.yaml.
 
 The workload takes create.sql and queries.sql of duckdb/, clickhouse/ and timescaledb/, and queries.sql
 of druid/, of a clone of https://github.com/ClickHouse/ClickBench. The queries have ids 1 to 43, in each

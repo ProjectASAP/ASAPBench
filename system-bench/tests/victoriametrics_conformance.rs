@@ -5,7 +5,7 @@
 //! `AQPBM_VICTORIAMETRICS_STREAM_AGGREGATION_CONFIG` to its
 //! `-streamAggr.config` file and, for a server on another host,
 //! `AQPBM_SERVER_SSH_HOST` to that host, e.g. a server started with
-//! `approxbench system-bench start systems/victoriametrics.yaml`). Each case installs a
+//! `asapbench system-bench start systems/victoriametrics.yaml`). Each case installs a
 //! planner-written plan (changed in test code where a shape needs it)
 //! through the engine, feeds hand-made samples in real time and compares the
 //! answers with hand-computed ones: (a) rows to 1e-9 relative, (b) rows by

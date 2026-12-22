@@ -22,12 +22,12 @@ pub struct WorkloadSeriesArgs {
     pub data_root: PathBuf,
     #[arg(
         long,
-        help = "Directory that approxbench system-bench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+        help = "Directory that asapbench system-bench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
     )]
     pub prepared_root: Option<PathBuf>,
     #[arg(
         long,
-        help = "The --block-samples approxbench system-bench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+        help = "The --block-samples asapbench system-bench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
     )]
     pub block_samples: Option<usize>,
 
