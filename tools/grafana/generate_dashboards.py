@@ -1637,7 +1637,7 @@ def scheduled_dashboard():
     b.panel(key_panel(
         "One schedule of a scheduled workload, run on VictoriaMetrics (the reference) and on ASAPQuery-backend "
         "(the candidate) on instances of its own, each request sent at its place in the schedule and timed by the "
-        "ASAPBench harness; or, from a run directory of approxbench system-bench run, one workload run on the "
+        "ASAPBench harness; or, from a run directory of asapbench system-bench run, one workload run on the "
         "comparison's truth arm (the reference) and on another arm (the candidate). The latest run of the chosen "
         "workload, schedule and arm is shown."), 0, 1, 24, 2)
     scheduled_table(b, "Each system over the whole run", "A run that stopped (a write failed or timed out) "

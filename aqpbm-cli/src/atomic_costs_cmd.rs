@@ -1,4 +1,4 @@
-//! `approxbench atomic-costs` — reduce a `--flat` `MergedRecord` JSONL stream
+//! `asapbench atomic-costs` — reduce a `--flat` `MergedRecord` JSONL stream
 //! (produced by looping `sketchbench` over a param grid, see
 //! `scripts/studies/export_atomic_costs.sh`) into the flat cost table ASAPQuery's
 //! optimizer loads. The reduction itself lives in `crate::atomic_costs`;
@@ -70,7 +70,7 @@ pub fn run(args: AtomicCostsArgs) -> Result<()> {
     for (i, reason) in &skipped {
         let record = &records[*i];
         eprintln!(
-            "approxbench atomic-costs: skipping {} {} ({}): {reason}",
+            "asapbench atomic-costs: skipping {} {} ({}): {reason}",
             record.sketch,
             record
                 .sketch_config
@@ -88,7 +88,7 @@ pub fn run(args: AtomicCostsArgs) -> Result<()> {
     }
 
     eprintln!(
-        "approxbench atomic-costs: {} row(s), {} skipped",
+        "asapbench atomic-costs: {} row(s), {} skipped",
         table.len(),
         skipped.len()
     );

@@ -5,7 +5,7 @@ use system_bench::registry::{
 };
 
 fn help(arguments: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_approxbench"))
+    let output = Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args(arguments)
         .output()
         .unwrap();
@@ -98,7 +98,7 @@ fn help_shows_the_chosen_systems_options_only() {
     let none = help(&["system-bench", "one-shot-queries", "--help"]);
     assert!(!none.contains("--duckdb-threads"), "{none}");
     assert!(
-        none.contains("approxbench system-bench systems <name>"),
+        none.contains("asapbench system-bench systems <name>"),
         "{none}"
     );
 }
