@@ -1,4 +1,4 @@
-//! An ASAPPlanner plan file (`InstallablePlan`, wire version 15), read with
+//! An ASAPPlanner plan file (`InstallablePlan`, wire version 16), read with
 //! what the translators use.
 //!
 //! The decoder works on JSON values rather than mirroring the planner's
@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 use super::{NodeId, TranslationError};
 
 /// The `InstallablePlan` wire version this decoder reads (ASAPPlanner
-/// `INSTALLABLE_PLAN_WIRE_VERSION`).
-pub const SUPPORTED_PLAN_WIRE_VERSION: u32 = 15;
+/// `INSTALLABLE_PLAN_WIRE_VERSION`, 16 since ASAPPlanner #1539).
+pub const SUPPORTED_PLAN_WIRE_VERSION: u32 = 16;
 
 /// A plan file: the planner's selected DAG and one query text per root.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +103,18 @@ pub enum PlanOperator {
         kind: RangeKind,
         range_ms: u64,
     },
+    /// The windows of `levels` (chain levels, widest first, each width a
+    /// multiple of the next) that tile `(t − offset_ms − range_ms, t −
+    /// offset_ms]`: the widest level's whole windows inside it, then, in
+    /// each edge left over, the next level's, down to the narrowest (the
+    /// planner's `cover_windows`). E.g. 1 h over 900 s, 300 s and 60 s
+    /// levels.
+    TimeRangeCover {
+        levels: Vec<NodeId>,
+        range_ms: u64,
+        /// Wire `offset_ms`, absent when 0.
+        offset_ms: u64,
+    },
     /// Per-window state built at tumbling windows of `width_ms`.
     SummaryTumblingWindowChain {
         child: NodeId,
@@ -119,6 +131,13 @@ pub enum PlanOperator {
         input: Value,
         filter: Option<Value>,
     },
+    /// The windows of the narrower chain `child` merged into tumbling
+    /// windows of `width_ms`, a multiple of the child's width: one level of
+    /// a multi-level chain, e.g. 300 s windows over a 60 s chain.
+    SummaryMergeWindows {
+        child: NodeId,
+        width_ms: u64,
+    },
     SummaryMerge {
         children: Vec<NodeId>,
         group_by: Option<Vec<usize>>,
@@ -126,6 +145,9 @@ pub enum PlanOperator {
     /// The value of an exact state (`SummaryAgg` or merged windows).
     FinalizeExactAccumulator {
         child: NodeId,
+        /// For a `Counter` state, which value it reads; `None` for every
+        /// other state (wire `counter_readout`, absent when `None`).
+        counter_readout: Option<CounterReadout>,
     },
     SummaryEstimate {
         summary_input: NodeId,
@@ -196,6 +218,15 @@ pub enum Reduction {
     Reduce { columns: Vec<usize>, without: bool },
 }
 
+/// What a finalize reads from a `Counter` state (ASAPPlanner
+/// `CounterReadout`): PromQL `rate` or `increase`, both Prometheus
+/// `extrapolatedRate`; one counter state answers both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterReadout {
+    Rate,
+    Increase,
+}
+
 /// One measure of an `Aggregate`: `kind` as ASAPPlanner's `AggIntent` JSON
 /// (`"sum"`, `"quantile"`, `"i_rate"`), the input `column` (wire `col`),
 /// and its other fields (e.g. `q`).
@@ -207,8 +238,8 @@ pub struct Measure {
 }
 
 /// ASAPPlanner `SummaryFamily`: a sketch algorithm or an exact kind, read
-/// from a node's `summary_type` (`{"ExactAggregate": ["Rate", "Rate"]}` or
-/// `{"Sketch": "Kll"}`).
+/// from a node's `summary_type` (`{"ExactAggregate": ["Counter", "Counter"]}`
+/// or `{"Sketch": "KLL"}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SummaryFamily {
     Sketch(String),
@@ -335,13 +366,17 @@ impl PlanOperator {
             PlanOperator::Scan { .. } | PlanOperator::Other { .. } => Vec::new(),
             PlanOperator::TimeRange { child, .. }
             | PlanOperator::SummaryTumblingWindowChain { child, .. }
+            | PlanOperator::SummaryMergeWindows { child, .. }
             | PlanOperator::SummaryAgg { child, .. }
-            | PlanOperator::FinalizeExactAccumulator { child }
+            | PlanOperator::FinalizeExactAccumulator { child, .. }
             | PlanOperator::Aggregate { child, .. }
             | PlanOperator::Project { child, .. } => vec![*child],
             PlanOperator::BinaryOp { lhs, rhs, .. } => vec![*lhs, *rhs],
             PlanOperator::SummaryEstimate { summary_input } => vec![*summary_input],
-            PlanOperator::SummaryMerge { children, .. } => children.clone(),
+            PlanOperator::SummaryMerge { children, .. }
+            | PlanOperator::TimeRangeCover {
+                levels: children, ..
+            } => children.clone(),
         }
     }
 }
@@ -400,30 +435,32 @@ fn operator_of(payload: &Value) -> Result<PlanOperator, TranslationError> {
                 .map(predicate_of)
                 .collect(),
         },
-        "TimeRange" => {
-            let range = field(body, "range")?;
-            let secs = field(range, "secs")?
+        "TimeRange" => PlanOperator::TimeRange {
+            child: index(field(body, "child")?)?,
+            kind: match field(body, "kind")?.as_str() {
+                Some("range") => RangeKind::Range,
+                Some("instant") => RangeKind::Instant,
+                other => return Err(malformed(format!("range kind {other:?}"))),
+            },
+            range_ms: duration_ms(field(body, "range")?)?,
+        },
+        "TimeRangeCover" => PlanOperator::TimeRangeCover {
+            levels: array(body, "levels")?
+                .iter()
+                .map(index)
+                .collect::<Result<Vec<_>, _>>()?,
+            range_ms: duration_ms(field(body, "range")?)?,
+            offset_ms: match optional(body, "offset_ms") {
+                None => 0,
+                Some(ms) => ms.as_u64().ok_or_else(|| malformed("offset_ms"))?,
+            },
+        },
+        "SummaryMergeWindows" => PlanOperator::SummaryMergeWindows {
+            child: index(field(body, "child")?)?,
+            width_ms: field(body, "tumbling_window_width_ms")?
                 .as_u64()
-                .ok_or_else(|| malformed("secs"))?;
-            let nanos = field(range, "nanos")?
-                .as_u64()
-                .ok_or_else(|| malformed("nanos"))?;
-            if nanos % 1_000_000 != 0 {
-                return Err(malformed("a range finer than a millisecond"));
-            }
-            PlanOperator::TimeRange {
-                child: index(field(body, "child")?)?,
-                kind: match field(body, "kind")?.as_str() {
-                    Some("range") => RangeKind::Range,
-                    Some("instant") => RangeKind::Instant,
-                    other => return Err(malformed(format!("range kind {other:?}"))),
-                },
-                range_ms: secs
-                    .checked_mul(1000)
-                    .and_then(|ms| ms.checked_add(nanos / 1_000_000))
-                    .ok_or_else(|| malformed("range too long"))?,
-            }
-        }
+                .ok_or_else(|| malformed("window width"))?,
+        },
         "SummaryTumblingWindowChain" => PlanOperator::SummaryTumblingWindowChain {
             child: index(field(body, "child")?)?,
             family: family_of(field(body, "summary_type")?)?,
@@ -460,6 +497,14 @@ fn operator_of(payload: &Value) -> Result<PlanOperator, TranslationError> {
         },
         "FinalizeExactAccumulator" => PlanOperator::FinalizeExactAccumulator {
             child: index(field(body, "child")?)?,
+            counter_readout: match optional(body, "counter_readout") {
+                None => None,
+                Some(readout) => Some(match readout.as_str() {
+                    Some("Rate") => CounterReadout::Rate,
+                    Some("Increase") => CounterReadout::Increase,
+                    _ => return Err(malformed(format!("counter readout {readout}"))),
+                }),
+            },
         },
         "SummaryEstimate" => PlanOperator::SummaryEstimate {
             summary_input: index(field(body, "summary_input")?)?,
@@ -503,6 +548,22 @@ fn operator_of(payload: &Value) -> Result<PlanOperator, TranslationError> {
         },
     };
     Ok(operator)
+}
+
+/// A wire `Duration` (`{"secs": 3600, "nanos": 0}`) in whole milliseconds.
+fn duration_ms(duration: &Value) -> Result<u64, TranslationError> {
+    let secs = field(duration, "secs")?
+        .as_u64()
+        .ok_or_else(|| malformed("secs"))?;
+    let nanos = field(duration, "nanos")?
+        .as_u64()
+        .ok_or_else(|| malformed("nanos"))?;
+    if nanos % 1_000_000 != 0 {
+        return Err(malformed("a range finer than a millisecond"));
+    }
+    secs.checked_mul(1000)
+        .and_then(|ms| ms.checked_add(nanos / 1_000_000))
+        .ok_or_else(|| malformed("range too long"))
 }
 
 fn source_of(source: &Value) -> Result<Source, TranslationError> {

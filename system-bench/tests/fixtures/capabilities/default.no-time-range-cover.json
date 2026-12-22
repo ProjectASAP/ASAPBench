@@ -1,0 +1,7 @@
+{
+  "excluded_candidates": [
+    {
+      "operator": "TimeRangeCover"
+    }
+  ]
+}

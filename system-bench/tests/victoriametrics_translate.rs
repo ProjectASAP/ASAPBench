@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{fixture_value_public, payload_body, public_fixture};
+use common::{fixture_value, fixture_value_public, payload_body, public_fixture};
 use serde_json::{json, Value};
 use system_bench::engines_external::plan_file::PlanFile;
 use system_bench::engines_external::victoriametrics::{
@@ -15,6 +15,9 @@ use system_bench::engines_external::{SharingLost, TranslationError};
 
 const EQUIVALENT_ONLY: &str = "victoriametrics.equivalent-only";
 const WITH_SUBSTITUTES: &str = "victoriametrics.with-substitutes";
+/// Equivalent-only with window chains excluded (a test capability file):
+/// the query-time plans the planner no longer picks for these workloads.
+const EQUIVALENT_ONLY_NO_CHAINS: &str = "victoriametrics.equivalent-only.no-window-chains";
 
 fn translated(workload: &str, variant: &str) -> VictoriaMetricsDeployment {
     translate(&public_fixture(workload, variant)).expect("translates")
@@ -137,7 +140,7 @@ fn stored_max_with_label_filter() {
 
 #[test]
 fn nested_counts_over_raw_samples() {
-    let deployment = translated("count_distinct__5m__1hz__300s", EQUIVALENT_ONLY);
+    let deployment = translated("count_distinct__5m__1hz__300s", EQUIVALENT_ONLY_NO_CHAINS);
     assert!(deployment.stream_aggregations.is_empty());
     assert_eq!(
         exprs(&deployment),
@@ -222,17 +225,19 @@ fn empty_reduce_chain_is_per_series_plus_outer_aggregate() {
 fn query_time_shapes() {
     let expected = golden_queries("showcase_equivalent_only.metricsql");
     let per_series = [None, Some("latency"), None, None, Some("latency")];
-    for (i, workload) in [
-        "sum_over_time__1m_1hz_10s",
-        "quantile__1m_1hz_10s",
-        "avg_quantile__1m_1hz_10s",
-        "count__1m_1hz_10s",
-        "max__1m_1hz_10s",
+    // The planner now keeps a 10 s chain for `count`; its query-time plan
+    // is planned with window chains excluded.
+    for (i, (workload, variant)) in [
+        ("sum_over_time__1m_1hz_10s", EQUIVALENT_ONLY),
+        ("quantile__1m_1hz_10s", EQUIVALENT_ONLY),
+        ("avg_quantile__1m_1hz_10s", EQUIVALENT_ONLY),
+        ("count__1m_1hz_10s", EQUIVALENT_ONLY_NO_CHAINS),
+        ("max__1m_1hz_10s", EQUIVALENT_ONLY),
     ]
     .into_iter()
     .enumerate()
     {
-        let deployment = translated(workload, EQUIVALENT_ONLY);
+        let deployment = translated(workload, variant);
         assert!(deployment.stream_aggregations.is_empty(), "{workload}");
         assert!(deployment.substitutions.is_empty(), "{workload}");
         assert_eq!(
@@ -276,13 +281,35 @@ fn rate_is_a_recorded_substitute() {
         );
     }
 
-    // Increase is the same rule.
+    // The same `Counter` state read as increase is the same rule.
     let mut value = fixture_value_public("sum_rate__1m_1hz_10s", WITH_SUBSTITUTES);
-    payload_body(&mut value, 2)["summary_type"] =
-        json!({"ExactAggregate": ["Increase", "Increase"]});
+    payload_body(&mut value, 3)["counter_readout"] = json!("Increase");
+    let deployment = from_value(value).unwrap();
     assert_eq!(
-        exprs(&from_value(value).unwrap()),
+        exprs(&deployment),
         vec!["sum by (job) (increase(requests_total[60s]))"]
+    );
+    assert_eq!(deployment.substitutions.len(), 1);
+
+    // A counter finalize needs a readout, and only a counter takes one.
+    let mut value = fixture_value_public("sum_rate__1m_1hz_10s", WITH_SUBSTITUTES);
+    payload_body(&mut value, 3)
+        .as_object_mut()
+        .unwrap()
+        .remove("counter_readout");
+    assert_eq!(
+        from_value(value).unwrap_err(),
+        shape(3, "a counter finalize without a readout")
+    );
+    // `max_over_time(latency{job="j3"}[5m])`: a Max chain finalized at node 4.
+    let mut value = fixture_value_public(
+        "series_1000__max_label_filter__5m__1hz__60s",
+        WITH_SUBSTITUTES,
+    );
+    payload_body(&mut value, 4)["counter_readout"] = json!("Rate");
+    assert_eq!(
+        from_value(value).unwrap_err(),
+        shape(4, "a counter readout of a state that is not a counter")
     );
 }
 
@@ -337,11 +364,11 @@ fn refusals() {
     assert_eq!(from_value(v).unwrap_err(), shape(1, "summary input"));
 
     let mut v = max_label_filter();
-    payload_body(&mut v, 1)["summary_type"] = json!({"Sketch": "Kll"});
-    assert_eq!(from_value(v).unwrap_err(), shape(1, "sketch Kll"));
+    payload_body(&mut v, 1)["summary_type"] = json!({"Sketch": "KLL"});
+    assert_eq!(from_value(v).unwrap_err(), shape(1, "sketch KLL"));
 
     let mut v = max_label_filter();
-    payload_body(&mut v, 1)["summary_type"] = json!({"ExactAggregate": ["Rate", "Rate"]});
+    payload_body(&mut v, 1)["summary_type"] = json!({"ExactAggregate": ["Counter", "Counter"]});
     assert_eq!(
         from_value(v).unwrap_err(),
         shape(1, "stored counter window chain")
@@ -375,7 +402,7 @@ fn refusals() {
 
 #[test]
 fn aggregate_and_binary_refusals() {
-    let count_1m = || fixture_value_public("count__1m_1hz_10s", EQUIVALENT_ONLY);
+    let count_1m = || fixture_value_public("count__1m_1hz_10s", EQUIVALENT_ONLY_NO_CHAINS);
     let mut v = count_1m();
     payload_body(&mut v, 3)["having"] = json!({"Literal": {"Bool": true}});
     assert_eq!(from_value(v).unwrap_err(), shape(3, "having"));
@@ -822,5 +849,17 @@ fn a_named_config_names_every_entry() {
         translated("sum_over_time__1m_1hz_10s", EQUIVALENT_ONLY)
             .stream_aggregation_config_named("x"),
         "[]\n"
+    );
+}
+
+#[test]
+fn a_time_range_cover_is_refused() {
+    // Both capability files exclude covers; a plan with one (here the
+    // default-capability plan of `sum_over_time(latency[1h])`) is refused
+    // at its first level node.
+    let value = fixture_value("sum_over_time_1h_cover");
+    assert_eq!(
+        from_value(value).unwrap_err(),
+        shape(2, "merged windows of a chain level")
     );
 }

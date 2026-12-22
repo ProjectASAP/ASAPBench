@@ -1,21 +1,28 @@
-Written by ASAPPlanner's `installable_plan_of` (crates/planner/src/installable/mod.rs) at
-ProjectASAP/ASAPPlanner main 5400f93fd007113da4f82b34fc4dcfd11180bb8e, from the public
-synthetic workloads under `../workloads/`, with the production planning stages (Stages 1-2,
-then Stage 3 `select_plan`). `installable_plan_of` validates each plan and runs the executor
-compile check.
+Written by ASAPPlanner's `asap_planner --run-until stage3 --plan-file` at
+ProjectASAP/ASAPPlanner 3ef265d20e74679bcb8cb3d2bed8de6c59fb690f (plan wire version 16), from
+the public synthetic workloads under `../workloads/`, by `scripts/regenerate-plan-fixtures.sh`
+(which lists every named fixture with its workload and capability file). The planner compiles
+each plan on its own executor before writing it. Never edit these files by hand: regenerate
+them. Edge cases are made in test code by changing one field of a loaded fixture.
 
 Named fixtures (pretty-printed):
 
-  sum_over_time_1h_stored_sum      sum by (job) (sum_over_time(latency[1h])), every 60 s        default capabilities
-                         (workloads/grid/sum_over_time__1h__1hz__60s.json)
+  sum_over_time_1h_stored_sum  sum by (job) (sum_over_time(latency[1h])), every 60 s     ../capabilities/default.no-time-range-cover.json
+                         (workloads/grid/sum_over_time__1h__1hz__60s.json): one 60 s chain read over the hour
+  sum_over_time_1h_cover the same query                                                default capabilities: a 60 s chain,
+                         a 300 s level over it, and a time-range cover of both
   rate_5m_stored         sum by (job) (rate(requests_total[5m])), every 60 s          default capabilities
                          (workloads/grid/rate__5m__1hz__60s.json)
-  rate_5m_query_time     same query                                                  capabilities/clickhouse.equivalent-only.json
-  max_5m_label_filter    max_over_time(latency{job="j3"}[5m]), every 300 s           capabilities/clickhouse.equivalent-only.json
+  rate_and_increase_5m_stored  the rate and sum by (job) (increase(requests_total[5m])) default capabilities: one
+                         (workloads/grid/rate_and_increase__5m__1hz__60s.json)        Counter chain, two finalizes
+  rate_5m_query_time     the rate query                                               capabilities/clickhouse.equivalent-only.json
+  sum_rate_1h_counter_cover  sum by (job) (rate(requests_total[1h])), every 60 s      capabilities/clickhouse.with-substitutes.json:
+                         (workloads/showcase/sum_rate__1h_1hz_60s.json)               a Counter chain, a 300 s level, a cover
+  max_5m_label_filter    max_over_time(latency{job="j3"}[5m]), every 300 s           ../capabilities/clickhouse.equivalent-only.no-window-chains.json
                          (workloads/heldout/series_1000__max_label_filter__5m__10hz__300s.json)
   count_distinct_5m      count(count by (instance) (count_over_time(latency[5m])))   capabilities/clickhouse.equivalent-only.json
                          (workloads/grid/count_distinct__5m__1hz__60s.json)
-  joint_5m               five 5m queries over latency and requests_total             capabilities/clickhouse.equivalent-only.json
+  joint_5m               five 5m queries over latency and requests_total             ../capabilities/clickhouse.equivalent-only.no-window-chains.json
                          (workloads/grid/joint__5m__1hz__60s.json)
 
   probe_sum_10s          sum_over_time(probe[10s]), every 10 s (the harness conformance probe)   capabilities/clickhouse.equivalent-only.json
@@ -23,35 +30,26 @@ Named fixtures (pretty-printed):
   probe_count_10s        count_over_time(probe[10s]), every 10 s                              capabilities/clickhouse.equivalent-only.json
                          (workloads/probe/probe_count_10s.json)
 
+`capabilities/` is the engines' directory (system-bench/capabilities); `../capabilities/` holds the
+test capability files (tests/fixtures/capabilities): an engine file plus one exclusion, which keeps a
+shape the engine files no longer give (since ASAPPlanner #1440 the planner keeps window chains, and
+covers long ranges with several chain levels, where it used to read raw samples or one level).
+
 Public plans (`public/<workload>.<variant>.plan.json`, compact): the workload
-`workloads/<set>/<workload>.json` planned with `capabilities/<variant>.json`. They are
-the eight showcase shapes (1 m windows, 1 Hz, every 10 s), `mixed-03`,
-`range_heavy` and `topk__5m__1hz__60s`, plus a greedy cover of every node shape
-(operator, timing, lifetime, family or measure, reduction, range kind, merge regrouping,
-projection and binary-operator fields, and the children's operators) that the full
-sweep produces. The full sweep plans all 206 public PromQL workloads (showcase, grid,
-heldout, and the paper's mixed and range-heavy sets) with each of the four capability
-files; every ClickHouse plan of it translates, and no equivalent-only one has a
-substitution.
-The sweep ran at #1374's last head, 7834fed4d. Every committed fixture was regenerated at main
-5400f93fd, except the two probe plans, written at main bc725bda8.
+`workloads/<set>/<workload>.json` planned with `capabilities/<variant>.json` (or a test capability
+file of that name). They are the eight showcase shapes at 1 m (1 Hz, every 10 s) and at 1 h (1 Hz,
+every 60 s; the campaign's showcase-1h suite), `mixed-03`, `range_heavy` and `topk__5m__1hz__60s`,
+plus the greedy cover of every node shape (operator, timing, lifetime, family or measure, reduction,
+range kind, merge regrouping, projection and binary-operator fields, and the children's operators)
+that the full sweep of all 206 public PromQL workloads (showcase, grid, heldout, and the paper's
+mixed and range-heavy sets) with each of the four capability files produced at ASAPPlanner
+7834fed4d. That list was kept and every file replanned at 3ef265d; the full sweep was not rerun.
 
-How each file was made: the workload was planned with
-`planning_stages::run_stages_until(.., RunUntil::Stage2)` (with
-`PlanningModels::builtin().with_deployment_capabilities(<file above>)`, or the
-defaults), then Stage 3 `select_plan`, then
-`installable_plan_of(plan, &workload.query_workload.entries())`, serialized
-with `serde_json::to_string_pretty` (named) or `serde_json::to_string` (public).
-
-Regenerate with `asap_planner --plan-file` once it exists; never edit these files by hand.
-Edge cases are made in test code by changing one field of a loaded fixture.
-
-VictoriaMetrics public plans (`public/<workload>.victoriametrics.<variant>.plan.json`, compact),
-written the same way at the same rev, with `capabilities/victoriametrics.<variant>.json`: the
-eight showcase shapes (every variant that has a plan; the equivalent-only file has none for
-the rate shapes), `sum_over_time__1h__1hz__60s` (equivalent-only), plus a greedy cover of every node shape
-of the full sweep (all 206 public PromQL workloads with both VictoriaMetrics files: 332 plans).
-Of the full sweep, every plan translates except the ones with a window chain narrower than 2 s
-(the README states why); none of those is equivalent-only, and no equivalent-only plan has a
-substitution. `mixed-08` and `mixed-09` keep such a chain, and `public_plans_translate` lists
-their refusals.
+ClickHouse: every public plan translates and runs (`public_translations_run`), and no
+equivalent-only one has a substitution. VictoriaMetrics: both files exclude time-range covers;
+every plan translates except the ones with a window chain narrower than 2 s (the README states
+why): `mixed-08` and `mixed-09` with substitutes, which `public_plans_translate` lists. No
+equivalent-only plan has a substitution. The equivalent-only plans of the two counter showcase
+shapes (`sum_rate`, `joint`) do not exist: the file rules out every counter function.
+`count__1m_1hz_10s` and `count_distinct__5m__1hz__300s` are also planned with
+`victoriametrics.equivalent-only.no-window-chains` for the query-time shapes the tests cover.

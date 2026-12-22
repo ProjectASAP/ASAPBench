@@ -23,6 +23,9 @@
 //!   `sum` / `count` / `min` / `max` / `avg` / `quantile` / `topk`
 //!   `by (<labels>)`;
 //! * an instant `TimeRange` with a lookback is `last_over_time`;
+//! * a multi-level chain read by a `TimeRangeCover` is refused: the cover's
+//!   windows depend on the evaluation time, which one MetricsQL expression
+//!   cannot select by (both capability files exclude it);
 //! * `Project` of columns and casts, and arithmetic `BinaryOp` between two
 //!   patterns with the same labels.
 //!
@@ -51,8 +54,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::plan_file::{
-    Lifetime, Measure, PlanFile, PlanNode, PlanOperator, Predicate, RangeKind, Reduction, Source,
-    SummaryFamily, Timing,
+    CounterReadout, Lifetime, Measure, PlanFile, PlanNode, PlanOperator, Predicate, RangeKind,
+    Reduction, Source, SummaryFamily, Timing,
 };
 use super::{NodeId, SharingLost, Substitution, TranslationError};
 
@@ -131,7 +134,7 @@ impl StreamOutput {
             ExactKind::Count => StreamOutput::CountSamples,
             ExactKind::Min => StreamOutput::Min,
             ExactKind::Max => StreamOutput::Max,
-            ExactKind::Rate | ExactKind::Increase => unreachable!("no stored counter output"),
+            ExactKind::Counter => unreachable!("no stored counter output"),
         }
     }
 
@@ -194,7 +197,7 @@ impl StreamAggregation {
     fn window_expr(&self, output: StreamOutput) -> String {
         let rollup = format!(
             "{}({}[{}])",
-            output.kind().rollup(),
+            output.kind().rollup(None),
             self.selector,
             duration(self.interval_ms)
         );
@@ -423,6 +426,10 @@ fn refuse_unsupported_fields(node: &PlanNode) -> Result<(), TranslationError> {
             }
         }
         PlanOperator::SummaryEstimate { .. } => refuse("summary estimate"),
+        PlanOperator::TimeRangeCover { .. } => {
+            refuse("a time-range cover: its windows depend on the evaluation time")
+        }
+        PlanOperator::SummaryMergeWindows { .. } => refuse("merged windows of a chain level"),
         PlanOperator::TimeRange { .. }
         | PlanOperator::SummaryMerge { .. }
         | PlanOperator::FinalizeExactAccumulator { .. }
@@ -449,8 +456,8 @@ enum ExactKind {
     Count,
     Min,
     Max,
-    Rate,
-    Increase,
+    /// A counter's state, which a finalize reads as `rate` or `increase`.
+    Counter,
 }
 
 impl ExactKind {
@@ -460,8 +467,7 @@ impl ExactKind {
             "Count" => ExactKind::Count,
             "Min" => ExactKind::Min,
             "Max" => ExactKind::Max,
-            "Rate" => ExactKind::Rate,
-            "Increase" => ExactKind::Increase,
+            "Counter" => ExactKind::Counter,
             _ => return None,
         })
     }
@@ -476,18 +482,20 @@ impl ExactKind {
     }
 
     fn is_counter(self) -> bool {
-        matches!(self, ExactKind::Rate | ExactKind::Increase)
+        self == ExactKind::Counter
     }
 
-    /// The rollup over one series' raw samples in a range.
-    fn rollup(self) -> &'static str {
-        match self {
-            ExactKind::Sum => "sum_over_time",
-            ExactKind::Count => "count_over_time",
-            ExactKind::Min => "min_over_time",
-            ExactKind::Max => "max_over_time",
-            ExactKind::Rate => "rate",
-            ExactKind::Increase => "increase",
+    /// The rollup over one series' raw samples in a range; a counter's is
+    /// its finalize's `readout`, which the caller has checked.
+    fn rollup(self, readout: Option<CounterReadout>) -> &'static str {
+        match (self, readout) {
+            (ExactKind::Sum, _) => "sum_over_time",
+            (ExactKind::Count, _) => "count_over_time",
+            (ExactKind::Min, _) => "min_over_time",
+            (ExactKind::Max, _) => "max_over_time",
+            (ExactKind::Counter, Some(CounterReadout::Rate)) => "rate",
+            (ExactKind::Counter, Some(CounterReadout::Increase)) => "increase",
+            (ExactKind::Counter, None) => unreachable!("a counter is read with a readout"),
         }
     }
 
@@ -498,7 +506,7 @@ impl ExactKind {
             ExactKind::Count => Some("count"),
             ExactKind::Min => Some("min"),
             ExactKind::Max => Some("max"),
-            ExactKind::Rate | ExactKind::Increase => None,
+            ExactKind::Counter => None,
         }
     }
 
@@ -572,13 +580,16 @@ impl Translator<'_> {
     fn relation(&mut self, id: NodeId) -> Result<Relation, TranslationError> {
         let plan = self.plan;
         match &plan.nodes[id].operator {
-            PlanOperator::FinalizeExactAccumulator { child } => self.finalized(id, *child),
+            PlanOperator::FinalizeExactAccumulator {
+                child,
+                counter_readout,
+            } => self.finalized(id, *child, *counter_readout),
             PlanOperator::SummaryAgg {
                 child,
                 family,
                 reduction,
                 ..
-            } => self.summary_agg(id, *child, ExactKind::of_checked(family), reduction),
+            } => self.summary_agg(id, *child, ExactKind::of_checked(family), reduction, None),
             PlanOperator::SummaryMerge { children, group_by } => {
                 let [child] = children[..] else {
                     return Err(unsupported(id, "merge of several inputs"));
@@ -725,9 +736,14 @@ impl Translator<'_> {
             .collect()
     }
 
-    /// `FinalizeExactAccumulator` over a stored chain's merged windows or over
-    /// a query-time state.
-    fn finalized(&mut self, id: NodeId, child: NodeId) -> Result<Relation, TranslationError> {
+    /// `FinalizeExactAccumulator` (reading `readout` of a counter state) over
+    /// a stored chain's merged windows or over a query-time state.
+    fn finalized(
+        &mut self,
+        id: NodeId,
+        child: NodeId,
+        readout: Option<CounterReadout>,
+    ) -> Result<Relation, TranslationError> {
         if let PlanOperator::SummaryMerge {
             children,
             group_by: None,
@@ -744,10 +760,48 @@ impl Translator<'_> {
                         self.node(chain).operator,
                         PlanOperator::SummaryTumblingWindowChain { .. }
                     ) {
+                        if readout.is_some() {
+                            return Err(unsupported(
+                                id,
+                                "a counter readout of a state that is not a counter",
+                            ));
+                        }
                         return self.stored_read(range, chain, range_ms);
                     }
                 }
             }
+        }
+        // The state a merge of one input without regrouping passes through.
+        let state = match &self.node(child).operator {
+            PlanOperator::SummaryMerge {
+                children,
+                group_by: None,
+            } if children.len() == 1 => children[0],
+            _ => child,
+        };
+        let plan = self.plan;
+        if let PlanOperator::SummaryAgg {
+            child: input,
+            family,
+            reduction,
+            ..
+        } = &plan.nodes[state].operator
+        {
+            let kind = ExactKind::of_checked(family);
+            if kind.is_counter() {
+                if readout.is_none() {
+                    return Err(unsupported(id, "a counter finalize without a readout"));
+                }
+                let mut relation = self.summary_agg(state, *input, kind, reduction, readout)?;
+                relation.unfinalized_kind = None;
+                return Ok(relation);
+            }
+        }
+        if readout.is_some() {
+            return Err(unsupported(
+                id,
+                "a counter readout of a state that is not a counter",
+            ));
         }
         let mut relation = self.relation(child)?;
         if relation.unfinalized_kind.take().is_none() {
@@ -764,15 +818,19 @@ impl Translator<'_> {
         child: NodeId,
         kind: ExactKind,
         reduction: &Reduction,
+        readout: Option<CounterReadout>,
     ) -> Result<Relation, TranslationError> {
         if self.node(id).timing != Timing::QueryTime {
             return Err(unsupported(id, "summary built at ingestion"));
+        }
+        if kind.is_counter() && readout.is_none() {
+            return Err(unsupported(id, "a counter state not read by a finalize"));
         }
         if self.is_range(child) {
             let raw = self.raw_samples(child)?;
             let rollup = format!(
                 "{}({}[{}])",
-                kind.rollup(),
+                kind.rollup(readout),
                 raw.selector,
                 duration(raw.range_ms)
             );
