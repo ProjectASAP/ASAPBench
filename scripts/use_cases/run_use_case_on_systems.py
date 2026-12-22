@@ -37,7 +37,7 @@ NOT_MEASURED = "not measured"
 SPEC_ARM = "noraw"
 REFERENCE_ARM = "noraw"
 BACKEND_ENV = "ASAPQUERY_BACKEND_DIR"
-BACKEND_PIN_SCRIPT = os.path.join(REPO, "scripts", "extbench-up-asapquery-backend.sh")
+BACKEND_SYSTEM_FILE = os.path.join(REPO, "systems", "asapquery-backend.yaml")
 BACKEND_BINARIES = ("control_plane", "data_plane")
 READY_SECONDS = 60
 
@@ -726,8 +726,8 @@ def backend_commit(backend_dir):
 
 
 def pinned_backend_commit():
-    with open(BACKEND_PIN_SCRIPT) as f:
-        found = re.search(r"^commit=([0-9a-f]{40})$", f.read(), re.M)
+    with open(BACKEND_SYSTEM_FILE) as f:
+        found = re.search(r"^\s*commit: ([0-9a-f]{40})$", f.read(), re.M)
     return found.group(1) if found else None
 
 
@@ -750,19 +750,21 @@ def check_backend_pin(parser, args):
     if unrecorded:
         parser.error(f"{os.path.join(args.backend_dir, unrecorded[0])} is not the {unrecorded[0]} "
                      f"{backend_build_record(args.backend_dir)} records: build it again with "
-                     "scripts/extbench-up-asapquery-backend.sh build <dir> and pass --backend-dir <dir>/target/release")
+                     "asapbench system-bench install systems/asapquery-backend.yaml and pass --backend-dir "
+                     "<its install directory>/target/release")
     pinned, commit = pinned_backend_commit(), backend_commit(args.backend_dir)
     accepted = getattr(args, "accept_backend_commit", None)
     if commit is None:
         print(f"cannot tell which commit the {BACKEND} in {args.backend_dir} is; this script writes the planner "
-              f"input of {pinned[:8]}, the commit scripts/extbench-up-asapquery-backend.sh builds", file=sys.stderr)
+              f"input of {pinned[:8]}, the commit systems/asapquery-backend.yaml pins", file=sys.stderr)
     elif commit != pinned and accepted and commit.startswith(accepted.lower()):
         print(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, accepted by --accept-backend-commit; this script "
               f"writes the planner input of {pinned[:8]}", file=sys.stderr)
     elif commit != pinned:
         parser.error(f"the {BACKEND} in {args.backend_dir} is {commit[:8]}, but this script writes the planner input "
-                     f"of {pinned[:8]}: build it with scripts/extbench-up-asapquery-backend.sh build <dir> and pass "
-                     f"--backend-dir <dir>/target/release, or accept {commit[:8]} with --accept-backend-commit")
+                     f"of {pinned[:8]}: build it with asapbench system-bench install systems/asapquery-backend.yaml "
+                     f"and pass --backend-dir <its install directory>/target/release, or accept {commit[:8]} with "
+                     "--accept-backend-commit")
 
 
 def backend_pin_fields(args):
@@ -1222,17 +1224,18 @@ def main(argv=None):
                              "asapbench on PATH")
     parser.add_argument("--backend-dir", default=default_backend_dir(),
                         help=f"directory with {BACKEND}'s control_plane and data_plane binaries, built from the "
-                             "commit scripts/extbench-up-asapquery-backend.sh pins (its build action writes them to "
-                             "<build-dir>/target/release); default "
+                             "commit systems/asapquery-backend.yaml pins (asapbench system-bench install writes them "
+                             "to <install directory>/target/release); default "
                              f"${BACKEND_ENV}, else ../ASAPQuery-backend/target/release beside this repository")
     parser.add_argument("--accept-backend-commit", metavar="COMMIT",
                         help=f"run a {BACKEND} built from this commit (a prefix of its hash, at least 8 characters) "
-                             "although scripts/extbench-up-asapquery-backend.sh pins another; the output records "
+                             "although systems/asapquery-backend.yaml pins another; the output records "
                              "both; default refuses any commit but the pinned one")
     parser.add_argument("--victoriametrics", default=shutil.which("victoria-metrics") or "victoria-metrics")
     parser.add_argument("--victoriametrics-deployment", metavar="FILE",
                         help=f"run {VICTORIAMETRICS} as the cluster this deployment file describes (as "
-                             "scripts/extbench-up-victoriametrics-cluster.sh writes it) instead of starting a "
+                             "asapbench system-bench start systems/victoriametrics-cluster.yaml writes it, as "
+                             "<state directory>/cluster.json) instead of starting a "
                              "single-node server; its select entry point that lists no scopes answers the queries; "
                              "default a single-node server on this host")
     parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "on-systems"))

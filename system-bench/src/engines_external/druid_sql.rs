@@ -405,7 +405,7 @@ pub struct DruidOptions {
     pub druid_load_timeout_seconds: u64,
     #[arg(
         long,
-        help = "A shell command that restarts Druid, for example `docker restart extbench-druid`; needed for --cold-first-run"
+        help = "A shell command that restarts Druid, for example `docker restart asapbench-druid`; needed for --cold-first-run"
     )]
     pub druid_restart_command: Option<String>,
     #[arg(

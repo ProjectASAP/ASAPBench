@@ -415,7 +415,7 @@ There are two ways in:
 
 ### Example: ASAPQuery-backend against VictoriaMetrics (preliminary)
 
-The question: in a real application, how does a system that keeps only sketches compare with one that keeps every sample? The first is ASAPQuery-backend, at commit `8263b22b` (the commit `scripts/extbench-up-asapquery-backend.sh` builds). The second is VictoriaMetrics v1.154.1. The application is use case 5: rate limiting, which needs the clients that send the most requests.
+The question: in a real application, how does a system that keeps only sketches compare with one that keeps every sample? The first is ASAPQuery-backend, at commit `8263b22b` (the commit `asapbench system-bench install systems/asapquery-backend.yaml` builds). The second is VictoriaMetrics v1.154.1. The application is use case 5: rate limiting, which needs the clients that send the most requests.
 
 **The workload** is `usecase-study/workloads/uc5_top_clients.json`. Its first query:
 
@@ -450,9 +450,9 @@ Three rules act on the answers. Each follows a real product:
 **The commands:**
 
 ```sh
-scripts/extbench-up-asapquery-backend.sh build <build-dir>
+asapbench system-bench install systems/asapquery-backend.yaml
 python3 scripts/use_cases/run_use_case_on_systems.py 5 --arm noraw-ignore-eps0.01 --trials 2 \
-    --backend-dir <build-dir>/target/release --victoriametrics <victoria-metrics v1.154.1 binary>
+    --backend-dir system-install/asapquery-backend/target/release --victoriametrics <victoria-metrics v1.154.1 binary>
 ```
 
 The first command builds ASAPQuery-backend. The second plans the queries with ASAPQuery-backend's planner (its `control_plane` program), starts each system as its own process, and writes a run directory for each system. The arm's `plans/<variant>/variant.json` is `{"substitutions_allowed": true, "plans": false}`: ASAPQuery-backend already got its plan when it started. Then the script calls, for each system:

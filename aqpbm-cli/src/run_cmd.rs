@@ -17,7 +17,9 @@ use crate::benchmark_external_cmd::{
 use crate::system_file::{
     expand_system, is_system_file, option_arguments, parse_measurement, StartedBy, SystemFile,
 };
-use crate::system_start::{SocketCheck, StartedSystem};
+use crate::system_start::{
+    stop_started_systems_when_interrupted, wait_when_interrupted, SocketCheck, StartedSystem,
+};
 
 #[derive(Parser, Debug)]
 pub struct RunArgs {
@@ -347,6 +349,7 @@ fn result_name(name: &str) -> bool {
 }
 
 pub fn run(args: RunArgs) -> Result<()> {
+    stop_started_systems_when_interrupted();
     let comparison = read_comparison(&args)?;
     if let Some(cpus) = &comparison.cpus {
         pin_process(cpus)?;
@@ -378,6 +381,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     let run = std::path::absolute(run_directory.path())?;
     println!("{}", run.display());
     let measured = run_in(&run, &comparison, &args);
+    wait_when_interrupted();
     give_back_to_sudo_user(&run, &created, &comparison);
     measured
 }
@@ -401,6 +405,7 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
     let ran = run_arms(run, comparison, &workloads, args, &mut running);
     let stopped = match running {
         Some(system) if args.keep_running => {
+            system.keep_running();
             eprintln!(
                 "{} keeps running; stop it with: asapbench system-bench stop {}",
                 system.name,
@@ -444,9 +449,33 @@ fn stop_system(run: &Path, system: &StartedSystem) -> Result<()> {
     system.stop()
 }
 
+fn install_system(run: &Path, arm: &Arm, installed: &mut Vec<String>) -> Result<()> {
+    let Some(file) = arm
+        .system_file
+        .as_ref()
+        .filter(|file| file.started_by == StartedBy::Adapter && file.recipe.is_some())
+    else {
+        return Ok(());
+    };
+    if installed.contains(&arm.system) {
+        return Ok(());
+    }
+    let system = StartedSystem::installed(Path::new(&arm.system), file.clone())?;
+    append_command_line(
+        run,
+        &step_command_line(&["install".to_string(), system.path.display().to_string()]),
+    )?;
+    system
+        .install()
+        .with_context(|| format!("installing the system of arm {}", arm.name()))?;
+    installed.push(arm.system.clone());
+    Ok(())
+}
+
 fn start_system(
     run: &Path,
     arm: &Arm,
+    comparison: &Comparison,
     args: &RunArgs,
     running: &mut Option<StartedSystem>,
 ) -> Result<()> {
@@ -466,10 +495,17 @@ fn start_system(
     let Some(file) = started else {
         return Ok(());
     };
-    let system = StartedSystem::new(Path::new(&arm.system), file.clone())?;
+    let mut system = StartedSystem::new(Path::new(&arm.system), file.clone())?;
+    system.table_files_directory = comparison.table_files_directory.clone();
     let mut start = vec!["start".to_string(), system.path.display().to_string()];
     if args.skip_listening_socket_check {
         start.push("--skip-listening-socket-check".to_string());
+    }
+    if let Some(directory) = &system.table_files_directory {
+        start.extend([
+            "--table-files-directory".to_string(),
+            directory.display().to_string(),
+        ]);
     }
     append_command_line(run, &step_command_line(&start))?;
     system
@@ -489,6 +525,7 @@ fn run_arms(
     running: &mut Option<StartedSystem>,
 ) -> Result<()> {
     let memory_type = args.memory_type.as_deref();
+    let mut installed = Vec::new();
     for arm in &comparison.arms {
         let measurement = registry::find::<OneShotQueries>(arm.adapter())
             .ok_or_else(|| anyhow!("unknown system {}", arm.adapter()))?;
@@ -501,7 +538,8 @@ fn run_arms(
                 eprintln!("keeping {}", result.display());
                 continue;
             }
-            start_system(run, arm, args, running)?;
+            install_system(run, arm, &mut installed)?;
+            start_system(run, arm, comparison, args, running)?;
             let placeholders = |text: &str| substitute(text, run, &workload.name);
             let mut step = vec![
                 "one-shot-queries".to_string(),

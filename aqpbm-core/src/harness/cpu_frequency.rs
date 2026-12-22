@@ -152,7 +152,7 @@ mod interrupt {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
     use std::sync::Once;
 
     type Restores = Vec<(CString, CString)>;
@@ -160,6 +160,7 @@ mod interrupt {
     static ARMED: AtomicPtr<Restores> = AtomicPtr::new(std::ptr::null_mut());
     static INSTALL: Once = Once::new();
     const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    static PREVIOUS: [AtomicUsize; 3] = [const { AtomicUsize::new(libc::SIG_DFL) }; 3];
 
     fn write_back() {
         let restores = ARMED.swap(std::ptr::null_mut(), Ordering::SeqCst);
@@ -179,6 +180,15 @@ mod interrupt {
 
     extern "C" fn on_signal(signal: libc::c_int) {
         write_back();
+        let previous = SIGNALS
+            .iter()
+            .position(|known| *known == signal)
+            .map_or(libc::SIG_DFL, |at| PREVIOUS[at].load(Ordering::SeqCst));
+        if previous != libc::SIG_DFL && previous != libc::SIG_IGN && previous != libc::SIG_ERR {
+            let previous: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(previous) };
+            previous(signal);
+            return;
+        }
         unsafe {
             libc::signal(signal, libc::SIG_DFL);
             libc::raise(signal);
@@ -198,10 +208,9 @@ mod interrupt {
         ARMED.store(Box::into_raw(Box::new(restores)), Ordering::SeqCst);
         INSTALL.call_once(|| {
             let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            for signal in SIGNALS {
-                unsafe {
-                    libc::signal(signal, handler);
-                }
+            for (at, signal) in SIGNALS.into_iter().enumerate() {
+                let previous = unsafe { libc::signal(signal, handler) };
+                PREVIOUS[at].store(previous, Ordering::SeqCst);
             }
             let previous_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {

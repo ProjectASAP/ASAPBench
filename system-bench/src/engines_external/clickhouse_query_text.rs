@@ -270,7 +270,7 @@ pub struct ClickHouseQueryTextOptions {
     pub clickhouse_max_threads: Option<u32>,
     #[arg(
         long,
-        help = "A shell command that restarts the ClickHouse server, for example `docker restart extbench-clickhouse`; needed for --cold-first-run"
+        help = "A shell command that restarts the ClickHouse server, for example `docker restart asapbench-clickhouse`; needed for --cold-first-run"
     )]
     pub clickhouse_restart_command: Option<String>,
     #[arg(

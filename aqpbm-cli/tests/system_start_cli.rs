@@ -17,6 +17,7 @@ install() { log install; }
 up() {
   log up "$ASAPBENCH_SYSTEM_NAME" "$ASAPBENCH_LISTEN_ADDRESS" "$ASAPBENCH_PORT_SQL" "${server_flags[@]}"
   new_state_directory
+  [ -z "${STUB_UP_SECONDS:-}" ] || sleep "$STUB_UP_SECONDS"
   write_record
 }
 restart() { log restart; existing_state_directory; write_record; }
@@ -327,6 +328,107 @@ fn run_starts_a_system_before_its_arms_and_stops_it_after_them_also_on_failure()
     );
     assert!(fixture.state().join("deployment.json").is_file());
     succeeded(&fixture.asapbench(&["stop", system.to_str().unwrap()], &[]));
+}
+
+fn wait_for_log(fixture: &Fixture, line: &str) {
+    for _ in 0..200 {
+        if fixture.log().iter().any(|logged| logged.starts_with(line)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the recipe never logged {line}: {:?}", fixture.log());
+}
+
+#[test]
+fn an_interrupted_start_stops_the_system_and_fails() {
+    let fixture = Fixture::new("interrupted-start");
+    let system = fixture.system_file("");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_asapbench"))
+        .current_dir(&fixture.0)
+        .args([
+            "system-bench",
+            "start",
+            system.to_str().unwrap(),
+            "--skip-listening-socket-check",
+        ])
+        .env("STUB_UP_SECONDS", "2")
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_log(&fixture, "up ");
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    assert!(!child.wait().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert_eq!(fixture.log().last().unwrap(), "down");
+    assert!(!fixture.state().join("deployment.json").exists());
+}
+
+#[test]
+fn an_interrupted_run_stops_the_system_it_started_and_fails() {
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new("interrupted-run");
+    let system = fixture.system_file("");
+    let psql = fixture.0.join("psql");
+    std::fs::write(&psql, "#!/bin/sh\nsleep 30\n").unwrap();
+    Command::new("chmod")
+        .arg("755")
+        .arg(&psql)
+        .status()
+        .unwrap();
+    std::fs::write(
+        fixture.0.join("events.json"),
+        serde_json::json!({
+            "name": "events",
+            "one_shot_queries": [
+                {"id": "total", "group_by_column_positions": [],
+                 "texts": [{"language": "Sql", "text": "SELECT SUM(v) FROM events"}]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let comparison = fixture.0.join("comparison.yaml");
+    std::fs::write(
+        &comparison,
+        format!(
+            "name: interrupted\n\
+             measurement: one-shot-queries\n\
+             workloads: [events.json]\n\
+             arms:\n\
+             \x20 - system: {}\n\
+             \x20   arm: exact\n\
+             \x20   options: {{postgresql_program: {}}}\n",
+            system.display(),
+            psql.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_asapbench"))
+        .current_dir(&fixture.0)
+        .args([
+            "system-bench",
+            "run",
+            comparison.to_str().unwrap(),
+            "--run-directory",
+            "run",
+            "--skip-listening-socket-check",
+        ])
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_log(&fixture, "up ");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGINT);
+    }
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(fixture.log().last().unwrap(), "down");
+    assert!(!fixture.state().join("deployment.json").exists());
 }
 
 #[cfg(target_os = "linux")]

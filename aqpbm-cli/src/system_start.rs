@@ -11,6 +11,8 @@ use serde_json::Value;
 
 use crate::system_file::{CpuAndMemory, StartedBy, SystemFile, LOCAL_MACHINE};
 
+pub const TABLE_FILES_DIRECTORY_PLACEHOLDER: &str = "{table_files_directory}";
+
 pub const RECIPE_HELPERS: &str = include_str!("../../systems/recipes/helpers.sh");
 pub const STATE_DIRECTORY_MARKER: &str = ".asapbench-state-directory";
 pub const DEPLOYMENT_RECORD: &str = "deployment.json";
@@ -19,9 +21,9 @@ pub const DEFAULT_STATE_ROOT: &str = "system-state";
 pub const RECIPE_CONTRACT: &str = "\
 Start a system whose system file says started_by: benchmark: run its recipe's install and up verbs on placement.machine (local, or an SSH destination), then check it and write its deployment record.
 
-Before the start, placement.listen_address must be a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) address. After it: the listening sockets of the system's processes (the record's control group or process ids, listed with ss -ltunp on its machine) are on that address or a loopback one; the record's control group is readable (unless the system file says cpu_and_memory: not-measured); the cores, memory node and memory limit of resources are the ones applied; every field of version equals the one the record reports. If any check fails, the system is stopped and start fails.
+Before the start, placement.listen_address and every address in placement.components must be a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) address. After it: the listening sockets of the system's processes (the record's control groups or process ids, listed with ss -ltunp on their machines) and every listening socket on a port of placement.ports (such as a port Docker publishes for a container with a network of its own) are on one of those addresses or a loopback one; the record's control groups are readable (unless the system file says cpu_and_memory: not-measured); the cores, memory node and memory limit of resources are the ones applied; every field of version equals the one the record reports. If any check fails, the system is stopped and start fails. Interrupted (SIGINT, SIGTERM) or failing, start and run stop every system they started.
 
-The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image), up (starts the system from an empty state directory and writes the deployment record), restart (restarts it with its data deleted and writes the record again; reach and cpu_and_memory must not change), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory and thread_siblings.
+The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it with its data deleted and writes the record again; reach and cpu_and_memory must not change), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory and thread_siblings. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only: asapbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
 
 Settings reach the recipe as environment variables:
   ASAPBENCH_SYSTEM_NAME              the system file's name without extension
@@ -29,18 +31,21 @@ Settings reach the recipe as environment variables:
   ASAPBENCH_MACHINE                  placement.machine
   ASAPBENCH_LISTEN_ADDRESS           placement.listen_address
   ASAPBENCH_PORT_<NAME>              placement.ports.<name>, such as ASAPBENCH_PORT_HTTP
+  ASAPBENCH_COMPONENTS               placement.components, one per line, for a system of several processes the recipe places itself
   ASAPBENCH_STATE_DIRECTORY          placement.state_directory, default system-state/<system file name> in the current directory (on an SSH machine, in its login directory)
   ASAPBENCH_STATE_DIRECTORY_MARKER   the file that marks a state directory the benchmark made
   ASAPBENCH_DEPLOYMENT_RECORD        where up and restart write the record: <state directory>/deployment.json
+  ASAPBENCH_INSTALL_DIRECTORY        install_directory, default system-install/<system file name> in the current directory (on an SSH machine, in its login directory)
   ASAPBENCH_VERSION_<KEY>            version.<key>, such as ASAPBENCH_VERSION_IMAGE
   ASAPBENCH_SERVER_FLAGS             flags, one per line
   ASAPBENCH_CORES                    resources.cores
   ASAPBENCH_MEMORY_NODE              resources.memory_node
   ASAPBENCH_MEMORY_LIMIT             resources.memory_limit
-  ASAPBENCH_MOUNT_<NAME>             mounts.<name>
+  ASAPBENCH_MOUNT_<NAME>             mounts.<name>; {table_files_directory} in it is --table-files-directory, or the comparison's table_files_directory in system-bench run, and without one the mount is left out
+  ASAPBENCH_SETTING_<NAME>           settings.<name>, a setting of the recipe, such as ASAPBENCH_SETTING_DATABASE
 A setting the system file leaves out is not set.
 
-The deployment record (JSON) the recipe writes: reach (how the benchmark talks to the system, by the adapter's option names without the system's prefix, such as url), cpu_and_memory ({\"cgroup\": {\"directory\": ...}} or {\"process\": {\"id\": ...}}), version (what the running system reports, with the keys of the system file's version), resources (cores and memory_node as applied, and what else describes the machine), state_directory. The benchmark adds system_file, recipe, machine, state_directory_marker, listening_sockets, listening_sockets_checked, and the restart and stop command lines. Measuring commands given the system file read the record for reach, cpu_and_memory and the restart command.";
+The deployment record (JSON) the recipe writes: reach (how the benchmark talks to the system, by the adapter's option names without the system's prefix, such as url), cpu_and_memory ({\"cgroup\": {\"directory\": ...}} or {\"process\": {\"id\": ...}}), or for a system of several processes components (a list of name, machine and cgroup_directory), version (what the running system reports, with the keys of the system file's version), resources (cores and memory_node as applied, and what else describes the machine), state_directory. The benchmark adds system_file, recipe, machine, state_directory_marker, listening_sockets, listening_sockets_checked, and the restart (when the recipe has a restart verb) and stop command lines. Measuring commands given the system file read the record for reach, cpu_and_memory and the restart command.";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeploymentRecord {
@@ -69,6 +74,16 @@ pub struct DeploymentRecord {
     pub restart: String,
     #[serde(default)]
     pub stop: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentRecord {
+    pub name: String,
+    pub machine: String,
+    pub cgroup_directory: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +249,7 @@ impl SocketCheck {
     }
 }
 
+#[derive(Clone)]
 pub struct StartedSystem {
     pub path: PathBuf,
     pub file: SystemFile,
@@ -241,6 +257,7 @@ pub struct StartedSystem {
     pub machine: Machine,
     pub state_directory: PathBuf,
     pub record_path: PathBuf,
+    pub table_files_directory: Option<PathBuf>,
 }
 
 impl StartedSystem {
@@ -255,10 +272,33 @@ impl StartedSystem {
                 path.display()
             );
         }
-        let placement = file
-            .placement
-            .clone()
-            .ok_or_else(|| anyhow!("system file {}: no placement", path.display()))?;
+        StartedSystem::with_recipe(path, file)
+    }
+
+    pub fn installed(path: &Path, file: SystemFile) -> Result<StartedSystem> {
+        if file.recipe.is_none() {
+            bail!(
+                "system file {}: no recipe installs this system",
+                path.display()
+            );
+        }
+        StartedSystem::with_recipe(path, file)
+    }
+
+    fn with_recipe(path: &Path, file: SystemFile) -> Result<StartedSystem> {
+        let placement = match file.started_by {
+            StartedBy::Benchmark => file
+                .placement
+                .clone()
+                .ok_or_else(|| anyhow!("system file {}: no placement", path.display()))?,
+            _ => crate::system_file::Placement {
+                machine: LOCAL_MACHINE.to_string(),
+                listen_address: String::new(),
+                ports: BTreeMap::new(),
+                state_directory: None,
+                components: Vec::new(),
+            },
+        };
         let path = std::path::absolute(path)?;
         let name = path
             .file_stem()
@@ -281,6 +321,7 @@ impl StartedSystem {
             machine,
             state_directory,
             record_path,
+            table_files_directory: None,
         })
     }
 
@@ -357,6 +398,24 @@ impl StartedSystem {
                     port.to_string(),
                 ));
             }
+            if !placement.components.is_empty() {
+                environment.push((
+                    "ASAPBENCH_COMPONENTS".to_string(),
+                    placement.components.join("\n"),
+                ));
+            }
+        }
+        if let Some(directory) = &file.install_directory {
+            environment.push((
+                "ASAPBENCH_INSTALL_DIRECTORY".to_string(),
+                directory.display().to_string(),
+            ));
+        }
+        for (name, value) in &file.settings {
+            environment.push((
+                format!("ASAPBENCH_SETTING_{}", name.to_uppercase()),
+                value.clone(),
+            ));
         }
         for (key, value) in &file.version {
             environment.push((
@@ -374,9 +433,12 @@ impl StartedSystem {
             }
         }
         for (name, directory) in &file.mounts {
+            let Some(directory) = self.mount(directory) else {
+                continue;
+            };
             let directory = match self.machine {
-                Machine::Local => std::path::absolute(directory).unwrap_or(directory.clone()),
-                Machine::Ssh(_) => directory.clone(),
+                Machine::Local => std::path::absolute(&directory).unwrap_or(directory),
+                Machine::Ssh(_) => directory,
             };
             environment.push((
                 format!("ASAPBENCH_MOUNT_{}", name.to_uppercase()),
@@ -386,10 +448,33 @@ impl StartedSystem {
         environment
     }
 
-    pub fn recipe_script(&self) -> Result<(PathBuf, String)> {
+    fn mount(&self, directory: &Path) -> Option<PathBuf> {
+        let text = directory.display().to_string();
+        if !text.contains(TABLE_FILES_DIRECTORY_PLACEHOLDER) {
+            return Some(directory.to_path_buf());
+        }
+        self.table_files_directory.as_ref().map(|table_files| {
+            PathBuf::from(text.replace(
+                TABLE_FILES_DIRECTORY_PLACEHOLDER,
+                &table_files.display().to_string(),
+            ))
+        })
+    }
+
+    fn defines_verb(&self, verb: &str) -> Result<bool> {
+        let (_, text) = self.recipe_text()?;
+        Ok(defines_verb(&text, verb))
+    }
+
+    fn recipe_text(&self) -> Result<(PathBuf, String)> {
         let recipe = self.recipe()?;
         let text = std::fs::read_to_string(&recipe)
             .with_context(|| format!("reading the recipe {}", recipe.display()))?;
+        Ok((recipe, text))
+    }
+
+    pub fn recipe_script(&self) -> Result<(PathBuf, String)> {
+        let (recipe, text) = self.recipe_text()?;
         Ok((recipe, recipe_script(&text)))
     }
 
@@ -433,11 +518,17 @@ impl StartedSystem {
                 command
             }
         };
-        let status = command
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(std::io::stderr())
-            .status()
+            .spawn()
             .with_context(|| format!("running the recipe {}", recipe.display()))?;
+        started::recipe_running(child.id());
+        let status = child.wait();
+        started::recipe_running(0);
+        let status = status.with_context(|| format!("running the recipe {}", recipe.display()))?;
         if !status.success() {
             bail!(
                 "{verb} of the recipe {} on {} exited with {status}",
@@ -482,7 +573,16 @@ impl StartedSystem {
                 self.machine.name()
             );
         }
+        for (name, directory) in &self.file.mounts {
+            if self.mount(directory).is_none() {
+                eprintln!(
+                    "mounts.{name} ({}) is left out: no table files directory was given",
+                    directory.display()
+                );
+            }
+        }
         self.run_recipe("install")?;
+        started::add(self);
         match self
             .run_recipe("up")
             .and_then(|()| self.finish(None, sockets))
@@ -492,8 +592,22 @@ impl StartedSystem {
         }
     }
 
+    pub fn install(&self) -> Result<()> {
+        self.run_recipe("install")
+    }
+
+    pub fn keep_running(&self) {
+        started::remove(self);
+    }
+
     pub fn restart(&self, sockets: SocketCheck) -> Result<DeploymentRecord> {
         let before = self.running_record()?;
+        if !self.defines_verb("restart")? {
+            bail!(
+                "system file {}: its recipe has no restart verb; stop and start it instead",
+                self.path.display()
+            );
+        }
         self.run_recipe("restart")?;
         self.finish(Some(&before), sockets)
             .map_err(|error| self.stop_after(error))
@@ -501,7 +615,9 @@ impl StartedSystem {
 
     pub fn stop(&self) -> Result<()> {
         self.run_recipe("down")?;
-        self.machine.remove_file(&self.record_path)
+        self.machine.remove_file(&self.record_path)?;
+        started::remove(self);
+        Ok(())
     }
 
     fn stop_after(&self, error: anyhow::Error) -> anyhow::Error {
@@ -533,7 +649,11 @@ impl StartedSystem {
         record.recipe = self.recipe()?;
         record.machine = self.machine.name().to_string();
         record.state_directory_marker = STATE_DIRECTORY_MARKER.to_string();
-        record.restart = self.command_line("restart", sockets)?;
+        record.restart = if self.defines_verb("restart")? {
+            self.command_line("restart", sockets)?
+        } else {
+            String::new()
+        };
         record.stop = self.command_line("stop", sockets)?;
         if let (
             Machine::Ssh(destination),
@@ -572,73 +692,120 @@ impl StartedSystem {
         Ok(record)
     }
 
-    fn process_ids(&self, record: &DeploymentRecord) -> Result<BTreeSet<u32>> {
-        match &record.cpu_and_memory {
-            Some(CpuAndMemory::Cgroup { directory, .. }) => {
-                let output = self.machine.output(&format!(
-                    "find {} -name cgroup.procs -exec cat {{}} +",
-                    shell_word(&directory.display().to_string())
-                ))?;
-                if !output.status.success() {
-                    bail!(
-                        "listing the processes of {} on {}: {}",
-                        directory.display(),
-                        self.machine.name(),
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
-                }
-                Ok(String::from_utf8_lossy(&output.stdout)
-                    .split_whitespace()
-                    .filter_map(|id| id.parse().ok())
-                    .collect())
-            }
-            Some(CpuAndMemory::Process { id }) => Ok(id.ids().into_iter().collect()),
-            _ => Ok(BTreeSet::new()),
+    fn cgroup_process_ids(machine: &Machine, directory: &Path) -> Result<BTreeSet<u32>> {
+        let output = machine.output(&format!(
+            "find {} -name cgroup.procs -exec cat {{}} +",
+            shell_word(&directory.display().to_string())
+        ))?;
+        if !output.status.success() {
+            bail!(
+                "listing the processes of {} on {}: {}",
+                directory.display(),
+                machine.name(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .filter_map(|id| id.parse().ok())
+            .collect())
+    }
+
+    fn process_ids(&self, record: &DeploymentRecord) -> Result<Vec<(Machine, BTreeSet<u32>)>> {
+        let mut machines: Vec<(Machine, BTreeSet<u32>)> = Vec::new();
+        for component in &record.components {
+            let machine = Machine::new(&component.machine);
+            let ids = StartedSystem::cgroup_process_ids(&machine, &component.cgroup_directory)?;
+            match machines.iter_mut().find(|(known, _)| *known == machine) {
+                Some((_, known)) => known.extend(ids),
+                None => machines.push((machine, ids)),
+            }
+        }
+        let ids = match &record.cpu_and_memory {
+            Some(CpuAndMemory::Cgroup { directory, .. }) => {
+                StartedSystem::cgroup_process_ids(&self.machine, directory)?
+            }
+            Some(CpuAndMemory::Process { id }) => id.ids().into_iter().collect(),
+            _ => BTreeSet::new(),
+        };
+        if !ids.is_empty() || machines.is_empty() {
+            machines.insert(0, (self.machine.clone(), ids));
+        }
+        Ok(machines)
     }
 
     fn check_listening_sockets(&self, record: &DeploymentRecord) -> Result<Vec<String>> {
-        let ids = self.process_ids(record)?;
-        if ids.is_empty() {
+        let machines = self.process_ids(record)?;
+        let ports: BTreeSet<String> = self
+            .file
+            .placement
+            .iter()
+            .flat_map(|placement| placement.ports.values())
+            .map(|port| port.to_string())
+            .collect();
+        if machines.iter().all(|(_, ids)| ids.is_empty()) && ports.is_empty() {
             bail!(
                 "no process of the system is known, so its listening sockets cannot be listed: the deployment record names no control group or process ids with processes in them; give --skip-listening-socket-check to start without the check"
             );
         }
-        let output = self.machine.output("ss -H -l -n -t -u -p")?;
-        if !output.status.success() {
-            bail!(
-                "ss on {}: {}",
-                self.machine.name(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+        let mut sockets = Vec::new();
+        for (machine, ids) in &machines {
+            let output = machine.output("ss -H -l -n -t -u -p")?;
+            if !output.status.success() {
+                bail!(
+                    "ss on {}: {}",
+                    machine.name(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            let on_ports = if *machine == self.machine {
+                &ports
+            } else {
+                &BTreeSet::new()
+            };
+            for (address, port) in
+                listening_sockets(&String::from_utf8_lossy(&output.stdout), ids, on_ports)
+            {
+                sockets.push((machine.name().to_string(), address, port));
+            }
         }
-        let sockets = listening_sockets(&String::from_utf8_lossy(&output.stdout), &ids);
         if sockets.is_empty() {
             bail!(
-                "ss on {} shows no listening socket of the system's processes {ids:?}; ss shows the processes of another user only to root: run asapbench as the user the system runs as, or as root",
-                self.machine.name()
+                "ss shows no listening socket of the system's processes {:?} nor on its ports {ports:?}; ss shows the processes of another user only to root: run asapbench as the user the system runs as, or as root, or give --skip-listening-socket-check to start without the check",
+                machines.iter().map(|(_, ids)| ids).collect::<Vec<_>>()
             );
         }
-        let listen_address = self
-            .file
-            .placement
-            .as_ref()
+        let placement = self.file.placement.as_ref();
+        let listen_address = placement
             .map(|placement| placement.listen_address.as_str())
             .unwrap_or_default();
+        let mut allowed = vec![listen_address.to_string()];
+        allowed.extend(self.file.component_addresses());
+        let shown = |machine: &str, address: &str, port: &str| {
+            if machine == self.machine.name() {
+                format!("{address}:{port}")
+            } else {
+                format!("{machine} {address}:{port}")
+            }
+        };
         let refused: Vec<String> = sockets
             .iter()
-            .filter(|(address, _)| !address_allowed(address, listen_address))
-            .map(|(address, port)| format!("{address}:{port}"))
+            .filter(|(_, address, _)| {
+                !allowed
+                    .iter()
+                    .any(|listen_address| address_allowed(address, listen_address))
+            })
+            .map(|(machine, address, port)| shown(machine, address, port))
             .collect();
         if !refused.is_empty() {
             bail!(
-                "the system listens on {}, which is neither placement.listen_address {listen_address} nor a loopback address",
+                "the system listens on {}, which is neither placement.listen_address {listen_address}, an address of placement.components, nor a loopback address",
                 refused.join(", ")
             );
         }
         Ok(sockets
             .iter()
-            .map(|(address, port)| format!("{address}:{port}"))
+            .map(|(machine, address, port)| shown(machine, address, port))
             .collect())
     }
 
@@ -647,27 +814,33 @@ impl StartedSystem {
             return Ok(());
         }
         let advice = "write cpu_and_memory: not-measured in the system file to run without them";
+        let readable = |source: CgroupSource, directory: &Path| {
+            source
+                .cpu()
+                .map(|_| ())
+                .and_then(|()| source.memory_current_bytes().map(|_| ()))
+                .map_err(|error| {
+                    anyhow!(
+                        "the CPU and memory of {} cannot be read: {error}; {advice}",
+                        directory.display()
+                    )
+                })
+        };
         match &record.cpu_and_memory {
             Some(CpuAndMemory::Cgroup {
                 directory,
                 ssh_destination,
-            }) => {
-                let source = self
-                    .machine
-                    .cgroup_source(directory, ssh_destination.as_deref());
-                source
-                    .cpu()
-                    .map(|_| ())
-                    .and_then(|()| source.memory_current_bytes().map(|_| ()))
-                    .map_err(|error| {
-                        anyhow!(
-                            "the CPU and memory of {} cannot be read: {error}; {advice}",
-                            directory.display()
-                        )
-                    })
-            }
+            }) => readable(
+                self.machine
+                    .cgroup_source(directory, ssh_destination.as_deref()),
+                directory,
+            ),
             Some(CpuAndMemory::Process { .. }) => {
-                let ids = self.process_ids(record)?;
+                let ids: BTreeSet<u32> = self
+                    .process_ids(record)?
+                    .into_iter()
+                    .flat_map(|(_, ids)| ids)
+                    .collect();
                 let line = ids
                     .iter()
                     .map(|id| format!("test -r /proc/{id}/stat"))
@@ -678,6 +851,17 @@ impl StartedSystem {
                         "the processes {ids:?} of the deployment record cannot be read on {}; {advice}",
                         self.machine.name()
                     );
+                }
+                Ok(())
+            }
+            None if !record.components.is_empty() => {
+                for component in &record.components {
+                    readable(
+                        Machine::new(&component.machine)
+                            .cgroup_source(&component.cgroup_directory, None),
+                        &component.cgroup_directory,
+                    )
+                    .with_context(|| format!("component {}", component.name))?;
                 }
                 Ok(())
             }
@@ -786,26 +970,45 @@ fn address_allowed(address: &str, listen_address: &str) -> bool {
     }
 }
 
-pub fn listening_sockets(ss: &str, ids: &BTreeSet<u32>) -> Vec<(String, String)> {
+pub fn defines_verb(recipe: &str, verb: &str) -> bool {
+    recipe.lines().any(|line| {
+        let line = line.trim_start();
+        match line.strip_prefix("function ") {
+            Some(rest) => rest
+                .trim_start()
+                .strip_prefix(verb)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '(', '{'])),
+            None => line
+                .strip_prefix(verb)
+                .is_some_and(|rest| rest.trim_start().starts_with("()")),
+        }
+    })
+}
+
+pub fn listening_sockets(
+    ss: &str,
+    ids: &BTreeSet<u32>,
+    ports: &BTreeSet<String>,
+) -> Vec<(String, String)> {
     let mut sockets = Vec::new();
     for line in ss.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let (Some(local), Some(process)) = (fields.get(4), fields.get(6..)) else {
+        let Some(local) = fields.get(4) else {
             continue;
         };
-        let process = process.join(" ");
+        let process = fields.get(6..).unwrap_or_default().join(" ");
         let owned = process.split("pid=").skip(1).any(|rest| {
             rest.split(|c: char| !c.is_ascii_digit())
                 .next()
                 .and_then(|id| id.parse::<u32>().ok())
                 .is_some_and(|id| ids.contains(&id))
         });
-        if !owned {
-            continue;
-        }
         let Some((address, port)) = local.rsplit_once(':') else {
             continue;
         };
+        if !owned && !ports.contains(port) {
+            continue;
+        }
         let address = address.trim_start_matches('[').trim_end_matches(']');
         let address = address.split('%').next().unwrap_or(address);
         let socket = (address.to_string(), port.to_string());
@@ -847,6 +1050,19 @@ pub struct StartArgs {
         help = "Start without listing the listening sockets of the system's processes, such as on a machine without ss (macOS); the deployment record says they were not checked"
     )]
     pub skip_listening_socket_check: bool,
+    #[arg(
+        long,
+        help = "The directory that holds each table's source file, for example /data/clickbench: it replaces {table_files_directory} in the system file's mounts; without it such a mount is left out"
+    )]
+    pub table_files_directory: Option<PathBuf>,
+}
+
+#[derive(clap::Parser, Debug)]
+pub struct InstallArgs {
+    #[arg(
+        help = "The system file, YAML, with a recipe (started_by: benchmark, or started_by: adapter)"
+    )]
+    pub system_file: PathBuf,
 }
 
 #[derive(clap::Parser, Debug)]
@@ -856,12 +1072,153 @@ pub struct StopArgs {
 }
 
 pub fn start_cmd(args: StartArgs) -> Result<()> {
-    let system = StartedSystem::read(&args.system_file)?;
-    system.start(SocketCheck::from_skip_flag(
+    stop_started_systems_when_interrupted();
+    let mut system = StartedSystem::read(&args.system_file)?;
+    system.table_files_directory = args
+        .table_files_directory
+        .map(std::path::absolute)
+        .transpose()?;
+    let started = system.start(SocketCheck::from_skip_flag(
         args.skip_listening_socket_check,
-    ))?;
+    ));
+    wait_when_interrupted();
+    started?;
+    system.keep_running();
     println!("{}", system.record_path.display());
     Ok(())
+}
+
+pub fn install_cmd(args: InstallArgs) -> Result<()> {
+    let system = StartedSystem::installed(&args.system_file, SystemFile::read(&args.system_file)?)?;
+    system.install()?;
+    if let Some(directory) = &system.file.install_directory {
+        println!("{}", directory.display());
+    }
+    Ok(())
+}
+
+pub fn stop_started_systems_when_interrupted() {
+    started::stop_when_interrupted();
+}
+
+pub fn wait_when_interrupted() {
+    started::wait_when_interrupted();
+}
+
+mod started {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Mutex, Once};
+
+    use super::StartedSystem;
+
+    static STARTED: Mutex<Vec<StartedSystem>> = Mutex::new(Vec::new());
+    static RECIPE: AtomicU32 = AtomicU32::new(0);
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+    static INSTALL: Once = Once::new();
+
+    pub(super) fn wait_when_interrupted() {
+        while INTERRUPTED.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    pub(super) fn recipe_running(id: u32) {
+        RECIPE.store(id, Ordering::SeqCst);
+    }
+
+    pub(super) fn add(system: &StartedSystem) {
+        let mut started = STARTED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !started.iter().any(|known| known.path == system.path) {
+            started.push(system.clone());
+        }
+    }
+
+    pub(super) fn remove(system: &StartedSystem) {
+        STARTED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|known| known.path != system.path);
+    }
+
+    fn stop_all(reason: &str) {
+        let started = std::mem::take(
+            &mut *STARTED
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for system in started.iter().rev() {
+            eprintln!("{reason}: stopping {}", system.path.display());
+            if let Err(error) = system
+                .run_recipe("down")
+                .and_then(|()| system.machine.remove_file(&system.record_path))
+            {
+                eprintln!("stopping {} failed: {error:#}", system.path.display());
+            }
+        }
+    }
+
+    pub(super) fn stop_when_interrupted() {
+        INSTALL.call_once(|| {
+            let previous_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                stop_all("panicked");
+                previous_hook(info);
+            }));
+            #[cfg(unix)]
+            wait_for_signals();
+        });
+    }
+
+    #[cfg(unix)]
+    static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+    #[cfg(unix)]
+    extern "C" fn on_signal(signal: libc::c_int) {
+        let byte = signal as u8;
+        unsafe {
+            libc::write(WAKE.load(Ordering::SeqCst), (&byte as *const u8).cast(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_signals() {
+        let mut ends = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
+            return;
+        }
+        for end in ends {
+            unsafe {
+                libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        WAKE.store(ends[1], Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let mut byte = 0u8;
+            while unsafe { libc::read(ends[0], (&mut byte as *mut u8).cast(), 1) } != 1 {}
+            let signal = libc::c_int::from(byte);
+            INTERRUPTED.store(true, Ordering::SeqCst);
+            let recipe = RECIPE.swap(0, Ordering::SeqCst);
+            if recipe != 0 {
+                unsafe {
+                    libc::kill(-(recipe as libc::pid_t), libc::SIGTERM);
+                }
+            }
+            stop_all("interrupted");
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+            std::process::exit(128 + signal);
+        });
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            unsafe {
+                libc::signal(signal, handler);
+            }
+        }
+    }
 }
 
 pub fn restart_cmd(args: StartArgs) -> Result<()> {
@@ -1041,7 +1398,7 @@ udp   UNCONN 0      0      127.0.0.53%lo:53         0.0.0.0:*    users:((\"syste
 tcp   LISTEN 0      4096       127.0.0.1:35133      0.0.0.0:*
 ";
         let ids: BTreeSet<u32> = [4242, 4243, 4244].into();
-        let sockets = listening_sockets(ss, &ids);
+        let sockets = listening_sockets(ss, &ids, &BTreeSet::new());
         assert_eq!(
             sockets,
             [
@@ -1058,6 +1415,20 @@ tcp   LISTEN 0      4096       127.0.0.1:35133      0.0.0.0:*
         assert!(address_allowed("10.0.0.2", "10.0.0.2"));
         assert!(!address_allowed("10.0.0.3", "10.0.0.2"));
         assert!(!address_allowed("*", "10.0.0.2"));
+        assert_eq!(
+            listening_sockets(ss, &BTreeSet::new(), &["35133".to_string()].into()),
+            [("127.0.0.1".to_string(), "35133".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_recipe_defines_a_verb_by_a_shell_function() {
+        let recipe = "up() {\n  :\n}\nfunction down {\n  :\n}\n  restart () { :; }\n# install() is not here\n";
+        assert!(defines_verb(recipe, "up"));
+        assert!(defines_verb(recipe, "down"));
+        assert!(defines_verb(recipe, "restart"));
+        assert!(!defines_verb(recipe, "install"));
+        assert!(!defines_verb("upgrade() { :; }", "up"));
     }
 
     #[test]

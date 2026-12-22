@@ -39,6 +39,10 @@ pub struct SystemFile {
     pub resources: Resources,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mounts: BTreeMap<String, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,9 +63,13 @@ pub struct Placement {
     pub ports: BTreeMap<String, u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<String>,
 }
 
 pub const LOCAL_MACHINE: &str = "local";
+pub const DEFAULT_INSTALL_ROOT: &str = "system-install";
+pub const INSTALL_DIRECTORY_PLACEHOLDER: &str = "{install_directory}";
 
 fn local_machine() -> String {
     LOCAL_MACHINE.to_string()
@@ -163,7 +171,27 @@ impl SystemFile {
     pub fn read(path: &Path) -> Result<SystemFile> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        SystemFile::parse(&text).with_context(|| format!("system file {}", path.display()))
+        let mut file =
+            SystemFile::parse(&text).with_context(|| format!("system file {}", path.display()))?;
+        if file.recipe.is_some() {
+            let directory = file.install_directory.take().unwrap_or_else(|| {
+                Path::new(DEFAULT_INSTALL_ROOT).join(
+                    path.file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            });
+            let local = file
+                .placement
+                .as_ref()
+                .is_none_or(|placement| placement.machine == LOCAL_MACHINE);
+            file.install_directory = Some(if local {
+                std::path::absolute(&directory)?
+            } else {
+                directory
+            });
+        }
+        Ok(file)
     }
 
     pub fn parse(text: &str) -> Result<SystemFile> {
@@ -194,18 +222,38 @@ impl SystemFile {
         }
         if file.started_by == StartedBy::Benchmark {
             file.check_started_by_benchmark()?;
-        } else if let Some(field) = [
-            ("version", !file.version.is_empty()),
-            ("recipe", file.recipe.is_some()),
-            ("flags", !file.flags.is_empty()),
-            ("placement", file.placement.is_some()),
-            ("resources", !file.resources.is_empty()),
-            ("mounts", !file.mounts.is_empty()),
-        ]
-        .into_iter()
-        .find_map(|(field, given)| given.then_some(field))
-        {
-            bail!("{field}: only a system the benchmark starts (started_by: benchmark) has it");
+        } else {
+            let started = [
+                ("flags", !file.flags.is_empty()),
+                ("placement", file.placement.is_some()),
+                ("resources", !file.resources.is_empty()),
+                ("mounts", !file.mounts.is_empty()),
+                ("settings", !file.settings.is_empty()),
+            ];
+            if let Some(field) = started
+                .into_iter()
+                .find_map(|(field, given)| given.then_some(field))
+            {
+                bail!("{field}: only a system the benchmark starts (started_by: benchmark) has it");
+            }
+            let installed = [
+                ("version", !file.version.is_empty()),
+                ("recipe", file.recipe.is_some()),
+                ("install_directory", file.install_directory.is_some()),
+            ];
+            if let Some(field) = installed
+                .into_iter()
+                .filter(|_| file.started_by == StartedBy::SomeoneElse)
+                .find_map(|(field, given)| given.then_some(field))
+            {
+                bail!("{field}: only a system the benchmark starts (started_by: benchmark) or one the adapter starts from what a recipe installs (started_by: adapter) has it");
+            }
+            if file.recipe.is_some() && file.version.is_empty() {
+                bail!("a system a recipe installs needs version: what its install verb installs, such as {{release: v1.3.1}}");
+            }
+            if file.recipe.is_none() && file.install_directory.is_some() {
+                bail!("install_directory: only a system a recipe installs has it");
+            }
         }
         Ok(file)
     }
@@ -246,6 +294,7 @@ impl SystemFile {
             ("version", self.version.keys().collect::<Vec<_>>()),
             ("placement.ports", placement.ports.keys().collect()),
             ("mounts", self.mounts.keys().collect()),
+            ("settings", self.settings.keys().collect()),
         ] {
             if let Some(name) = names.into_iter().find(|name| !setting_name(name)) {
                 bail!("{what}.{name}: a name is lowercase letters, digits and '_', as it names an environment variable of the recipe");
@@ -254,7 +303,30 @@ impl SystemFile {
         if let Some(flag) = self.flags.iter().find(|flag| flag.contains('\n')) {
             bail!("flags: {flag:?} holds a line break");
         }
+        for component in &placement.components {
+            if component.contains('\n') {
+                bail!("placement.components: {component:?} holds a line break");
+            }
+            if let Some(address) = component
+                .split_whitespace()
+                .find(|word| word.parse::<IpAddr>().is_ok() && !listen_address_allowed(word))
+            {
+                bail!(
+                    "placement.components: {component:?}: {address} is refused, every address a system the benchmark starts listens on is a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) one"
+                );
+            }
+        }
         Ok(())
+    }
+
+    pub fn component_addresses(&self) -> Vec<String> {
+        self.placement
+            .iter()
+            .flat_map(|placement| &placement.components)
+            .flat_map(|component| component.split_whitespace())
+            .filter(|word| word.parse::<IpAddr>().is_ok())
+            .map(String::from)
+            .collect()
     }
 
     pub fn check_cpu_and_memory_written(&self) -> Result<()> {
@@ -360,9 +432,16 @@ impl SystemFile {
         if let Some(key) = self.options.keys().find(|key| covered.contains(key)) {
             bail!("options.{key}: write it as the system file's reach or cpu_and_memory, or for a system the benchmark starts leave it to the deployment record");
         }
+        let install_directory = self
+            .install_directory
+            .as_ref()
+            .map(|directory| directory.display().to_string());
         arguments.extend(
             option_arguments(&self.adapter, &declared, &self.options, &|text| {
-                text.to_string()
+                match &install_directory {
+                    Some(directory) => text.replace(INSTALL_DIRECTORY_PLACEHOLDER, directory),
+                    None => text.to_string(),
+                }
             })
             .context("options")?,
         );
@@ -782,6 +861,47 @@ mod tests {
             error.contains("recipe: only a system the benchmark starts"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_system_the_adapter_starts_may_name_what_a_recipe_installs() {
+        let path = write(
+            "installed",
+            "adapter: duckdb\nstarted_by: adapter\nrecipe: systems/recipes/duckdb.sh\nversion: {release: v1.3.1}\noptions: {duckdb_program: \"{install_directory}/duckdb\"}\n",
+        );
+        let file = SystemFile::read(&path).unwrap();
+        let directory = std::path::absolute("system-install/system").unwrap();
+        assert_eq!(file.install_directory.as_deref(), Some(directory.as_path()));
+        let duckdb = registry::find::<OneShotQueries>("duckdb").unwrap();
+        assert_eq!(
+            file.arguments(duckdb, None).unwrap(),
+            [format!("--duckdb-program={}/duckdb", directory.display())]
+        );
+        for (text, refusal) in [
+            (
+                "adapter: duckdb\nstarted_by: adapter\nrecipe: systems/recipes/duckdb.sh\n",
+                "needs version",
+            ),
+            (
+                "adapter: duckdb\nstarted_by: adapter\ninstall_directory: /opt/duckdb\n",
+                "install_directory: only a system a recipe installs",
+            ),
+            (
+                "adapter: duckdb\nstarted_by: adapter\nsettings: {threads: \"2\"}\n",
+                "settings: only a system the benchmark starts",
+            ),
+            (
+                "adapter: clickhouse\nstarted_by: someone-else\nreach: {url: \"http://127.0.0.1:8123\"}\nversion: {release: v1}\n",
+                "version: only a system the benchmark starts (started_by: benchmark) or one the adapter starts",
+            ),
+            (
+                &format!("{VICTORIAMETRICS}settings: {{Task-Heap: 8g}}\n"),
+                "settings.Task-Heap",
+            ),
+        ] {
+            let error = SystemFile::parse(text).unwrap_err().to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
     }
 
     #[test]

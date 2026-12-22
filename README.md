@@ -85,9 +85,9 @@ What to expect: `runs/clickbench/one-shot-summary.md` (and `.csv`), one row per 
 Before the run:
 
 - **Get the data**: clone [ClickBench](https://github.com/ClickHouse/ClickBench), and download [`hits.parquet`](https://datasets.clickhouse.com/hits_compatible/athena/hits.parquet) (about 14 GB) into the data directory.
-- **Install DuckDB and PilotDB**: `scripts/install-duckdb.sh <dir>` puts `duckdb` in `<dir>`; put it on `PATH` or set `DUCKDB` to it. `scripts/install-pilotdb.sh <dir>` prints the `PILOTDB_PYTHON` to use. PilotDB also needs `libodbc.so.2` (Ubuntu: `apt install libodbc2`).
-- **Start ClickHouse**: a ClickHouse server whose `user_files_path` contains the data directory, since it loads `hits.parquet` with `file()`. Set `CLICKHOUSE_URL` if it does not listen on `http://127.0.0.1:8123`. (`scripts/extbench-up.sh clickhouse up` starts one in Docker, but does not mount the data directory, so it cannot read `hits.parquet`.)
-- **Druid and TimescaleDB, if measured**: `scripts/extbench-up-druid.sh up ...` or `scripts/extbench-up-timescaledb.sh up ...`, with `DATA_DIRECTORY` set to the data directory so the server can read `hits.parquet`.
+- **Install DuckDB and PilotDB**: `asapbench system-bench install systems/duckdb.yaml` puts `duckdb` in `<dir>`; put it on `PATH` or set `DUCKDB` to it. `asapbench system-bench install systems/pilotdb.yaml` prints the `PILOTDB_PYTHON` to use. PilotDB also needs `libodbc.so.2` (Ubuntu: `apt install libodbc2`).
+- **Start ClickHouse**: a ClickHouse server whose `user_files_path` contains the data directory, since it loads `hits.parquet` with `file()`. Set `CLICKHOUSE_URL` if it does not listen on `http://127.0.0.1:8123`. (`asapbench system-bench start systems/clickhouse.yaml` starts one in Docker, but does not mount the data directory, so it cannot read `hits.parquet`.)
+- **Druid and TimescaleDB, if measured**: `asapbench system-bench start systems/druid.yaml` or `asapbench system-bench start systems/timescaledb.yaml`, with `DATA_DIRECTORY` set to the data directory so the server can read `hits.parquet`.
 - **Point to `asapbench`**: put it on `PATH`, or set `ASAPBENCH` to it, as the command above does.
 - **Skip an engine**: set its variable empty, such as `CLICKHOUSE_URL=` or `PILOTDB_PYTHON=`. Druid and TimescaleDB run only when `DRUID_URL` or `POSTGRESQL_CONNECTION` is set.
 - **All options**: `asapbench system-bench run --help`. That script also runs any other workload file the same way.
@@ -100,7 +100,7 @@ The use-case study has five use cases. In each one, an application makes decisio
 python3 scripts/use_cases/run_use_case_on_systems.py 5 \
     --asapbench target/release/asapbench \
     --victoriametrics ~/victoriametrics/victoria-metrics-prod \
-    --backend-dir ~/asapquery-backend/target/release
+    --backend-dir system-install/asapquery-backend/target/release
 ```
 
 What to expect: one directory per arm under `target/grafana-data/on-systems/runs/` (use case 5 has 4 arms, one per error target), which the phase 3 Grafana dashboards read (`tools/grafana/run.sh --phase on-systems`). It also prints, per arm, how many queries the backend supports and how many failed. Use case 5 takes about 10 minutes.
@@ -110,7 +110,7 @@ Before the run:
 - **Build planeval**: the script uses `planeval` to compute the exact answers and score both systems. `cargo build --release -p aqpbm-cli --features planeval`.
 - **Download VictoriaMetrics v1.154.1**:
   `mkdir -p ~/victoriametrics && curl -L https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.154.1/victoria-metrics-linux-amd64-v1.154.1.tar.gz | tar xz -C ~/victoriametrics`
-- **Build ASAPQuery-backend**: `scripts/extbench-up-asapquery-backend.sh build ~/asapquery-backend` clones it at the pinned commit and builds it.
+- **Build ASAPQuery-backend**: `asapbench system-bench install systems/asapquery-backend.yaml` clones it at the pinned commit and builds it.
 - **No servers to start**: the script starts and stops both systems itself.
 - **All options**: `python3 scripts/use_cases/run_use_case_on_systems.py --help`.
 

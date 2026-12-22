@@ -1,4 +1,8 @@
 adapter: pilotdb
 started_by: adapter
+recipe: systems/recipes/pilotdb.sh
+version:
+  repository: https://github.com/uiuc-kang-lab/PilotDB
+  commit: d1210ce13bbacba7ee77faae4a9be07371ed208a
 options:
-  pilotdb_python: python3
+  pilotdb_python: "{install_directory}/venv/bin/python"

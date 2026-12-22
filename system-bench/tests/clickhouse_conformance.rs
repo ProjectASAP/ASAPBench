@@ -3,7 +3,7 @@
 //! `AQPBM_CLICKHOUSE_URL` to the server's HTTP interface,
 //! `AQPBM_SERVER_CGROUP_DIRECTORY` to its cgroup directory and, for a server
 //! on another host, `AQPBM_SERVER_SSH_HOST` to that host, e.g. a server
-//! started with `scripts/extbench-up.sh`). Each case installs a planner-written plan
+//! started with `asapbench system-bench start systems/clickhouse.yaml`). Each case installs a planner-written plan
 //! through the engine, ingests hand-made chunks and compares the answers
 //! with hand-computed ones: (a) rows to 1e-9 relative, (b) rows by the
 //! stated difference. Run with `--test-threads 1`: the cases share the

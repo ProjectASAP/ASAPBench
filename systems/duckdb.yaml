@@ -1,2 +1,10 @@
 adapter: duckdb
 started_by: adapter
+recipe: systems/recipes/duckdb.sh
+version:
+  release: v1.3.1
+  linux_amd64_sha256: aa61ab7e300759d7af30e19b9367d7df6297fbdb2f674c140ee80dcad08a3123
+  linux_arm64_sha256: b454f1561389adf302af2f5ddea9bc4917ca540d2c356b17061f8c987320999d
+  osx_universal_sha256: 3bab425d30f1b704a8f637eeee968405ecfeae56f7fc2e3a3bd46b6cd3f29ae1
+options:
+  duckdb_program: "{install_directory}/duckdb"
