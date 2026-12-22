@@ -10,7 +10,7 @@ use serde_json::json;
 #[command(next_line_help = true)]
 pub struct PrepareDataArgs {
     #[arg(long, help = "The workload spec whose data_files to prepare")]
-    pub spec: PathBuf,
+    pub workload: PathBuf,
     #[arg(
         long,
         env = "ASAP_DATASETS",
@@ -37,7 +37,7 @@ pub struct PrepareDataArgs {
         long,
         help = "Write the metric facts of the prepared data to this file: per metric its series, samples and sample rate"
     )]
-    pub facts_out: Option<PathBuf>,
+    pub facts_output: Option<PathBuf>,
     #[arg(
         long,
         requires = "facts_through_ms",
@@ -53,12 +53,12 @@ pub struct PrepareDataArgs {
 }
 
 pub fn run(args: PrepareDataArgs) -> Result<()> {
-    let text = std::fs::read_to_string(&args.spec)
-        .with_context(|| format!("reading {}", args.spec.display()))?;
-    let spec: WorkloadSpec =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", args.spec.display()))?;
+    let text = std::fs::read_to_string(&args.workload)
+        .with_context(|| format!("reading {}", args.workload.display()))?;
+    let spec: WorkloadSpec = serde_json::from_str(&text)
+        .with_context(|| format!("parsing {}", args.workload.display()))?;
     if spec.data_files.is_empty() {
-        bail!("{} lists no data_files", args.spec.display());
+        bail!("{} lists no data_files", args.workload.display());
     }
     let options = PrepareOptions {
         block_samples: args.block_samples,
@@ -71,7 +71,7 @@ pub fn run(args: PrepareDataArgs) -> Result<()> {
         .unwrap_or_else(|| prepared_root(&args.data_root));
     let set = PreparedSet::prepare(&spec.data_files, &args.data_root, &root, &options)?;
     let window = args.facts_after_ms.zip(args.facts_through_ms);
-    if let Some(path) = &args.facts_out {
+    if let Some(path) = &args.facts_output {
         let facts = set.metric_facts(window)?;
         std::fs::write(path, serde_json::to_string_pretty(&facts)?)
             .with_context(|| format!("writing {}", path.display()))?;

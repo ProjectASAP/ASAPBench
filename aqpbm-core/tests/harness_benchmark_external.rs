@@ -263,7 +263,7 @@ fn an_engine_run_record_without_harness_version_and_machine_reads() {
   "cpu_accounting": "CallingThread",
   "protocol": {"warmup_runs": 1, "measured_runs": 3, "max_core_busy_fraction": 1.0},
   "core": 0,
-  "args": ["approxbench", "benchmark-external", "run"]
+  "args": ["asapbench", "benchmark-external", "run"]
 }"#,
     )
     .unwrap();
@@ -943,7 +943,7 @@ fn variants_without_plans_and_variants_run_only_when_named() {
         write(&path, &text.replace('}', r#", "run_by_default": false}"#));
     }
     let error = run_fake(&lone, None).unwrap_err();
-    assert!(error.contains("--variant"), "{error}");
+    assert!(error.contains("--arm"), "{error}");
     assert_eq!(named.len(), 2);
     assert!(named.iter().all(|c| c.variant == "named"));
 

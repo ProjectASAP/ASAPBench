@@ -262,7 +262,7 @@ The stream is cut into intervals of `interval_rows` rows.
 `burst_intervals` of them are picked at random, and each picked interval gets extra rows resampled from its own rows.
 The base stream is kept as is, so a burst only adds rows.
 The same spec and seed always give the same stream.
-`approxbench sketchbench` sets it with `--burst-interval-rows`, `--burst-intervals` and `--burst-extra-fraction`.
+`asapbench sketch-bench run` sets it with `--burst-interval-rows`, `--burst-intervals` and `--burst-extra-fraction`.
 
 ## External datasets
 

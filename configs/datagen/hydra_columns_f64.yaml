@@ -2,8 +2,8 @@
 # whose item is a float: `hydra-kll` and `hydra-kll-cumulative-distribution`, which order their
 # values rather than count them.
 #
-#   approxbench sketchbench --variant hydra-kll --library asap_sketchlib \
-#     --spec configs/datagen/hydra_columns_f64.yaml \
+#   asapbench sketch-bench run --variant hydra-kll --library asap_sketchlib \
+#     --generated-table configs/datagen/hydra_columns_f64.yaml \
 #     --config "rows=3 cols=1024 cell_k=200" \
 #     --operations query --metrics accuracy
 #

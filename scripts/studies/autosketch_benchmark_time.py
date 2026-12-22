@@ -6,7 +6,7 @@ AutoSketch evaluates every configuration its search probes by running it on a
 benchmark workload and scoring its accuracy (NSDI '24, section 5.2 and
 Algorithm 4 line 5). This runs that benchmark for every distinct probed
 (sketch, config, data shape) in the `autosketch_vs_asap` results given:
-approxbench's accuracy run at N items (default 1e8, sketch-bench's benchmark
+asapbench's accuracy run at N items (default 1e8, sketch-bench's benchmark
 size) on the probe's data shape, including generating the data, the exact
 baseline and scoring, and times its wall clock. Each workload is then
 charged once per probed (metric, config), as AutoSketch benchmarks a config
@@ -14,7 +14,7 @@ on each metric's data, and its result file gets `benchmark_secs_measured`.
 Exact accumulators have one configuration and no accuracy to check, so they
 cost nothing here.
 
-Usage: scripts/studies/autosketch_benchmark_time.py --binary APPROXBENCH --out TIMES.json RESULT.json...
+Usage: scripts/studies/autosketch_benchmark_time.py --asapbench ASAPBENCH --out TIMES.json RESULT.json...
 """
 
 import argparse
@@ -34,7 +34,7 @@ COMPARATOR = {variant: comparator for _, variant, _, comparator, _ in SKETCHES}
 
 
 def config_string(sketch, params):
-    """The approxbench --config of a cost-table row's params."""
+    """The asapbench --config of a cost-table row's params."""
     params = dict(params)
     heap = params.pop("heap", None)
     parts = [f"{k}={v}" for k, v in sorted(params.items(), key=lambda kv: kv[0] != "rows")]
@@ -59,7 +59,7 @@ def bench_key(probe):
 
 def measure(binary, probe, n):
     sketch = current(probe["sketch"])
-    args = [binary, "sketchbench", "--variant", sketch, "--library", "asap_sketchlib",
+    args = [binary, "sketch-bench", "run", "--variant", sketch, "--library", "asap_sketchlib",
             "--config", config_string(sketch, probe["params"]),
             "--operations", "query", "--metrics", "accuracy",
             "--comparator", COMPARATOR[sketch], "--runs", "1", "--warmup-runs", "0",
@@ -72,7 +72,8 @@ def measure(binary, probe, n):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--binary", default="./target/release/approxbench")
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary; default $ASAPBENCH, else asapbench on PATH")
     parser.add_argument("--n", type=float, default=1e8)
     parser.add_argument("--out", required=True, help="per-benchmark wall times (JSON)")
     parser.add_argument("results", nargs="+")
@@ -93,7 +94,7 @@ def main():
         shape = probe["tail_index"] if probe["tail_index"] is not None else probe["zipf_s"]
         if shape is None or not math.isfinite(shape):
             sys.exit(f"probe {key} has no finite data shape")
-        times[key] = measure(args.binary, probe, args.n)
+        times[key] = measure(args.asapbench, probe, args.n)
         print(f"{times[key]:8.1f} s  {key}", file=sys.stderr)
         with open(args.out, "w") as f:
             json.dump({"n": args.n, "secs": times}, f, indent=1, sort_keys=True)

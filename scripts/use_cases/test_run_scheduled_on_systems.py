@@ -17,8 +17,8 @@ SPEC = {"name": "w", "start_ms": 0, "duration_ms": 10_000,
 
 
 def arguments(directory):
-    return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", raw_out=directory,
-                              data=directory, keep_data=True, approxbench="approxbench", data_root=directory,
+    return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", runs_root=directory,
+                              grafana_data=directory, keep_data=True, asapbench="asapbench", data_root=directory,
                               written_through="send-time", reference_requests=None,
                               query_data_age_bounds_ms=None, victoriametrics_deployment=None)
 
@@ -33,7 +33,7 @@ class RunScopeTest(unittest.TestCase):
 
             def run(cmd, env=None, capture=False):
                 if "describe-schedule" in cmd:
-                    out = cmd[cmd.index("--out") + 1]
+                    out = cmd[cmd.index("--output") + 1]
                     scheduled.write_json(out, described or {"queries": [], "requests": 3, "first_send_ms": 0,
                                                             "last_send_ms": 0})
                     return None

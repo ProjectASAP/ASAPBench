@@ -33,10 +33,10 @@ pub struct DeriveScheduleArgs {
     )]
     pub data_root: PathBuf,
     #[arg(long, help = "Write the query schedule here, as YAML")]
-    pub out: PathBuf,
+    pub output: PathBuf,
     #[arg(
         long,
-        help = "The name the query schedule carries; default the file name of --out without its extension"
+        help = "The name the query schedule carries; default the file name of --output without its extension"
     )]
     pub name: Option<String>,
     #[arg(
@@ -119,7 +119,7 @@ fn derive_and_check(args: &DeriveScheduleArgs) -> Result<serde_json::Value> {
     let queries = read_query_lines(&args.queries)?;
     let entries = read_requests(&args.requests)?;
     let name = args.name.clone().unwrap_or_else(|| {
-        args.out
+        args.output
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default()
@@ -163,9 +163,9 @@ fn derive_and_check(args: &DeriveScheduleArgs) -> Result<serde_json::Value> {
         }
     }
     let text = serde_norway::to_string(&schedule)?;
-    let temporary = write_temporary(&args.out, |out| Ok(out.write_all(text.as_bytes())?));
+    let temporary = write_temporary(&args.output, |out| Ok(out.write_all(text.as_bytes())?));
     match temporary {
-        Ok(temporary) => renames.push((temporary, args.out.clone())),
+        Ok(temporary) => renames.push((temporary, args.output.clone())),
         Err(error) => {
             for (temporary, _) in &renames {
                 let _ = std::fs::remove_file(temporary);
@@ -181,7 +181,7 @@ fn derive_and_check(args: &DeriveScheduleArgs) -> Result<serde_json::Value> {
         &ScheduleFiles {
             queries: None,
             requests: None,
-            query_schedule: Some(std::path::absolute(&args.out)?.display().to_string()),
+            query_schedule: Some(std::path::absolute(&args.output)?.display().to_string()),
             filter: Default::default(),
         },
         &args.data_root,
@@ -245,7 +245,7 @@ mod tests {
             queries: root.join("q.jsonl"),
             requests: root.join("r.jsonl"),
             data_root: root.to_path_buf(),
-            out: root.join("s.yaml"),
+            output: root.join("s.yaml"),
             name: None,
             non_repetitive_file: Some("more/requests.jsonl".into()),
             regular: RegularityChoice::Exact,

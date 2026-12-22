@@ -1,8 +1,8 @@
-//! `approxbench benchmark-external`: run one engine over a run directory, or join
-//! every engine run's cells into the report.
+//! `asapbench system-bench`: run one system over a run directory, or join
+//! every system run's cells into the report.
 //!
-//! Example: `approxbench benchmark-external run --run-directory R --engine fake`, then
-//! `approxbench benchmark-external report --run-directory R --truth fake/v1`.
+//! Example: `asapbench system-bench periodic-queries --run-directory R --system fake`, then
+//! `asapbench system-bench periodic-report --run-directory R --truth fake/v1`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -29,53 +29,23 @@ use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
 use aqpbm_core::harness::scheduled_run::check_write_batching;
 use aqpbm_core::harness::write_throughput::{run_write_throughput, WriteLoad};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use system_bench::registry::{
     self, OneShotQueries, PeriodicQueries, SystemOptions, WriteThroughput,
 };
-
-#[derive(Parser, Debug)]
-pub struct BenchmarkExternalArgs {
-    #[command(subcommand)]
-    pub command: BenchmarkExternalCmd,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum BenchmarkExternalCmd {
-    /// Run every (workload, variant) cell of the run directory on one engine.
-    Run(Box<RunArgs>),
-    /// Join every engine run's cells into summary.csv, summary.md, accuracy.csv and scores.csv.
-    Report(ReportArgs),
-    #[command(
-        about = "Load one engine through concurrent sample writers and append its acknowledged samples per second, CPU and memory to results/<engine>/write-throughput.jsonl"
-    )]
-    WriteThroughput(Box<WriteThroughputArgs>),
-    #[command(
-        about = "Run a workload's one-shot queries on one engine configuration and write results/<engine>/<workload>__<configuration>.one-shot.json"
-    )]
-    OneShotQueries(Box<OneShotQueriesArgs>),
-    #[command(
-        about = "Join the one-shot results into one-shot-summary.csv, one-shot-summary.md and one-shot-tables.csv"
-    )]
-    OneShotReport(OneShotReportArgs),
-    #[command(
-        about = "Compare two scheduled runs of one workload request by request: the reference's answers against the candidate's, and each side's failures"
-    )]
-    CompareScheduled(CompareScheduledArgs),
-}
 
 #[derive(Parser, Debug)]
 #[command(next_line_help = true)]
 pub struct CompareScheduledArgs {
     #[arg(
         long,
-        help = "The reference run's <workload>__<variant>.requests.jsonl.zst"
+        help = "The reference run's <workload>__<arm>.requests.jsonl.zst"
     )]
     pub reference: PathBuf,
     #[arg(
         long,
         required = true,
-        help = "The candidate run's <workload>__<variant>.requests.jsonl.zst; give it once per part when the candidate ran its queries in parts"
+        help = "The candidate run's <workload>__<arm>.requests.jsonl.zst; give it once per part when the candidate ran its queries in parts"
     )]
     pub candidate: Vec<PathBuf>,
     #[arg(
@@ -95,29 +65,29 @@ pub struct CompareScheduledArgs {
         long,
         help = "Directory that gets <name>.comparison.json, <name>.queries.json and <name>.compared.jsonl.zst"
     )]
-    pub out_directory: PathBuf,
+    pub output_directory: PathBuf,
     #[arg(long, help = "The name the written files start with")]
     pub name: String,
 }
 
 #[derive(Parser, Debug)]
-pub struct RunArgs {
-    /// The run directory: workloads/, plans/<variant>/, results/.
+pub struct PeriodicQueriesArgs {
+    /// The run directory: workloads/, plans/<arm>/, results/.
     #[arg(long)]
     pub run_directory: PathBuf,
-    /// The engine: `fake` (the harness's own fake engine), `clickhouse`,
+    /// The system: `fake` (the harness's own fake engine), `clickhouse`,
     /// `victoriametrics` or `asapquery-backend`.
     #[arg(long)]
-    pub engine: String,
-    /// Only these variants (repeatable); every variant under plans/ by default.
-    #[arg(long = "variant")]
-    pub variants: Vec<String>,
+    pub system: String,
+    /// Only these arms (repeatable); every arm under plans/ by default.
+    #[arg(long = "arm")]
+    pub arms: Vec<String>,
     /// The core the harness pins each step to.
     #[arg(long, default_value_t = 0)]
     pub core: usize,
     /// Runs discarded before measuring, per step.
     #[arg(long, default_value_t = Protocol::default().warmup_runs)]
-    pub warmup: u32,
+    pub warmup_runs: u32,
     /// Runs measured per step; odd.
     #[arg(long, default_value_t = Protocol::default().measured_runs)]
     pub runs: u32,
@@ -133,12 +103,12 @@ pub struct RunArgs {
     pub data_root: PathBuf,
     #[arg(
         long,
-        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+        help = "Directory that asapbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
     )]
     pub prepared_root: Option<PathBuf>,
     #[arg(
         long,
-        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+        help = "The --block-samples asapbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
     )]
     pub block_samples: Option<usize>,
     #[arg(
@@ -208,6 +178,11 @@ pub struct RunArgs {
         help = "A workload with a schedule: a network interface of this host, such as eth1, whose received and sent bytes are read from /proc/net/dev at the run's start and end, and every second with more than one sender (repeatable); omitted reads none"
     )]
     pub network_interfaces: Vec<String>,
+    #[arg(
+        long,
+        help = "The machine's memory type recorded in the result, for example Registered-DDR4; omitted: read from the EDAC DIMM types, else unknown-memory"
+    )]
+    pub memory_type: Option<String>,
     #[command(flatten)]
     pub systems: SystemOptions<PeriodicQueries>,
 }
@@ -223,11 +198,11 @@ pub enum WrittenThroughChoice {
 pub struct WriteThroughputArgs {
     #[arg(
         long,
-        help = "The run directory: the workload is read from its workloads/, and the result is appended to results/<engine>/write-throughput.jsonl"
+        help = "The run directory: the workload is read from its workloads/, and the result is appended to results/<system>/write-throughput.jsonl"
     )]
     pub run_directory: PathBuf,
-    #[arg(long, help = "The engine to load: asapquery-precompute-engine")]
-    pub engine: String,
+    #[arg(long, help = "The system to load: asapquery-precompute-engine")]
+    pub system: String,
     #[arg(
         long,
         help = "The workload whose series are written, by name: the run directory holds it as workloads/<name>.json"
@@ -283,6 +258,11 @@ pub struct WriteThroughputArgs {
         help = "A CPU frequency governor held on every CPU during the measurement and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
     )]
     pub cpu_frequency_governor: Option<String>,
+    #[arg(
+        long,
+        help = "The machine's memory type recorded in the result, for example Registered-DDR4; omitted: read from the EDAC DIMM types, else unknown-memory"
+    )]
+    pub memory_type: Option<String>,
     #[command(flatten)]
     pub systems: SystemOptions<WriteThroughput>,
 }
@@ -291,14 +271,14 @@ pub struct WriteThroughputArgs {
 pub struct OneShotQueriesArgs {
     #[arg(
         long,
-        help = "The run directory: the workload is read from its workloads/, and the result is written under results/<engine>/"
+        help = "The run directory: the workload is read from its workloads/, and the result is written under results/<system>/"
     )]
     pub run_directory: PathBuf,
     #[arg(
         long,
-        help = "The engine to run the queries on: duckdb, clickhouse, pilotdb, postgresql or druid"
+        help = "The system to run the queries on: duckdb, clickhouse, pilotdb, postgresql or druid"
     )]
-    pub engine: String,
+    pub system: String,
     #[arg(
         long,
         help = "The workload whose one-shot queries run, by name: the run directory holds it as workloads/<name>.json"
@@ -306,9 +286,9 @@ pub struct OneShotQueriesArgs {
     pub workload: String,
     #[arg(
         long,
-        help = "The name the result is written under, as results/<engine>/<workload>__<configuration>.one-shot.json, for example exact; letters, digits, '.', '-' and '_'"
+        help = "The name the result is written under, as results/<system>/<workload>__<arm>.one-shot.json, for example exact; letters, digits, '.', '-' and '_'"
     )]
-    pub configuration: String,
+    pub arm: String,
     #[arg(
         long = "query",
         help = "Run only the query with this id in the workload, for example q1 (repeatable); every query by default"
@@ -338,14 +318,19 @@ pub struct OneShotQueriesArgs {
     pub drop_caches_file: PathBuf,
     #[arg(
         long,
-        help = "The directory that holds each table's source file, named by the workload's file_name, for loading a table the engine does not hold yet, for example /data/clickbench"
+        help = "The directory that holds each table's source file, named by the workload's file_name, for loading a table the system does not hold yet, for example /data/clickbench"
     )]
-    pub data_directory: Option<PathBuf>,
+    pub table_files_directory: Option<PathBuf>,
     #[arg(
         long,
         help = "A CPU frequency governor held on every CPU during the run and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
     )]
     pub cpu_frequency_governor: Option<String>,
+    #[arg(
+        long,
+        help = "The machine's memory type recorded in the result, for example Registered-DDR4; omitted: read from the EDAC DIMM types, else unknown-memory"
+    )]
+    pub memory_type: Option<String>,
     #[command(flatten)]
     pub systems: SystemOptions<OneShotQueries>,
 }
@@ -361,12 +346,12 @@ pub struct OneShotReportArgs {
 }
 
 #[derive(Parser, Debug)]
-pub struct ReportArgs {
+pub struct PeriodicReportArgs {
     #[arg(long)]
     pub run_directory: PathBuf,
     /// What answers are compared with: `declared` (each query's declared
     /// statistic, computed from the workload's data) or the cells of
-    /// `<engine>/<variant>`.
+    /// `<system>/<arm>`.
     #[arg(long)]
     pub truth: String,
     #[arg(
@@ -378,59 +363,50 @@ pub struct ReportArgs {
     pub data_root: PathBuf,
     #[arg(
         long,
-        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+        help = "Directory that asapbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
     )]
     pub prepared_root: Option<PathBuf>,
     #[arg(
         long,
-        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+        help = "The --block-samples asapbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
     )]
     pub block_samples: Option<usize>,
 }
 
-pub fn run(args: BenchmarkExternalArgs) -> Result<()> {
-    match args.command {
-        BenchmarkExternalCmd::Run(args) => run_engine_cmd(*args),
-        BenchmarkExternalCmd::Report(args) => report_cmd(args),
-        BenchmarkExternalCmd::WriteThroughput(args) => write_throughput_cmd(*args),
-        BenchmarkExternalCmd::OneShotQueries(args) => one_shot_queries_cmd(*args),
-        BenchmarkExternalCmd::OneShotReport(args) => one_shot_report_cmd(args),
-        BenchmarkExternalCmd::CompareScheduled(args) => {
-            let comparison = match &args.not_answered {
-                Some(path) => {
-                    let text = std::fs::read_to_string(path)
-                        .with_context(|| format!("reading {}", path.display()))?;
-                    let not_answered: BTreeMap<String, String> = serde_json::from_str(&text)
-                        .with_context(|| format!("parsing {}", path.display()))?;
-                    aqpbm_core::harness::scheduled_compare::compare_scheduled_parts(
-                        &args.reference,
-                        &args.candidate,
-                        &not_answered,
-                        &args.query_data_age_bounds_ms,
-                        &args.out_directory,
-                        &args.name,
-                    )?
-                }
-                None => {
-                    let [candidate] = args.candidate.as_slice() else {
-                        bail!("several --candidate files are parts: say which queries no part answered with --not-answered");
-                    };
-                    aqpbm_core::harness::scheduled_compare::compare_scheduled(
-                        &args.reference,
-                        candidate,
-                        &args.query_data_age_bounds_ms,
-                        &args.out_directory,
-                        &args.name,
-                    )?
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&comparison)?);
-            Ok(())
+pub fn compare_scheduled_cmd(args: CompareScheduledArgs) -> Result<()> {
+    let comparison = match &args.not_answered {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let not_answered: BTreeMap<String, String> = serde_json::from_str(&text)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            aqpbm_core::harness::scheduled_compare::compare_scheduled_parts(
+                &args.reference,
+                &args.candidate,
+                &not_answered,
+                &args.query_data_age_bounds_ms,
+                &args.output_directory,
+                &args.name,
+            )?
         }
-    }
+        None => {
+            let [candidate] = args.candidate.as_slice() else {
+                bail!("several --candidate files are parts: say which queries no part answered with --not-answered");
+            };
+            aqpbm_core::harness::scheduled_compare::compare_scheduled(
+                &args.reference,
+                candidate,
+                &args.query_data_age_bounds_ms,
+                &args.output_directory,
+                &args.name,
+            )?
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&comparison)?);
+    Ok(())
 }
 
-fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
+pub fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
     let run_directory = RunDirectory::open(&args.run_directory)?;
     let mut workloads = workloads(&run_directory)?;
     let Some(workload) = workloads.remove(&args.workload) else {
@@ -440,10 +416,10 @@ fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
             workloads.keys().cloned().collect::<Vec<_>>().join(", ")
         );
     };
-    let Some(system) = registry::find::<OneShotQueries>(&args.engine) else {
+    let Some(system) = registry::find::<OneShotQueries>(&args.system) else {
         bail!(
-            "unknown engine '{}' for one-shot queries; known engines: {}",
-            args.engine,
+            "unknown system '{}' for one-shot queries; known systems: {}",
+            args.system,
             registry::names::<OneShotQueries>().join(", ")
         );
     };
@@ -455,9 +431,9 @@ fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
         query_variant: args.query_variant.clone(),
     };
     let setup = OneShotSetup {
-        configuration: &args.configuration,
+        configuration: &args.arm,
         schedule: &schedule,
-        data_directory: args.data_directory.as_deref(),
+        data_directory: args.table_files_directory.as_deref(),
         drop_caches: &args.drop_caches_file,
     };
     let cpu_root = std::path::Path::new(LINUX_CPU_ROOT);
@@ -470,7 +446,7 @@ fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
         held.restore_on_interrupt_or_panic();
     }
     let in_effect = governors(cpu_root).unwrap_or_default();
-    let machine = this_machine();
+    let machine = this_machine(args.memory_type.as_deref());
     let measured = run_one_shot_queries(engine.as_mut(), &workload, &setup, &mut |line| {
         eprintln!("{line}")
     });
@@ -488,7 +464,7 @@ fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
     Ok(())
 }
 
-fn one_shot_report_cmd(args: OneShotReportArgs) -> Result<()> {
+pub fn one_shot_report_cmd(args: OneShotReportArgs) -> Result<()> {
     let run_directory = RunDirectory::open(&args.run_directory)?;
     let results = run_directory.read_one_shot_results()?;
     let truth = args
@@ -510,11 +486,11 @@ fn one_shot_report_cmd(args: OneShotReportArgs) -> Result<()> {
     Ok(())
 }
 
-fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
-    let Some(system) = registry::find::<WriteThroughput>(&args.engine) else {
+pub fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
+    let Some(system) = registry::find::<WriteThroughput>(&args.system) else {
         bail!(
-            "unknown engine '{}' for write throughput; known engines: {}",
-            args.engine,
+            "unknown system '{}' for write throughput; known systems: {}",
+            args.system,
             registry::names::<WriteThroughput>().join(", ")
         );
     };
@@ -552,7 +528,7 @@ fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
         held.restore_on_interrupt_or_panic();
     }
     let in_effect = governors(cpu_root).unwrap_or_default();
-    let machine = this_machine();
+    let machine = this_machine(args.memory_type.as_deref());
     let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
     let measured = run_write_throughput(engine.as_ref(), &workload, &arm, &load, &clocks);
     let restored = held.map_or(Ok(()), HeldGovernor::restore);
@@ -569,7 +545,7 @@ fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
     Ok(())
 }
 
-fn scheduled_settings(args: &RunArgs) -> Result<ScheduledRunSettings> {
+fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSettings> {
     let settings = ScheduledRunSettings {
         written_through: match args.written_through {
             WrittenThroughChoice::SendTime => WrittenThrough::SendTime {
@@ -591,17 +567,17 @@ fn scheduled_settings(args: &RunArgs) -> Result<ScheduledRunSettings> {
     Ok(settings)
 }
 
-fn run_engine_cmd(args: RunArgs) -> Result<()> {
+pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
     let scheduled = scheduled_settings(&args)?;
     let protocol = Protocol {
-        warmup_runs: args.warmup,
+        warmup_runs: args.warmup_runs,
         measured_runs: args.runs,
         max_core_busy_fraction: args.max_core_busy,
     };
-    let Some(system) = registry::find::<PeriodicQueries>(&args.engine) else {
+    let Some(system) = registry::find::<PeriodicQueries>(&args.system) else {
         bail!(
-            "unknown engine '{}'; known engines: {}",
-            args.engine,
+            "unknown system '{}'; known systems: {}",
+            args.system,
             registry::names::<PeriodicQueries>().join(", ")
         );
     };
@@ -612,7 +588,7 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
     // harness core for an in-process engine.
     let mut probe = load_probe_for(&engine.cpu_accounting(), &ProcessCpuFiles::os())?;
     workloads(&run_directory)?;
-    let only = (!args.variants.is_empty()).then_some(args.variants.as_slice());
+    let only = (!args.arms.is_empty()).then_some(args.arms.as_slice());
     let cells = run_engine(
         &run_directory,
         engine.as_ref(),
@@ -629,7 +605,7 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
             clocks: &clocks,
             args: std::env::args().collect(),
             harness_version: system_bench::HARNESS_VERSION.to_string(),
-            machine: this_machine(),
+            machine: this_machine(args.memory_type.as_deref()),
             scheduled,
         },
     )?;
@@ -639,7 +615,7 @@ fn run_engine_cmd(args: RunArgs) -> Result<()> {
     Ok(())
 }
 
-fn report_cmd(args: ReportArgs) -> Result<()> {
+pub fn periodic_report_cmd(args: PeriodicReportArgs) -> Result<()> {
     let truth = ReportTruth::parse(&args.truth).map_err(anyhow::Error::msg)?;
     let run_directory = RunDirectory::open(&args.run_directory)?;
     if truth == ReportTruth::Declared {
@@ -655,8 +631,8 @@ fn report_cmd(args: ReportArgs) -> Result<()> {
     Ok(())
 }
 
-fn this_machine() -> Option<MachineDescription> {
-    system_bench::this_machine()
+fn this_machine(memory_type: Option<&str>) -> Option<MachineDescription> {
+    system_bench::this_machine(memory_type)
         .inspect_err(|error| eprintln!("the result records no machine description: {error}"))
         .ok()
 }
@@ -671,41 +647,34 @@ fn workloads(run_directory: &RunDirectory) -> Result<BTreeMap<String, WorkloadSp
 mod tests {
     use super::*;
 
-    fn parsed(arguments: &[&str]) -> Result<BenchmarkExternalArgs, clap::Error> {
-        BenchmarkExternalArgs::try_parse_from(
-            ["benchmark-external"].iter().chain(arguments).copied(),
-        )
-    }
-
-    fn run_args(arguments: &[&str]) -> RunArgs {
-        let mut all = vec!["run", "--run-directory", "r", "--engine", "fake"];
+    fn run_args(arguments: &[&str]) -> PeriodicQueriesArgs {
+        let mut all = vec![
+            "periodic-queries",
+            "--run-directory",
+            "r",
+            "--system",
+            "fake",
+        ];
         all.extend_from_slice(arguments);
-        match parsed(&all).unwrap().command {
-            BenchmarkExternalCmd::Run(args) => *args,
-            other => panic!("{other:?}"),
-        }
+        PeriodicQueriesArgs::try_parse_from(all).unwrap()
     }
 
     #[test]
     fn negative_milliseconds_parse_as_values() {
-        let command = parsed(&[
+        let args = CompareScheduledArgs::try_parse_from([
             "compare-scheduled",
             "--reference",
             "r",
             "--candidate",
             "c",
-            "--out-directory",
+            "--output-directory",
             "o",
             "--name",
             "n",
             "--query-data-age-bounds-ms",
             "-1000,0,1000",
         ])
-        .unwrap()
-        .command;
-        let BenchmarkExternalCmd::CompareScheduled(args) = command else {
-            panic!("{command:?}");
-        };
+        .unwrap();
         assert_eq!(args.query_data_age_bounds_ms, vec![-1000, 0, 1000]);
         let args = run_args(&["--written-through-lag-ms", "-1000"]);
         assert_eq!(args.written_through_lag_ms, -1000);

@@ -1,4 +1,4 @@
-use aqpbm_core::harness::machine::{MachineDescription, MachineError, MEMORY_TYPE_ENV};
+use aqpbm_core::harness::machine::{MachineDescription, MachineError};
 
 pub mod engines_external;
 #[cfg(feature = "planeval")]
@@ -8,6 +8,6 @@ pub mod registry;
 
 pub const HARNESS_VERSION: &str = env!("ASAPBENCH_HARNESS_VERSION");
 
-pub fn this_machine() -> Result<MachineDescription, MachineError> {
-    MachineDescription::detect(std::env::var(MEMORY_TYPE_ENV).ok().as_deref())
+pub fn this_machine(memory_type: Option<&str>) -> Result<MachineDescription, MachineError> {
+    MachineDescription::detect(memory_type)
 }

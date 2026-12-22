@@ -26,7 +26,7 @@ use usecase_study::score::{read_answers, score};
 )]
 struct Args {
     #[arg(long)]
-    spec: PathBuf,
+    workload: PathBuf,
 
     #[arg(
         long,
@@ -82,12 +82,12 @@ struct Args {
     data_root: PathBuf,
     #[arg(
         long,
-        help = "Directory that approxbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
+        help = "Directory that asapbench prepare-data wrote the data files' time-ordered copies to; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
     )]
     prepared_root: Option<PathBuf>,
     #[arg(
         long,
-        help = "The --block-samples approxbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
+        help = "The --block-samples asapbench prepare-data was given, so its copies are found rather than prepared again; default that command's default"
     )]
     block_samples: Option<usize>,
 
@@ -95,10 +95,10 @@ struct Args {
         long,
         help = "Also write every generated series to this file: one JSON line per series with its labels, sample times (ms) and values"
     )]
-    samples_out: Option<PathBuf>,
+    samples_output: Option<PathBuf>,
 
     #[arg(long)]
-    out: PathBuf,
+    output: PathBuf,
 
     #[arg(
         long,
@@ -126,6 +126,12 @@ struct Args {
         help = "A core busier than this fraction before an evaluation refuses it, after one marks it"
     )]
     max_core_busy: f64,
+
+    #[arg(
+        long,
+        help = "The machine's memory type recorded in the output, for example Registered-DDR4; omitted: read from the EDAC DIMM types, else unknown-memory"
+    )]
+    memory_type: Option<String>,
 }
 
 fn write_samples(path: &Path, series: &[Series]) -> Result<()> {
@@ -153,7 +159,7 @@ async fn main() -> Result<()> {
         max_core_busy_fraction: args.max_core_busy,
     };
     protocol.check_run_count()?;
-    let spec = read_workload(&args.spec)?;
+    let spec = read_workload(&args.workload)?;
     let arm = Arm {
         max_error: args.max_error,
         failure_probability: args.failure_probability,
@@ -177,7 +183,7 @@ async fn main() -> Result<()> {
         series.len(),
         generated.elapsed().as_secs_f64()
     );
-    if let Some(path) = &args.samples_out {
+    if let Some(path) = &args.samples_output {
         write_samples(path, &series)?;
     }
     if let Some(path) = &args.score_answers {
@@ -208,11 +214,11 @@ async fn main() -> Result<()> {
             entry["answers"] = serde_json::to_value(scored.answers)?;
             entry["computed_truth"] = serde_json::to_value(scored.computed_truth)?;
         }
-        std::fs::write(&args.out, serde_json::to_string(&document)?)
-            .with_context(|| format!("writing {}", args.out.display()))?;
+        std::fs::write(&args.output, serde_json::to_string(&document)?)
+            .with_context(|| format!("writing {}", args.output.display()))?;
         return Ok(());
     }
-    let machine = system_bench::this_machine()
+    let machine = system_bench::this_machine(args.memory_type.as_deref())
         .inspect_err(|error| eprintln!("the output records no machine description: {error}"))
         .ok();
     let mut queries = Vec::new();
@@ -320,7 +326,7 @@ async fn main() -> Result<()> {
         samples,
         queries,
     };
-    std::fs::write(&args.out, serde_json::to_string(&document)?)
-        .with_context(|| format!("writing {}", args.out.display()))?;
+    std::fs::write(&args.output, serde_json::to_string(&document)?)
+        .with_context(|| format!("writing {}", args.output.display()))?;
     Ok(())
 }

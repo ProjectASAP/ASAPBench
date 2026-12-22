@@ -8,8 +8,8 @@ root of the data tree with `--data-root` (default: `$ASAP_DATASETS`, else
 For example:
 
 ```sh
-approxbench sketchbench \
-  --workload-spec configs/workloads/google/task-usage-cpu.yaml \
+asapbench sketch-bench run \
+  --external-table configs/workloads/google/task-usage-cpu.yaml \
   --data-root <data-dir> \
   --variant count-min-sketch --library sketch_oxide --config 'rows=5 cols=2048' --dtype f64 \
   --metrics throughput --operations insert
@@ -25,14 +25,14 @@ driver. It invokes one benchmark process per window and appends JSONL records:
 
 ```sh
 python3 scripts/dataset_tools/run_external_sweep.py \
-  --workload-spec configs/workloads/google/task-usage-cpu.yaml \
+  --external-table configs/workloads/google/task-usage-cpu.yaml \
   --data-root <data-dir> \
   --start 1970-01-16T04:52:15Z --end 1970-01-16T05:52:15Z \
   -- --variant hyperloglog --library sketch_oxide --config lg_k=12 --dtype f64 \
      --metrics throughput --operations insert
 ```
 
-The sweep runs `approxbench` from `PATH`; `--binary` names another one.
+The sweep runs `asapbench` from `PATH`; `--asapbench` names another one.
 
 Keyed external workloads are intentionally separate from this first slice and
 are tracked in issue #122.

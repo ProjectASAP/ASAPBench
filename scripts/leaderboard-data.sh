@@ -29,7 +29,7 @@ An archive holds one directory:
   manifest.json                  when, from which ASAPBench commit, on which machine
   one-shot/<run>/                one-shot-summary.csv, one-shot-tables.csv, results/, workloads/,
                                  leaderboard.json
-  phase3/runs/                   index.json and one directory per use-case run
+  on-systems/runs/               index.json and one directory per use-case run
   spec/<directory>/              <arm>-summary.json files and leaderboard.json
 EOF
 }
@@ -93,8 +93,8 @@ case $action in
     done
     if [ -n "$use_cases" ]; then
       [ -f "$use_cases/index.json" ] || { echo "$use_cases has no index.json" >&2; exit 1; }
-      mkdir -p "$staging/$name/phase3"
-      cp -a "$use_cases" "$staging/$name/phase3/runs"
+      mkdir -p "$staging/$name/on-systems"
+      cp -a "$use_cases" "$staging/$name/on-systems/runs"
     fi
     for summary in ${spec[@]+"${spec[@]}"}; do
       case $summary in *-summary.json) ;; *) echo "$summary is not an <arm>-summary.json" >&2; exit 1 ;; esac
@@ -120,7 +120,7 @@ manifest = {
     "asapbench_commit": commit or None,
     "machines": [json.loads(m) for m in sorted(machines)],
     "one_shot_runs": sorted(os.listdir(os.path.join(root, "one-shot"))) if os.path.isdir(os.path.join(root, "one-shot")) else [],
-    "use_case_runs": os.path.isdir(os.path.join(root, "phase3", "runs")),
+    "use_case_runs": os.path.isdir(os.path.join(root, "on-systems", "runs")),
     "spec_directories": sorted(os.listdir(os.path.join(root, "spec"))) if os.path.isdir(os.path.join(root, "spec")) else [],
 }
 with open(os.path.join(root, "manifest.json"), "w") as file:
@@ -152,7 +152,7 @@ PY
     data=$(data_directory "$1")
     python3 "$repo/scripts/system-leaderboard-data.py" --data "$data" --format json \
       --output "$data/leaderboard/records.json"
-    GRAFANA_DATA_DIR=$data exec "$repo/tools/grafana/run.sh" --phase 3 --one-shot
+    GRAFANA_DATA_DIR=$data exec "$repo/tools/grafana/run.sh" --phase on-systems --one-shot
     ;;
   *)
     usage >&2; exit 2 ;;

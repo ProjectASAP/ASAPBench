@@ -4,7 +4,7 @@
 #
 # Loops exactly the param grid ASAPQuery's asap-planner-rs/src/optimizer/
 # constants.rs sweeps (CMS_DEPTHS x CMS_WIDTHS, HLL_PRECISIONS, KLL_KS), two
-# `sketchbench` invocations per grid point (cost, then accuracy — see `point`
+# `sketch-bench run` invocations per grid point (cost, then accuracy — see `point`
 # below for why they can't be one), against the specific (algorithm, impl)
 # pair each ASAPQuery accumulator actually deploys — not just any "asap_sketchlib" row
 # for the algorithm:
@@ -22,8 +22,8 @@
 # sketch-bench lookup (#524) — sketch-bench has no wrapper for it at all.
 #
 # Usage:
-#   scripts/sketch_runs/export_atomic_costs.sh             # build + run everything
-#   scripts/sketch_runs/export_atomic_costs.sh --no-build   # skip cargo build
+#   scripts/sketch_runs/export_atomic_costs.sh                          # asapbench from $ASAPBENCH, else PATH
+#   scripts/sketch_runs/export_atomic_costs.sh --asapbench <path>     # this asapbench
 #
 # Output: out/atomic_costs.json (the flat AtomicCostTable ASAPQuery loads),
 # plus out/atomic_costs_grid.jsonl (the flattened MergedRecord rows, kept for
@@ -33,10 +33,13 @@
 
 set -euo pipefail
 
-BUILD=1
-if [[ "${1:-}" == "--no-build" ]]; then
-    BUILD=0
+asapbench=${ASAPBENCH:-asapbench}
+if [[ "${1:-}" == "--asapbench" ]]; then
+    asapbench=$2
+    shift 2
 fi
+command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
+BINARY=$(command -v "$asapbench")
 
 OUT_DIR=out
 RAW_JSONL="$OUT_DIR/atomic_costs_raw.jsonl"
@@ -44,17 +47,6 @@ GRID_JSONL="$OUT_DIR/atomic_costs_grid.jsonl"
 TABLE_JSON="$OUT_DIR/atomic_costs.json"
 mkdir -p "$OUT_DIR"
 rm -f "$RAW_JSONL" "$GRID_JSONL"
-
-if [[ $BUILD -eq 1 ]]; then
-    echo "==> Building approxbench (release)..." >&2
-    cargo build -p aqpbm-cli --release
-fi
-
-BINARY=./target/release/approxbench
-if [[ ! -x "$BINARY" ]]; then
-    echo "ERROR: $BINARY not found. Run without --no-build." >&2
-    exit 1
-fi
 
 RUNS=5
 WARMUP=3
@@ -92,8 +84,8 @@ point() {
     local algorithm=$1 config=$2 comparator=$3
     echo "  $algorithm ($config)" >&2
     local data=(--dataset uniform --size "$SIZE" --cardinality "$CARDINALITY"
-        --dtype i64 --seed "$SEED" --report "$RAW_JSONL")
-    "$BINARY" sketchbench \
+        --dtype i64 --seed "$SEED" --output "$RAW_JSONL")
+    "$BINARY" sketch-bench run \
         --variant "$algorithm" \
         --library asap_sketchlib \
         --config "$config" \
@@ -103,7 +95,7 @@ point() {
         --runs "$RUNS" \
         --warmup-runs "$WARMUP" \
         "${data[@]}"
-    "$BINARY" sketchbench \
+    "$BINARY" sketch-bench run \
         --variant "$algorithm" \
         --library asap_sketchlib \
         --config "$config" \
@@ -133,13 +125,13 @@ for k in "${KLL_KS[@]}"; do
 done
 
 echo "==> Flattening cost + accuracy passes into one row per grid point..." >&2
-"$BINARY" flatten "$RAW_JSONL" --output "$GRID_JSONL"
+"$BINARY" sketch-bench flatten "$RAW_JSONL" --output "$GRID_JSONL"
 
 echo "==> Reducing to atomic-cost table..." >&2
 # Each row names its accuracy: the metric the saturation study records for
 # the variant (scripts/studies/study_saturation.py SKETCHES). A skipped row is a
 # failed measurement; fail rather than publish a short table.
-summary=$("$BINARY" atomic-costs "$GRID_JSONL" --output "$TABLE_JSON" \
+summary=$("$BINARY" sketch-bench atomic-costs "$GRID_JSONL" --output "$TABLE_JSON" \
     --accuracy-metric count-min-sketch-fastpath-vector2d=are_top100 \
     --accuracy-metric hyperloglog=relative_error \
     --accuracy-metric kll-percall=mean_rank_err \

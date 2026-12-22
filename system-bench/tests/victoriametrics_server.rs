@@ -347,7 +347,7 @@ fn one_arm_at_a_time_and_its_config_reaches_the_server() {
         .install(&workload(&texts, 10_000), &arm(&dir, &plan))
         .err()
         .expect("a second arm is refused");
-    assert!(error.0.contains("--warmup 0 --runs 1"), "{error}");
+    assert!(error.0.contains("--warmup-runs 0 --runs 1"), "{error}");
     drop(first);
     // Dropping the arm unloads its config and frees the engine; the next
     // install's config has another name.

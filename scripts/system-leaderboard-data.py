@@ -14,11 +14,11 @@ import leaderboard_catalog  # noqa: E402
 
 SCHEMA_VERSION = 3
 
-DESCRIPTION = "Write the system leaderboard's data files from saved approxbench benchmark-external outputs."
+DESCRIPTION = "Write the system leaderboard's data files from saved asapbench system-bench outputs."
 
 EPILOG = """\
 --data          a data directory as scripts/leaderboard-data.sh packs it: one-shot/<run>/ for each
-                one-shot run directory, phase3/runs/index.json for the use cases on systems and
+                one-shot run directory, on-systems/runs/index.json for the use cases on systems and
                 spec/<name>/ for each directory of --spec summaries
 --one-shot      a run directory of scripts/one-shot-workload.sh after one-shot-report: its
                 one-shot-summary.csv, one-shot-tables.csv and results/<engine>/*.one-shot.json
@@ -103,7 +103,7 @@ def one_shot(run_directory, query_sets):
     tables = os.path.join(run_directory, "one-shot-tables.csv")
     for path in (summary, tables):
         if not os.path.isfile(path):
-            sys.exit(f"no {path}; run approxbench benchmark-external one-shot-report first")
+            sys.exit(f"no {path}; run asapbench system-bench one-shot-report first")
     results = {}
     for path in sorted(glob.glob(os.path.join(run_directory, "results", "*", "*.one-shot.json"))):
         with open(path) as file:
@@ -540,7 +540,7 @@ def main():
     spec_summaries = list(args.spec_summary)
     for data in args.data:
         one_shot_runs += sorted(os.path.dirname(p) for p in glob.glob(os.path.join(data, "one-shot", "*", "one-shot-summary.csv")))
-        index = os.path.join(data, "phase3", "runs", "index.json")
+        index = os.path.join(data, "on-systems", "runs", "index.json")
         if os.path.isfile(index):
             periodic_indexes.append(index)
         spec_summaries += sorted(glob.glob(os.path.join(data, "spec", "*", "*-summary.json")))

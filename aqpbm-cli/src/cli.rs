@@ -16,7 +16,7 @@ use crate::prepare_data_cmd;
 // `max_term_width` is pinned so `--help` renders identically under any
 // terminal.
 #[command(
-    name = "approxbench",
+    name = "asapbench",
     version,
     about = "Approximate query processing benchmark suite",
     max_term_width = 96
@@ -29,8 +29,27 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Cmd {
+    #[command(
+        subcommand,
+        about = "Sketch level: measure one sketch implementation, list them, or reduce their records"
+    )]
+    SketchBench(SketchBenchCmd),
+    #[command(
+        subcommand,
+        about = "System level: run a workload on one system, report the runs, and prepare workloads"
+    )]
+    SystemBench(SystemBenchCmd),
+}
+
+#[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum SketchBenchCmd {
     /// Measure one target of the sketch bundle.
-    Sketchbench(SketchbenchArgs),
+    Run(SketchbenchArgs),
+    #[command(
+        about = "Print every (variant, library) pair this bundle offers, grouped by the algorithm they share knobs with; measures nothing"
+    )]
+    List,
     /// Reduce a `--flat` JSONL stream to ASAPQuery's atomic-cost table.
     AtomicCosts(atomic_costs_cmd::AtomicCostsArgs),
     /// Group raw (non-`--flat`) JSONL by (sketch, impl, sketch_config,
@@ -38,8 +57,30 @@ pub enum Cmd {
     /// records that came from several invocations of the same cell rather
     /// than one.
     Flatten(flatten_cmd::FlattenArgs),
-    /// Run one engine of a comparison over a run directory, or report all engine runs.
-    BenchmarkExternal(benchmark_external_cmd::BenchmarkExternalArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SystemBenchCmd {
+    /// Run every (workload, arm) cell of the run directory on one system.
+    PeriodicQueries(Box<benchmark_external_cmd::PeriodicQueriesArgs>),
+    /// Join every system run's cells into summary.csv, summary.md, accuracy.csv and scores.csv.
+    PeriodicReport(benchmark_external_cmd::PeriodicReportArgs),
+    #[command(
+        about = "Run a workload's one-shot queries on one system arm and write results/<system>/<workload>__<arm>.one-shot.json"
+    )]
+    OneShotQueries(Box<benchmark_external_cmd::OneShotQueriesArgs>),
+    #[command(
+        about = "Join the one-shot results into one-shot-summary.csv, one-shot-summary.md and one-shot-tables.csv"
+    )]
+    OneShotReport(benchmark_external_cmd::OneShotReportArgs),
+    #[command(
+        about = "Load one system through concurrent sample writers and append its acknowledged samples per second, CPU and memory to results/<system>/write-throughput.jsonl"
+    )]
+    WriteThroughput(Box<benchmark_external_cmd::WriteThroughputArgs>),
+    #[command(
+        about = "Compare two scheduled runs of one workload request by request: the reference's answers against the candidate's, and each side's failures"
+    )]
+    CompareScheduled(benchmark_external_cmd::CompareScheduledArgs),
     #[command(
         about = "Prepare a workload's data files once: a time-ordered copy beside the data, and optionally its metric facts"
     )]
@@ -55,39 +96,27 @@ pub enum Cmd {
 }
 
 /// One target of the sketch bundle: one variant, one library, one construction
-/// point, one dataset. `--list-impls` is the one mode that measures nothing.
+/// point, one dataset.
 // `help` is declared by hand at the end so its block lands last, as the reference has it.
 #[derive(Parser, Debug)]
 #[command(
     disable_help_flag = true,
-    override_usage = "approxbench sketchbench [OPTIONS] --variant <VARIANT> --library <LIBRARY>\n       approxbench sketchbench --list-impls"
+    override_usage = "asapbench sketch-bench run [OPTIONS] --variant <VARIANT> --library <LIBRARY>"
 )]
 pub struct SketchbenchArgs {
     /// Accumulator variant, structural detail included: `count-min-sketch` and
     /// `count-min-sketch-fastpath-vector2d` are two of them, because a different hash
     /// strategy gives different estimates. Matched exactly, since one
-    /// invocation measures one target. `--list-impls` prints every
+    /// invocation measures one target. `sketch-bench list` prints every
     /// (variant, library) pair, grouped by the algorithm they share knobs with.
-    #[arg(
-        long,
-        required_unless_present = "list_impls",
-        help_heading = "Identity"
-    )]
+    #[arg(long, required = true, help_heading = "Identity")]
     pub variant: Option<String>,
     /// Implementing library, and only that: `sketch_oxide`, `datasketches`, `asap_sketchlib` or
-    /// `polars`. `--list-impls` shows which the variant offers. One
+    /// `polars`. `sketch-bench list` shows which the variant offers. One
     /// invocation measures one (library, config) point; to race several, invoke
     /// once per library.
-    #[arg(
-        long = "library",
-        required_unless_present = "list_impls",
-        help_heading = "Identity"
-    )]
+    #[arg(long = "library", required = true, help_heading = "Identity")]
     pub library: Option<String>,
-    /// Print every (variant, library) pair this bundle offers, then exit.
-    /// Measures nothing and writes no record, so it ignores every other option.
-    #[arg(long, help_heading = "Identity")]
-    pub list_impls: bool,
 
     /// Construction config for this run: `'k1=v1 k2=v2'`, one value per key.
     /// A comma list is an error: one invocation is one point, never a series.
@@ -103,30 +132,30 @@ pub struct SketchbenchArgs {
     /// `configs/datagen/`). Wins over the inline options.
     /// A *list* of specs is a multi-column stream, which only `hydra-*` targets take.
     #[arg(long, help_heading = "Dataset")]
-    pub spec: Option<String>,
-    /// Inline shape: "uniform", "zipf" or "pareto". Ignored when `--spec` is
-    /// set. Required unless `--spec` or `--list-impls` is given: a run either
+    pub generated_table: Option<String>,
+    /// Inline shape: "uniform", "zipf" or "pareto". Ignored when `--generated-table` is
+    /// set. Required unless `--generated-table` or `--external-table` is given: a run either
     /// names its shape or names its file, never falls back to one unasked.
     #[arg(
         long,
-        required_unless_present_any = ["list_impls", "spec", "workload_spec"],
+        required_unless_present_any = ["generated_table", "external_table"],
         help_heading = "Dataset"
     )]
     pub dataset: Option<String>,
-    /// Number of items in the dataset. Required unless `--spec` or
-    /// `--list-impls` is given.
+    /// Number of items in the dataset. Required unless `--generated-table` or
+    /// `--external-table` is given.
     #[arg(
         long,
-        required_unless_present_any = ["list_impls", "spec", "workload_spec"],
+        required_unless_present_any = ["generated_table", "external_table"],
         help_heading = "Dataset"
     )]
     pub size: Option<usize>,
     /// Cardinality (uniform: max key; zipf: key-space size; pareto: ignored,
     /// it is unbounded). Required unless
-    /// `--spec` or `--list-impls` is given.
+    /// `--generated-table` or `--external-table` is given.
     #[arg(
         long,
-        required_unless_present_any = ["list_impls", "spec", "workload_spec"],
+        required_unless_present_any = ["generated_table", "external_table"],
         help_heading = "Dataset"
     )]
     pub cardinality: Option<u64>,
@@ -143,16 +172,16 @@ pub struct SketchbenchArgs {
     pub pareto_scale: f64,
     /// Item type the value column is generated at: `i64`, `u64`, `f64` or
     /// `string`
-    /// Required unless `--list-impls` is given: read regardless of `--spec`.
+    /// Required unless `--external-table` is given: read regardless of `--generated-table`.
     #[arg(
         long,
-        required_unless_present_any = ["list_impls", "workload_spec"],
+        required_unless_present = "external_table",
         help_heading = "Dataset"
     )]
     pub dtype: Option<String>,
     /// Alphabet for generated string keys, for the targets whose wrappers take
     /// text. Character order is the digit order of the positional encoding, so
-    /// a rank always renders the same key. Overridden by `--spec`'s own
+    /// a rank always renders the same key. Overridden by `--generated-table`'s own
     /// `string:` block.
     #[arg(
         long,
@@ -190,9 +219,9 @@ pub struct SketchbenchArgs {
 
     /// YAML/JSON external workload selection. The dataset path inside the
     /// spec is resolved relative to --data-root.
-    #[arg(long, conflicts_with = "spec", help_heading = "Dataset")]
-    pub workload_spec: Option<String>,
-    /// Root directory for logical paths named by --workload-spec.
+    #[arg(long, conflicts_with = "generated_table", help_heading = "Dataset")]
+    pub external_table: Option<String>,
+    /// Root directory for logical paths named by --external-table.
     #[arg(
         long,
         env = "ASAP_DATASETS",
@@ -216,6 +245,13 @@ pub struct SketchbenchArgs {
     /// cache measure the wrong thing.
     #[arg(long, default_value_t = 3, help_heading = "Repetition")]
     pub warmup_runs: usize,
+    #[arg(
+        long,
+        default_value_t = 10,
+        help_heading = "Repetition",
+        help = "Seconds of CPU work before the first measured run, once per process, so the CPU frequency has risen when timing starts; a run whose only metric is accuracy does none"
+    )]
+    pub cpu_warmup_seconds: u64,
     #[arg(
         long,
         help_heading = "Repetition",
@@ -272,11 +308,7 @@ pub struct SketchbenchArgs {
     /// measured. Crossed with `--operations` to give the measurements this run
     /// takes; cpu and memory attach to every one instead of forming their own.
     /// Required: nothing is measured that was not asked for.
-    #[arg(
-        long,
-        required_unless_present = "list_impls",
-        help_heading = "Measurement content"
-    )]
+    #[arg(long, required = true, help_heading = "Measurement content")]
     pub metrics: Option<String>,
     /// Which comparator scores this target, by name. A target admits only the
     /// comparators its capabilities can answer, and the registry is what lists
@@ -294,11 +326,7 @@ pub struct SketchbenchArgs {
     /// measured over. Required, like `--metrics`: a pair nothing measures is
     /// refused by name, so a request states which measurements it wants rather than
     /// inheriting a guess.
-    #[arg(
-        long,
-        required_unless_present = "list_impls",
-        help_heading = "Measurement content"
-    )]
+    #[arg(long, required = true, help_heading = "Measurement content")]
     pub operations: Option<String>,
     /// How many shards the merge operation folds. A knob, never a selector:
     /// measuring merge is asked for with `--operations merge`. With
@@ -333,7 +361,7 @@ pub struct SketchbenchArgs {
 
     /// Path to append JSONL records to. `-` or omitted sends them to stdout.
     #[arg(long, help_heading = "Output")]
-    pub report: Option<String>,
+    pub output: Option<String>,
     /// Write a subpopulation row's per-group errors to this CSV, one row per group:
     /// `group_key,n_q,error,d_q,l2_q` (`n_q` is the group's record count, `error` the
     /// row's own metric, empty for a group that cannot be scored, such as one
@@ -341,7 +369,7 @@ pub struct SketchbenchArgs {
     /// `err_*` fields summarise the scored rows. Takes exactly one accuracy
     /// measurement: query or merge.
     #[arg(long, help_heading = "Output")]
-    pub per_group_out: Option<String>,
+    pub per_group_output: Option<String>,
     /// Write one line for the whole invocation instead of one per measurement,
     /// folding its records into a single flattened row: one slot per operation,
     /// one field per metric. One record per measurement is the default; this is the

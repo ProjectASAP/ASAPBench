@@ -16,13 +16,13 @@ ASAPBench has five interfaces. Two are for extending it, two for running it, and
 
 | Interface | Who uses it | What goes in | What comes out | Is the output format versioned? |
 |---|---|---|---|---|
-| **Adding a sketch** | whoever adds a sketch library | a registry entry and wrapper functions, in the crate `sketch-bench` | the sketch can be measured with `approxbench sketchbench`, which writes one JSON line per command | yes: each line has `schema_version`, now 5 |
-| **Adding a system** | whoever adds a database or query engine | an adapter and an entry in the system registry, in the crate `system-bench` | the system can be measured with `approxbench benchmark-external` | not applicable; a change to the adapter traits means every adapter must change |
-| **Running one system** (`approxbench benchmark-external`) | whoever measures systems | a run directory with workload files (and plans, for periodic queries), and the command line | each system's results in the run directory, and reports that put the systems side by side | no format version. The files record which ASAPBench build wrote them (`harness_version`) |
+| **Adding a sketch** | whoever adds a sketch library | a registry entry and wrapper functions, in the crate `sketch-bench` | the sketch can be measured with `asapbench sketch-bench run`, which writes one JSON line per command | yes: each line has `schema_version`, now 5 |
+| **Adding a system** | whoever adds a database or query engine | an adapter and an entry in the system registry, in the crate `system-bench` | the system can be measured with `asapbench system-bench` | not applicable; a change to the adapter traits means every adapter must change |
+| **Running one system** (`asapbench system-bench`) | whoever measures systems | a run directory with workload files (and plans, for periodic queries), and the command line | each system's results in the run directory, and reports that put the systems side by side | no format version. The files record which ASAPBench build wrote them (`harness_version`) |
 | **Running a use case** (`scripts/use_cases/run_use_case_on_systems.py`) | whoever compares two systems on an application | a use case number and an arm name | each system's run directory, plus the answers scored against the reference system and the use case's rules | the scored rows: yes, `schema_version`, now 1. The run index: no |
 | **Calling ASAPBench from code** | another crate, for example ASAPPlanner | calls to the public modules of `aqpbm-core` | the same results, in memory | no |
 
-The use-case script is built on `approxbench`. It plans the queries, starts both systems, runs `approxbench benchmark-external run` once for each system, and then scores the answers with the use case's rules. The example in [Running the benchmark](#running-the-benchmark) uses it.
+The use-case script is built on `asapbench`. It plans the queries, starts both systems, runs `asapbench system-bench periodic-queries` once for each system, and then scores the answers with the use case's rules. The example in [Running the benchmark](#running-the-benchmark) uses it.
 
 Some arms come with a plan file, written by a planner such as ASAPPlanner, that says which sketches each query uses. ASAPBench does not read plan files; it only gives their path to the adapter.
 
@@ -40,13 +40,13 @@ Some arms come with a plan file, written by a planner such as ASAPPlanner, that 
 | Term | Meaning |
 |---|---|
 | harness | the part of ASAPBench that calls the code under test, times each call and writes the results. It lives in the crate `aqpbm-core` |
-| `approxbench` | the command-line program |
-| system | a database or query engine measured at system level. The code calls it an engine: `EngineUnderTest`, `--engine` |
+| `asapbench` | the command-line program |
+| system | a database or query engine measured at system level. The code calls it an engine: `EngineUnderTest`, `--system` |
 | adapter | the code that connects one system to the harness. Adapters live in `system-bench/src/engines_external/` |
 | system registry | the list of systems the command line knows: `SYSTEMS` in `system-bench/src/registry.rs` |
 | sample | one value of one time series at one time, for example the latency of one request |
 | workload | some queries plus the data they run over |
-| arm | one way to run a workload on a system: same data and queries, different setup, for example with or without sketches. On the command line, an arm of periodic queries is chosen with `--variant` and lives in `plans/<variant>/`; an arm of one-shot queries is chosen with `--configuration` |
+| arm | one way to run a workload on a system: same data and queries, different setup, for example with or without sketches. On the command line, an arm of periodic queries is chosen with `--arm` and lives in `plans/<variant>/`; an arm of one-shot queries is chosen with `--arm` |
 | planner | a program that decides which sketches answer which queries, for example ASAPPlanner or the planner inside ASAPQuery-backend. Its decision is the plan |
 | reference system, candidate | in a use case, the reference system's answers are taken as correct, for example VictoriaMetrics, which keeps every sample. The candidate is the system compared with it, for example ASAPQuery-backend |
 | query variant | another wording of a one-shot query. For example, the `approximate` variant uses an approximate SQL function such as `approx_count_distinct` instead of `COUNT(DISTINCT ...)` |
@@ -136,13 +136,13 @@ Two rules: all the sketches of a merge are built with the same parameters, and a
 
 1. Write the wrapper functions, and the function that links them to the registry entry, in `sketch-bench/src/rows/`.
 2. Add a `SketchId` to `REGISTRY` in `sketch-bench/src/registry.rs`.
-3. Run `approxbench sketchbench --list-impls` and check that the new sketch is listed. Then measure each operation once.
+3. Run `asapbench sketch-bench list` and check that the new sketch is listed. Then measure each operation once.
 
 ## Adding a system
 
 ### Which system does what
 
-| System (`--engine`) | Periodic queries | One-shot queries | Write throughput |
+| System (`--system`) | Periodic queries | One-shot queries | Write throughput |
 |---|---|---|---|
 | `fake` (a fake system for tests) | yes | — | — |
 | `clickhouse` | yes | yes | — |
@@ -410,8 +410,8 @@ pub struct SqlDialect(String); // "DuckDb", "ClickHouse", "PostgreSql", "Druid",
 
 There are two ways in:
 
-- `approxbench benchmark-external` measures one system over a run directory and writes its results there. You prepare the run directory yourself or with a script. Then `report` or `one-shot-report` puts the systems' results side by side.
-- `scripts/use_cases/run_use_case_on_systems.py` runs a whole use case on two systems. It prepares the run directories, calls `approxbench benchmark-external run` for each system, and scores the answers with the use case's rules. Its outputs are described under [Outputs of the use-case script](#outputs-of-the-use-case-script).
+- `asapbench system-bench` measures one system over a run directory and writes its results there. You prepare the run directory yourself or with a script. Then `report` or `one-shot-report` puts the systems' results side by side.
+- `scripts/use_cases/run_use_case_on_systems.py` runs a whole use case on two systems. It prepares the run directories, calls `asapbench system-bench periodic-queries` for each system, and scores the answers with the use case's rules. Its outputs are described under [Outputs of the use-case script](#outputs-of-the-use-case-script).
 
 ### Example: ASAPQuery-backend against VictoriaMetrics (preliminary)
 
@@ -458,11 +458,11 @@ python3 scripts/use_cases/run_use_case_on_systems.py 5 --arm noraw-ignore-eps0.0
 The first command builds ASAPQuery-backend. The second plans the queries with ASAPQuery-backend's planner (its `control_plane` program), starts each system as its own process, and writes a run directory for each system. The arm's `plans/<variant>/variant.json` is `{"substitutions_allowed": true, "plans": false}`: ASAPQuery-backend already got its plan when it started. Then the script calls, for each system:
 
 ```sh
-approxbench benchmark-external run --run-directory <dir> --engine victoriametrics \
-    --victoriametrics-url http://127.0.0.1:<port> --warmup 0 --runs 1 --max-core-busy 0.1 \
+asapbench system-bench periodic-queries --run-directory <dir> --system victoriametrics \
+    --victoriametrics-url http://127.0.0.1:<port> --warmup-runs 0 --runs 1 --max-core-busy 0.1 \
     --data-root <data-root> --server-cgroup-directory <cgroup>
-approxbench benchmark-external run --run-directory <dir> --engine asapquery-backend \
-    --asapquery-backend-url http://127.0.0.1:<port> --warmup 0 --runs 1 --max-core-busy 0.1 \
+asapbench system-bench periodic-queries --run-directory <dir> --system asapquery-backend \
+    --asapquery-backend-url http://127.0.0.1:<port> --warmup-runs 0 --runs 1 --max-core-busy 0.1 \
     --data-root <data-root> --server-cgroup-directory <cgroup>
 ```
 
@@ -515,33 +515,33 @@ Each command runs one system over a run directory. The report commands then put 
 
 ```sh
 # periodic queries
-approxbench benchmark-external run    --run-directory <dir> --engine <system> [--variant <arm>] \
-    [--core 0] [--warmup 1] [--runs 5] [--max-core-busy 0.10] [--data-root <dir>] [system options]
-approxbench benchmark-external report --run-directory <dir> --truth <system>/<arm>|declared [--data-root <dir>]
+asapbench system-bench periodic-queries    --run-directory <dir> --system <system> [--arm <arm>] \
+    [--core 0] [--warmup-runs 1] [--runs 5] [--max-core-busy 0.10] [--data-root <dir>] [system options]
+asapbench system-bench periodic-report --run-directory <dir> --truth <system>/<arm>|declared [--data-root <dir>]
 
 # one-shot queries
-approxbench benchmark-external one-shot-queries --run-directory <dir> --engine <system> \
-    --workload <name> --configuration <arm> [--query <id>]... [--query-variant <name>] [--runs 3] \
-    [--cold-first-run] [--data-directory <dir>] [system options]
-approxbench benchmark-external one-shot-report --run-directory <dir> [--truth <system>/<arm>] [--baseline <system>/<arm>]...
+asapbench system-bench one-shot-queries --run-directory <dir> --system <system> \
+    --workload <name> --arm <arm> [--query <id>]... [--query-variant <name>] [--runs 3] \
+    [--cold-first-run] [--table-files-directory <dir>] [system options]
+asapbench system-bench one-shot-report --run-directory <dir> [--truth <system>/<arm>] [--baseline <system>/<arm>]...
 
 # write throughput
-approxbench benchmark-external write-throughput --run-directory <dir> --engine <system> --workload <name> [--arm write-only] \
+asapbench system-bench write-throughput --run-directory <dir> --system <system> --workload <name> [--arm write-only] \
     --writers <n> --max-event-time-lead-ms <ms> [--samples-per-request 2000] [--target-samples-per-second <n>] \
     [--warmup-seconds 15] [--measure-seconds 30] [system options]
 
 # sketch level: one sketch, its parameters, the data, the operations and what to measure
-approxbench sketchbench --variant <variant> --library <library> --config '<parameters>' \
+asapbench sketch-bench run --variant <variant> --library <library> --config '<parameters>' \
     --dataset <dataset> --size <items> --cardinality <distinct items> --dtype <item type> \
     --operations <insert,query,merge,prepare> --metrics <throughput,latency,accuracy> \
-    --report <file>.jsonl
+    --output <file>.jsonl
 ```
 
-`--truth declared` scores against exact answers computed from each query's `truth`. `approxbench benchmark-external <command> --engine <system> --help` lists the system's own options, for example `--server-cgroup-directory`, `--victoriametrics-url`, `--asapquery-backend-url` and `--duckdb-program`.
+`--truth declared` scores against exact answers computed from each query's `truth`. `asapbench system-bench <command> --system <system> --help` lists the system's own options, for example `--server-cgroup-directory`, `--victoriametrics-url`, `--asapquery-backend-url` and `--duckdb-program`.
 
-### Outputs of `approxbench`
+### Outputs of `asapbench`
 
-At system level, `approxbench` writes into the run directory:
+At system level, `asapbench` writes into the run directory:
 
 ```
 <run directory>/
@@ -576,11 +576,11 @@ A one-shot result holds, for each table, its number of rows, whether this run lo
 
 A write-throughput line holds the number of writers, the request size and the target rate, the samples per second the system accepted, the CPU used by the system and by the harness, and the system's memory afterwards.
 
-At sketch level, `approxbench sketchbench` writes one JSON line per command to the `--report` file: which sketch (`sketch`, `algorithm`, `impl`), its parameters (`sketch_config`), the data (`workload`), the number of repetitions (`runs`) and the measured numbers for each operation (`bench`).
+At sketch level, `asapbench sketch-bench run` writes one JSON line per command to the `--output` file: which sketch (`sketch`, `algorithm`, `impl`), its parameters (`sketch_config`), the data (`workload`), the number of repetitions (`runs`) and the measured numbers for each operation (`bench`).
 
 ### Outputs of the use-case script
 
-`run_use_case_on_systems.py` keeps each system's run directory under `--raw-out` (default `target/systems/`), with the `approxbench` outputs above. Under `--data` (default `target/grafana-data/phase3/`) it writes:
+`run_use_case_on_systems.py` keeps each system's run directory under `--runs-root` (default `target/systems/`), with the `asapbench` outputs above. Under `--grafana-data` (default `target/grafana-data/on-systems/`) it writes:
 
 - `runs/<run id>/`: the scored rows, one JSON file per kind. `query_result` holds each answer and how far it is from the reference system's; `low_level` holds CPU, memory and timings; `app_state` holds each rule's decisions over time; `fidelity_event` and `fidelity_summary` hold where the candidate's rule decisions differ from the reference system's, one event at a time and in total. Every row has `schema_version`, `time`, `kind`, `run_id`, `labels`, `metric`, `value` and `unit`.
 - `runs/index.json`: one entry per run, with `run_id`, `use_case`, `start`, `end` and `details`. `details` holds the arm, the plans, the queries the candidate could not run, each system's costs, how far the answers were from the reference system's, and how often each rule decided the same way on both systems. Its fields are the script's own and are not versioned.

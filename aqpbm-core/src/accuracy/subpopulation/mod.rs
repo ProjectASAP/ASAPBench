@@ -70,7 +70,7 @@ fn owned(group: &[&str], columns: &[usize]) -> GroupKey {
     key
 }
 
-/// How a group is named in `--per-group-out`: each grouped column's value
+/// How a group is named in `--per-group-output`: each grouped column's value
 /// tagged with its column, as the grid's subkeys are (`label1:x`), with `\`,
 /// `:` and `;` escaped. The same encoding as sketch-bench's
 /// `polars_shared::subset_key`, which this crate cannot depend on.

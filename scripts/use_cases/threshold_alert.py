@@ -186,16 +186,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Derive threshold-alert state and fidelity rows from a run's query results"
     )
-    parser.add_argument("--data", required=True)
+    parser.add_argument("--grafana-data", required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--threshold", type=parse_threshold, action="append", required=True,
                         metavar="QUERY=VALUE")
     args = parser.parse_args(argv)
-    entry = next((e for e in read_index(args.data) if e["run_id"] == args.run), None)
+    entry = next((e for e in read_index(args.grafana_data) if e["run_id"] == args.run), None)
     if entry is None:
-        sys.exit(f"run {args.run} is not in {args.data}")
-    query_rows = read_run(args.data, args.run, "query_result")
-    write_run(args.data, args.run, entry["use_case"], query_rows + derive(query_rows, dict(args.threshold)))
+        sys.exit(f"run {args.run} is not in {args.grafana_data}")
+    query_rows = read_run(args.grafana_data, args.run, "query_result")
+    write_run(args.grafana_data, args.run, entry["use_case"], query_rows + derive(query_rows, dict(args.threshold)))
 
 
 if __name__ == "__main__":

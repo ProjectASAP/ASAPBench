@@ -20,20 +20,20 @@ fn registry_flags<M: Measurement>() -> Vec<String> {
 }
 
 #[test]
-fn every_flag_of_run_write_throughput_and_one_shot_queries_has_help() {
+fn every_flag_of_periodic_queries_write_throughput_and_one_shot_queries_has_help() {
     let command = Cli::command();
-    let benchmark_external = command
-        .find_subcommand("benchmark-external")
-        .expect("approxbench has benchmark-external");
+    let system_bench = command
+        .find_subcommand("system-bench")
+        .expect("asapbench has system-bench");
     let mut missing = Vec::new();
     for (name, from_registry) in [
-        ("run", registry_flags::<PeriodicQueries>()),
+        ("periodic-queries", registry_flags::<PeriodicQueries>()),
         ("write-throughput", registry_flags::<WriteThroughput>()),
         ("one-shot-queries", registry_flags::<OneShotQueries>()),
     ] {
-        let subcommand = benchmark_external
+        let subcommand = system_bench
             .find_subcommand(name)
-            .unwrap_or_else(|| panic!("benchmark-external has {name}"));
+            .unwrap_or_else(|| panic!("system-bench has {name}"));
         for id in &from_registry {
             if !subcommand
                 .get_arguments()

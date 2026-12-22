@@ -254,7 +254,7 @@ def main():
     parser = argparse.ArgumentParser(description="Convert public traces into planeval import tables")
     parser.add_argument("use_case", nargs="+", choices=sorted(CASES))
     parser.add_argument("--data-root", default=data_root.default(),
-                        help=f"where the downloaded traces are; default ${data_root.ENV}, else datasets/ in the repository")
+                        help=f"where the downloaded traces are; default ${data_root.ENV}, else datasets/ in the current directory")
     parser.add_argument("--out-root", help="where converted/ is written; default --data-root")
     args = parser.parse_args()
     for case in args.use_case:

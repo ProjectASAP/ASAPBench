@@ -5,7 +5,7 @@ if a query is approximated, does the application still make the same decisions.
 
 This is phase 2 of aqpbm.
 The query is planned and executed by `ASAPPlanner`.
-The use cases are described in `approx-bench-use-cases.md`.
+The use cases are described in `asapbench-use-cases.md`.
 
 This design doc of `planeval` contains the following contents:
 
@@ -77,7 +77,7 @@ It reads another system's answers (in `planeval`'s output layout) and scores the
 `--score-answers` needs `--exact`.
 `scripts/use_cases/run_use_case_on_systems.py` uses this to score VictoriaMetrics and ASAPQuery-backend.
 
-`--samples-out <file>` also writes every generated series, so another system can be fed the same samples.
+`--samples-output <file>` also writes every generated series, so another system can be fed the same samples.
 
 ## Fidelity
 

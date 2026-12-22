@@ -14,9 +14,6 @@ use serde::{Deserialize, Serialize};
 /// in a VM) and that has no override.
 pub const UNKNOWN_MEMORY_TYPE: &str = "unknown-memory";
 
-/// The environment variable that overrides the memory type, like `--memory-type`.
-pub const MEMORY_TYPE_ENV: &str = "AQPBM_MEMORY_TYPE";
-
 /// What `machine.json` and `run.json` record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,7 +39,7 @@ impl MachineDescription {
     /// The machine `/proc/cpuinfo`, `/proc/meminfo` and the EDAC DIMM types
     /// (`/sys/devices/system/edac/mc/mc*/dimm*/dimm_mem_type`, one string per
     /// DIMM, empty without EDAC) describe. `memory_type_override`
-    /// (`--memory-type` / [`MEMORY_TYPE_ENV`]) replaces the EDAC types.
+    /// (`--memory-type`) replaces the EDAC types.
     pub fn from_proc(
         cpu_architecture: &str,
         cpuinfo: &str,
@@ -201,12 +198,12 @@ impl MachineDescription {
     }
 
     /// A warning when the memory type is [`UNKNOWN_MEMORY_TYPE`], naming it and
-    /// the `--memory-type` / [`MEMORY_TYPE_ENV`] override.
+    /// the `--memory-type` override.
     pub fn warning(&self) -> Option<String> {
         (self.memory_type == UNKNOWN_MEMORY_TYPE).then(|| {
             format!(
                 "memory type is {UNKNOWN_MEMORY_TYPE}: no EDAC DIMM types are readable (as in a VM); \
-                 set --memory-type or {MEMORY_TYPE_ENV} (for example Registered-DDR4) so \
+                 set --memory-type (for example Registered-DDR4) so \
                  calibrations of different memory are not stored under one key"
             )
         })

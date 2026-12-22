@@ -110,7 +110,7 @@ A common front-end that process input including command line argument and prefer
 **Today.** Cleaned up.
 - `cli`: parse the command-line argument
 - call corresponding function in `sketch-bench`
-- `workload_cmd`: operate datagen for workload passed to benchmark (`approxbench workload generate|describe`)
+- `workload_cmd`: operate datagen for workload passed to benchmark (`asapbench workload generate|describe`)
 - `raw_csv`: write output received from `sketch-bench`
 - `repeat`: re-execute the whole benchmark in N separate processes, and report the spread across their means
 
@@ -136,7 +136,7 @@ Everywhere else the algorithm comes from the type: a row's `BenchImpl` derives i
 **Benchmarking a sketch of your own means depending on `aqpbm-core`, not on this crate**: you implement its traits and call `cell::run_cell`.
 
 This crate exists for the CLI.
-`approxbench bench --sketch hll --impl oxide` arrives holding two strings, and `catalog` is what turns them into a concrete Rust type.
+`asapbench bench --sketch hll --impl oxide` arrives holding two strings, and `catalog` is what turns them into a concrete Rust type.
 That is the only reason a list of implementations exists at all — and it is also what lets a future `aqp-bench` sit parallel to `sketch-bench` on the same core, each shipping its own catalog.
 
 ## sketch-runtime
@@ -180,11 +180,11 @@ Module names not listed below (`accumulator`, `accuracy`, `aggregation`, `cell`,
 |---|---|---|
 | `aqpbm-core` | The framework: traits, runner, metrics, comparators. Names no algorithm. | No |
 | `aqpbm-datagen` | The generator: shape × dist × sink. Depends on nothing else in the workspace. | No |
-| `aqpbm-cli` | The `approxbench` binary — parse argv, call `sketch-bench`, write output. | No |
+| `aqpbm-cli` | The `asapbench` binary — parse argv, call `sketch-bench`, write output. | No |
 | `sketch-bench` | The bundle of wrapped implementations, plus the catalog that names them. | maybe? |
 | `sketch-runtime` | Embedded sampler + exporters for downstream apps. | Open — the crate itself is under discussion |
 | `aqp-bench` | V2 placeholder: a second bundle sitting parallel to `sketch-bench`. | Open — stated above as "may be changed" |
-| `approxbench` | The CLI binary name. | Likely — same "sketch" question as the crates |
+| `asapbench` | The CLI binary name. | Likely — same "sketch" question as the crates |
 | algorithm | What is measured, structural variant included: `hll`, `hll-hip`, `kll-percall`, `kll-cdf`, `cms`, `cms-fastpath-vector2d`, … `--list-impls` prints them all. | likely |
 | impl | The library implementing an algorithm: `oxide`, `datasketches`, `polars`, `lib`. Nothing else goes in this column. | likely |
 | family | The algorithms sharing one parameter vocabulary: `cms` covers every `cms-*`. Group by it to compare libraries, by `algorithm` to compare variants. | likely |

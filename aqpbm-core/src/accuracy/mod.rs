@@ -126,7 +126,7 @@ pub trait GroundTruth {
 
     /// ④ Every group with its error, for a comparator whose population is
     /// subpopulations; empty for every other. [`score`](Self::score) summarises
-    /// the scored rows, and `--per-group-out` writes them all.
+    /// the scored rows, and `--per-group-output` writes them all.
     fn per_group(
         &self,
         _truth: &Self::Truth,

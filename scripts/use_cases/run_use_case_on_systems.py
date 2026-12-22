@@ -223,8 +223,8 @@ def interval_groups(name, queries):
 
 
 def benchmark_external(args, engine, path, flags, server):
-    cmd = [args.approxbench, "benchmark-external", "run", "--run-directory", path, "--engine", engine,
-           "--warmup", "0", "--runs", "1", "--max-core-busy", str(args.max_core_busy),
+    cmd = [args.asapbench, "system-bench", "periodic-queries", "--run-directory", path, "--system", engine,
+           "--warmup-runs", "0", "--runs", "1", "--max-core-busy", str(args.max_core_busy),
            "--data-root", args.data_root] + flags
     if server.cgroup_directory:
         cmd += ["--server-cgroup-directory", server.cgroup_directory]
@@ -359,7 +359,7 @@ def scored(args, spec_path, document, exact_path, out):
     answers = out.replace(".json", "-answers.json")
     with open(answers, "w") as f:
         json.dump(document, f)
-    cmd = [args.planeval, "--spec", spec_path, "--score-answers", answers, "--exact", exact_path, "--out", out,
+    cmd = [args.planeval, "--workload", spec_path, "--score-answers", answers, "--exact", exact_path, "--output", out,
            "--data-root", args.data_root]
     print("$ " + " ".join(cmd), file=sys.stderr)
     subprocess.run(cmd, check=True)
@@ -1141,13 +1141,13 @@ def trial_name(name, trial):
 
 
 def run_spec(args):
-    spec_path = os.path.abspath(args.spec)
+    spec_path = os.path.abspath(args.workload)
     with open(spec_path) as f:
         spec = json.load(f)
     mode = "bulk" if args.speed is None else f"speed{args.speed:g}"
     name = os.path.splitext(os.path.basename(spec_path))[0]
     for trial in range(1, args.trials + 1):
-        workdir = os.path.join(args.raw_out, trial_name(f"{name}-systems-{mode}", trial))
+        workdir = os.path.join(args.runs_root, trial_name(f"{name}-systems-{mode}", trial))
         os.makedirs(workdir, exist_ok=True)
         run_spec_trial(args, spec_path, spec, name, workdir)
 
@@ -1206,17 +1206,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Run a use case on a reference system, by default VictoriaMetrics, which keeps every raw "
                     "sample, and on a candidate system, by default ASAPQuery-backend planned to keep none, through "
-                    "approxbench benchmark-external run, then score both"
+                    "asapbench system-bench periodic-queries, then score both"
     )
     parser.add_argument("use_case", nargs="?", choices=sorted(in_process.USE_CASES))
-    parser.add_argument("--spec", help="run this spec file instead of a use case; the reference system's answers "
+    parser.add_argument("--workload", help="run this workload file instead of a use case; the reference system's answers "
                                        "are the reference")
     parser.add_argument("--reference", choices=sorted(NAMES), default="victoriametrics",
                         help="the system whose answers are the exact arm")
     parser.add_argument("--candidate", choices=sorted(NAMES), default="asapquery-backend",
                         help="the system whose answers are the approx arm; asapquery-backend is planned per arm")
     parser.add_argument("--planeval", default=os.path.join(REPO, "target", "release", "planeval"))
-    parser.add_argument("--approxbench", default=os.path.join(REPO, "target", "release", "approxbench"))
+    parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
+                        help="the asapbench binary; default $ASAPBENCH, else asapbench on PATH")
     parser.add_argument("--backend-dir", default=default_backend_dir(),
                         help=f"directory with {BACKEND}'s control_plane and data_plane binaries, built from the "
                              "commit scripts/extbench-up-asapquery-backend.sh pins (its build action writes them to "
@@ -1232,20 +1233,20 @@ def main(argv=None):
                              "scripts/extbench-up-victoriametrics-cluster.sh writes it) instead of starting a "
                              "single-node server; its select entry point that lists no scopes answers the queries; "
                              "default a single-node server on this host")
-    parser.add_argument("--data", default=os.path.join(REPO, "target", "grafana-data", "phase3"))
-    parser.add_argument("--raw-out", default=os.path.join(REPO, "target", "systems"))
+    parser.add_argument("--grafana-data", default=os.path.join(REPO, "target", "grafana-data", "on-systems"))
+    parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "systems"))
     parser.add_argument("--arm", action="append", help="repeatable; default every arm of the use case that keeps "
                                                        "no raw samples")
     parser.add_argument("--speed", type=float,
                         help="replay the data at this many times its own rate; default writes as fast as each "
                              "system accepts")
     parser.add_argument("--max-core-busy", type=float, default=0.1,
-                        help="passed to approxbench benchmark-external run: a server core busier than this "
+                        help="passed to asapbench system-bench periodic-queries: a server core busier than this "
                              "fraction before a step refuses the step")
     parser.add_argument("--real", nargs="?", const="", metavar="DATASET",
                         help="read the use case's recorded data from --data-root, as run_use_case.py does")
     parser.add_argument("--data-root", default=data_root.default(),
-                        help=f"default ${data_root.ENV}, else datasets/ in the repository")
+                        help=f"default ${data_root.ENV}, else datasets/ in the current directory")
     parser.add_argument("--forward-unplanned-queries", action="store_true",
                         help=f"give {BACKEND} a {VICTORIAMETRICS} raw store for arms that keep raw samples: the "
                              "data plane copies its writes there and forwards the queries its plan does not answer; "
@@ -1262,8 +1263,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.trials < 1:
         parser.error("--trials must be at least 1")
-    if (args.use_case is None) == (args.spec is None):
-        parser.error("give either a use case or --spec")
+    if (args.use_case is None) == (args.workload is None):
+        parser.error("give either a use case or --workload")
     if args.reference == args.candidate:
         parser.error("--reference and --candidate name the same system")
     if args.accept_backend_commit is not None and not re.fullmatch(r"[0-9a-fA-F]{8,40}",
@@ -1274,7 +1275,7 @@ def main(argv=None):
     if not args.own_cgroup:
         print("the servers run without a cgroup v2 group of their own (systemd-run --user is not available "
               "here), so their CPU and memory are not measured", file=sys.stderr)
-    if args.spec:
+    if args.workload:
         run_spec(args)
         return
     case = in_process.USE_CASES[args.use_case]
@@ -1299,7 +1300,7 @@ def main(argv=None):
                 data_root.existing(os.path.join(args.data_root, table["dataset"]), args.data_root)
     mode = "bulk" if args.speed is None else f"speed{args.speed:g}"
     run_prefix = f"{prefix}-systems-{mode}"
-    workdir = os.path.join(args.raw_out, run_prefix)
+    workdir = os.path.join(args.runs_root, run_prefix)
     os.makedirs(workdir, exist_ok=True)
 
     truth_path = os.path.join(workdir, "truth.json")
@@ -1307,7 +1308,7 @@ def main(argv=None):
                                   case.get("planeval_flags", []) + ["--data-root", args.data_root]
                                   + in_process.ANSWERS_ONLY)
     for trial in range(1, args.trials + 1):
-        trial_workdir = workdir if trial == 1 else os.path.join(args.raw_out, trial_name(run_prefix, trial))
+        trial_workdir = workdir if trial == 1 else os.path.join(args.runs_root, trial_name(run_prefix, trial))
         os.makedirs(trial_workdir, exist_ok=True)
         run_case_trial(args, case, arms, spec_path, spec, run_prefix, trial_workdir, truth, truth_path, trial)
 
@@ -1356,8 +1357,8 @@ def run_case_trial(args, case, arms, spec_path, spec, run_prefix, workdir, truth
         if "rules" in case:
             details["rules"] = {name: rule["description"] for name, rule in case["rules"].items()}
             details["signal_dashboards"] = {name: "rules" for name in case["rules"]}
-        write_arm(args.data, case, run_id, exact, approx, unsupported, details, spec, names[1])
-        runs = os.path.join(args.data, "runs")
+        write_arm(args.grafana_data, case, run_id, exact, approx, unsupported, details, spec, names[1])
+        runs = os.path.join(args.grafana_data, "runs")
         leaderboard_catalog.write_sidecar(runs, *leaderboard_catalog.use_case_catalog(
             os.path.join(runs, "index.json"), leaderboard_catalog.load_texts()))
 

@@ -29,6 +29,7 @@ pub struct MeasureConfig {
     pub metrics: MetricsMask,
     pub core: Option<usize>,
     pub max_core_busy_fraction: f64,
+    pub cpu_warmup_seconds: u64,
 }
 
 pub const DEFAULT_MAX_CORE_BUSY_FRACTION: f64 = 0.10;
@@ -103,7 +104,7 @@ pub struct RunOutcome {
 /// paid for — a sketch built, a stream fed — is paid on those too, which is
 /// the point of them.
 pub fn measure(cfg: &MeasureConfig, passes: Measurement) -> Result<Vec<RunMetrics>, ProtocolError> {
-    warmup_cpu_once();
+    warmup_cpu_once(cfg.cpu_warmup_seconds);
     let mut probe = OsLoadProbe::default();
     let _pinned = match cfg.core {
         Some(core) => Some(pin_current_thread(core)?),
@@ -223,14 +224,10 @@ fn run_marks(cfg: &MeasureConfig, core_busy_after: Option<f64>) -> Vec<String> {
 
 /// Ramp the CPU **once per process**, before the first measured region: two
 /// measurements timed at different clock states are not a comparison. Duration
-/// from `BENCH_WARMUP_SECS`, default 0 — a library must not burn CPU uninvited.
-fn warmup_cpu_once() {
+/// from the first measurement's `cpu_warmup_seconds`; 0 does none.
+fn warmup_cpu_once(secs: u64) {
     static WARMED: Once = Once::new();
     WARMED.call_once(|| {
-        let secs: u64 = std::env::var("BENCH_WARMUP_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
         if secs == 0 {
             return;
         }

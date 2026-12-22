@@ -239,7 +239,7 @@ impl VictoriaMetricsEngine {
             .is_err()
         {
             return Err(EngineError(
-                "a VictoriaMetrics arm is already installed: run this engine with --warmup 0 \
+                "a VictoriaMetrics arm is already installed: run this engine with --warmup-runs 0 \
                  --runs 1"
                     .into(),
             ));
@@ -325,7 +325,7 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         if self.runs_per_arm != 1 {
             return Err(EngineError(
                 "an arm with a plan file feeds its data on the wall clock, so it runs once: run \
-                 it with --warmup 0 --runs 1"
+                 it with --warmup-runs 0 --runs 1"
                     .into(),
             ));
         }
@@ -366,7 +366,7 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         {
             return Err(EngineError(
                 "a VictoriaMetrics arm is already installed: wall-clock data runs one arm at a \
-                 time, so run this engine with --warmup 0 --runs 1"
+                 time, so run this engine with --warmup-runs 0 --runs 1"
                     .into(),
             ));
         }
@@ -1789,7 +1789,7 @@ pub fn periodic_queries(
         && options.victoriametrics_restart_command.is_none()
     {
         anyhow::bail!(
-            "engine victoriametrics deletes an earlier run's series but the server keeps their data until a background merge drops it: pass --warmup 0 --runs 1, or give --victoriametrics-restart-command"
+            "engine victoriametrics deletes an earlier run's series but the server keeps their data until a background merge drops it: pass --warmup-runs 0 --runs 1, or give --victoriametrics-restart-command"
         );
     }
     check_speed(options.speed)?;

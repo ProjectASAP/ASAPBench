@@ -46,17 +46,24 @@ fn scored(
 ) -> (serde_json::Value, String) {
     let spec = spec(dtype);
     let csv = spec.with_extension(format!("{variant}.{library}.{group_columns}.csv"));
-    let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
-        .args(["sketchbench", "--variant", variant, "--library", library])
+    let out = Command::new(env!("CARGO_BIN_EXE_asapbench"))
+        .args([
+            "sketch-bench",
+            "run",
+            "--variant",
+            variant,
+            "--library",
+            library,
+        ])
         .args(["--config", config, "--dtype", dtype])
-        .args(["--spec", spec.to_str().expect("utf-8 path")])
+        .args(["--generated-table", spec.to_str().expect("utf-8 path")])
         .args(["--group-columns", group_columns])
-        .args(["--per-group-out", csv.to_str().expect("utf-8 path")])
+        .args(["--per-group-output", csv.to_str().expect("utf-8 path")])
         .args(["--operations", "query", "--metrics", "accuracy"])
         .args(["--runs", "1", "--warmup-runs", "0"])
-        .env("BENCH_WARMUP_SECS", "0")
+        .args(["--cpu-warmup-seconds", "0"])
         .output()
-        .expect("approxbench runs");
+        .expect("asapbench runs");
     assert!(
         out.status.success(),
         "{}",
@@ -65,7 +72,7 @@ fn scored(
     let stdout = String::from_utf8(out.stdout).expect("utf-8");
     let record: serde_json::Value =
         serde_json::from_str(stdout.lines().last().expect("one record")).expect("JSON");
-    let csv = std::fs::read_to_string(&csv).expect("--per-group-out was written");
+    let csv = std::fs::read_to_string(&csv).expect("--per-group-output was written");
     (record["bench"]["accuracy"].clone(), csv)
 }
 
@@ -142,16 +149,17 @@ fn any_label_subset_is_asked_where_it_was_inserted() {
 #[test]
 fn a_group_column_past_the_labels_is_refused() {
     let spec = spec("i64");
-    let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
+    let out = Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args([
-            "sketchbench",
+            "sketch-bench",
+            "run",
             "--variant",
             "hydra-count-min-sketch",
             "--library",
             "asap_sketchlib",
         ])
         .args([
-            "--spec",
+            "--generated-table",
             spec.to_str().expect("utf-8 path"),
             "--dtype",
             "i64",
@@ -160,37 +168,38 @@ fn a_group_column_past_the_labels_is_refused() {
         .args(["--operations", "query", "--metrics", "accuracy"])
         .args(["--runs", "1", "--warmup-runs", "0"])
         .output()
-        .expect("approxbench runs");
+        .expect("asapbench runs");
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--group-columns 2"), "{err}");
 }
 
-/// `--per-group-out` writes an accuracy measurement, so a run that asks for
+/// `--per-group-output` writes an accuracy measurement, so a run that asks for
 /// none is refused rather than leaving an empty file.
 #[test]
 fn per_group_out_without_accuracy_is_refused() {
     let spec = spec("i64");
     let csv = spec.with_extension("no-accuracy.csv");
-    let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
+    let out = Command::new(env!("CARGO_BIN_EXE_asapbench"))
         .args([
-            "sketchbench",
+            "sketch-bench",
+            "run",
             "--variant",
             "hydra-count-min-sketch",
             "--library",
             "asap_sketchlib",
         ])
         .args([
-            "--spec",
+            "--generated-table",
             spec.to_str().expect("utf-8 path"),
             "--dtype",
             "i64",
         ])
-        .args(["--per-group-out", csv.to_str().expect("utf-8 path")])
+        .args(["--per-group-output", csv.to_str().expect("utf-8 path")])
         .args(["--operations", "query", "--metrics", "throughput"])
         .args(["--runs", "1", "--warmup-runs", "0"])
         .output()
-        .expect("approxbench runs");
+        .expect("asapbench runs");
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("none was asked for"), "{err}");
@@ -203,14 +212,14 @@ fn per_group_out_without_accuracy_is_refused() {
 fn a_float_sum_is_refused_by_name() {
     let spec = spec("f64");
     for library in ["asap_sketchlib", "polars"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_approxbench"))
-            .args(["sketchbench", "--variant", "hydra-univmon-sum"])
+        let out = Command::new(env!("CARGO_BIN_EXE_asapbench"))
+            .args(["sketch-bench", "run", "--variant", "hydra-univmon-sum"])
             .args(["--library", library, "--dtype", "f64"])
-            .args(["--spec", spec.to_str().expect("utf-8 path")])
+            .args(["--generated-table", spec.to_str().expect("utf-8 path")])
             .args(["--operations", "query", "--metrics", "accuracy"])
             .args(["--runs", "1", "--warmup-runs", "0"])
             .output()
-            .expect("approxbench runs");
+            .expect("asapbench runs");
         assert!(!out.status.success(), "{library}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(

@@ -14,7 +14,7 @@ Every change belongs to one crate:
 | `aqpbm-datagen` | data generation | a distribution, a column rule, a dataset format |
 | `aqpbm-core` | metrics, ground truth, result records, the harness | a ground truth, a way of measuring |
 | `sketch-bench` | wrappers, rows, the registry of sketches | a sketch |
-| `aqpbm-cli` | the `approxbench` command | a command line flag |
+| `aqpbm-cli` | the `asapbench` command | a command line flag |
 | `system-bench` | adapters, the registry of systems, `planeval` | a system |
 | `usecase-study` and `scripts/use_cases/` | the five use cases | a use case |
 
@@ -28,7 +28,7 @@ A sketch benchmark runs through these crates in order:
 
 A system benchmark runs through these crates in order:
 
-1. `aqpbm-cli` reads the command line (`approxbench benchmark-external`).
+1. `aqpbm-cli` reads the command line (`asapbench system-bench`).
 2. `system-bench` finds the system in its registry and builds its adapter.
 3. The harness in `aqpbm-core` feeds the data and asks the queries through the adapter, and times every call.
 4. The results go to a run directory, and a report joins them.
@@ -98,7 +98,7 @@ A new library of an existing algorithm reuses the algorithm's struct.
 To register the wrapper (such that `cli` is aware of it), add an entry to [registry](../sketch-bench/src/registry.rs).
 The entry names its row (`row: rows::row_...`), its capability, its comparator, and the operations and metrics it supports.
 `takes_seed` says whether its configuration has a `seed` field; `--trial-mode reseed` only runs on entries where it is true.
-`approxbench sketchbench --list-impls` shows whether it is registered.
+`asapbench sketch-bench list` shows whether it is registered.
 
 ## Ground Truth
 
@@ -140,7 +140,7 @@ Without it, `quantile` ground truth means 101 queries from `p0` `p1` to `p100`.
 Data generation is in [aqpbm-datagen](../aqpbm-datagen/src/), which depends on no other crate of this workspace.
 A distribution goes in `dist.rs`, a column rule in `rule.rs`, and time series in `timeseries.rs`.
 Imported datasets are read by `import.rs`.
-A new distribution in `DataDistribution` (`dist.rs`) is readable from a `--spec` YAML file; to also name it with `--dataset`, add it to the match in `aqpbm-cli/src/sketchbench.rs`, next to `zipf`, and to the `--dataset` help text in `aqpbm-cli/src/cli.rs`.
+A new distribution in `DataDistribution` (`dist.rs`) is readable from a `--generated-table` YAML file; to also name it with `--dataset`, add it to the match in `aqpbm-cli/src/sketchbench.rs`, next to `zipf`, and to the `--dataset` help text in `aqpbm-cli/src/cli.rs`.
 
 ## Wire New System
 
@@ -201,7 +201,7 @@ The checks every adapter must pass are in `aqpbm-core/src/harness/conformance.rs
 
 ### Registry
 
-To make `approxbench benchmark-external` aware of it, add a `System` entry to [registry](../system-bench/src/registry.rs).
+To make `asapbench system-bench` aware of it, add a `System` entry to [registry](../system-bench/src/registry.rs).
 The entry declares which measurements the system takes (periodic queries, write throughput, one-shot queries), the command-line options each one needs, and the function that builds the adapter from them:
 
 ```rust
@@ -235,17 +235,17 @@ A sketch benchmark writes one JSON record per measurement.
 What each field means is in [sketch-bench-workflow](./sketch-bench-workflow.md#output).
 
 A system benchmark writes its results to a run directory, and a report joins them.
-For periodic queries, `approxbench benchmark-external report` writes:
+For periodic queries, `asapbench system-bench periodic-report` writes:
 
 - `summary.csv`: one row per workload, system and variant: `status`, where CPU was read (`cpu_accounting`), ingest CPU per sample, query CPU per evaluation, the server's memory, and the relative error against the truth
 - `summary.md`: the same as a table, one row per workload and one column per system and variant, each cell like `q 2.000 ms, i 2000.0 ns/sample, err 0.100 [cgroup]`
 - `accuracy.csv`: the same errors, one row per query
 - `scores.csv`: the scores against each query's declared ground-truth
 
-For one-shot queries, `approxbench benchmark-external one-shot-report` writes `one-shot-summary.csv` and `one-shot-summary.md`: one row per configuration and query, with `status`, the first run and the median of the later (hot) runs, the speedup over each baseline, the maximum relative error against the truth, and how many runs went over the error target.
+For one-shot queries, `asapbench system-bench one-shot-report` writes `one-shot-summary.csv` and `one-shot-summary.md`: one row per configuration and query, with `status`, the first run and the median of the later (hot) runs, the speedup over each baseline, the maximum relative error against the truth, and how many runs went over the error target.
 It also writes `one-shot-tables.csv`: one row per system, configuration and table, with its rows, load time and data size in bytes.
 
-For write throughput, `approxbench benchmark-external write-throughput` appends one line per measurement to `results/<engine>/write-throughput.jsonl`: the acknowledged samples per second, and the engine's CPU and memory.
+For write throughput, `asapbench system-bench write-throughput` appends one line per measurement to `results/<engine>/write-throughput.jsonl`: the acknowledged samples per second, and the engine's CPU and memory.
 
 ## Plot the Output
 

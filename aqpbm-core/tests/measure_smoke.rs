@@ -18,6 +18,7 @@ fn cfg(runs: usize, warmup_runs: usize, metrics: MetricsMask) -> MeasureConfig {
         metrics,
         core: None,
         max_core_busy_fraction: aqpbm_core::DEFAULT_MAX_CORE_BUSY_FRACTION,
+        cpu_warmup_seconds: 0,
     }
 }
 

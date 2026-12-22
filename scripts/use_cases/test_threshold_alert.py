@@ -98,7 +98,7 @@ class DeriveTest(unittest.TestCase):
     def test_cli_rewrites_run_with_derived_kinds(self):
         with tempfile.TemporaryDirectory() as out:
             write_run(out, "r1", "uc", query_rows(on_off("0110"), on_off("0110")))
-            main(["--data", out, "--run", "r1", "--threshold", f"q={THRESHOLD}"])
+            main(["--grafana-data", out, "--run", "r1", "--threshold", f"q={THRESHOLD}"])
             self.assertEqual(len(read_run(out, "r1", "query_result")), 8)
             self.assertEqual(by_metric(read_run(out, "r1", "fidelity_summary"), "fidelity_summary")["true_positive"], 2)
 

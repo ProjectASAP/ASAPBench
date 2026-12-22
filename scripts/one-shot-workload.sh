@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Run any one-shot workload on DuckDB, ClickHouse, PostgreSQL, Druid and PilotDB over DuckDB
-with `approxbench benchmark-external one-shot-queries`, then report:
+with `asapbench system-bench one-shot-queries`, then report:
 
   1. duckdb/exact        every query on DuckDB; loads the workload's tables on first use
   2. clickhouse/exact    every query on a running ClickHouse server
@@ -20,7 +20,7 @@ with `approxbench benchmark-external one-shot-queries`, then report:
 
 A server loads the tables on first use with the workload's statements for its dialect.
 
-  scripts/one-shot-workload.sh <workload-file> <data-directory> <run-directory>
+  scripts/one-shot-workload.sh [--asapbench <path>] <workload-file> <data-directory> <run-directory>
 
   workload-file   a workload JSON: its tables (file_name, rows, and load_statements per
                   dialect, with {file} for the source file's path) and its one_shot_queries
@@ -49,7 +49,7 @@ Needs python3 and a DuckDB command line of the version PilotDB's duckdb package 
 A comparison file, <run-directory>/comparison.json, replaces the configurations above: when it
 exists, the script runs the configurations it lists, in order, then reports with its truth and
 baselines. DuckDB is then needed only to read the group columns of a query that does not declare
-them, and the engine options in the environment do not apply; APPROXBENCH, DUCKDB, RUNS,
+them, and the engine options in the environment do not apply; ASAPBENCH, DUCKDB, RUNS,
 ENGINE_CPUS, COLD_FIRST_RUN and CPU_FREQUENCY_GOVERNOR still do.
   {"configurations": [
      {"system": "duckdb", "configuration": "exact",
@@ -62,9 +62,9 @@ ENGINE_CPUS, COLD_FIRST_RUN and CPU_FREQUENCY_GOVERNOR still do.
       "arguments": ["--duckdb-program", "/opt/duckdb/duckdb",
                     "--duckdb-database", "{run_directory}/{workload}.duckdb"]}],
    "truth": "duckdb/exact", "baselines": ["duckdb/exact", "druid/exact"]}
-  system          an engine of approxbench benchmark-external one-shot-queries --engine
+  system          a system of asapbench system-bench one-shot-queries --system
   configuration   the name its result is written under: letters, digits, '.', '-' and '_'
-  arguments       passed to one-shot-queries after --engine and --configuration, such as the
+  arguments       passed to one-shot-queries after --system and --arm, such as the
                   engine's options; {run_directory} and {workload} are replaced [none]
   query_variant   only the queries with a text in this variant of the workload [every query]
   runs            runs per query [RUNS, else 3]
@@ -73,7 +73,7 @@ ENGINE_CPUS, COLD_FIRST_RUN and CPU_FREQUENCY_GOVERNOR still do.
   baselines       the configurations speedups are computed over [none]
 
 Environment (defaults in brackets):
-  APPROXBENCH                  the approxbench binary [approxbench]
+  ASAPBENCH                  the asapbench binary, unless --asapbench is given [asapbench]
   DUCKDB                       the duckdb command line [duckdb]
   DUCKDB_DATABASE              [<run-directory>/<workload>.duckdb]
   DUCKDB_STORAGE_VERSION       the storage version DuckDB creates the database with [latest, as
@@ -101,12 +101,12 @@ Environment (defaults in brackets):
   LEADERBOARD_TEXTS            space-separated catalog files of names and descriptions for the
                                run's leaderboard.json, over scripts/leaderboard-catalog.json [none]
   THREADS                      DuckDB threads and ClickHouse max_threads [engine default]
-  ENGINE_CPUS                  a taskset CPU list for approxbench and the DuckDB, psql and PilotDB
+  ENGINE_CPUS                  a taskset CPU list for asapbench and the DuckDB, psql and PilotDB
                                processes it starts; pin the servers to the same CPUs
   COLD_FIRST_RUN               1: restart the engine and drop the page cache before each query's
-                               first run, as ClickBench's cold runs; runs approxbench with sudo
+                               first run, as ClickBench's cold runs; runs asapbench with sudo
   CPU_FREQUENCY_GOVERNOR       e.g. performance: held during each configuration and restored
-                               afterwards; runs approxbench with sudo
+                               afterwards; runs asapbench with sudo
 
 Example:
   ENGINE_CPUS=0-15 THREADS=16 POSTGRESQL_CONNECTION="host=127.0.0.1 dbname=bench" \
@@ -119,6 +119,11 @@ if [ $# -ge 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
   usage
   exit 0
 fi
+asapbench=${ASAPBENCH:-asapbench}
+if [ $# -ge 2 ] && [ "$1" = --asapbench ]; then
+  asapbench=$2
+  shift 2
+fi
 if [ $# -ne 3 ]; then
   usage >&2
   exit 2
@@ -127,8 +132,7 @@ workload_file=$1; data=$2; run=$3
 command -v python3 >/dev/null || { echo "needs python3" >&2; exit 1; }
 [ -f "$workload_file" ] || { echo "no workload file at $workload_file" >&2; exit 1; }
 [ -d "$data" ] || { echo "no data directory at $data" >&2; exit 1; }
-approxbench=${APPROXBENCH:-approxbench}
-command -v "$approxbench" >/dev/null || { echo "no $approxbench on PATH; set APPROXBENCH" >&2; exit 1; }
+command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
 duckdb=${DUCKDB:-duckdb}
 comparison=$run/comparison.json
 if [ ! -f "$comparison" ]; then
@@ -311,7 +315,7 @@ fi
 if [ -n "${ENGINE_CPUS:-}" ]; then
   prefix+=(taskset -c "$ENGINE_CPUS")
 fi
-common=(--run-directory "$run" --workload "$name" --data-directory "$data")
+common=(--run-directory "$run" --workload "$name" --table-files-directory "$data")
 if [ -n "${COLD_FIRST_RUN:-}" ]; then
   common+=(--cold-first-run)
 fi
@@ -348,8 +352,8 @@ one_shot() {
     echo "keeping $result" >&2
     return
   fi
-  ${prefix[@]+"${prefix[@]}"} "$(command -v "$approxbench")" benchmark-external one-shot-queries \
-    "${common[@]}" --engine "$1" --configuration "$2" "${@:3}"
+  ${prefix[@]+"${prefix[@]}"} "$(command -v "$asapbench")" system-bench one-shot-queries \
+    "${common[@]}" --system "$1" --arm "$2" "${@:3}"
 }
 
 if [ -f "$comparison" ]; then
@@ -453,7 +457,7 @@ PY
   chown_run_and_databases ${databases[@]+"${databases[@]}"}
   [ "$status" -eq 0 ] || exit "$status"
   write_leaderboard_catalog "$truth"
-  "$approxbench" benchmark-external one-shot-report --run-directory "$run" ${report[@]+"${report[@]}"}
+  "$asapbench" system-bench one-shot-report --run-directory "$run" ${report[@]+"${report[@]}"}
   exit 0
 fi
 
@@ -546,5 +550,5 @@ chown_run_and_databases "$database"
 [ "$status" -eq 0 ] || exit "$status"
 write_leaderboard_catalog duckdb/exact
 
-"$approxbench" benchmark-external one-shot-report --run-directory "$run" \
+"$asapbench" system-bench one-shot-report --run-directory "$run" \
   --truth duckdb/exact "${baselines[@]}"

@@ -10,10 +10,8 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new(test: &str) -> Fixture {
-        let root = std::env::temp_dir().join(format!(
-            "approxbench-one-shot-{}-{test}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("asapbench-one-shot-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for sub in [
             "run/workloads",
@@ -90,9 +88,9 @@ fn write_workload(run: &Path) {
     .unwrap();
 }
 
-fn approxbench(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_approxbench"))
-        .arg("benchmark-external")
+fn asapbench(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_asapbench"))
+        .arg("system-bench")
         .args(args)
         .output()
         .unwrap()
@@ -110,22 +108,22 @@ fn an_unknown_engine_and_a_missing_database_are_refused() {
         run,
         "--workload",
         "events",
-        "--configuration",
+        "--arm",
         "exact",
     ];
-    let output = approxbench(&[&common[..], &["--engine", "sqlite"]].concat());
+    let output = asapbench(&[&common[..], &["--system", "sqlite"]].concat());
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("duckdb, clickhouse, pilotdb"));
-    let output = approxbench(&[&common[..], &["--engine", "pilotdb"]].concat());
+    let output = asapbench(&[&common[..], &["--system", "pilotdb"]].concat());
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--duckdb-database"));
-    let output = approxbench(&[&common[..], &["--engine", "postgresql"]].concat());
+    let output = asapbench(&[&common[..], &["--system", "postgresql"]].concat());
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--postgresql-connection"));
-    let output = approxbench(&[&common[..], &["--engine", "druid"]].concat());
+    let output = asapbench(&[&common[..], &["--system", "druid"]].concat());
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--druid-url"));
-    let output = approxbench(&[
+    let output = asapbench(&[
         "one-shot-report",
         "--run-directory",
         run,
@@ -146,15 +144,15 @@ fn a_dialect_no_system_reads_is_refused() {
         serde_json::to_string_pretty(&spec).unwrap(),
     )
     .unwrap();
-    let output = approxbench(&[
+    let output = asapbench(&[
         "one-shot-queries",
         "--run-directory",
         run.to_str().unwrap(),
         "--workload",
         "events",
-        "--configuration",
+        "--arm",
         "exact",
-        "--engine",
+        "--system",
         "duckdb",
         "--duckdb-database",
         "/nonexistent",
@@ -186,17 +184,17 @@ fn duckdb_loads_runs_and_reports_against_itself() {
         ("exact-again", &[][..]),
         ("approximate", &["--query-variant", "approximate"][..]),
     ] {
-        let output = approxbench(
+        let output = asapbench(
             &[
                 &[
                     "one-shot-queries",
                     "--run-directory",
                     run.to_str().unwrap(),
-                    "--engine",
+                    "--system",
                     "duckdb",
                     "--workload",
                     "events",
-                    "--configuration",
+                    "--arm",
                     configuration,
                     "--duckdb-program",
                     &duckdb,
@@ -204,7 +202,7 @@ fn duckdb_loads_runs_and_reports_against_itself() {
                     database.to_str().unwrap(),
                     "--duckdb-threads",
                     "2",
-                    "--data-directory",
+                    "--table-files-directory",
                     fixture.0.join("source").to_str().unwrap(),
                     "--runs",
                     "2",
@@ -244,7 +242,7 @@ fn duckdb_loads_runs_and_reports_against_itself() {
         approximate["queries"][0]["sql"],
         "SELECT k, SUM(v) * 1.0 FROM events GROUP BY k"
     );
-    let output = approxbench(&[
+    let output = asapbench(&[
         "one-shot-report",
         "--run-directory",
         run.to_str().unwrap(),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run approxbench's slim throughput path on the canonical four
+# Run asapbench's slim throughput path on the canonical four
 # algorithms (kll/count-min-sketch/count-sketch/hyperloglog):
 #
 #   kll-cumulative-distribution            k=200
@@ -28,8 +28,12 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+asapbench=${ASAPBENCH:-asapbench}
+if [[ "${1:-}" == "--asapbench" ]]; then
+    asapbench=$2
+    shift 2
+fi
+command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
 
 PIN_CORE="${PIN_CORE:-2}"
 LOCK_FREQUENCY="${LOCK_FREQUENCY:-0}"
@@ -61,11 +65,7 @@ config_for() {
 # scripts/archive/build_pgo.sh and docs/archive/PGO.md; with
 # asap_sketchlib 0.2.2 the inline hint inside the hash dispatch
 # delivers the same FixedMatrix specialization without PGO.
-BIN_PATH="${REPO_ROOT}/target/release/approxbench"
-if [[ ! -x "${BIN_PATH}" ]]; then
-    echo "building approxbench (release)..." >&2
-    (cd "${REPO_ROOT}" && cargo build --release -p aqpbm-cli >&2)
-fi
+BIN_PATH="$(command -v "$asapbench")"
 
 # --- environment lock-down ---
 restore=()
@@ -115,7 +115,7 @@ run_one() {
     taskset -c "${PIN_CORE}" bash -c "
 end=\$((SECONDS+${WARMUP_SECONDS}))
 while [ \$SECONDS -lt \$end ]; do :; done
-exec '${BIN_PATH}' sketchbench \
+exec '${BIN_PATH}' sketch-bench run \
   --core '${PIN_CORE}' \
   --variant '${variant}' \
   --library '${impl}' \

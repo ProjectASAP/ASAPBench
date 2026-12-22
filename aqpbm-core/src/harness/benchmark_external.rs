@@ -289,7 +289,7 @@ pub fn run_engine(
         variants.retain(|variant| variant.record.run_by_default);
         if any && variants.is_empty() {
             return Err(BenchmarkExternalError::Layout(
-                "no variant under plans/ runs by default; name one with --variant".into(),
+                "no arm under plans/ runs by default; name one with --arm".into(),
             ));
         }
     }
