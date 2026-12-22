@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use aqpbm_cli::system_file::SystemFile;
-use aqpbm_cli::system_start::recipe_script;
+use aqpbm_cli::system_start::{recipe_script, StartedSystem};
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -66,6 +66,29 @@ fn every_shipped_system_file_reads_and_its_recipe_parses_with_the_helpers() {
         recipes += 1;
     }
     assert_eq!(recipes, 8);
+}
+
+#[test]
+fn the_backend_starts_with_the_plan_file_it_is_given_and_without_one_the_setting_is_left_out() {
+    let path = repository().join("systems/asapquery-backend.yaml");
+    let mut system = StartedSystem::read(&path).unwrap();
+    assert!(system.takes_plan_file());
+    let setting = |system: &StartedSystem| {
+        system
+            .environment()
+            .into_iter()
+            .find(|(name, _)| name == "ASAPBENCH_SETTING_PLAN_FILE")
+            .map(|(_, value)| value)
+    };
+    assert_eq!(setting(&system), None);
+    system.plan_file = Some(PathBuf::from("/run/start-plans/a/w.plan.json"));
+    assert_eq!(
+        setting(&system).as_deref(),
+        Some("/run/start-plans/a/w.plan.json")
+    );
+    let victoriametrics =
+        StartedSystem::read(&repository().join("systems/victoriametrics.yaml")).unwrap();
+    assert!(!victoriametrics.takes_plan_file());
 }
 
 #[test]

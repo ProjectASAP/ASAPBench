@@ -1,0 +1,40 @@
+name: showcase-1m
+measurement: periodic-queries
+workloads:
+  - suites/showcase-1m/avg_quantile.workload.json
+  - suites/showcase-1m/count.workload.json
+  - suites/showcase-1m/joint.workload.json
+  - suites/showcase-1m/max.workload.json
+  - suites/showcase-1m/quantile.workload.json
+  - suites/showcase-1m/quantile_rank.workload.json
+  - suites/showcase-1m/sum_over_time.workload.json
+  - suites/showcase-1m/sum_rate.workload.json
+placeholders:
+  planner_program: asap_planner
+arms:
+  - system: systems/clickhouse.yaml
+    arm: clickhouse.equivalent-only
+    plan:
+      source: command
+      command: ["{planner_program}", --workload, "{workload_directory}/{workload}.planner.json",
+                --run-until, stage3, --executor-check, skip,
+                --deployment-capabilities, system-bench/capabilities/clickhouse.equivalent-only.json,
+                --plan-file, "{plan_file}"]
+      substitutions_allowed: false
+  - system: systems/clickhouse.yaml
+    arm: clickhouse.with-substitutes
+    plan:
+      source: command
+      command: ["{planner_program}", --workload, "{workload_directory}/{workload}.planner.json",
+                --run-until, stage3, --executor-check, skip,
+                --deployment-capabilities, system-bench/capabilities/clickhouse.with-substitutes.json,
+                --plan-file, "{plan_file}"]
+      substitutions_allowed: true
+  - system: asapplanner-in-process
+    arm: asap.default
+    options:
+      max_error: 0.01
+      failure_probability: 0.01
+  - system: asapplanner-in-process
+    arm: asap.exact
+truth: declared

@@ -797,6 +797,7 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
             &run_directory,
             engine,
             None,
+            None,
             EngineRunSetup {
                 data_root: std::path::Path::new("."),
                 prepared: &aqpbm_core::harness::data::PreparedDataLocation::default(),

@@ -3,16 +3,20 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
+use aqpbm_core::harness::benchmark_external::{
+    CellOutcome, EngineRunCell, NoPlanRecord, VariantRecord,
+};
 use aqpbm_core::harness::engine::{QueryLanguage, SqlDialect, WorkloadSpec};
 use aqpbm_core::harness::run_directory::RunDirectory;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use system_bench::engines_external::duckdb_command_line;
-use system_bench::registry::{self, OneShotQueries};
+use system_bench::registry::{self, OneShotQueries, PeriodicQueries};
 
 use crate::benchmark_external_cmd::{
-    one_shot_queries_cmd, one_shot_report_cmd, OneShotQueriesArgs, OneShotReportArgs,
+    one_shot_queries_cmd, one_shot_report_cmd, periodic_queries_cmd, periodic_report_cmd,
+    OneShotQueriesArgs, OneShotReportArgs, PeriodicQueriesArgs, PeriodicReportArgs,
 };
 use crate::system_file::{
     expand_system, is_system_file, option_arguments, parse_measurement, StartedBy, SystemFile,
@@ -24,7 +28,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement, workloads, arms (system, arm, options, query_variant, queries, runs), repetition (runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, cpus, cpu_frequency_governor; an arm's system is a system file (YAML) or a system's name, and an arm is named <system's adapter or name>/<arm>; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries or periodic-queries), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -94,6 +98,12 @@ pub struct Comparison {
     pub cpus: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_frequency_governor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_core_busy: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub placeholders: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +119,8 @@ pub enum Measurement {
 pub struct Repetition {
     #[serde(default = "default_runs")]
     pub runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_runs: Option<u32>,
     #[serde(default)]
     pub cold_first_run: bool,
 }
@@ -117,6 +129,7 @@ impl Default for Repetition {
     fn default() -> Self {
         Repetition {
             runs: default_runs(),
+            warmup_runs: None,
             cold_first_run: false,
         }
     }
@@ -135,9 +148,44 @@ pub struct Arm {
     pub queries: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
     #[serde(skip)]
     pub system_file: Option<SystemFile>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub source: PlanSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub substitutions_allowed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlanSource {
+    None,
+    File,
+    Command,
+}
+
+pub const IN_PROCESS_SYSTEM: &str = "asapplanner-in-process";
+
+const DECLARED_TRUTH: &str = "declared";
+
+const BUILT_IN_PLACEHOLDERS: [&str; 6] = [
+    "workload",
+    "workload_file",
+    "workload_directory",
+    "plan_file",
+    "run_directory",
+    "install_directory",
+];
 
 impl Arm {
     fn adapter(&self) -> &str {
@@ -148,6 +196,33 @@ impl Arm {
 
     fn name(&self) -> String {
         format!("{}/{}", self.adapter(), self.arm)
+    }
+
+    fn in_process(&self) -> bool {
+        self.system_file.is_none() && self.system == IN_PROCESS_SYSTEM
+    }
+
+    fn plan_source(&self) -> PlanSource {
+        self.plan
+            .as_ref()
+            .map_or(PlanSource::None, |plan| plan.source)
+    }
+
+    fn takes_plan_at_start(&self) -> bool {
+        self.system_file
+            .as_ref()
+            .is_some_and(|file| file.started_by == StartedBy::Benchmark && file.takes_plan_file())
+    }
+
+    fn variant_record(&self) -> VariantRecord {
+        VariantRecord {
+            substitutions_allowed: self
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.substitutions_allowed),
+            plans: self.plan_source() != PlanSource::None && !self.takes_plan_at_start(),
+            run_by_default: true,
+        }
     }
 
     fn option(&self, key: &str) -> Option<&Value> {
@@ -210,7 +285,7 @@ pub fn read_comparison(args: &RunArgs) -> Result<Comparison> {
         if let Some(truth) = comparison
             .truth
             .as_ref()
-            .filter(|truth| !args.only.contains(truth))
+            .filter(|truth| *truth != DECLARED_TRUTH && !args.only.contains(truth))
         {
             bail!("--only leaves out the truth {truth}; keep it, or report without accuracy with --set truth=");
         }
@@ -225,6 +300,9 @@ pub fn read_comparison(args: &RunArgs) -> Result<Comparison> {
         *workload = std::path::absolute(&*workload)?;
     }
     if let Some(directory) = &mut comparison.table_files_directory {
+        *directory = std::path::absolute(&*directory)?;
+    }
+    if let Some(directory) = &mut comparison.data_root {
         *directory = std::path::absolute(&*directory)?;
     }
     Ok(comparison)
@@ -265,15 +343,13 @@ fn set_field(fields: &mut Value, set: &str) -> Result<()> {
 }
 
 fn check_comparison(comparison: &Comparison) -> Result<()> {
-    match comparison.measurement {
-        Measurement::OneShotQueries => {}
-        Measurement::PeriodicQueries => bail!(
-            "system-bench run reads comparisons of one-shot-queries only; for periodic-queries run asapbench system-bench periodic-queries on each system, then asapbench system-bench periodic-report"
-        ),
+    let periodic = match comparison.measurement {
+        Measurement::OneShotQueries => false,
+        Measurement::PeriodicQueries => true,
         Measurement::WriteThroughput => bail!(
-            "system-bench run reads comparisons of one-shot-queries only; for write-throughput run asapbench system-bench write-throughput on each system"
+            "system-bench run reads comparisons of one-shot-queries and periodic-queries; for write-throughput run asapbench system-bench write-throughput on each system"
         ),
-    }
+    };
     if comparison.name.is_empty()
         || !comparison
             .name
@@ -291,19 +367,54 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     if comparison.arms.is_empty() {
         bail!("the comparison has no arms");
     }
+    let only_one_shot = [
+        ("baselines", !comparison.baselines.is_empty()),
+        (
+            "cpu_frequency_governor",
+            comparison.cpu_frequency_governor.is_some(),
+        ),
+        (
+            "repetition.cold_first_run",
+            comparison.repetition.cold_first_run,
+        ),
+    ];
+    let only_periodic = [
+        ("data_root", comparison.data_root.is_some()),
+        ("max_core_busy", comparison.max_core_busy.is_some()),
+        ("placeholders", !comparison.placeholders.is_empty()),
+        (
+            "repetition.warmup_runs",
+            comparison.repetition.warmup_runs.is_some(),
+        ),
+    ];
+    let (refused, measurement) = if periodic {
+        (&only_one_shot[..], "one-shot-queries")
+    } else {
+        (&only_periodic[..], "periodic-queries")
+    };
+    if let Some((field, _)) = refused.iter().find(|(_, given)| *given) {
+        bail!("{field}: only a comparison of {measurement} has it");
+    }
+    for name in comparison.placeholders.keys() {
+        if BUILT_IN_PLACEHOLDERS.contains(&name.as_str())
+            || name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            bail!(
+                "placeholders.{name}: a name is lowercase letters, digits and '_', other than {}",
+                BUILT_IN_PLACEHOLDERS.join(", ")
+            );
+        }
+    }
     let mut names = Vec::new();
     for arm in &comparison.arms {
         let name = arm.name();
-        let Some(measurement) = registry::find::<OneShotQueries>(arm.adapter()) else {
-            bail!(
-                "arm {name}: unknown system '{}' for one-shot queries; known systems: {}",
-                arm.adapter(),
-                registry::names::<OneShotQueries>().join(", ")
-            );
-        };
-        if let Some(file) = &arm.system_file {
-            file.arguments(measurement, None)
-                .with_context(|| format!("arm {name}: system file {}", arm.system))?;
+        if periodic {
+            check_periodic_arm(arm, comparison).with_context(|| format!("arm {name}"))?;
+        } else {
+            check_one_shot_arm(arm).with_context(|| format!("arm {name}"))?;
         }
         if !result_name(&arm.arm) {
             bail!("arm {name}: an arm is letters, digits, '.', '-' and '_', not starting with '.' and without '__'");
@@ -314,14 +425,17 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
         if arm.runs.unwrap_or(comparison.repetition.runs) == 0 {
             bail!("arm {name}: runs must be at least 1");
         }
-        option_arguments(
-            arm.adapter(),
-            &(measurement.options)(clap::Command::new("options")),
-            &arm.options,
-            &|text| text.to_string(),
-        )
-        .with_context(|| format!("arm {name}"))?;
         names.push(name);
+    }
+    if periodic {
+        check_plans_directories(comparison)?;
+        if let Some(truth) = comparison
+            .truth
+            .as_ref()
+            .filter(|truth| truth.starts_with(&format!("{IN_PROCESS_SYSTEM}/")))
+        {
+            bail!("the truth {truth}: an arm on {IN_PROCESS_SYSTEM} writes its own output, not cells of the report; name declared or an arm on another system");
+        }
     }
     for (what, named) in comparison.truth.iter().map(|truth| ("truth", truth)).chain(
         comparison
@@ -329,6 +443,9 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
             .iter()
             .map(|baseline| ("baseline", baseline)),
     ) {
+        if periodic && named == DECLARED_TRUTH {
+            continue;
+        }
         if !names.contains(named) {
             bail!(
                 "the {what} {named} is not one of the arms: {}",
@@ -337,6 +454,201 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn check_one_shot_arm(arm: &Arm) -> Result<()> {
+    let Some(measurement) = registry::find::<OneShotQueries>(arm.adapter()) else {
+        bail!(
+            "unknown system '{}' for one-shot queries; known systems: {}",
+            arm.adapter(),
+            registry::names::<OneShotQueries>().join(", ")
+        );
+    };
+    if let Some(file) = &arm.system_file {
+        file.arguments(measurement, None)
+            .with_context(|| format!("system file {}", arm.system))?;
+    }
+    if arm.plan.is_some() {
+        bail!("plan: only an arm of periodic-queries has a plan");
+    }
+    option_arguments(
+        arm.adapter(),
+        &(measurement.options)(clap::Command::new("options")),
+        &arm.options,
+        &|text| text.to_string(),
+    )?;
+    Ok(())
+}
+
+fn check_periodic_arm(arm: &Arm, comparison: &Comparison) -> Result<()> {
+    if arm.query_variant.is_some() || !arm.queries.is_empty() {
+        bail!("query_variant and queries: only an arm of one-shot-queries has them");
+    }
+    if arm.in_process() {
+        if arm.plan.is_some() {
+            bail!("plan: {IN_PROCESS_SYSTEM} plans each query itself; its options say how, such as max_error");
+        }
+        return check_in_process_arm(arm);
+    }
+    let Some(measurement) = registry::find::<PeriodicQueries>(arm.adapter()) else {
+        bail!(
+            "unknown system '{}' for periodic queries; known systems: {}, {IN_PROCESS_SYSTEM}",
+            arm.adapter(),
+            registry::names::<PeriodicQueries>().join(", ")
+        );
+    };
+    if let Some(file) = &arm.system_file {
+        file.arguments(measurement, None)
+            .with_context(|| format!("system file {}", arm.system))?;
+    }
+    option_arguments(
+        arm.adapter(),
+        &(measurement.options)(clap::Command::new("options")),
+        &arm.options,
+        &|text| text.to_string(),
+    )?;
+    if let Some(plan) = &arm.plan {
+        match (plan.source, &plan.file, plan.command.is_empty()) {
+            (PlanSource::None, None, true)
+            | (PlanSource::File, Some(_), true)
+            | (PlanSource::Command, None, false) => {}
+            (PlanSource::None, _, _) => {
+                bail!("plan: source none runs the query text and has no file or command")
+            }
+            (PlanSource::File, _, _) => {
+                bail!("plan: source file needs file (the plan file, {{workload}} replaced) and no command")
+            }
+            (PlanSource::Command, _, _) => {
+                bail!("plan: source command needs command (a list: the program and its arguments, writing {{plan_file}}) and no file")
+            }
+        }
+        let install_directory = arm
+            .system_file
+            .as_ref()
+            .and_then(|file| file.install_directory.as_ref());
+        for text in plan.file.iter().chain(&plan.command) {
+            let mut values: BTreeMap<&str, String> = BUILT_IN_PLACEHOLDERS
+                .iter()
+                .map(|name| (*name, String::new()))
+                .collect();
+            if install_directory.is_none() {
+                values.remove("install_directory");
+            }
+            for name in comparison.placeholders.keys() {
+                values.insert(name, String::new());
+            }
+            replace_placeholders(text, &values).context("plan")?;
+        }
+    }
+    if arm.takes_plan_at_start() && arm.plan_source() == PlanSource::None {
+        bail!(
+            "system file {} starts the system with a plan ({{plan_file}} in its settings): give the arm a plan, source file or command",
+            arm.system
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "planeval")]
+const IN_PROCESS_SET_BY_RUN: [&str; 8] = [
+    "workload",
+    "output",
+    "runs",
+    "warmup_runs",
+    "data_root",
+    "max_core_busy",
+    "memory_type",
+    "query",
+];
+
+#[cfg(feature = "planeval")]
+#[derive(Parser, Debug)]
+struct InProcessStep {
+    #[command(flatten)]
+    args: system_bench::planeval::plan_in_process::PlanInProcessArgs,
+}
+
+#[cfg(feature = "planeval")]
+fn in_process_options() -> clap::Command {
+    <InProcessStep as clap::CommandFactory>::command()
+}
+
+#[cfg(feature = "planeval")]
+fn check_in_process_arm(arm: &Arm) -> Result<()> {
+    if let Some(key) = arm
+        .options
+        .keys()
+        .find(|key| IN_PROCESS_SET_BY_RUN.contains(&key.as_str()))
+    {
+        bail!("options.{key}: system-bench run sets it for {IN_PROCESS_SYSTEM}");
+    }
+    option_arguments(
+        IN_PROCESS_SYSTEM,
+        &in_process_options(),
+        &arm.options,
+        &|text| text.to_string(),
+    )?;
+    Ok(())
+}
+
+#[cfg(not(feature = "planeval"))]
+fn check_in_process_arm(_arm: &Arm) -> Result<()> {
+    bail!(
+        "{IN_PROCESS_SYSTEM} plans and runs each query in this process with ASAPPlanner, and this asapbench was built without it; build it with the planeval feature: cargo build --release -p aqpbm-cli --features planeval"
+    )
+}
+
+fn check_plans_directories(comparison: &Comparison) -> Result<()> {
+    let mut seen: BTreeMap<&str, (&Arm, VariantRecord)> = BTreeMap::new();
+    for arm in comparison.arms.iter().filter(|arm| !arm.in_process()) {
+        let record = arm.variant_record();
+        let Some((other, other_record)) = seen.get(arm.arm.as_str()) else {
+            seen.insert(&arm.arm, (arm, record));
+            continue;
+        };
+        let writes_plans = |arm: &Arm| arm.plan_source() != PlanSource::None;
+        if writes_plans(arm) || writes_plans(other) || &record != other_record {
+            bail!(
+                "arms {} and {} share plans/{}/ of the run directory, which holds the plans of one arm; name them differently",
+                other.name(),
+                arm.name(),
+                arm.arm
+            );
+        }
+    }
+    Ok(())
+}
+
+fn replace_placeholders(text: &str, values: &BTreeMap<&str, String>) -> Result<String> {
+    let mut replaced = String::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        replaced.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let name_end = after
+            .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+            .unwrap_or(after.len());
+        if after[name_end..].starts_with('}') && name_end > 0 {
+            let name = &after[..name_end];
+            let Some(value) = values.get(name) else {
+                bail!(
+                    "{text}: no placeholder {{{name}}}; the placeholders: {}",
+                    values
+                        .keys()
+                        .map(|name| format!("{{{name}}}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            };
+            replaced.push_str(value);
+            rest = &after[name_end + 1..];
+        } else {
+            replaced.push('{');
+            rest = after;
+        }
+    }
+    replaced.push_str(rest);
+    Ok(replaced)
 }
 
 fn result_name(name: &str) -> bool {
@@ -401,8 +713,16 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
         workloads.push(workload);
     }
     check_arms_against_workloads(comparison, &workloads)?;
+    let periodic = comparison.measurement == Measurement::PeriodicQueries;
+    if periodic {
+        make_plans(run, comparison, &workloads)?;
+    }
     let mut running = None;
-    let ran = run_arms(run, comparison, &workloads, args, &mut running);
+    let ran = if periodic {
+        run_periodic_arms(run, comparison, &workloads, args, &mut running)
+    } else {
+        run_arms(run, comparison, &workloads, args, &mut running)
+    };
     let stopped = match running {
         Some(system) if args.keep_running => {
             system.keep_running();
@@ -417,7 +737,36 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
         None => Ok(()),
     };
     ran.and(stopped)?;
-    report(run, comparison)
+    if periodic {
+        periodic_report(run, comparison)
+    } else {
+        report(run, comparison)
+    }
+}
+
+fn periodic_report(run: &Path, comparison: &Comparison) -> Result<()> {
+    if comparison.arms.iter().all(Arm::in_process) {
+        return Ok(());
+    }
+    let Some(truth) = &comparison.truth else {
+        eprintln!(
+            "no truth, so no report; report with: asapbench system-bench periodic-report --run-directory {} --truth <declared or system/arm>",
+            run.display()
+        );
+        return Ok(());
+    };
+    let mut report = vec![
+        "periodic-report".to_string(),
+        "--run-directory".to_string(),
+        run.display().to_string(),
+        "--truth".to_string(),
+        truth.clone(),
+    ];
+    if let Some(directory) = &comparison.data_root {
+        report.extend(["--data-root".to_string(), directory.display().to_string()]);
+    }
+    append_command_line(run, &step_command_line(&report))?;
+    periodic_report_cmd(parse_step::<PeriodicReportArgs>(&report)?)
 }
 
 fn report(run: &Path, comparison: &Comparison) -> Result<()> {
@@ -478,15 +827,17 @@ fn start_system(
     comparison: &Comparison,
     args: &RunArgs,
     running: &mut Option<StartedSystem>,
+    plan_file: Option<&Path>,
 ) -> Result<()> {
     let started = arm
         .system_file
         .as_ref()
         .filter(|file| file.started_by == StartedBy::Benchmark);
-    if running
-        .as_ref()
-        .is_some_and(|system| started.is_some() && system.path == Path::new(&arm.system))
-    {
+    if running.as_ref().is_some_and(|system| {
+        started.is_some()
+            && system.path == Path::new(&arm.system)
+            && system.plan_file.as_deref() == plan_file
+    }) {
         return Ok(());
     }
     if let Some(system) = running.take() {
@@ -497,6 +848,7 @@ fn start_system(
     };
     let mut system = StartedSystem::new(Path::new(&arm.system), file.clone())?;
     system.table_files_directory = comparison.table_files_directory.clone();
+    system.plan_file = plan_file.map(Path::to_path_buf);
     let mut start = vec!["start".to_string(), system.path.display().to_string()];
     if args.skip_listening_socket_check {
         start.push("--skip-listening-socket-check".to_string());
@@ -506,6 +858,9 @@ fn start_system(
             "--table-files-directory".to_string(),
             directory.display().to_string(),
         ]);
+    }
+    if let Some(plan) = &system.plan_file {
+        start.extend(["--plan-file".to_string(), plan.display().to_string()]);
     }
     append_command_line(run, &step_command_line(&start))?;
     system
@@ -539,7 +894,7 @@ fn run_arms(
                 continue;
             }
             install_system(run, arm, &mut installed)?;
-            start_system(run, arm, comparison, args, running)?;
+            start_system(run, arm, comparison, args, running, None)?;
             let placeholders = |text: &str| substitute(text, run, &workload.name);
             let mut step = vec![
                 "one-shot-queries".to_string(),
@@ -595,6 +950,359 @@ fn run_arms(
         }
     }
     Ok(())
+}
+
+fn plans_directory(run: &Path, arm: &Arm) -> PathBuf {
+    let directory = if arm.takes_plan_at_start() {
+        "start-plans"
+    } else {
+        "plans"
+    };
+    run.join(directory).join(&arm.arm)
+}
+
+fn write_new_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+fn make_plans(run: &Path, comparison: &Comparison, workloads: &[WorkloadSpec]) -> Result<()> {
+    for arm in comparison.arms.iter().filter(|arm| !arm.in_process()) {
+        let variant = run.join("plans").join(&arm.arm);
+        std::fs::create_dir_all(&variant)
+            .with_context(|| format!("creating {}", variant.display()))?;
+        let record_path = variant.join("variant.json");
+        let record = arm.variant_record();
+        if record_path.exists() {
+            let written: VariantRecord = serde_json::from_str(
+                &std::fs::read_to_string(&record_path)
+                    .with_context(|| format!("reading {}", record_path.display()))?,
+            )
+            .with_context(|| format!("parsing {}", record_path.display()))?;
+            if written != record {
+                bail!(
+                    "{} is not the arm {}'s; use a new run directory",
+                    record_path.display(),
+                    arm.name()
+                );
+            }
+        } else {
+            write_new_json(&record_path, &record)?;
+        }
+        let Some(plan) = arm
+            .plan
+            .as_ref()
+            .filter(|plan| plan.source != PlanSource::None)
+        else {
+            continue;
+        };
+        let directory = plans_directory(run, arm);
+        std::fs::create_dir_all(&directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        for (workload, source) in workloads.iter().zip(&comparison.workloads) {
+            let plan_file = directory.join(format!("{}.plan.json", workload.name));
+            let no_plan = directory.join(format!("{}.no-plan.json", workload.name));
+            if plan_file.exists() || no_plan.exists() {
+                eprintln!("{} {}: keeping its plan", workload.name, arm.arm);
+                continue;
+            }
+            let values =
+                placeholder_values(run, comparison, arm, &workload.name, source, &plan_file);
+            let reason = match plan.source {
+                PlanSource::File => {
+                    let text = plan.file.as_deref().unwrap_or_default();
+                    let path = std::path::absolute(replace_placeholders(text, &values)?)?;
+                    if !path.is_file() {
+                        bail!(
+                            "arm {}: plan.file {text} is {}, and there is no such file",
+                            arm.name(),
+                            path.display()
+                        );
+                    }
+                    std::fs::copy(&path, &plan_file).with_context(|| {
+                        format!("copying {} to {}", path.display(), plan_file.display())
+                    })?;
+                    None
+                }
+                PlanSource::Command => {
+                    plan_by_command(run, arm, &plan.command, &values, &workload.name, &plan_file)?
+                }
+                PlanSource::None => None,
+            };
+            match reason {
+                None => eprintln!("{} {}: plan", workload.name, arm.arm),
+                Some(reason) => {
+                    eprintln!("{} {}: no plan ({reason})", workload.name, arm.arm);
+                    let _ = std::fs::remove_file(&plan_file);
+                    write_new_json(&no_plan, &NoPlanRecord { reason })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn placeholder_values<'a>(
+    run: &Path,
+    comparison: &'a Comparison,
+    arm: &Arm,
+    workload: &str,
+    source: &Path,
+    plan_file: &Path,
+) -> BTreeMap<&'a str, String> {
+    let mut values: BTreeMap<&str, String> = comparison
+        .placeholders
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect();
+    values.insert("workload", workload.to_string());
+    values.insert("workload_file", source.display().to_string());
+    values.insert(
+        "workload_directory",
+        source
+            .parent()
+            .unwrap_or(Path::new("."))
+            .display()
+            .to_string(),
+    );
+    values.insert("plan_file", plan_file.display().to_string());
+    values.insert("run_directory", run.display().to_string());
+    if let Some(directory) = arm
+        .system_file
+        .as_ref()
+        .and_then(|file| file.install_directory.as_ref())
+    {
+        values.insert("install_directory", directory.display().to_string());
+    }
+    values
+}
+
+fn plan_by_command(
+    run: &Path,
+    arm: &Arm,
+    command: &[String],
+    values: &BTreeMap<&str, String>,
+    workload: &str,
+    plan_file: &Path,
+) -> Result<Option<String>> {
+    let words = command
+        .iter()
+        .map(|word| replace_placeholders(word, values))
+        .collect::<Result<Vec<_>>>()
+        .with_context(|| format!("arm {}: plan.command", arm.name()))?;
+    append_command_line(run, &words)?;
+    let logs = run.join("plan-logs").join(&arm.arm);
+    std::fs::create_dir_all(&logs).with_context(|| format!("creating {}", logs.display()))?;
+    let log_path = logs.join(format!("{workload}.log"));
+    let log = std::fs::File::create(&log_path)
+        .with_context(|| format!("creating {}", log_path.display()))?;
+    let status = std::process::Command::new(&words[0])
+        .args(&words[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .status();
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => return Ok(Some(format!("running {}: {error}", words[0]))),
+    };
+    let written = std::fs::metadata(plan_file).is_ok_and(|file| file.len() > 0);
+    if status.success() && written {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let error = lines.iter().rev().find(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("error:") || lower.starts_with("error ")
+    });
+    Ok(Some(error.or(lines.last()).map_or_else(
+        || "no plan file written".to_string(),
+        |line| line.to_string(),
+    )))
+}
+
+enum StartPlan {
+    NotNeeded,
+    Plan(PathBuf),
+    NoPlan(String),
+}
+
+fn start_plan(run: &Path, arm: &Arm, workload: &str) -> Result<StartPlan> {
+    if !arm.takes_plan_at_start() {
+        return Ok(StartPlan::NotNeeded);
+    }
+    let directory = plans_directory(run, arm);
+    let plan_file = directory.join(format!("{workload}.plan.json"));
+    if plan_file.is_file() {
+        return Ok(StartPlan::Plan(plan_file));
+    }
+    let no_plan = directory.join(format!("{workload}.no-plan.json"));
+    let record: NoPlanRecord = serde_json::from_str(
+        &std::fs::read_to_string(&no_plan)
+            .with_context(|| format!("reading {}", no_plan.display()))?,
+    )
+    .with_context(|| format!("parsing {}", no_plan.display()))?;
+    Ok(StartPlan::NoPlan(record.reason))
+}
+
+fn run_periodic_arms(
+    run: &Path,
+    comparison: &Comparison,
+    workloads: &[WorkloadSpec],
+    args: &RunArgs,
+    running: &mut Option<StartedSystem>,
+) -> Result<()> {
+    let mut installed = Vec::new();
+    for arm in &comparison.arms {
+        for workload in workloads {
+            if arm.in_process() {
+                if let Some(system) = running.take() {
+                    stop_system(run, &system)?;
+                }
+                run_in_process(run, comparison, arm, workload, args)?;
+                continue;
+            }
+            let results = run.join("results").join(arm.adapter());
+            let cell = results.join(format!("{}__{}.cell.json", workload.name, arm.arm));
+            if cell.is_file() {
+                eprintln!("keeping {}", cell.display());
+                continue;
+            }
+            let plan_file = match start_plan(run, arm, &workload.name)? {
+                StartPlan::NotNeeded => None,
+                StartPlan::Plan(path) => Some(path),
+                StartPlan::NoPlan(reason) => {
+                    std::fs::create_dir_all(&results)
+                        .with_context(|| format!("creating {}", results.display()))?;
+                    write_new_json(
+                        &cell,
+                        &EngineRunCell {
+                            engine: arm.adapter().to_string(),
+                            workload: workload.name.clone(),
+                            variant: arm.arm.clone(),
+                            outcome: CellOutcome::NoPlan { reason },
+                        },
+                    )?;
+                    eprintln!("{} {}: no plan to start with", workload.name, arm.name());
+                    continue;
+                }
+            };
+            install_system(run, arm, &mut installed)?;
+            start_system(run, arm, comparison, args, running, plan_file.as_deref())?;
+            let mut step = vec![
+                "periodic-queries".to_string(),
+                "--run-directory".to_string(),
+                run.display().to_string(),
+                "--workload".to_string(),
+                workload.name.clone(),
+                "--system".to_string(),
+                arm.system.clone(),
+                "--arm".to_string(),
+                arm.arm.clone(),
+                "--runs".to_string(),
+                arm.runs.unwrap_or(comparison.repetition.runs).to_string(),
+            ];
+            step.extend(common_periodic_flags(comparison, args));
+            let measurement = registry::find::<PeriodicQueries>(arm.adapter())
+                .ok_or_else(|| anyhow!("unknown system {}", arm.adapter()))?;
+            step.extend(option_arguments(
+                arm.adapter(),
+                &(measurement.options)(clap::Command::new("options")),
+                &arm.options,
+                &|text: &str| substitute(text, run, &workload.name),
+            )?);
+            let mut words = step.iter().map(std::ffi::OsString::from).collect();
+            expand_system::<PeriodicQueries>(&mut words, "periodic-queries")?;
+            let step: Vec<String> = words
+                .into_iter()
+                .map(|word| word.to_string_lossy().into_owned())
+                .collect();
+            append_command_line(run, &step_command_line(&step))?;
+            periodic_queries_cmd(parse_measurement::<PeriodicQueriesArgs, PeriodicQueries>(
+                &step,
+            )?)
+            .with_context(|| format!("arm {} on workload {}", arm.name(), workload.name))?;
+        }
+    }
+    Ok(())
+}
+
+fn common_periodic_flags(comparison: &Comparison, args: &RunArgs) -> Vec<String> {
+    let mut flags = Vec::new();
+    if let Some(warmup_runs) = comparison.repetition.warmup_runs {
+        flags.extend(["--warmup-runs".to_string(), warmup_runs.to_string()]);
+    }
+    if let Some(directory) = &comparison.data_root {
+        flags.extend(["--data-root".to_string(), directory.display().to_string()]);
+    }
+    if let Some(fraction) = comparison.max_core_busy {
+        flags.extend(["--max-core-busy".to_string(), fraction.to_string()]);
+    }
+    if let Some(memory_type) = &args.memory_type {
+        flags.extend(["--memory-type".to_string(), memory_type.clone()]);
+    }
+    flags
+}
+
+#[cfg(feature = "planeval")]
+fn run_in_process(
+    run: &Path,
+    comparison: &Comparison,
+    arm: &Arm,
+    workload: &WorkloadSpec,
+    args: &RunArgs,
+) -> Result<()> {
+    let results = run.join("results").join(IN_PROCESS_SYSTEM);
+    let output = results.join(format!(
+        "{}__{}.plan-in-process.json",
+        workload.name, arm.arm
+    ));
+    if output.is_file() {
+        eprintln!("keeping {}", output.display());
+        return Ok(());
+    }
+    std::fs::create_dir_all(&results).with_context(|| format!("creating {}", results.display()))?;
+    let mut step = vec![
+        "plan-in-process".to_string(),
+        "--workload".to_string(),
+        run.join("workloads")
+            .join(format!("{}.json", workload.name))
+            .display()
+            .to_string(),
+        "--output".to_string(),
+        output.display().to_string(),
+        "--runs".to_string(),
+        arm.runs.unwrap_or(comparison.repetition.runs).to_string(),
+    ];
+    step.extend(common_periodic_flags(comparison, args));
+    step.extend(option_arguments(
+        IN_PROCESS_SYSTEM,
+        &in_process_options(),
+        &arm.options,
+        &|text: &str| substitute(text, run, &workload.name),
+    )?);
+    append_command_line(run, &step_command_line(&step))?;
+    let parsed = parse_step::<InProcessStep>(&step)?;
+    system_bench::planeval::plan_in_process::plan_in_process(parsed.args)
+        .with_context(|| format!("arm {} on workload {}", arm.name(), workload.name))?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+#[cfg(not(feature = "planeval"))]
+fn run_in_process(
+    _run: &Path,
+    _comparison: &Comparison,
+    arm: &Arm,
+    _workload: &WorkloadSpec,
+    _args: &RunArgs,
+) -> Result<()> {
+    check_in_process_arm(arm)
 }
 
 fn parse_step<T: Parser>(step: &[String]) -> Result<T> {
@@ -670,6 +1378,11 @@ fn prepare_workload(source: &Path, run: &Path, comparison: &Comparison) -> Resul
     fields.entry("data").or_insert(Value::Array(Vec::new()));
     let workload: WorkloadSpec = serde_json::from_value(value.clone())
         .with_context(|| format!("reading the workload {}", source.display()))?;
+    if comparison.measurement == Measurement::PeriodicQueries {
+        check_periodic_workload(&workload)
+            .with_context(|| format!("workload {}", source.display()))?;
+        return store_workload(run, workload, value);
+    }
     check_workload(&workload, comparison.table_files_directory.as_deref())
         .with_context(|| format!("workload {}", source.display()))?;
     for (query, written) in workload.one_shot_queries.iter().zip(
@@ -696,6 +1409,10 @@ fn prepare_workload(source: &Path, run: &Path, comparison: &Comparison) -> Resul
         written["group_by_column_positions"] = serde_json::to_value(positions)?;
     }
     let workload: WorkloadSpec = serde_json::from_value(value.clone())?;
+    store_workload(run, workload, value)
+}
+
+fn store_workload(run: &Path, workload: WorkloadSpec, value: Value) -> Result<WorkloadSpec> {
     let path = run
         .join("workloads")
         .join(format!("{}.json", workload.name));
@@ -729,12 +1446,26 @@ fn has_results(run: &Path, workload: &str) -> Result<bool> {
         for file in std::fs::read_dir(&system)? {
             let name = file?.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(&prefix) && name.ends_with(".one-shot.json") {
+            if name.starts_with(&prefix)
+                && [".one-shot.json", ".cell.json", ".plan-in-process.json"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+            {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+fn check_periodic_workload(workload: &WorkloadSpec) -> Result<()> {
+    if !result_name(&workload.name) {
+        bail!("the name must be letters, digits, '-', '_' and '.', not start with '.', and not contain '__'");
+    }
+    if workload.queries.is_empty() {
+        bail!("no queries");
+    }
+    workload.check().map_err(anyhow::Error::msg)
 }
 
 fn check_workload(workload: &WorkloadSpec, table_files_directory: Option<&Path>) -> Result<()> {

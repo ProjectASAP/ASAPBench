@@ -270,10 +270,19 @@ pub fn run_engine(
     run_directory: &RunDirectory,
     engine: &dyn EngineUnderTest,
     only_variants: Option<&[String]>,
+    only_workloads: Option<&[String]>,
     mut setup: EngineRunSetup,
 ) -> Result<Vec<EngineRunCell>, BenchmarkExternalError> {
-    let workloads = read_workloads(run_directory)?;
+    let mut workloads = read_workloads(run_directory)?;
     let mut variants = read_variants(run_directory, &workloads)?;
+    if let Some(only) = only_workloads {
+        if let Some(unknown) = only.iter().find(|w| !workloads.contains_key(*w)) {
+            return Err(BenchmarkExternalError::Layout(format!(
+                "no workload {unknown} under workloads/"
+            )));
+        }
+        workloads.retain(|name, _| only.contains(name));
+    }
     if let Some(only) = only_variants {
         if let Some(unknown) = only
             .iter()

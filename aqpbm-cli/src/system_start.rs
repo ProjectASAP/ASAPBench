@@ -12,6 +12,7 @@ use serde_json::Value;
 use crate::system_file::{CpuAndMemory, StartedBy, SystemFile, LOCAL_MACHINE};
 
 pub const TABLE_FILES_DIRECTORY_PLACEHOLDER: &str = "{table_files_directory}";
+pub const PLAN_FILE_PLACEHOLDER: &str = "{plan_file}";
 
 pub const RECIPE_HELPERS: &str = include_str!("../../systems/recipes/helpers.sh");
 pub const STATE_DIRECTORY_MARKER: &str = ".asapbench-state-directory";
@@ -42,7 +43,7 @@ Settings reach the recipe as environment variables:
   ASAPBENCH_MEMORY_NODE              resources.memory_node
   ASAPBENCH_MEMORY_LIMIT             resources.memory_limit
   ASAPBENCH_MOUNT_<NAME>             mounts.<name>; {table_files_directory} in it is --table-files-directory, or the comparison's table_files_directory in system-bench run, and without one the mount is left out
-  ASAPBENCH_SETTING_<NAME>           settings.<name>, a setting of the recipe, such as ASAPBENCH_SETTING_DATABASE
+  ASAPBENCH_SETTING_<NAME>           settings.<name>, a setting of the recipe, such as ASAPBENCH_SETTING_DATABASE; {plan_file} in it is --plan-file, or in system-bench run the plan the arm's plan source made for the workload, and without one the setting is left out
 A setting the system file leaves out is not set.
 
 The deployment record (JSON) the recipe writes: reach (how the benchmark talks to the system, by the adapter's option names without the system's prefix, such as url), cpu_and_memory ({\"cgroup\": {\"directory\": ...}} or {\"process\": {\"id\": ...}}), or for a system of several processes components (a list of name, machine and cgroup_directory), version (what the running system reports, with the keys of the system file's version), resources (cores and memory_node as applied, and what else describes the machine), state_directory. The benchmark adds system_file, recipe, machine, state_directory_marker, listening_sockets, listening_sockets_checked, and the restart (when the recipe has a restart verb) and stop command lines. Measuring commands given the system file read the record for reach, cpu_and_memory and the restart command.";
@@ -258,6 +259,7 @@ pub struct StartedSystem {
     pub state_directory: PathBuf,
     pub record_path: PathBuf,
     pub table_files_directory: Option<PathBuf>,
+    pub plan_file: Option<PathBuf>,
 }
 
 impl StartedSystem {
@@ -322,6 +324,7 @@ impl StartedSystem {
             state_directory,
             record_path,
             table_files_directory: None,
+            plan_file: None,
         })
     }
 
@@ -412,10 +415,10 @@ impl StartedSystem {
             ));
         }
         for (name, value) in &file.settings {
-            environment.push((
-                format!("ASAPBENCH_SETTING_{}", name.to_uppercase()),
-                value.clone(),
-            ));
+            let Some(value) = self.setting(value) else {
+                continue;
+            };
+            environment.push((format!("ASAPBENCH_SETTING_{}", name.to_uppercase()), value));
         }
         for (key, value) in &file.version {
             environment.push((
@@ -459,6 +462,19 @@ impl StartedSystem {
                 &table_files.display().to_string(),
             ))
         })
+    }
+
+    fn setting(&self, value: &str) -> Option<String> {
+        if !value.contains(PLAN_FILE_PLACEHOLDER) {
+            return Some(value.to_string());
+        }
+        self.plan_file
+            .as_ref()
+            .map(|plan| value.replace(PLAN_FILE_PLACEHOLDER, &plan.display().to_string()))
+    }
+
+    pub fn takes_plan_file(&self) -> bool {
+        self.file.takes_plan_file()
     }
 
     fn defines_verb(&self, verb: &str) -> Result<bool> {
@@ -579,6 +595,18 @@ impl StartedSystem {
                     "mounts.{name} ({}) is left out: no table files directory was given",
                     directory.display()
                 );
+            }
+        }
+        if self.plan_file.is_some() && !matches!(self.machine, Machine::Local) {
+            bail!(
+                "system file {}: the plan file is a path on this machine, and the system starts on {}; a plan reaches only a system on placement.machine local",
+                self.path.display(),
+                self.machine.name()
+            );
+        }
+        for (name, value) in &self.file.settings {
+            if self.setting(value).is_none() {
+                eprintln!("settings.{name} ({value}) is left out: no plan file was given");
             }
         }
         self.run_recipe("install")?;
@@ -1055,6 +1083,11 @@ pub struct StartArgs {
         help = "The directory that holds each table's source file, for example /data/clickbench: it replaces {table_files_directory} in the system file's mounts; without it such a mount is left out"
     )]
     pub table_files_directory: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "The plan the system starts with, for example a plan file of ASAPQuery-backend's control_plane: it replaces {plan_file} in the system file's settings; without it such a setting is left out"
+    )]
+    pub plan_file: Option<PathBuf>,
 }
 
 #[derive(clap::Parser, Debug)]
@@ -1078,6 +1111,7 @@ pub fn start_cmd(args: StartArgs) -> Result<()> {
         .table_files_directory
         .map(std::path::absolute)
         .transpose()?;
+    system.plan_file = args.plan_file.map(std::path::absolute).transpose()?;
     let started = system.start(SocketCheck::from_skip_flag(
         args.skip_listening_socket_check,
     ));
