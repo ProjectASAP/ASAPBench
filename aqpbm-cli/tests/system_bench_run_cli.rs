@@ -761,6 +761,11 @@ fn answer_like_victoriametrics(stream: std::net::TcpStream, writes: &std::sync::
         } else if path.starts_with("/api/v1/write") {
             writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             ("204 No Content", "")
+        } else if path.starts_with("/api/v1/query?") {
+            (
+                "200 OK",
+                "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{},\"value\":[0,\"8\"]}]}}",
+            )
         } else {
             ("200 OK", "")
         };
@@ -849,6 +854,51 @@ fn a_write_throughput_comparison_measures_each_arm_and_keeps_measurements_when_r
 }
 
 #[test]
+fn a_write_throughput_comparison_with_a_visibility_probe_records_and_prints_the_delays() {
+    let fixture = Fixture::new("write-throughput-visibility");
+    let (url, _) = stub_victoriametrics();
+    let comparison = fixture.write_throughput_comparison(
+        &format!(
+            "  - system: victoriametrics\n    arm: probed\n    options: {{victoriametrics_url: \"{url}\", cpu_and_memory: not-measured}}\n"
+        ),
+        "repetition: {runs: 1}\n\
+         load: {writers: 2, max_event_time_lead_ms: 2000, samples_per_request: 4, target_samples_per_second: 800, warmup_seconds: 0, measure_seconds: 1, stop_grace_seconds: 5, visibility_probe_interval_ms: 50, visibility_timeout_ms: 2000}\n",
+    );
+    let output = fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"]);
+    let stdout = succeeded(&output);
+    assert!(
+        stdout.contains("victoriametrics/probed series: "),
+        "{stdout}"
+    );
+    assert!(stdout.contains("; visible after median "), "{stdout}");
+    let run = fixture.0.join("run");
+    let results =
+        std::fs::read_to_string(run.join("results/victoriametrics/write-throughput.jsonl"))
+            .unwrap();
+    let result: serde_json::Value = serde_json::from_str(results.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        result["load"]["visibility_probe"],
+        serde_json::json!({"interval_ms": 50, "timeout_ms": 2000})
+    );
+    let visibility = &result["visibility"];
+    assert_eq!(
+        visibility["query"],
+        "count(count_over_time({__name__=~\"m\"}[500ms]))"
+    );
+    assert!(visibility["visible"].as_u64().unwrap() > 0, "{visibility}");
+    assert_eq!(visibility["not_visible_within_timeout"], 0);
+    assert!(
+        visibility["delay_ms_p99"].as_f64().is_some(),
+        "{visibility}"
+    );
+    let lines = std::fs::read_to_string(run.join("command-lines.txt")).unwrap();
+    assert!(
+        lines.contains("--visibility-probe-interval-ms 50 --visibility-timeout-ms 2000"),
+        "{lines}"
+    );
+}
+
+#[test]
 fn a_write_throughput_comparison_run_cannot_take_is_refused_before_anything_runs() {
     let fixture = Fixture::new("write-throughput-refused");
     let arm = "  - system: victoriametrics\n    arm: a\n    options: {victoriametrics_url: \"http://127.0.0.1:1\", cpu_and_memory: not-measured}\n";
@@ -875,6 +925,11 @@ fn a_write_throughput_comparison_run_cannot_take_is_refused_before_anything_runs
             "truth: only a comparison of one-shot-queries or periodic-queries has it",
         ),
         (arm, "load: {writers: 2}\n", "max_event_time_lead_ms"),
+        (
+            arm,
+            "load: {writers: 2, max_event_time_lead_ms: 2000, visibility_timeout_ms: 100}\n",
+            "load.visibility_timeout_ms: only a load with visibility_probe_interval_ms has it",
+        ),
     ] {
         let comparison = fixture.write_throughput_comparison(arms, rest);
         let error = failure(&fixture.asapbench(&[comparison.to_str().unwrap()]));

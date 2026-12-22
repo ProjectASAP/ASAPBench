@@ -1627,6 +1627,17 @@ pub fn measure_sizes(
     Ok(points)
 }
 
+pub(crate) fn nearest_rank<T: Copy>(sorted: &[T], fraction: f64) -> Option<T> {
+    if sorted.is_empty() {
+        return None;
+    }
+    Some(sorted[((sorted.len() - 1) as f64 * fraction).round() as usize])
+}
+
+pub(crate) fn percentile(sorted: &[u64], fraction: f64) -> f64 {
+    nearest_rank(sorted, fraction).map_or(f64::NAN, |ns| ns as f64 / 1e6)
+}
+
 /// The median of an odd number of values: the middle one, never a mean.
 pub fn median(values: &[f64]) -> Result<f64, ProtocolError> {
     if values.len().is_multiple_of(2) {

@@ -28,7 +28,7 @@ use aqpbm_core::harness::protocol::{
 use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
 use aqpbm_core::harness::scheduled_run::check_write_batching;
-use aqpbm_core::harness::write_throughput::{run_write_throughput, WriteLoad};
+use aqpbm_core::harness::write_throughput::{run_write_throughput, VisibilityProbe, WriteLoad};
 use clap::Parser;
 use system_bench::engines_external::server_cgroup::check_cpu_and_memory;
 use system_bench::registry::{
@@ -285,6 +285,17 @@ pub struct WriteThroughputArgs {
         help = "Sample the CPU and memory of the system under test once every this many milliseconds while it is measured, for example 1000, and record the samples (time, CPU seconds and cores used in each interval, memory in bytes) and their summary (CPU seconds, mean, median, 95th and 99th percentile and peak cores, median, percentiles and peak memory) with the result; read where cpu_and_memory says (a control group, here or over SSH, process ids, or the processes the adapter starts); omitted: no samples"
     )]
     pub cpu_and_memory_sample_interval_ms: Option<u64>,
+    #[arg(
+        long,
+        help = "Measure the delay from written to visible in query answers, asking every this many milliseconds, for example 100: during the measurement, each time the writers together have every sample up to a time acknowledged, ask the system count(count_over_time({__name__=~\"<the workload's metrics>\"}[<half the sample interval>])) at that time until it counts every series of the workload; the delay of that time is from the last acknowledgment to the sending of the first request that counts them all, and the result records each time asked with its delay, and the count, median, p95, p99 and maximum of the delays; the requests add load to the system; omitted: not measured"
+    )]
+    pub visibility_probe_interval_ms: Option<u64>,
+    #[arg(
+        long,
+        requires = "visibility_probe_interval_ms",
+        help = "How long the visibility probe asks about one time before it counts the time as not visible, in milliseconds from its last acknowledgment [default: 30000]"
+    )]
+    pub visibility_timeout_ms: Option<u64>,
     #[arg(
         long,
         help = "A CPU frequency governor held on every CPU during the measurement and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
@@ -569,6 +580,12 @@ pub fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
         warmup_ms: args.warmup_seconds * 1_000,
         measure_ms: args.measure_seconds * 1_000,
         stop_grace_ms: args.stop_grace_seconds * 1_000,
+        visibility_probe: args
+            .visibility_probe_interval_ms
+            .map(|interval_ms| VisibilityProbe {
+                interval_ms,
+                timeout_ms: args.visibility_timeout_ms.unwrap_or(30_000),
+            }),
     };
     let cpu_root = std::path::Path::new(LINUX_CPU_ROOT);
     let held = args

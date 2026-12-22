@@ -1202,3 +1202,153 @@ fn a_server_without_a_cgroup_is_run_with_cpu_and_memory_not_measured() {
     .unwrap();
     assert_eq!(backend.cpu_accounting(), CpuAccounting::NotMeasured);
 }
+
+type Acknowledged = Arc<Mutex<std::collections::BTreeMap<i64, Vec<(usize, std::time::Instant)>>>>;
+
+fn answer_with_delayed_visibility(
+    stream: std::net::TcpStream,
+    acknowledged: &Acknowledged,
+    visible_after: Duration,
+) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut stream = stream;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut length = 0;
+        let mut header = String::new();
+        while reader.read_line(&mut header).unwrap_or(0) > 0 && header.trim() != "" {
+            if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = v.trim().parse().unwrap();
+            }
+            header.clear();
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+        let (status, answer) = if target.starts_with("/api/v1/write") {
+            let raw = snap::raw::Decoder::new().decompress_vec(&body).unwrap();
+            let request = WriteRequest::decode(raw.as_slice()).unwrap();
+            let mut counts = std::collections::BTreeMap::<i64, usize>::new();
+            for series in &request.timeseries {
+                for sample in &series.samples {
+                    *counts.entry(sample.timestamp).or_default() += 1;
+                }
+            }
+            let at = std::time::Instant::now();
+            let mut acknowledged = acknowledged.lock().unwrap();
+            for (ts_ms, count) in counts {
+                acknowledged.entry(ts_ms).or_default().push((count, at));
+            }
+            ("204 No Content", String::new())
+        } else if target.starts_with("/api/v1/query?") {
+            let time = target
+                .split_once("time=")
+                .map(|(_, rest)| rest.split('&').next().unwrap_or(""))
+                .unwrap_or("");
+            let time_ms: i64 = time.replace('.', "").parse().unwrap();
+            let visible: usize = acknowledged
+                .lock()
+                .unwrap()
+                .get(&time_ms)
+                .into_iter()
+                .flatten()
+                .filter(|(_, at)| at.elapsed() >= visible_after)
+                .map(|(count, _)| count)
+                .sum();
+            (
+                "200 OK",
+                format!(
+                    "{{\"status\":\"success\",\"data\":{{\"resultType\":\"vector\",\"result\":[\
+                     {{\"metric\":{{}},\"value\":[{time},\"{visible}\"]}}]}}}}"
+                ),
+            )
+        } else if target.starts_with("/metrics") {
+            (
+                "200 OK",
+                "vm_app_version{version=\"victoria-metrics-stub\"} 1\n\
+                 vm_data_size_bytes{type=\"storage/small\"} 0\n\
+                 vm_rows_added_to_storage_total 0\n"
+                    .to_string(),
+            )
+        } else {
+            ("200 OK", String::new())
+        };
+        if write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{answer}",
+            answer.len()
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn delayed_visibility_server(visible_after: Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let acknowledged: Acknowledged = Arc::default();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let acknowledged = Arc::clone(&acknowledged);
+            std::thread::spawn(move || {
+                answer_with_delayed_visibility(stream.unwrap(), &acknowledged, visible_after)
+            });
+        }
+    });
+    url
+}
+
+#[test]
+fn victoriametrics_write_throughput_measures_how_long_written_samples_take_to_be_counted() {
+    use aqpbm_core::harness::protocol::{MeasurementClocks, OsCpuClock};
+    use aqpbm_core::harness::write_throughput::{run_write_throughput, VisibilityProbe, WriteLoad};
+    let url = delayed_visibility_server(Duration::from_millis(300));
+    let engine = VictoriaMetricsEngine::new(VictoriaMetricsServer {
+        address: VictoriaMetricsAddress::SingleNode(url),
+        cgroup: None,
+        stream_aggregation_config: None,
+        request_timeout: Duration::from_secs(5),
+        speed: None,
+        write_connections: 1,
+    })
+    .unwrap();
+    let mut workload = workload_without_queries();
+    workload.data[0].description.series_num = 8;
+    workload.data[0].description.labels[0].cardinality = 8;
+    workload.data[0].description.sample_interval_ms = 1_000;
+    workload.data[0].description.duration_ms = 1_000_000_000;
+    let load = WriteLoad {
+        writers: 2,
+        samples_per_request: 4,
+        target_samples_per_second: Some(800.0),
+        max_event_time_lead_ms: 2_000,
+        warmup_ms: 0,
+        measure_ms: 2_000,
+        stop_grace_ms: 5_000,
+        visibility_probe: Some(VisibilityProbe {
+            interval_ms: 25,
+            timeout_ms: 5_000,
+        }),
+    };
+    let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
+    let result =
+        run_write_throughput(&engine, &workload, &query_text_arm(), &load, &clocks, None).unwrap();
+    let visibility = result.visibility.unwrap();
+    assert_eq!(
+        visibility.query,
+        "count(count_over_time({__name__=~\"m\"}[500ms]))"
+    );
+    assert!(visibility.visible >= 3, "{visibility:?}");
+    assert_eq!(visibility.not_visible_within_timeout, 0, "{visibility:?}");
+    assert_eq!(visibility.failed_requests, 0, "{visibility:?}");
+    let median = visibility.delay_ms_median.unwrap();
+    assert!((200.0..800.0).contains(&median), "{visibility:?}");
+    assert!(visibility.delay_ms_max.unwrap() < 1_500.0, "{visibility:?}");
+}
