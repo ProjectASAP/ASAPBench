@@ -22,18 +22,25 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, SampleChunk, SeriesLabels, StepReport, WorkloadSpec,
+    InstalledArm, MetricLabelNames, PlanSummary, QueryLanguage, Request, RequestAnswer,
+    RequestError, RequestExchange, RequestSender, Response, SampleChunk, SeriesLabels, StepReport,
+    WorkloadSpec,
 };
 
-use super::clickhouse::{quoted, translate, SourceTable, INSERT_SETTINGS, SERIES_IDENTITY};
+use super::clickhouse::{
+    query_text_source, quoted, translate, SourceTable, INSERT_SETTINGS, SERIES_IDENTITY,
+};
 use super::clickhouse_connection::ClickHouseConnectionOptions;
 use super::clickhouse_connection::{ClickHouseConnection, Http};
+use super::clickhouse_query_text::DIALECT;
 use super::plan_file::{PlanFile, PlanOperator, RangeKind};
 use super::server_cgroup::ServerCgroupOptions;
+use crate::prometheus_api::query_text_arm::request_senders;
 use aqpbm_core::harness::protocol::Protocol;
 
 /// How to reach the server and how to run its queries.
@@ -66,7 +73,14 @@ impl ClickHouseEngine {
     /// database of an earlier run (`bench_*`) is refused: dropping it, or its
     /// background merges, would be charged to this run's measurements.
     pub fn new(server: ClickHouseServer) -> Result<ClickHouseEngine, EngineError> {
-        let http = Http::new(&server.connection);
+        ClickHouseEngine::with_request_senders(server, 1)
+    }
+
+    pub fn with_request_senders(
+        server: ClickHouseServer,
+        request_senders: usize,
+    ) -> Result<ClickHouseEngine, EngineError> {
+        let http = Http::with_idle_connections(&server.connection, request_senders + 1);
         let (leftovers, _) = http.run(
             "SELECT name FROM system.databases WHERE startsWith(name, 'bench_') FORMAT TabSeparated",
             &[],
@@ -103,6 +117,33 @@ impl ClickHouseEngine {
     }
 }
 
+impl ClickHouseEngine {
+    fn create_database(&self) -> Result<String, EngineError> {
+        let database = format!(
+            "{}_{}",
+            self.database_prefix,
+            INSTALL_COUNT.fetch_add(1, Ordering::Relaxed)
+        );
+        self.http
+            .run(&format!("CREATE DATABASE {database}"), &[], None)?;
+        Ok(database)
+    }
+
+    fn install_query_text(&self) -> Result<Box<dyn InstalledArm>, EngineError> {
+        Ok(Box::new(ClickHouseArm {
+            http: self.http.clone(),
+            database: self.create_database()?,
+            max_threads: self.server.max_threads,
+            settings: self.server.settings.clone(),
+            sources: Vec::new(),
+            queries: Vec::new(),
+            stored_tables: Vec::new(),
+            summary: PlanSummary::default(),
+            answers_query_text: true,
+        }))
+    }
+}
+
 impl EngineUnderTest for ClickHouseEngine {
     fn description(&self) -> EngineDescription {
         self.description.clone()
@@ -117,11 +158,22 @@ impl EngineUnderTest for ClickHouseEngine {
         workload: &WorkloadSpec,
         arm: &ArmSpec,
     ) -> Result<Box<dyn InstalledArm>, EngineError> {
-        let path = arm
-            .engine_options
-            .get("plan_file")
-            .and_then(|p| p.as_str())
-            .ok_or_else(|| EngineError("engine_options has no plan_file".into()))?;
+        let plan_file = arm.engine_options.get("plan_file").and_then(|p| p.as_str());
+        let path = match (plan_file, workload.schedule.is_some()) {
+            (Some(path), false) => path,
+            (None, true) => return self.install_query_text(),
+            (Some(path), true) => {
+                return Err(EngineError(format!(
+                    "workload {} has a schedule, whose requests come at any time, but the plan {path} answers only at the workload's evaluation times: leave the plan out, and ClickHouse answers the requests' own SQL texts",
+                    workload.name
+                )))
+            }
+            (None, false) => {
+                return Err(EngineError(
+                    "engine_options has no plan_file; without a plan ClickHouse answers only a workload with a schedule".into(),
+                ))
+            }
+        };
         let text = std::fs::read_to_string(path)
             .map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
         let plan = PlanFile::from_json(&text)
@@ -130,25 +182,11 @@ impl EngineUnderTest for ClickHouseEngine {
         let deployment =
             translate(&plan).map_err(|error| EngineError(format!("plan file {path}: {error}")))?;
         check_evaluation_times(workload, &deployment.query_time_steps_ms)?;
-        if let Some(source) = deployment.sources.iter().find(|source| {
-            source
-                .label_columns
-                .iter()
-                .any(|label| label == "ts" || label == "value")
-        }) {
-            return Err(EngineError(format!(
-                "metric {} has a label named ts or value, the names of its sample columns",
-                source.metric
-            )));
+        for source in &deployment.sources {
+            check_label_columns(&source.metric, source.label_columns.iter())?;
         }
 
-        let database = format!(
-            "{}_{}",
-            self.database_prefix,
-            INSTALL_COUNT.fetch_add(1, Ordering::Relaxed)
-        );
-        self.http
-            .run(&format!("CREATE DATABASE {database}"), &[], None)?;
+        let database = self.create_database()?;
         // From here on, dropping the arm drops the database.
         let installed = ClickHouseArm {
             http: self.http.clone(),
@@ -184,6 +222,7 @@ impl EngineUnderTest for ClickHouseEngine {
                 .collect(),
             stored_tables: deployment.stored_tables.clone(),
             summary: plan_summary(&plan, &deployment),
+            answers_query_text: false,
         };
         // TTL statements are never applied: the harness replays data, and a
         // TTL deletes by wall-clock time.
@@ -196,6 +235,18 @@ impl EngineUnderTest for ClickHouseEngine {
         }
         Ok(Box::new(installed))
     }
+}
+
+fn check_label_columns<'a>(
+    metric: &str,
+    mut labels: impl Iterator<Item = &'a String>,
+) -> Result<(), EngineError> {
+    if labels.any(|label| label == "ts" || label == "value") {
+        return Err(EngineError(format!(
+            "metric {metric} has a label named ts or value, the names of its sample columns"
+        )));
+    }
+    Ok(())
 }
 
 /// Every evaluation time is a multiple of the evaluation interval from an
@@ -305,6 +356,7 @@ struct ClickHouseArm {
     queries: Vec<RootQuery>,
     stored_tables: Vec<String>,
     summary: PlanSummary,
+    answers_query_text: bool,
 }
 
 /// One query root as the arm runs it.
@@ -332,19 +384,175 @@ impl ClickHouseArm {
         url_params: &[(&str, &str)],
         insert_rows: Option<&str>,
     ) -> Result<(String, u64), EngineError> {
-        let threads = self.max_threads.to_string();
-        let mut params = vec![
-            ("database", self.database.as_str()),
-            ("max_threads", threads.as_str()),
-        ];
-        params.extend(
-            self.settings
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-        );
+        let own = self.parameters();
+        let mut params = borrowed(&own);
         params.extend_from_slice(url_params);
         self.http.run(sql, &params, insert_rows)
     }
+}
+
+fn borrowed(parameters: &[(String, String)]) -> Vec<(&str, &str)> {
+    parameters
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
+
+impl ClickHouseArm {
+    fn parameters(&self) -> Vec<(String, String)> {
+        let mut parameters = vec![
+            ("database".to_string(), self.database.clone()),
+            ("max_threads".to_string(), self.max_threads.to_string()),
+        ];
+        parameters.extend(self.settings.iter().cloned());
+        parameters
+    }
+}
+
+fn refused(message: impl Into<String>) -> RequestError {
+    RequestError {
+        status: None,
+        message: message.into(),
+    }
+}
+
+fn sql_text(request: &Request) -> Result<&str, RequestError> {
+    let mut sql = request
+        .texts()
+        .iter()
+        .filter(|text| text.language == QueryLanguage::Sql);
+    sql.clone()
+        .find(|text| text.dialect.as_ref().is_some_and(|d| d.name() == DIALECT))
+        .or_else(|| sql.find(|text| text.dialect.is_none()))
+        .map(|text| text.text.as_str())
+        .ok_or_else(|| {
+            refused(format!(
+                "no SQL text for ClickHouse: the query needs a text with language Sql and dialect {DIALECT}"
+            ))
+        })
+}
+
+fn answer_request(
+    http: &Http,
+    parameters: &[(String, String)],
+    request: &Request,
+) -> RequestExchange {
+    let times: Vec<(&str, String)> = match request {
+        Request::Instant { time_ms, .. } => vec![("param_t", time_ms.to_string())],
+        Request::Range {
+            start_ms,
+            end_ms,
+            step_ms,
+            ..
+        } => vec![
+            ("param_start_ms", start_ms.to_string()),
+            ("param_end_ms", end_ms.to_string()),
+            ("param_step_ms", step_ms.to_string()),
+        ],
+        Request::Labels { .. } | Request::LabelValues { .. } => {
+            return RequestExchange::without_byte_counts(Err(refused(
+                "ClickHouse answers instant and range requests, not labels or label values",
+            )))
+        }
+    };
+    let sql = match sql_text(request) {
+        Ok(sql) => sql,
+        Err(error) => return RequestExchange::without_byte_counts(Err(error)),
+    };
+    let mut params = borrowed(parameters);
+    params.extend(times.iter().map(|(name, value)| (*name, value.as_str())));
+    params.push(("default_format", "TabSeparatedWithNames"));
+    let answer = http.ask(sql, &params);
+    RequestExchange {
+        outcome: answer.text.and_then(|text| {
+            parse_response(&text, matches!(request, Request::Range { .. }))
+                .map(RequestAnswer::Parsed)
+                .map_err(refused)
+        }),
+        transferred_bytes: answer.transferred_bytes,
+        answer_read_at: answer.answer_read_at,
+    }
+}
+
+const TIME_COLUMN: &str = "ts_ms";
+
+fn parse_response(text: &str, range: bool) -> Result<Response, String> {
+    let mut lines = text.lines();
+    let header = lines
+        .next()
+        .ok_or("the answer has no column names: a query is one SELECT without a FORMAT")?;
+    let names: Vec<String> = header.split('\t').map(tsv_unescaped).collect();
+    if names.last().is_none_or(|name| name != "value") {
+        return Err(format!(
+            "the last column of an answer is named value; its columns are {names:?}"
+        ));
+    }
+    let time_column = names.iter().position(|name| name == TIME_COLUMN);
+    if time_column.is_some() != range {
+        return Err(if range {
+            format!("the answer to a range request has a column {TIME_COLUMN}, the time of each value in milliseconds; its columns are {names:?}")
+        } else {
+            format!("the answer to an instant request has no column {TIME_COLUMN}; its columns are {names:?}")
+        });
+    }
+    let mut series: BTreeMap<SeriesLabels, BTreeMap<i64, String>> = BTreeMap::new();
+    for line in lines {
+        let fields: Vec<String> = line.split('\t').map(tsv_unescaped).collect();
+        if fields.len() != names.len() {
+            return Err(format!("row '{line}' does not match the header '{header}'"));
+        }
+        let (value, others) = fields.split_last().expect("at least the value");
+        let mut time_ms = 0;
+        let mut labels = SeriesLabels::new();
+        for (at, (name, field)) in names.iter().zip(others).enumerate() {
+            if Some(at) == time_column {
+                time_ms = field.parse().map_err(|_| {
+                    format!("{TIME_COLUMN} '{field}' is not a whole number of milliseconds")
+                })?;
+            } else if name == SERIES_IDENTITY {
+                let identity: SeriesLabels = serde_json::from_str(field)
+                    .map_err(|error| format!("series identity '{field}': {error}"))?;
+                labels.extend(identity);
+            } else if !field.is_empty() {
+                labels.insert(name.clone(), field.clone());
+            }
+        }
+        let value = prometheus_number(value)?;
+        if series
+            .entry(labels)
+            .or_default()
+            .insert(time_ms, value)
+            .is_some()
+        {
+            return Err(format!("two rows for one series and time: '{line}'"));
+        }
+    }
+    Ok(if range {
+        Response::Matrix {
+            series: series
+                .into_iter()
+                .map(|(labels, points)| (labels, points.into_iter().collect()))
+                .collect(),
+        }
+    } else {
+        Response::Vector {
+            series: series
+                .into_iter()
+                .filter_map(|(labels, points)| Some((labels, points.into_values().next()?)))
+                .collect(),
+        }
+    })
+}
+
+fn prometheus_number(text: &str) -> Result<String, String> {
+    let value = parse_float(text).ok_or_else(|| format!("value '{text}' is not a number"))?;
+    Ok(if value.is_nan() {
+        "NaN".into()
+    } else if value.is_infinite() {
+        if value > 0.0 { "+Inf" } else { "-Inf" }.into()
+    } else {
+        text.to_string()
+    })
 }
 
 impl Drop for ClickHouseArm {
@@ -361,6 +569,59 @@ impl Drop for ClickHouseArm {
 impl InstalledArm for ClickHouseArm {
     fn plan_summary(&self) -> PlanSummary {
         self.summary.clone()
+    }
+
+    fn prepare_for_metrics(
+        &mut self,
+        label_names: &dyn Fn() -> MetricLabelNames,
+    ) -> Result<(), EngineError> {
+        if !self.answers_query_text {
+            return Ok(());
+        }
+        let mut script = Vec::new();
+        for (metric, labels) in label_names() {
+            check_label_columns(&metric, labels.iter())?;
+            if labels.contains(TIME_COLUMN) {
+                return Err(EngineError(format!(
+                    "metric {metric} has a label named {TIME_COLUMN}, the time column of a range answer"
+                )));
+            }
+            let (source, statement) = query_text_source(&metric, &labels);
+            if let Some(held) = self.sources.iter().find(|s| s.source.table == source.table) {
+                return Err(EngineError(format!(
+                    "metrics {} and {metric} would share the table {}",
+                    held.source.metric, source.table
+                )));
+            }
+            self.run(&statement, &[], None)?;
+            script.push(statement);
+            self.sources.push(SourceInsert {
+                statement: insert_statement(&source),
+                source,
+            });
+        }
+        self.summary.text = script.join(";\n\n");
+        Ok(())
+    }
+
+    fn execute(&mut self, request: &Request) -> RequestExchange {
+        if !self.answers_query_text {
+            return RequestExchange::without_byte_counts(Err(refused(
+                "a ClickHouse plan answers no scheduled requests",
+            )));
+        }
+        answer_request(&self.http, &self.parameters(), request)
+    }
+
+    fn request_sender(&self) -> Option<RequestSender> {
+        if !self.answers_query_text {
+            return None;
+        }
+        let http = self.http.clone();
+        let parameters = self.parameters();
+        Some(Arc::new(move |request: &Request| {
+            answer_request(&http, &parameters, request)
+        }))
     }
 
     fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
@@ -626,10 +887,13 @@ pub fn periodic_queries(
     else {
         anyhow::bail!("engine clickhouse needs --clickhouse-url and --server-cgroup-directory");
     };
-    Ok(Box::new(ClickHouseEngine::new(ClickHouseServer {
-        connection,
-        cgroup,
-        max_threads: options.clickhouse_max_threads,
-        settings: options.clickhouse_settings,
-    })?))
+    Ok(Box::new(ClickHouseEngine::with_request_senders(
+        ClickHouseServer {
+            connection,
+            cgroup,
+            max_threads: options.clickhouse_max_threads,
+            settings: options.clickhouse_settings,
+        },
+        request_senders(matches),
+    )?))
 }

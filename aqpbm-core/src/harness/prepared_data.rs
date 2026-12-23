@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::harness::data::{metric_series, PreparedDataLocation, Sample, SeriesLabels};
-use crate::harness::engine::{DataFile, DataFileFormat, SeriesRegions, WorkloadSpec};
+use crate::harness::engine::{
+    DataFile, DataFileFormat, MetricLabelNames, SeriesRegions, WorkloadSpec,
+};
 use crate::settings::settings;
 
 pub const PREPARED_FORMAT_VERSION: u32 = 1;
@@ -958,6 +960,23 @@ impl PreparedSet {
         Some((first, last))
     }
 
+    pub fn label_names(&self) -> MetricLabelNames {
+        let mut names = MetricLabelNames::new();
+        for entry in self.files.iter().flat_map(|file| &file.series) {
+            let metric = entry.labels.get("__name__").map_or("", String::as_str);
+            if !names.contains_key(metric) {
+                names.insert(metric.to_string(), Default::default());
+            }
+            let held = names.get_mut(metric).expect("inserted above");
+            for label in entry.labels.keys().filter(|label| *label != "__name__") {
+                if !held.contains(label) {
+                    held.insert(label.clone());
+                }
+            }
+        }
+        names
+    }
+
     pub fn series_regions(&self) -> std::result::Result<SeriesRegions, String> {
         let mut regions: HashMap<&SeriesLabels, (Option<&str>, &str)> = HashMap::new();
         for file in &self.files {
@@ -1811,6 +1830,9 @@ mod tests {
         assert_eq!(sorted, expected);
         assert_eq!(set.files[0].manifest.series, 8);
         assert_eq!(set.span_ms().unwrap().1, 30_000);
+        let names = set.label_names();
+        assert_eq!(names["cpu"], ["pod".to_string()].into());
+        assert_eq!(names["load"], ["host".to_string()].into());
         let facts = set.metric_facts(None).unwrap();
         assert_eq!(facts.metrics[1].name, "load");
         assert_eq!(facts.metrics[1].samples, 100);

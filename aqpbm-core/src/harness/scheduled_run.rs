@@ -1043,6 +1043,9 @@ pub fn run_scheduled(
     let started = Instant::now();
     let mut install = engine.install(workload, arm).map_err(setup)?;
     install
+        .prepare_for_metrics(&|| set.label_names())
+        .map_err(setup)?;
+    install
         .route_series_by_region(&|| set.series_regions())
         .map_err(setup)?;
     let mut writer = DataWriter {

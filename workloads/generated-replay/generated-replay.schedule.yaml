@@ -5,11 +5,40 @@ queries:
   - id: sum-by-zone
     kind: instant
     lookback_ms: 60000
-    texts: [{language: PromQl, text: "sum by (zone) (avg_over_time(write_load[1m]))"}]
+    texts:
+      - {language: PromQl, text: "sum by (zone) (avg_over_time(write_load[1m]))"}
+      - language: Sql
+        dialect: ClickHouse
+        text: |
+          SELECT zone, sum(series_average) AS value
+          FROM (
+            SELECT zone, avg(value) AS series_average
+            FROM src_write_load
+            WHERE ts > fromUnixTimestamp64Milli({t:Int64} - 60000)
+              AND ts <= fromUnixTimestamp64Milli({t:Int64})
+            GROUP BY zone, `$promql_series_identity`
+          )
+          GROUP BY zone
   - id: average-by-service
     kind: range
     lookback_ms: 60000
-    texts: [{language: PromQl, text: "avg by (service) (avg_over_time(write_load[1m]))"}]
+    texts:
+      - {language: PromQl, text: "avg by (service) (avg_over_time(write_load[1m]))"}
+      - language: Sql
+        dialect: ClickHouse
+        text: |
+          SELECT ts_ms, service, avg(series_average) AS value
+          FROM (
+            SELECT ts_ms, service, avg(value) AS series_average
+            FROM src_write_load
+            ARRAY JOIN arrayFilter(
+              step -> step >= toUnixTimestamp64Milli(ts) AND step < toUnixTimestamp64Milli(ts) + 60000,
+              range({start_ms:Int64}, {end_ms:Int64} + 1, {step_ms:Int64})) AS ts_ms
+            WHERE ts > fromUnixTimestamp64Milli({start_ms:Int64} - 60000)
+              AND ts <= fromUnixTimestamp64Milli({end_ms:Int64})
+            GROUP BY ts_ms, service, `$promql_series_identity`
+          )
+          GROUP BY ts_ms, service
 repetitive:
   - {query: sum-by-zone, class: rule, period_ms: 15000}
   - {query: average-by-service, class: dashboard, period_ms: 60000, range_span_ms: 300000, step_ms: 15000}
