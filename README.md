@@ -71,7 +71,7 @@ What to expect: `insert_throughput_items_per_sec` (about 2.3×10^5 records/s), `
 
 ### System benchmark: ClickBench on DuckDB, ClickHouse, TimescaleDB, Druid and PilotDB
 
-Compares: the 43 queries of [ClickBench](https://github.com/ClickHouse/ClickBench) (each engine's `queries.sql`, one query per line), exact on DuckDB and ClickHouse, and 7 of them approximate through PilotDB's sampling over DuckDB, against DuckDB's exact answers. With `POSTGRESQL_CONNECTION` and `DRUID_URL` set, the same run adds TimescaleDB (exact, and its `COUNT(DISTINCT)` variant) and Druid (exact, and its approximate defaults).
+Compares: the 43 queries of [ClickBench](https://github.com/ClickHouse/ClickBench) (each engine's `queries.sql`, one query per line), exact on DuckDB and ClickHouse, and 7 of them approximate through PilotDB's sampling over DuckDB, against DuckDB's exact answers. Without `--only`, `comparisons/clickbench-one-shot.yaml` also runs TimescaleDB (exact, and its `COUNT(DISTINCT)` variant) and Druid (exact, and its approximate defaults).
 
 ```sh
 python3 scripts/dataset_tools/clickbench_workload.py ~/ClickBench --output workloads/clickbench-hits.json
@@ -80,17 +80,16 @@ target/release/asapbench system-bench run comparisons/clickbench-one-shot.yaml \
     --only duckdb/exact,clickhouse/exact,pilotdb/relative-error-0.05-failure-probability-0.05
 ```
 
-What to expect: `runs/clickbench/one-shot-summary.md` (and `.csv`), one row per configuration and query, with its accuracy against `duckdb/exact` and its speedup over each exact run. On a 64-core machine with the data in memory, this takes about 15 minutes.
+What to expect: `one-shot-summary.md` (and `.csv`) in the new run directory under `runs/<machine>/`, one row per arm and query, with its accuracy against `duckdb/exact` and its speedup over each exact run. On a 64-core machine with the data in memory, this takes about 15 minutes.
 
 Before the run:
 
 - **Get the data**: clone [ClickBench](https://github.com/ClickHouse/ClickBench), and download [`hits.parquet`](https://datasets.clickhouse.com/hits_compatible/athena/hits.parquet) (about 14 GB) into the data directory.
-- **Install DuckDB and PilotDB**: `asapbench system-bench install systems/duckdb.yaml` puts `duckdb` in `<dir>`; put it on `PATH` or set `DUCKDB` to it. `asapbench system-bench install systems/pilotdb.yaml` prints the `PILOTDB_PYTHON` to use. PilotDB also needs `libodbc.so.2` (Ubuntu: `apt install libodbc2`).
-- **Start ClickHouse**: a ClickHouse server whose `user_files_path` contains the data directory, since it loads `hits.parquet` with `file()`. Set `CLICKHOUSE_URL` if it does not listen on `http://127.0.0.1:8123`. (`asapbench system-bench start systems/clickhouse.yaml` starts one in Docker, but does not mount the data directory, so it cannot read `hits.parquet`.)
-- **Druid and TimescaleDB, if measured**: `asapbench system-bench start systems/druid.yaml` or `asapbench system-bench start systems/timescaledb.yaml`, with `DATA_DIRECTORY` set to the data directory so the server can read `hits.parquet`.
-- **Point to `asapbench`**: put it on `PATH`, or set `ASAPBENCH` to it, as the command above does.
-- **Skip an engine**: set its variable empty, such as `CLICKHOUSE_URL=` or `PILOTDB_PYTHON=`. Druid and TimescaleDB run only when `DRUID_URL` or `POSTGRESQL_CONNECTION` is set.
-- **All options**: `asapbench system-bench run --help`. That script also runs any other workload file the same way.
+- **Install DuckDB and PilotDB**: `system-bench run` installs both into `system-install/` through their recipes, or you can run `asapbench system-bench install systems/duckdb.yaml` and `systems/pilotdb.yaml` ahead of time. PilotDB also needs `libodbc.so.2` (Ubuntu: `apt install libodbc2`).
+- **Start ClickHouse**: `system-bench run` starts and stops ClickHouse in Docker from `systems/clickhouse.yaml`, mounting `--table-files-directory` so it can read `hits.parquet`.
+- **Druid and TimescaleDB, if measured**: `system-bench run` starts and stops them the same way from `systems/druid.yaml` and `systems/timescaledb.yaml`, mounting `--table-files-directory` so each server can read `hits.parquet`.
+- **Skip an engine**: pass `--only <system>/<arm>,...` to run only those arms, or leave `--only` out to run every arm in `comparisons/clickbench-one-shot.yaml`.
+- **All options**: `asapbench system-bench run --help`. The same command runs any other comparison file under `comparisons/`.
 
 ### System benchmark: a use case on VictoriaMetrics and ASAPQuery-backend
 
@@ -107,9 +106,8 @@ What to expect: one directory per arm under `target/grafana-data/on-systems/runs
 
 Before the run:
 
-- **Build planeval**: the script uses `planeval` to compute the exact answers and score both systems. `cargo build --release -p aqpbm-cli --features planeval`.
-- **Download VictoriaMetrics v1.154.1**:
-  `mkdir -p ~/victoriametrics && curl -L https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.154.1/victoria-metrics-linux-amd64-v1.154.1.tar.gz | tar xz -C ~/victoriametrics`
+- **Build with `planeval`**: the script uses `asapbench system-bench plan-in-process` to compute the exact answers and score both systems. `cargo build --release -p aqpbm-cli --features planeval`.
+- **VictoriaMetrics**: `systems/victoriametrics.yaml` pulls the pinned Docker image when started, or you can pull it ahead of time with `asapbench system-bench install systems/victoriametrics.yaml`.
 - **Build ASAPQuery-backend**: `asapbench system-bench install systems/asapquery-backend.yaml` clones it at the pinned commit and builds it.
 - **No servers to start**: the script starts and stops both systems itself.
 - **All options**: `python3 scripts/use_cases/run_use_case_on_systems.py --help`.

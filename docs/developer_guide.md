@@ -209,7 +209,7 @@ pub struct System {
     pub name: &'static str,
     pub periodic_queries: Option<PeriodicQueries>,  // options + build: -> Box<dyn EngineUnderTest>
     pub write_throughput: Option<WriteThroughput>,  // options + build: -> Box<dyn EngineUnderTest>
-    pub one_shot_queries: Option<OneShotQueries>,   // dialect + options + build: -> Box<dyn OneShotQueryEngine>
+    pub one_shot_queries: Option<OneShotQueries>,   // dialect + arrival_rates + options + build: -> Box<dyn OneShotQueryEngine>
 }
 ```
 
@@ -241,11 +241,12 @@ For periodic queries, `asapbench system-bench periodic-report` writes:
 - `summary.md`: the same as a table, one row per workload and one column per system and variant, each cell like `q 2.000 ms, i 2000.0 ns/sample, err 0.100 [cgroup]`
 - `accuracy.csv`: the same errors, one row per query
 - `scores.csv`: the scores against each query's declared ground-truth
+- `fidelity.csv`: per-query series fidelity against the truth
 
 For one-shot queries, `asapbench system-bench one-shot-report` writes `one-shot-summary.csv` and `one-shot-summary.md`: one row per configuration and query, with `status`, the first run and the median of the later (hot) runs, the speedup over each baseline, the maximum relative error against the truth, and how many runs went over the error target.
 It also writes `one-shot-tables.csv`: one row per system, configuration and table, with its rows, load time and data size in bytes.
 
-For write throughput, `asapbench system-bench write-throughput` appends one line per measurement to `results/<engine>/write-throughput.jsonl`: the acknowledged samples per second, and the engine's CPU and memory.
+For write throughput, `asapbench system-bench write-throughput` appends one line per measurement to `results/<system>/write-throughput.jsonl`: the acknowledged samples per second, and the engine's CPU and memory.
 
 ## Plot the Output
 

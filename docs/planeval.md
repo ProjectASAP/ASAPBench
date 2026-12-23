@@ -71,11 +71,11 @@ The output layout and the scoring are defined in the `usecase-study` crate.
 
 ## Scoring Another System's Answers
 
-`planeval` can also score answers it did not compute.
-With `asapbench system-bench score-answers --answers <file>`, it plans and runs nothing.
-It reads another system's answers (in `planeval`'s output layout) and scores them against `--exact` and each query's declared truth.
+`asapbench system-bench score-answers` scores answers computed elsewhere (included in the default build, without `--features planeval`).
+With `asapbench system-bench score-answers --workload <file> --answers <file> --exact <file> --output <file>`, it plans and runs nothing.
+It reads another system's answers (in `plan-in-process`'s output layout) and scores them against `--exact` and each query's declared truth.
 `score-answers` needs `--exact`.
-`scripts/use_cases/run_use_case_on_systems.py` uses this to score VictoriaMetrics and ASAPQuery-backend.
+`scripts/use_cases/run_use_case_on_systems.py` uses this to score VictoriaMetrics, ASAPQuery and ASAPQuery-backend.
 
 `--samples-output <file>` also writes every generated series, so another system can be fed the same samples.
 

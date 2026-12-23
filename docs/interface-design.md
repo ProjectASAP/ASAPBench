@@ -8,7 +8,7 @@ ASAPBench measures at two levels:
 - **System level**: one whole system, for example ClickHouse or VictoriaMetrics. A system is run in one of three ways, depending on how the workload uses it:
   - **periodic queries**: queries that run again every few seconds while new data keeps arriving. Measured: the cost of taking in the data and of answering, the memory and storage, and how accurate the answers are compared with the exact answers.
   - **one-shot queries**: SQL queries over tables that are loaded once. Measured: the time to load and to answer, the CPU and memory, and how accurate the answers are compared with an exact run.
-  - **write throughput**: data is written and nothing is asked. Measured: how many samples per second the system accepts, and the CPU and memory it uses. With no queries, there is no accuracy to measure.
+  - **write throughput**: concurrent writers send samples at a target rate or as fast as the system accepts. Measured: how many samples per second the system accepts, the CPU and memory it uses, and optionally the delay until written samples become visible to queries.
 
 ## Interfaces at a glance
 
@@ -18,8 +18,8 @@ ASAPBench has five interfaces. Two are for extending it, two for running it, and
 |---|---|---|---|---|
 | **Adding a sketch** | whoever adds a sketch library | a registry entry and wrapper functions, in the crate `sketch-bench` | the sketch can be measured with `asapbench sketch-bench run`, which writes one JSON line per command | yes: each line has `schema_version`, now 5 |
 | **Adding a system** | whoever adds a database or query engine | an adapter and an entry in the system registry, in the crate `system-bench` | the system can be measured with `asapbench system-bench` | not applicable; a change to the adapter traits means every adapter must change |
-| **Running one system** (`asapbench system-bench`) | whoever measures systems | a run directory with workload files (and plans, for periodic queries), and the command line | each system's results in the run directory, and reports that put the systems side by side | no format version. The files record which ASAPBench build wrote them (`harness_version`) |
-| **Running a use case** (`scripts/use_cases/run_use_case_on_systems.py`) | whoever compares two systems on an application | a use case number and an arm name | each system's run directory, plus the answers scored against the reference system and the use case's rules | the scored rows: yes, `schema_version`, now 1. The run index: no |
+| **Running systems** (`asapbench system-bench`) | whoever measures systems | a comparison file (`system-bench run`), or a run directory with system files and command-line flags | each system's results in the run directory, and reports that put the systems side by side | no format version. The files record which ASAPBench build wrote them (`harness_version`) |
+| **Running a use case** (`scripts/use_cases/run_use_case_on_systems.py`) | whoever compares two systems on an application | a use case number, system files (default VictoriaMetrics and ASAPQuery-backend), and an optional arm name | each system's run directory, plus the answers scored against the reference system and the use case's rules | the scored rows: yes, `schema_version`, now 1. The run index: no |
 | **Calling ASAPBench from code** | another crate, for example ASAPPlanner | calls to the public modules of `aqpbm-core` | the same results, in memory | no |
 
 The use-case script is built on `asapbench`. It plans the queries, starts both systems, runs `asapbench system-bench periodic-queries` once for each system, and then scores the answers with the use case's rules. The example in [Running the benchmark](#running-the-benchmark) uses it.
@@ -146,8 +146,9 @@ Two rules: all the sketches of a merge are built with the same parameters, and a
 |---|---|---|---|
 | `fake` (a fake system for tests) | yes | — | — |
 | `clickhouse` | yes | yes | — |
-| `victoriametrics` | yes | — | — |
+| `victoriametrics` | yes | — | yes |
 | `asapquery-backend` | yes | — | — |
+| `asapquery` | yes | — | — |
 | `asapquery-precompute-engine` | — | — | yes (it only takes writes) |
 | `duckdb` | — | yes | — |
 | `postgresql` | — | yes | — |
@@ -202,6 +203,7 @@ pub enum CpuAccounting {
     CallingThread,         // the system runs inside the harness process, on the thread that calls it
     Processes(Vec<u32>),   // a server: the harness reads the CPU of these process ids
     Cgroup(CgroupSource),  // a server in its own cgroup: the harness reads that cgroup's CPU and memory
+    NotMeasured,           // wall clock only; CPU is not read
 }
 ```
 
@@ -218,6 +220,8 @@ pub struct WorkloadSpec {
     pub duration_ms: Option<i64>,             // how long the data lasts
     pub seed: Option<u64>,                    // the random seed for the data
     pub metrics: Vec<MetricSpec>,             // how each metric's series are made
+    pub data_files: Vec<DataFile>,            // recorded time-series data files to replay
+    pub schedule: Option<ScheduleFiles>,      // open-loop request schedule, if replayed
     pub each_query_from_own_window: bool,     // see "Order of calls" below
 }
 
@@ -332,6 +336,8 @@ pub trait OneShotQueryEngine {
     /// Example (DuckDB): "the duckdb shell's .timer: running the statement and printing
     /// its result, without starting the shell or opening the database".
     fn engine_time_covers(&self) -> Option<&'static str>;
+    /// Whether reports compare harness wall time or engine-reported time.
+    fn query_time(&self) -> QueryTime { QueryTime::HarnessWall }
     /// The settings of this run, written into the result.
     fn configuration(&self) -> serde_json::Value { serde_json::Value::Null }
     /// For an approximate system such as PilotDB: the error it aims for.
@@ -352,6 +358,8 @@ pub trait OneShotQueryEngine {
     /// Where the harness reads CPU and memory: the server's cgroup, or the
     /// processes the adapter started.
     fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> { None }
+    /// For arrival-rate runs: a thread-safe sender that runs queries concurrently.
+    fn query_sender(&self, senders: usize) -> Result<QuerySender, EngineError> { ... }
 }
 
 pub struct TableSource {
@@ -410,7 +418,7 @@ pub struct SqlDialect(String); // "DuckDb", "ClickHouse", "PostgreSql", "Druid",
 
 There are two ways in:
 
-- `asapbench system-bench` measures one system over a run directory and writes its results there. You prepare the run directory yourself or with a script. Then `report` or `one-shot-report` puts the systems' results side by side.
+- `asapbench system-bench run <comparison.yaml>` creates a run directory, starts and stops the systems, runs every arm and writes the reports; or you can run `periodic-queries`, `one-shot-queries`, `write-throughput`, `periodic-report` and `one-shot-report` step by step.
 - `scripts/use_cases/run_use_case_on_systems.py` runs a whole use case on two systems. It prepares the run directories, calls `asapbench system-bench periodic-queries` for each system, and scores the answers with the use case's rules. Its outputs are described under [Outputs of the use-case script](#outputs-of-the-use-case-script).
 
 ### Example: ASAPQuery-backend against VictoriaMetrics (preliminary)
@@ -455,15 +463,13 @@ python3 scripts/use_cases/run_use_case_on_systems.py 5 --arm noraw-ignore-eps0.0
     --candidate systems/asapquery-backend.yaml --reference systems/victoriametrics.yaml
 ```
 
-The first command builds ASAPQuery-backend. The second plans the queries with ASAPQuery-backend's planner (its `control_plane` program), starts each system as its own process, and writes a run directory for each system. The arm's `plans/<variant>/variant.json` is `{"substitutions_allowed": true, "plans": false}`: ASAPQuery-backend already got its plan when it started. Then the script calls, for each system:
+The first command builds ASAPQuery-backend. The second plans the queries with ASAPQuery-backend's planner (its `control_plane` program), starts each system with `asapbench system-bench start`, and writes a run directory for each system. The arm's `plans/<variant>/variant.json` is `{"substitutions_allowed": true, "plans": false}`: ASAPQuery-backend already got its plan when it started. Then the script calls, for each system:
 
 ```sh
-asapbench system-bench periodic-queries --run-directory <dir> --system victoriametrics \
-    --victoriametrics-url http://127.0.0.1:<port> --warmup-runs 0 --runs 1 --max-core-busy 0.1 \
-    --data-root <data-root> --server-cgroup-directory <cgroup>
-asapbench system-bench periodic-queries --run-directory <dir> --system asapquery-backend \
-    --asapquery-backend-url http://127.0.0.1:<port> --warmup-runs 0 --runs 1 --max-core-busy 0.1 \
-    --data-root <data-root> --server-cgroup-directory <cgroup>
+asapbench system-bench periodic-queries --run-directory <dir> --system <victoriametrics system file> \
+    --warmup-runs 0 --runs 1 --max-core-busy 0.1 --data-root <data-root>
+asapbench system-bench periodic-queries --run-directory <dir> --system <asapquery-backend system file> \
+    --warmup-runs 0 --runs 1 --max-core-busy 0.1 --data-root <data-root>
 ```
 
 Both systems get the same 3.6 million samples, each as fast as it accepts them. The script then scores ASAPQuery-backend's answers against VictoriaMetrics' answers, and runs the three rules on the answers of both. A trial is one such pass: both systems start afresh and get all the data again, with one repetition each (`--runs 1`). `--trials 2` does it twice.
@@ -507,7 +513,7 @@ plans/<variant>/<workload>.plan.json     the plan for that workload; the harness
 plans/<variant>/<workload>.no-plan.json  why there is no plan, e.g. {"reason": "ExcludedByDeployment"}
 ```
 
-`substitutions_allowed: false` means the plan may only use functions that compute exactly what the planner asked for. `"plans": false` means the arm has no plan files, as in the example above. `"run_by_default": false` means the arm runs only when `--variant` names it.
+`substitutions_allowed: false` means the plan may only use functions that compute exactly what the planner asked for. `"plans": false` means the arm has no plan files, as in the example above. `"run_by_default": false` means the arm runs only when `--arm` names it.
 
 ### Commands
 
@@ -549,12 +555,12 @@ At system level, `asapbench` writes into the run directory:
   data/                                                  the data
   plans/<variant>/                                       the arms, see above
   results/<system>/engine-run-<time>.json                one per run of a system: name, version, machine, settings
-  results/<system>/<workload>__<variant>.cell.json       one per periodic arm: whether it ran, and the error if not
-  results/<system>/<workload>__<variant>.json            the periodic arm's result, if it ran
+  results/<system>/<workload>__<arm>.cell.json           one per periodic arm: whether it ran, and the error if not
+  results/<system>/<workload>__<arm>.json                the periodic arm's result, if it ran
   results/<system>/<workload>__<arm>.one-shot.json       one per one-shot arm
   results/<system>/write-throughput.jsonl                one line per write-throughput measurement
   status.log                                             one line per step: CPU core, how busy it was, load average
-  summary.csv, summary.md, accuracy.csv, scores.csv      written by `report`
+  summary.csv, summary.md, accuracy.csv, scores.csv, fidelity.csv  written by `periodic-report`
   one-shot-summary.csv, one-shot-summary.md, one-shot-tables.csv  written by `one-shot-report`
 ```
 

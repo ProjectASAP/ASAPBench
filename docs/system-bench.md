@@ -19,14 +19,15 @@ Not every system supports every measurement:
 | `postgresql` (with TimescaleDB) | | yes | |
 | `druid` | | yes | |
 | `pilotdb` (over DuckDB) | | yes | |
-| `victoriametrics` | yes | | |
+| `victoriametrics` | yes | | yes |
 | `asapquery-backend` | yes | | |
+| `asapquery` | yes | | |
 | `asapquery-precompute-engine` | | | yes |
 | `fake` (for tests) | yes | | |
 
 ## Input
 
-User specify which system to measure and how to reach it by command line arguments.
+User specifies which system to measure and how to reach it with a system file (`systems/<name>.yaml`) or command line arguments (`asapbench system-bench systems` lists them).
 For each kind of measurement, user can check the options by:
 
 ```sh
@@ -36,23 +37,23 @@ asapbench system-bench write-throughput --help
 ```
 
 What to run comes from a run directory: the workloads, and the plans if a system runs planned queries.
-`asapbench system-bench run` prepares a run directory from a suite.
-`asapbench system-bench run` and `scripts/dataset_tools/clickbench_workload.py` prepare one and run every system for one-shot queries.
-`asapbench system-bench run` measures the write throughput of an ASAPQuery precompute engine.
+`asapbench system-bench run <comparison.yaml>` prepares a run directory and runs a comparison of periodic queries, one-shot queries or write throughput (examples in `comparisons/`).
+For ClickBench, `scripts/dataset_tools/clickbench_workload.py` builds the one-shot workload file first.
+For write throughput, `asapbench system-bench run` loads a system from a comparison file (such as `comparisons/victoriametrics-write-throughput.yaml`) or you can call `asapbench system-bench write-throughput` directly.
 
 ## Output
 
 Each system's results are written to `results/<system>/` in the run directory:
 
-- periodic queries: `<workload>__<variant>.cell.json`, and the arm's result beside it when the cell ran; each run also writes `engine-run-<UTC>.json`
-- one-shot queries: `<workload>__<configuration>.one-shot.json`
+- periodic queries: `<workload>__<arm>.cell.json`, and the arm's result beside it when the cell ran (or `<workload>__<arm>.requests.jsonl.zst` for scheduled replay); each run also writes `engine-run-<UTC>.json`
+- one-shot queries: `<workload>__<arm>.one-shot.json` (and `<workload>__<arm>.arrival-rates.json` when run at arrival rates)
 - write throughput: `write-throughput.jsonl`
 
 Reports join the results of every system:
 
-- `asapbench system-bench periodic-report` writes `summary.csv`, `summary.md`, `accuracy.csv` and `scores.csv`
-  - `--truth` says what the answers are scored against: the answers of one system (`<engine>/<variant>`), or the ground truth each query declares (`declared`)
-- `asapbench system-bench one-shot-report` writes `one-shot-summary.csv`, `one-shot-summary.md` and `one-shot-tables.csv`
+- `asapbench system-bench periodic-report` writes `summary.csv`, `summary.md`, `accuracy.csv`, `scores.csv` and `fidelity.csv` (plus `server-cpu-by-thread-name.csv` and `cpu-and-memory-over-time.csv` when measured)
+  - `--truth` says what the answers are scored against: the answers of one system (`<system>/<arm>`), or the ground truth each query declares (`declared`)
+- `asapbench system-bench one-shot-report` writes `one-shot-summary.csv`, `one-shot-summary.md` and `one-shot-tables.csv` (plus `cpu-and-memory-over-time.csv` when measured)
 
 ## Major Components
 
@@ -67,11 +68,11 @@ Each entry declares which measurements the system supports, the command line opt
 Adapters are under [engines_external](../system-bench/src/engines_external/), one per system.
 An adapter talks to the system: it loads data, sends queries and reads answers.
 An adapter never times anything; the harness does.
-The VictoriaMetrics, ASAPQuery-backend and ASAPQuery precompute engine adapters share a Prometheus Remote Write client and query client in [prometheus_api](../system-bench/src/prometheus_api/).
+The VictoriaMetrics, ASAPQuery, ASAPQuery-backend and ASAPQuery precompute engine adapters share a Prometheus Remote Write client and query client in [prometheus_api](../system-bench/src/prometheus_api/).
 
-Servers are started by `asapbench system-bench start systems/<system>.yaml`, except the ASAPQuery precompute engine.
-`asapbench system-bench run` expects that engine already running, and takes its URL and process id.
-DuckDB and PilotDB are installed by `scripts/install-*.sh`.
+Servers are started by `asapbench system-bench start systems/<system>.yaml` (or automatically by `system-bench run`), except the ASAPQuery precompute engine.
+`asapbench system-bench write-throughput` expects that engine already running, and takes its URL and process id.
+DuckDB and PilotDB are installed by `asapbench system-bench install systems/duckdb.yaml` and `systems/pilotdb.yaml`.
 
 ### Plan file translation
 
@@ -82,14 +83,14 @@ What each system can run is written down for the planner in [capabilities](../sy
 
 ### planeval
 
-`planeval` plans each query of a workload with ASAPPlanner and runs the plan with ASAPPlanner's executor, in the same process.
+`planeval` (`asapbench system-bench plan-in-process`) plans each query of a workload with ASAPPlanner and runs the plan with ASAPPlanner's executor, in the same process.
 The use-case study uses it in two ways:
 
 - to run the five use cases without an external system
 - to compute the exact answers and score each system's answers, when the use cases run on systems (`scripts/use_cases/run_use_case_on_systems.py`)
 
 It reads the use-case specs, scores the answers and writes its output through the `usecase-study` crate.
-It is the only part of `system-bench` that depends on ASAPPlanner or `usecase-study`, so it is built only with the `planeval` feature:
+It is the only part of `system-bench` that depends on ASAPPlanner, so it is built only with the `planeval` feature (scoring answers alone through `system-bench score-answers` uses `usecase-study` in the default build):
 
 ```sh
 cargo build --release -p aqpbm-cli --features planeval
