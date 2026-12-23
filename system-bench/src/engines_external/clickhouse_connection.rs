@@ -1,7 +1,9 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use aqpbm_core::harness::engine::EngineError;
+use aqpbm_core::harness::engine::{EngineError, RequestError, TransferredBytes};
 use aqpbm_core::settings::settings;
+
+use crate::prometheus_api::request::request_target_bytes;
 
 /// How to reach a ClickHouse server, for every kind of measurement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,13 @@ pub(crate) struct Http {
 
 impl Http {
     pub(crate) fn new(connection: &ClickHouseConnection) -> Http {
+        Http::with_idle_connections(connection, 1)
+    }
+
+    pub(crate) fn with_idle_connections(
+        connection: &ClickHouseConnection,
+        idle_connections: usize,
+    ) -> Http {
         let statement_timeout = connection.statement_timeout;
         Http {
             // The client waits a little longer than the server lets a
@@ -34,6 +43,8 @@ impl Http {
                     statement_timeout
                         + Duration::from_secs(settings().statement_timeout_margin_seconds),
                 )
+                .max_idle_connections(idle_connections.max(1))
+                .max_idle_connections_per_host(idle_connections.max(1))
                 .build(),
             url: connection.url.trim_end_matches('/').to_string(),
             max_execution_seconds: statement_timeout.as_secs().max(1).to_string(),
@@ -55,6 +66,52 @@ impl Http {
             .and_then(|bytes| bytes.as_str()?.parse().ok())
             .unwrap_or(0);
         Ok((text, read_bytes))
+    }
+
+    pub(crate) fn ask(&self, sql: &str, params: &[(&str, &str)]) -> ClickHouseAnswer {
+        let mut request = self
+            .agent
+            .post(&format!("{}/", self.url))
+            .query("wait_end_of_query", "1")
+            .query("max_execution_time", &self.max_execution_seconds);
+        for (name, value) in params {
+            request = request.query(name, value);
+        }
+        let sent_bytes = request_target_bytes(request.url()) + sql.len() as u64;
+        let failed = |status, message: String| RequestError {
+            status,
+            message: message.trim_end().to_string(),
+        };
+        let (response, status, refused) = match request.send_string(sql) {
+            Ok(response) => {
+                let refused = response.header("X-ClickHouse-Exception-Code").is_some();
+                (response, 200, refused)
+            }
+            Err(ureq::Error::Status(status, response)) => (response, status, true),
+            Err(error) => {
+                return ClickHouseAnswer {
+                    text: Err(failed(None, format!("ClickHouse at {}: {error}", self.url))),
+                    transferred_bytes: None,
+                    answer_read_at: None,
+                }
+            }
+        };
+        let mut text = String::new();
+        let read = std::io::Read::read_to_string(&mut response.into_reader(), &mut text);
+        let answer_read_at = Some(Instant::now());
+        let transferred_bytes = Some(TransferredBytes {
+            sent_bytes,
+            received_bytes: text.len() as u64,
+        });
+        ClickHouseAnswer {
+            text: match read {
+                Err(error) => Err(failed(Some(status), format!("reading the answer: {error}"))),
+                Ok(_) if refused => Err(failed(Some(status), text)),
+                Ok(_) => Ok(text),
+            },
+            transferred_bytes,
+            answer_read_at,
+        }
     }
 
     pub(crate) fn run_with_summary(
@@ -108,6 +165,12 @@ impl Http {
             Err(error) => Err(EngineError(format!("ClickHouse at {}: {error}", self.url))),
         }
     }
+}
+
+pub(crate) struct ClickHouseAnswer {
+    pub text: Result<String, RequestError>,
+    pub transferred_bytes: Option<TransferredBytes>,
+    pub answer_read_at: Option<Instant>,
 }
 
 #[derive(clap::Args, Debug, Clone)]

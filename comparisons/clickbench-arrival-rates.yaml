@@ -1,0 +1,34 @@
+name: clickbench-arrival-rates
+measurement: one-shot-queries
+workloads: [workloads/clickbench-hits.json]
+arms:
+  - system: systems/clickhouse.yaml
+    arm: exact
+    queries: ["5", "6", "9", "10", "11", "12", "14", "23"]
+    options:
+      clickhouse_statement_timeout_seconds: 120
+  - system: systems/clickhouse.yaml
+    arm: approximate
+    query_variant: approximate
+    options:
+      clickhouse_statement_timeout_seconds: 120
+  - system: systems/druid.yaml
+    arm: exact
+    queries: ["5", "6", "9", "10", "11", "12", "14", "23"]
+    options:
+      druid_statement_timeout_seconds: 120
+      druid_context: [useApproximateCountDistinct=false, useApproximateTopN=false]
+  - system: systems/druid.yaml
+    arm: approximate
+    query_variant: approximate
+    options:
+      druid_statement_timeout_seconds: 120
+      druid_context: [useApproximateTopN=false]
+repetition:
+  runs: 3
+arrivals:
+  rates_per_second: [0.5, 1, 2, 4, 8]
+  senders: 32
+  warmup_seconds: 20
+  measure_seconds: 120
+truth: clickhouse/exact

@@ -31,8 +31,9 @@ engine's dialect, as ClickBench runs them:
                psql's \\copy
   Druid        EventTime is __time; loaded with SQL-based ingestion, which needs
                druid-parquet-extensions in druid.extensions.loadList
-Variant approximate: the 8 queries with COUNT(DISTINCT x), with
-distinct_count(approx_count_distinct(x)) of the timescaledb_toolkit extension on TimescaleDB.
+Variant approximate: the 8 queries with COUNT(DISTINCT x), with uniq(x) on ClickHouse,
+APPROX_COUNT_DISTINCT(x) on Druid, and distinct_count(approx_count_distinct(x)) of the
+timescaledb_toolkit extension on TimescaleDB.
 
 The table's source file is hits.parquet, from
 https://datasets.clickhouse.com/hits_compatible/athena/hits.parquet, in the comparison's
@@ -87,7 +88,7 @@ def workload(clickbench, duckdb):
         " FROM TABLE(EXTERN('{\"type\": \"local\", \"files\": [\"{file}\"]}', "
         "'{\"type\": \"parquet\", \"binaryAsString\": true}')) EXTEND (" + druid_signature + ")"
         " PARTITIONED BY DAY CLUSTERED BY \"CounterID\", \"EventDate\", \"UserID\", \"WatchID\"")
-    count_distinct = re.compile(r"COUNT\(DISTINCT (\w+)\)", re.I)
+    count_distinct = re.compile(r'COUNT\(DISTINCT ("?\w+"?)\)', re.I)
     result = {
         "name": "clickbench-hits",
         "queries": [],
@@ -140,9 +141,17 @@ def workload(clickbench, duckdb):
                 for dialect, text in zip(("DuckDb", "ClickHouse", "PostgreSql", "Druid"), texts)
             ],
         }
-        if count_distinct.search(texts[2]):
-            approximate = count_distinct.sub(r"distinct_count(approx_count_distinct(\1))", texts[2])
-            query["variants"] = {"approximate": [{"language": "Sql", "text": approximate, "dialect": "PostgreSql"}]}
+        approximate = [
+            {"language": "Sql", "text": count_distinct.sub(replacement, text), "dialect": dialect}
+            for dialect, text, replacement in (
+                ("ClickHouse", texts[1], r"uniq(\1)"),
+                ("PostgreSql", texts[2], r"distinct_count(approx_count_distinct(\1))"),
+                ("Druid", texts[3], r"APPROX_COUNT_DISTINCT(\1)"),
+            )
+            if count_distinct.search(text)
+        ]
+        if approximate:
+            query["variants"] = {"approximate": approximate}
         result["one_shot_queries"].append(query)
     return result
 

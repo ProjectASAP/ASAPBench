@@ -15,6 +15,7 @@ use crate::harness::protocol::{
     ChildProcesses, CpuClock, PeakMemorySampler, PeakMemorySource, ProtocolError, SessionProcess,
     SAMPLES_PROCESS_MEMORY,
 };
+use crate::harness::query_arrival_rates::QuerySender;
 use crate::settings::{milliseconds, settings, Area, SettingValues};
 
 pub const LINUX_DROP_CACHES: &str = "/proc/sys/vm/drop_caches";
@@ -224,6 +225,13 @@ pub trait OneShotQueryEngine {
     fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {
         None
     }
+    fn query_sender(&self, senders: usize) -> Result<QuerySender, EngineError> {
+        let _ = senders;
+        Err(EngineError(format!(
+            "{} answers one query at a time here, so it takes no queries at an arrival rate",
+            self.description().id
+        )))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -351,6 +359,8 @@ pub enum OneShotError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("queries at arrival rates: {0}")]
+    Arrivals(String),
     #[error("reading the engine's CPU and memory: {0}")]
     Measurement(#[from] ProtocolError),
 }

@@ -36,7 +36,7 @@
 //! merges states. Each segment must be in time order: insert each series'
 //! rows in time order, in time-ordered chunks, one after another.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -455,24 +455,54 @@ fn source_tables(plan: &PlanFile) -> Vec<(SourceTable, String)> {
                     ),
                 );
             }
-            let sorting_key: Vec<String> = source
+            let sorting_labels: Vec<&str> = source
                 .filtered_labels
                 .iter()
-                .chain(&[SERIES_IDENTITY])
-                .map(|label| quoted(label))
-                .chain(["ts".to_string()])
+                .copied()
+                .chain([SERIES_IDENTITY])
                 .collect();
             (
                 described,
-                format!(
-                    "CREATE TABLE {table} (ts DateTime64(3, 'UTC'), value Float64{columns}, \
-                     INDEX ts_minmax ts TYPE minmax GRANULARITY 1) \
-                     ENGINE = MergeTree ORDER BY ({})",
-                    sorting_key.join(", ")
-                ),
+                kept_rows_table(&table, &columns, &sorting_labels),
             )
         })
         .collect()
+}
+
+pub fn query_text_source(metric: &str, labels: &BTreeSet<String>) -> (SourceTable, String) {
+    let label_columns: Vec<String> = labels
+        .iter()
+        .cloned()
+        .chain([SERIES_IDENTITY.to_string()])
+        .collect();
+    let columns: String = label_columns
+        .iter()
+        .map(|label| format!(", {} {}", quoted(label), label_type(label)))
+        .collect();
+    let table = source_table(metric);
+    let statement = kept_rows_table(&table, &columns, &[SERIES_IDENTITY]);
+    (
+        SourceTable {
+            metric: metric.to_string(),
+            table,
+            label_columns,
+        },
+        statement,
+    )
+}
+
+fn kept_rows_table(table: &str, columns: &str, sorting_labels: &[&str]) -> String {
+    let sorting_key: Vec<String> = sorting_labels
+        .iter()
+        .map(|label| quoted(label))
+        .chain(["ts".to_string()])
+        .collect();
+    format!(
+        "CREATE TABLE {table} (ts DateTime64(3, 'UTC'), value Float64{columns}, \
+         INDEX ts_minmax ts TYPE minmax GRANULARITY 1) \
+         ENGINE = MergeTree ORDER BY ({})",
+        sorting_key.join(", ")
+    )
 }
 
 /// Per metric, how long its raw rows are read back, as the planner's

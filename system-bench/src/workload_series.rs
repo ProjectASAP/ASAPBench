@@ -45,6 +45,7 @@ impl WorkloadSeriesArgs {
             spec,
             &self.data_root,
             &PreparedDataLocation {
+                generated: None,
                 root: self.prepared_root.clone(),
                 block_samples: self.block_samples,
             },

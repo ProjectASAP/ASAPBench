@@ -1,0 +1,20 @@
+name: clickhouse-victoriametrics-scheduled-replay
+measurement: periodic-queries
+workloads: [workloads/generated-replay/generated-replay.json]
+data_root: workloads/generated-replay
+repetition:
+  runs: 1
+  warmup_runs: 0
+speed: 10
+schedule:
+  written_through: send-time
+  written_through_lag_ms: 500
+  senders: 8
+arms:
+  - system: systems/victoriametrics.yaml
+    arm: single-node
+  - system: systems/clickhouse.yaml
+    arm: server
+    options:
+      clickhouse_max_threads: 8
+truth: victoriametrics/single-node

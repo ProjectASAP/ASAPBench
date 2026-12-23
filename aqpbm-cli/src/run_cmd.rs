@@ -10,6 +10,8 @@ use aqpbm_core::harness::cpu_and_memory_over_time::{
     write_over_time_csv, CpuAndMemoryOverTime, OverTimeRow,
 };
 use aqpbm_core::harness::engine::{QueryLanguage, SqlDialect, WorkloadSpec};
+use aqpbm_core::harness::prepared_data::{check_scheduled_data, has_generated_series};
+use aqpbm_core::harness::query_arrival_rates::{write_arrival_rates_csv, ArrivalSettings};
 use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::series_fidelity::SeriesMissingPoints;
 use clap::Parser;
@@ -19,10 +21,10 @@ use system_bench::engines_external::duckdb_command_line;
 use system_bench::registry::{self, OneShotQueries, PeriodicQueries, WriteThroughput};
 
 use crate::benchmark_external_cmd::{
-    compare_scheduled_cmd, one_shot_queries_cmd, one_shot_report_cmd, periodic_queries_cmd,
-    periodic_report_cmd, replays_data, scheduled_settings, write_throughput_cmd,
-    CompareScheduledArgs, OneShotQueriesArgs, OneShotReportArgs, PeriodicQueriesArgs,
-    PeriodicReportArgs, WriteThroughputArgs, WrittenThroughChoice,
+    arrival_flags, compare_scheduled_cmd, one_shot_queries_cmd, one_shot_report_cmd,
+    periodic_queries_cmd, periodic_report_cmd, replays_data, scheduled_settings,
+    write_throughput_cmd, CompareScheduledArgs, OneShotQueriesArgs, OneShotReportArgs,
+    PeriodicQueriesArgs, PeriodicReportArgs, WriteThroughputArgs, WrittenThroughChoice,
 };
 use crate::describe_schedule_cmd::{self, DescribeScheduleArgs};
 use crate::prepare_data_cmd::{self, PrepareDataArgs};
@@ -36,7 +38,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, core (periodic queries: the --core of periodic-queries), benchmark_settings (the benchmark's own settings by name, those of --benchmark-setting, which overrides them), speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: series_missing_points (drop-series or drop-points: the --series-missing-points of periodic-report and compare-scheduled); speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds, visibility_probe_interval_ms, visibility_timeout_ms: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload, or for a system started with its plan a directory of plan files) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, core (periodic queries: the --core of periodic-queries), benchmark_settings (the benchmark's own settings by name, those of --benchmark-setting, which overrides them), speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: series_missing_points (drop-series or drop-points: the --series-missing-points of periodic-report and compare-scheduled); speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds, visibility_probe_interval_ms, visibility_timeout_ms: the flags of write-throughput), each run one measurement on a freshly started system; one-shot queries: arrivals (rates_per_second, senders, warmup_seconds, measure_seconds, arrival_times, query_order, seed, after_a_rate_not_kept, backlog_growth_limit_fraction, latency_limit_ms, harness_late_limit_ms: the arrival flags of one-shot-queries): after the runs one at a time, each arm on a system that takes concurrent queries gets the queries at each rate, summarized in arrival-rates.csv; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload, or for a system started with its plan a directory of plan files) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -118,6 +120,8 @@ pub struct Comparison {
     pub schedule: Option<Schedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrivals: Option<ArrivalSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_and_memory_sample_interval_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,7 +473,7 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     use Measurement::{
         OneShotQueries as OneShot, PeriodicQueries as Periodic, WriteThroughput as Write,
     };
-    let fields: [(&str, bool, &[Measurement]); 14] = [
+    let fields: [(&str, bool, &[Measurement]); 15] = [
         ("baselines", !comparison.baselines.is_empty(), &[OneShot]),
         (
             "cpu_frequency_governor",
@@ -481,7 +485,11 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
             comparison.repetition.cold_first_run,
             &[OneShot],
         ),
-        ("data_root", comparison.data_root.is_some(), &[Periodic]),
+        (
+            "data_root",
+            comparison.data_root.is_some(),
+            &[Periodic, Write],
+        ),
         (
             "max_core_busy",
             comparison.max_core_busy.is_some(),
@@ -506,6 +514,7 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
             &[Periodic],
         ),
         ("load", comparison.load.is_some(), &[Write]),
+        ("arrivals", comparison.arrivals.is_some(), &[OneShot]),
         ("truth", comparison.truth.is_some(), &[OneShot, Periodic]),
         (
             "table_files_directory",
@@ -557,7 +566,9 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
         let name = arm.name();
         match comparison.measurement {
             Periodic => check_periodic_arm(arm, comparison),
-            OneShot => check_one_shot_arm(arm),
+            OneShot => {
+                check_one_shot_arm(arm).and_then(|()| check_arrival_rates_arm(arm, comparison))
+            }
             Write => check_write_throughput_arm(arm),
         }
         .with_context(|| format!("arm {name}"))?;
@@ -603,6 +614,30 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
                 names.join(", ")
             );
         }
+    }
+    Ok(())
+}
+
+fn takes_arrival_rates(arm: &Arm) -> bool {
+    registry::takes_arrival_rates().contains(&arm.adapter())
+}
+
+fn check_arrival_rates_arm(arm: &Arm, comparison: &Comparison) -> Result<()> {
+    let Some(arrivals) = &comparison.arrivals else {
+        return Ok(());
+    };
+    arrivals
+        .check()
+        .map_err(|error| anyhow!("arrivals: {error}"))?;
+    if comparison.repetition.cold_first_run {
+        bail!("repetition.cold_first_run: a comparison with arrivals keeps each system running; leave it out");
+    }
+    if !takes_arrival_rates(arm) && comparison.truth.as_ref() != Some(&arm.name()) {
+        bail!(
+            "arrivals: {} answers one query at a time here, so it takes no queries at an arrival rate; systems that do: {}; another system can be the truth arm, which only runs the queries one at a time",
+            arm.adapter(),
+            registry::takes_arrival_rates().join(", ")
+        );
     }
     Ok(())
 }
@@ -1088,7 +1123,13 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
             periodic_report(run, comparison)?;
             periodic_cpu_and_memory_over_time(run, comparison)
         }
-        Measurement::OneShotQueries => report(run, comparison),
+        Measurement::OneShotQueries => {
+            report(run, comparison)?;
+            if comparison.arrivals.is_some() {
+                arrival_rates_summary(run)?;
+            }
+            Ok(())
+        }
         Measurement::WriteThroughput => write_throughput_summary(run, comparison),
     }
 }
@@ -1119,7 +1160,8 @@ fn prepare_and_describe(
             .join(format!("{}.json", workload.name))
             .display()
             .to_string();
-        if !workload.data_files.is_empty() {
+        let generates = workload.schedule.is_some() && has_generated_series(workload);
+        if !workload.data_files.is_empty() || generates {
             let directory = run.join("prepared-data");
             std::fs::create_dir_all(&directory)
                 .with_context(|| format!("creating {}", directory.display()))?;
@@ -1134,6 +1176,12 @@ fn prepare_and_describe(
                     "--facts-output".to_string(),
                     facts.display().to_string(),
                 ];
+                if generates {
+                    step.extend([
+                        "--generated-directory".to_string(),
+                        directory.display().to_string(),
+                    ]);
+                }
                 step.extend(data_root.iter().cloned());
                 append_command_line(run, &step_command_line(&step))?;
                 prepare_data_cmd::run(parse_step::<PrepareDataArgs>(&step)?)
@@ -1323,6 +1371,9 @@ fn run_write_throughput_arms(
                     arm.arm.clone(),
                 ];
                 step.extend(load_flags(load));
+                if let Some(directory) = &comparison.data_root {
+                    step.extend(["--data-root".to_string(), directory.display().to_string()]);
+                }
                 step.extend(sample_interval_flags(comparison));
                 if let Some(governor) = &comparison.cpu_frequency_governor {
                     step.extend(["--cpu-frequency-governor".to_string(), governor.clone()]);
@@ -1461,6 +1512,48 @@ fn report(run: &Path, comparison: &Comparison) -> Result<()> {
     }
     append_command_line(run, &step_command_line(&report))?;
     one_shot_report_cmd(parse_step::<OneShotReportArgs>(&report)?)
+}
+
+fn arrival_rates_summary(run: &Path) -> Result<()> {
+    let results = RunDirectory::open(run)?.read_arrival_rates()?;
+    let path = write_arrival_rates_csv(run, &results)?;
+    let mut query_sets = BTreeMap::new();
+    for result in &results {
+        let name = format!("{}/{}", result.engine.id, result.configuration);
+        for rate in &result.rates {
+            println!("{name} {}: {}", result.workload, rate.describe());
+        }
+        println!(
+            "{name} {}: highest rate kept {}{}",
+            result.workload,
+            result.highest_rate_kept.map_or_else(
+                || "none of those tried".to_string(),
+                |rate| format!("{rate} queries per second")
+            ),
+            result
+                .stopped_because
+                .as_ref()
+                .map_or_else(String::new, |reason| format!("; stopped: {reason}"))
+        );
+        query_sets
+            .entry(result.workload.clone())
+            .or_insert_with(BTreeMap::new)
+            .entry(result.queries.clone())
+            .or_insert_with(Vec::new)
+            .push(name);
+    }
+    eprintln!("wrote {}", path.display());
+    for (workload, sets) in query_sets.iter().filter(|(_, sets)| sets.len() > 1) {
+        let sets: Vec<String> = sets
+            .iter()
+            .map(|(queries, arms)| format!("{} ran {}", arms.join(", "), queries.join(" ")))
+            .collect();
+        eprintln!(
+            "workload {workload}: the arms did not send the same queries, so their rates do not compare: {}",
+            sets.join("; ")
+        );
+    }
+    Ok(())
 }
 
 fn substitute(text: &str, run: &Path, workload: &str) -> String {
@@ -1619,6 +1712,14 @@ fn run_arms(
                 step.extend(["--memory-type".to_string(), memory_type.to_string()]);
             }
             step.extend(sample_interval_flags(comparison));
+            match &comparison.arrivals {
+                Some(arrivals) if takes_arrival_rates(arm) => step.extend(arrival_flags(arrivals)),
+                Some(_) => eprintln!(
+                    "arm {} runs the queries one at a time only: it is the truth, and its system takes no queries at an arrival rate",
+                    arm.name()
+                ),
+                None => {}
+            }
             step.extend(option_arguments(
                 arm.adapter(),
                 &(measurement.options)(clap::Command::new("options")),
@@ -2227,9 +2328,7 @@ fn check_periodic_workload(workload: &WorkloadSpec) -> Result<()> {
         bail!("the name must be letters, digits, '-', '_' and '.', not start with '.', and not contain '__'");
     }
     if workload.schedule.is_some() {
-        if workload.start_ms.is_none() || workload.duration_ms.is_none() {
-            bail!("a workload with a schedule needs start_ms and duration_ms: the span (start, start + duration] of data to write");
-        }
+        check_scheduled_data(workload)?;
     } else if workload.queries.is_empty() {
         bail!("no queries");
     }
@@ -2240,8 +2339,8 @@ fn check_write_throughput_workload(workload: &WorkloadSpec) -> Result<()> {
     if !result_name(&workload.name) {
         bail!("the name must be letters, digits, '-', '_' and '.', not start with '.', and not contain '__'");
     }
-    if workload.data.is_empty() || !workload.data_files.is_empty() || workload.schedule.is_some() {
-        bail!("a write-throughput workload generates the series it writes: it has data (each metric's description) and no data_files or schedule");
+    if workload.data.is_empty() == workload.data_files.is_empty() || workload.schedule.is_some() {
+        bail!("a write-throughput workload has either data (each metric's description, generated while it is written) or data_files (recorded samples), and no schedule");
     }
     Ok(())
 }
@@ -2346,9 +2445,41 @@ fn check_arms_against_workloads(comparison: &Comparison, workloads: &[WorkloadSp
                     );
                 }
             }
+            check_arrivals_against_workload(comparison, arm, workload)?;
         }
     }
     Ok(())
+}
+
+fn check_arrivals_against_workload(
+    comparison: &Comparison,
+    arm: &Arm,
+    workload: &WorkloadSpec,
+) -> Result<()> {
+    let (Some(arrivals), Some(system)) = (
+        &comparison.arrivals,
+        registry::find::<OneShotQueries>(arm.adapter()).filter(|system| system.arrival_rates),
+    ) else {
+        return Ok(());
+    };
+    let dialect = SqlDialect::new(system.dialect);
+    let queries = workload
+        .one_shot_queries
+        .iter()
+        .filter(|query| arm.queries.is_empty() || arm.queries.contains(&query.id))
+        .filter(|query| {
+            query
+                .sql_for(&dialect, arm.query_variant.as_deref())
+                .is_some()
+        })
+        .count();
+    arrivals.check_for_queries(queries).map_err(|error| {
+        anyhow!(
+            "arrivals: arm {} on workload {}: {error}",
+            arm.name(),
+            workload.name
+        )
+    })
 }
 
 #[cfg(target_os = "linux")]

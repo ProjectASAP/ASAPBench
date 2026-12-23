@@ -51,8 +51,11 @@ class ClickBenchWorkloadTest(unittest.TestCase):
         self.assertEqual([text["dialect"] for text in first["texts"]], ["DuckDb", "ClickHouse", "PostgreSql", "Druid"])
         self.assertEqual(first["texts"][3]["text"], "SELECT COUNT(*) FROM hits WHERE __time > 0;")
         self.assertNotIn("variants", first)
-        self.assertEqual(second["variants"]["approximate"][0]["text"],
-                         "SELECT distinct_count(approx_count_distinct(UserID)) FROM hits;")
+        self.assertEqual({text["dialect"]: text["text"] for text in second["variants"]["approximate"]}, {
+            "ClickHouse": "SELECT uniq(UserID) FROM hits;",
+            "PostgreSql": "SELECT distinct_count(approx_count_distinct(UserID)) FROM hits;",
+            "Druid": "SELECT APPROX_COUNT_DISTINCT(UserID) FROM hits;",
+        })
 
     def test_tables_load_from_hits_parquet_in_each_dialect(self):
         table = self.written("--duckdb-program", "/opt/duckdb/duckdb")["tables"][0]

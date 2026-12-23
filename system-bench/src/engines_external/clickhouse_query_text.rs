@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aqpbm_core::harness::cgroup::CgroupSource;
@@ -7,6 +8,7 @@ use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
     OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable,
 };
+use aqpbm_core::harness::query_arrival_rates::{QuerySender, SentQuery};
 use aqpbm_core::settings::{milliseconds, settings};
 
 use super::clickhouse_connection::ClickHouseConnectionOptions;
@@ -247,6 +249,28 @@ impl OneShotQueryEngine for ClickHouseQueryTextEngine {
     fn last_query_cpu_seconds(&mut self) -> Option<f64> {
         let query_id = self.last_query_id.take()?;
         self.query_cpu_seconds(&query_id)
+    }
+
+    fn query_sender(&self, senders: usize) -> Result<QuerySender, EngineError> {
+        let http = Http::with_idle_connections(&self.server.connection, senders);
+        let params: Vec<(String, String)> = self
+            .settings()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .chain(self.server.settings.iter().cloned())
+            .chain([("default_format".to_string(), "CSVWithNames".to_string())])
+            .collect();
+        Ok(Arc::new(move |sql: &str| {
+            let params: Vec<(&str, &str)> = params
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            let answer = http.ask(sql.trim_end().trim_end_matches(';'), &params);
+            SentQuery {
+                outcome: answer.text.map(|_| ()).map_err(|error| error.to_string()),
+                answer_read_at: answer.answer_read_at,
+            }
+        }))
     }
 
     fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {

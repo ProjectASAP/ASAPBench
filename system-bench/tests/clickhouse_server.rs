@@ -12,8 +12,8 @@ use std::time::Duration;
 use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::data::{DataRecord, Sample};
 use aqpbm_core::harness::engine::{
-    ArmSpec, CpuAccounting, EngineUnderTest, QueryLanguage, QueryText, SampleChunk, SeriesLabels,
-    WorkloadQuery, WorkloadSpec,
+    ArmSpec, CpuAccounting, EngineUnderTest, QueryLanguage, QueryText, Request as EngineRequest,
+    RequestAnswer, Response, SampleChunk, SeriesLabels, WorkloadQuery, WorkloadSpec,
 };
 use common::{fixture_path, fixture_value, payload_body};
 use serde_json::json;
@@ -766,4 +766,191 @@ fn only_a_bare_selector_keeps_the_metric_name() {
     let (answers, _) = installed.evaluate(60_000).unwrap();
     let series: SeriesLabels = serde_json::from_str(identity).unwrap();
     assert_eq!(answers.get("q0", &series), Some(3.0), "{answers:?}");
+}
+
+fn scheduled_workload() -> WorkloadSpec {
+    serde_json::from_value(json!({
+        "name": "w",
+        "queries": [],
+        "start_ms": 0,
+        "duration_ms": 60_000,
+        "schedule": {"query_schedule": "w.schedule.yaml"}
+    }))
+    .unwrap()
+}
+
+fn query_text_arm() -> ArmSpec {
+    ArmSpec {
+        name: "server".into(),
+        raw_data_retained: true,
+        engine_options: json!({}),
+    }
+}
+
+fn sql_texts() -> Arc<[QueryText]> {
+    serde_json::from_value::<Vec<QueryText>>(json!([
+        {"language": "PromQl", "text": "sum by (job) (m)"},
+        {"language": "Sql", "dialect": "DuckDB", "text": "SELECT duckdb"},
+        {"language": "Sql", "dialect": "ClickHouse", "text": "SELECT clickhouse"}
+    ]))
+    .unwrap()
+    .into()
+}
+
+#[test]
+fn a_schedule_is_answered_with_the_clickhouse_text_over_one_table_per_metric() {
+    let stub = start_stub(vec![Box::new(|request: &Request| {
+        if request.statement() != "SELECT clickhouse" {
+            return None;
+        }
+        let body = if request.params.contains_key("param_t") {
+            "job\tvalue\na\t1.5\n\tnan\n"
+        } else {
+            "ts_ms\tjob\tvalue\n2000\ta\t2\n1000\ta\tinf\n1000\tb\t3\n"
+        };
+        Some((200, vec![], body.to_string()))
+    })]);
+    let engine = engine(&stub);
+    let mut arm = engine
+        .install(&scheduled_workload(), &query_text_arm())
+        .unwrap();
+    arm.prepare_for_metrics(&|| {
+        BTreeMap::from([(
+            "m".to_string(),
+            ["job".to_string(), "host".to_string()].into(),
+        )])
+    })
+    .unwrap();
+    let labels: SeriesLabels = [("__name__", "m"), ("job", "a")]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .into();
+    arm.ingest(&SampleChunk {
+        end_ms: 1000,
+        samples: vec![Sample {
+            labels: Arc::new(labels),
+            ts_ms: 1000,
+            value: 4.0,
+        }],
+    })
+    .unwrap();
+    let instant = EngineRequest::Instant {
+        texts: sql_texts(),
+        time_ms: 5000,
+        step_ms: None,
+    };
+    let range = EngineRequest::Range {
+        texts: sql_texts(),
+        start_ms: 1000,
+        end_ms: 2000,
+        step_ms: 1000,
+    };
+    let job = |name: &str| SeriesLabels::from([("job".to_string(), name.to_string())]);
+    let sender = arm.request_sender().unwrap();
+    for exchange in [arm.execute(&instant), sender(&instant)] {
+        assert_eq!(
+            exchange.outcome.unwrap(),
+            RequestAnswer::Parsed(Response::Vector {
+                series: vec![
+                    (SeriesLabels::new(), "NaN".into()),
+                    (job("a"), "1.5".into())
+                ]
+            })
+        );
+        assert!(exchange.transferred_bytes.unwrap().sent_bytes > 17);
+        assert!(exchange.answer_read_at.is_some());
+    }
+    assert_eq!(
+        sender(&range).outcome.unwrap(),
+        RequestAnswer::Parsed(Response::Matrix {
+            series: vec![
+                (job("a"), vec![(1000, "+Inf".into()), (2000, "2".into())]),
+                (job("b"), vec![(1000, "3".into())])
+            ]
+        })
+    );
+    let labels_request = EngineRequest::Labels {
+        matchers: Vec::new().into(),
+        start_ms: 0,
+        end_ms: 1,
+    };
+    assert!(sender(&labels_request)
+        .outcome
+        .unwrap_err()
+        .message
+        .contains("not labels"));
+    let only_promql = EngineRequest::Instant {
+        texts: sql_texts()[..1].to_vec().into(),
+        time_ms: 1,
+        step_ms: None,
+    };
+    assert!(sender(&only_promql)
+        .outcome
+        .unwrap_err()
+        .message
+        .contains("no SQL text for ClickHouse"));
+
+    let requests = stub.requests.lock().unwrap();
+    let created = requests
+        .iter()
+        .find(|request| request.body.starts_with("CREATE TABLE src_m "))
+        .unwrap();
+    assert!(created
+        .body
+        .contains("`host` LowCardinality(String), `job`"));
+    assert!(created
+        .body
+        .contains("ORDER BY (`$promql_series_identity`, ts)"));
+    let insert = requests
+        .iter()
+        .find(|request| request.statement().starts_with("INSERT INTO src_m"))
+        .unwrap();
+    assert!(insert.body.starts_with("1000\t4\t\ta\t"), "{}", insert.body);
+    let asked = requests
+        .iter()
+        .rfind(|request| request.body == "SELECT clickhouse")
+        .unwrap();
+    assert_eq!(asked.params["param_start_ms"], "1000");
+    assert_eq!(asked.params["param_end_ms"], "2000");
+    assert_eq!(asked.params["param_step_ms"], "1000");
+    assert_eq!(asked.params["max_threads"], "1");
+    assert!(asked.params["database"].starts_with("bench_"));
+}
+
+#[test]
+fn an_answer_without_the_columns_a_request_needs_is_an_error() {
+    let stub = start_stub(vec![Box::new(|request: &Request| {
+        (request.statement() == "SELECT clickhouse")
+            .then(|| (200, vec![], "job\tcount\na\t1\n".to_string()))
+    })]);
+    let engine = engine(&stub);
+    let arm = engine
+        .install(&scheduled_workload(), &query_text_arm())
+        .unwrap();
+    let error = arm.request_sender().unwrap()(&EngineRequest::Instant {
+        texts: sql_texts(),
+        time_ms: 1,
+        step_ms: None,
+    })
+    .outcome
+    .unwrap_err();
+    assert!(error.message.contains("named value"), "{error}");
+}
+
+#[test]
+fn a_plan_with_a_schedule_and_no_plan_without_one_are_refused() {
+    let stub = start_stub(vec![]);
+    let engine = engine(&stub);
+    let refused = |workload: &WorkloadSpec, arm: &ArmSpec| {
+        engine.install(workload, arm).err().unwrap().to_string()
+    };
+    let planned = ArmSpec {
+        engine_options: json!({"plan_file": "p.plan.json"}),
+        ..query_text_arm()
+    };
+    assert!(refused(&scheduled_workload(), &planned).contains("leave the plan out"));
+    let periodic = WorkloadSpec {
+        schedule: None,
+        ..scheduled_workload()
+    };
+    assert!(refused(&periodic, &query_text_arm()).contains("only a workload with a schedule"));
 }

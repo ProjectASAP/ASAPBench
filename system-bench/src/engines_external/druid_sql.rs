@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aqpbm_core::harness::cgroup::CgroupSource;
@@ -6,6 +7,7 @@ use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
     OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable, ResultValue,
 };
+use aqpbm_core::harness::query_arrival_rates::{QuerySender, SentQuery};
 use aqpbm_core::settings::{milliseconds, settings};
 use serde_json::{json, Map, Value};
 
@@ -13,6 +15,7 @@ use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 
 pub const DIALECT: &str = "Druid";
+const SQL_PATH: &str = "/druid/v2/sql/";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DruidServer {
@@ -118,6 +121,59 @@ fn quoted_name(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+fn agent(server: &DruidServer, idle_connections: usize) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(settings().connect_timeout_seconds))
+        .timeout(
+            server.statement_timeout
+                + Duration::from_secs(settings().statement_timeout_margin_seconds),
+        )
+        .max_idle_connections(idle_connections)
+        .max_idle_connections_per_host(idle_connections)
+        .build()
+}
+
+fn query_body(sql: &str, context: &Value) -> Value {
+    json!({
+        "query": sql.trim_end().trim_end_matches(';'),
+        "resultFormat": "array",
+        "header": true,
+        "sqlTypesHeader": true,
+        "context": context,
+    })
+}
+
+fn send_query(agent: &ureq::Agent, url: &str, body: &str) -> SentQuery {
+    let (response, status) = match agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .send_string(body)
+    {
+        Ok(response) => (response, None),
+        Err(ureq::Error::Status(status, response)) => (response, Some(status)),
+        Err(error) => {
+            return SentQuery {
+                outcome: Err(format!("Druid at {url}: {error}")),
+                answer_read_at: None,
+            }
+        }
+    };
+    let mut text = String::new();
+    let read = std::io::Read::read_to_string(&mut response.into_reader(), &mut text);
+    let answer_read_at = Some(Instant::now());
+    let outcome = match (read, status) {
+        (Err(error), _) => Err(format!("reading Druid's answer: {error}")),
+        (Ok(_), Some(status)) => Err(format!("Druid answered {status}: {}", text.trim_end())),
+        (Ok(_), None) => serde_json::from_str::<Vec<serde::de::IgnoredAny>>(&text)
+            .map(|_| ())
+            .map_err(|error| format!("Druid's answer is not a complete result: {error}")),
+    };
+    SentQuery {
+        outcome,
+        answer_read_at,
+    }
+}
+
 impl DruidEngine {
     pub fn with_server_cgroup(mut self, server_cgroup: Option<CgroupSource>) -> Self {
         self.server_cgroup = server_cgroup;
@@ -125,13 +181,7 @@ impl DruidEngine {
     }
 
     pub fn new(server: DruidServer) -> Result<DruidEngine, EngineError> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(settings().connect_timeout_seconds))
-            .timeout(
-                server.statement_timeout
-                    + Duration::from_secs(settings().statement_timeout_margin_seconds),
-            )
-            .build();
+        let agent = agent(&server, 1);
         let url = server.url.trim_end_matches('/').to_string();
         let mut engine = DruidEngine {
             server,
@@ -207,16 +257,7 @@ impl DruidEngine {
     }
 
     fn sql(&self, sql: &str) -> Result<ResultTable, EngineError> {
-        let answer = self.post(
-            "/druid/v2/sql/",
-            &json!({
-                "query": sql.trim_end().trim_end_matches(';'),
-                "resultFormat": "array",
-                "header": true,
-                "sqlTypesHeader": true,
-                "context": self.query_context(),
-            }),
-        )?;
+        let answer = self.post(SQL_PATH, &query_body(sql, &self.query_context()))?;
         result_table(&answer)
     }
 
@@ -373,6 +414,15 @@ impl OneShotQueryEngine for DruidEngine {
             }
             std::thread::sleep(milliseconds(settings().idle_poll_interval_ms));
         }
+    }
+
+    fn query_sender(&self, senders: usize) -> Result<QuerySender, EngineError> {
+        let agent = agent(&self.server, senders.max(1));
+        let url = format!("{}{SQL_PATH}", self.url);
+        let context = self.query_context();
+        Ok(Arc::new(move |sql: &str| {
+            send_query(&agent, &url, &query_body(sql, &context).to_string())
+        }))
     }
 
     fn cpu_accounting(&self) -> Option<OneShotCpuAccounting> {

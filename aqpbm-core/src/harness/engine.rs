@@ -214,6 +214,8 @@ impl RequestExchange {
     }
 }
 
+pub type MetricLabelNames = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
 pub type SeriesRegions = std::collections::HashMap<SeriesLabels, String>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -620,6 +622,12 @@ pub trait InstalledArm {
     }
     fn empty_writes_advance_visible_time(&self) -> bool {
         false
+    }
+    fn prepare_for_metrics(
+        &mut self,
+        _label_names: &dyn Fn() -> MetricLabelNames,
+    ) -> Result<(), EngineError> {
+        Ok(())
     }
     fn route_series_by_region(
         &mut self,
