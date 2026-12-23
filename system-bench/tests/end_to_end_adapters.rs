@@ -399,7 +399,39 @@ fn asapquery_needs_its_three_addresses_and_one_run_per_server_start() {
         &url,
     ]);
     assert!(asapquery_server::periodic_queries(&all, &protocol(2)).is_err());
-    assert!(asapquery_server::periodic_queries(&all, &protocol(1)).is_ok());
+    let engine = asapquery_server::periodic_queries(&all, &protocol(1)).unwrap();
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    let error = engine
+        .install(&workload(), &query_text_arm())
+        .err()
+        .unwrap();
+    assert!(
+        error.0.contains("--asapquery-restart-command"),
+        "{}",
+        error.0
+    );
+    let restarted = std::env::temp_dir().join(format!(
+        "system-bench-asapquery-restarted-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&restarted);
+    let restart_command = format!("touch '{}'", restarted.display());
+    let with_restart = periodic_options::<AsapqueryOptions>(&[
+        "--asapquery-url",
+        &url,
+        "--asapquery-ingest-url",
+        &url,
+        "--asapquery-raw-store-url",
+        &url,
+        "--asapquery-restart-command",
+        &restart_command,
+    ]);
+    let engine = asapquery_server::periodic_queries(&with_restart, &protocol(2)).unwrap();
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(!restarted.exists());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(restarted.exists());
+    let _ = std::fs::remove_file(&restarted);
 }
 
 #[test]

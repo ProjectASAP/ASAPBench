@@ -7,6 +7,7 @@ use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
     OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable,
 };
+use aqpbm_core::settings::{milliseconds, settings};
 
 use super::clickhouse_connection::ClickHouseConnectionOptions;
 use super::clickhouse_connection::{ClickHouseConnection, Http};
@@ -125,7 +126,7 @@ impl ClickHouseQueryTextEngine {
                     self.server.idle_timeout
                 )));
             }
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(milliseconds(settings().idle_poll_interval_ms));
         }
         Ok(())
     }

@@ -230,6 +230,7 @@ def write_injected(data, case, prefix, exact, approx, spec):
         "dashboard": case["dashboard"],
         "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in exact["queries"]},
         "scenario": scored,
+        "rule_parameters": case["parameters"],
         "max_relative_error": apply_rules.max_relative_errors(derived),
         "max_rank_error": max_rank_errors(errors),
         "fidelity": apply_rules.headlines(derived),
@@ -297,14 +298,18 @@ def main(argv=None):
     parser.add_argument("--samples", help="samples of the same spec written by asapbench system-bench "
                                           "plan-in-process --samples-output; needed when the use case has quantile "
                                           "queries")
+    cases.add_rule_parameter_argument(parser)
     args = parser.parse_args(argv)
     sizes = args.size or list(SIZES)
     if any(s < 0 for s in sizes):
         parser.error("--size must not be negative")
     if args.seeds < 1:
         parser.error("--seeds must be at least 1")
-    case = apply_rules.USE_CASES[args.use_case]
-    prefix = f"uc{args.use_case}"
+    try:
+        case = cases.with_rule_parameters(args.use_case, args.rule_parameter)
+    except ValueError as e:
+        parser.error(str(e))
+    prefix = f"uc{args.use_case}{cases.rule_parameter_suffix(args.use_case, case)}"
     spec_path = os.path.join(cases.WORKLOADS, case["spec"])
     with open(spec_path) as f:
         spec = json.load(f)

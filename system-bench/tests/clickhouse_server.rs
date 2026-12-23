@@ -149,6 +149,7 @@ fn decode(text: &str) -> String {
 
 fn engine(stub: &Stub) -> ClickHouseEngine {
     ClickHouseEngine::new(ClickHouseServer {
+        settings: Vec::new(),
         connection: ClickHouseConnection {
             url: stub.url.clone(),
             statement_timeout: Duration::from_secs(5),
@@ -607,6 +608,7 @@ fn a_server_that_never_answers_times_out() {
     });
     let started = std::time::Instant::now();
     let result = ClickHouseEngine::new(ClickHouseServer {
+        settings: Vec::new(),
         connection: ClickHouseConnection {
             url,
             statement_timeout: Duration::from_secs(1),
@@ -672,6 +674,7 @@ fn leftover_databases_are_refused() {
             .then(|| (200, vec![], "bench_1_0\nbench_1_1\n".to_string()))
     })]);
     let error = ClickHouseEngine::new(ClickHouseServer {
+        settings: Vec::new(),
         connection: ClickHouseConnection {
             url: stub.url.clone(),
             statement_timeout: Duration::from_secs(5),

@@ -17,13 +17,16 @@ SPEC = {"name": "w", "start_ms": 0, "duration_ms": 10_000,
 
 
 def arguments(directory):
-    return argparse.Namespace(filter={}, arm=["noraw-eps0.01"], describe="derived", runs_root=directory,
+    return argparse.Namespace(benchmark_setting=[], filter={}, arm=["noraw-eps0.01"], describe="derived", runs_root=directory,
                               grafana_data=directory, keep_data=True, asapbench="asapbench", data_root=directory,
                               written_through="send-time", reference_requests=None,
                               query_data_age_bounds_ms=None, series_missing_points=None,
                               victoriametrics_flag=[], backend_dir="/b",
                               reuse_victoriametrics_run=False, asapquery=None,
-                              system_files={"victoriametrics": scheduled.systems.SYSTEM_FILES["victoriametrics"]})
+                              reference="victoriametrics", candidate="asapquery-backend",
+                              query_text_candidate=False, failure_probability=0.01, regular_share=0.9,
+                              regular_tolerance_ms=1000,
+                              system_files=dict(scheduled.systems.SYSTEM_FILES))
 
 
 class Started:
@@ -161,7 +164,7 @@ class RunScopeTest(unittest.TestCase):
     def test_a_backend_part_that_fails_to_start_is_recorded_and_the_others_still_run(self):
         started = []
 
-        def start_backend(args, workload, plan):
+        def start_backend(args, workload, plan, key):
             started.append(plan)
             if len(started) == 1:
                 raise RuntimeError("the data plane exited")
@@ -192,7 +195,7 @@ class RunScopeTest(unittest.TestCase):
 
     def test_a_cluster_answers_the_reference_and_the_backend_arms_are_recorded_as_not_run(self):
         cluster = Started({"deployment": "/state/cluster.json"})
-        workloads, compares = self.run_scope([("plan.json", ["q1"])], {}, {}, start_system=lambda *a: cluster)
+        workloads, compares = self.run_scope([("plan.json", ["q1"])], {}, {}, start_system=lambda *a, **k: cluster)
         self.assertEqual(workloads, [])
         self.assertEqual(self.engine_flags, [("victoriametrics", ["--victoriametrics-scope", "r"])])
         self.assertTrue(cluster.stopped)
@@ -225,13 +228,14 @@ class RunScopeTest(unittest.TestCase):
     def test_asapquery_is_planned_started_from_its_system_file_and_compared_against_the_reference(self):
         with tempfile.TemporaryDirectory() as state:
             os.makedirs(os.path.join(state, "output"))
-            with mock.patch.object(scheduled.asapquery_system, "plan",
+            with mock.patch.object(scheduled.asapquery_system, "metric_labels", return_value={}), \
+                    mock.patch.object(scheduled.asapquery_system, "plan",
                                    return_value=("planned", {"q1": "planned"})) as plan, \
                     mock.patch.object(scheduled.asapquery_system, "destinations",
                                       return_value={"q1": {"asap": 1}}) as destinations, \
                     mock.patch.object(scheduled.systems, "system_bench", return_value="/install") as install:
                 workloads, compares = self.run_scope([], {}, {}, arm=[], asapquery="asapquery.yaml",
-                                                     start_system=lambda *a: Started(state_directory=state))
+                                                     start_system=lambda *a, **k: Started(state_directory=state))
         self.assertEqual(workloads, [])
         self.assertEqual([engine for engine, _ in self.engine_flags], ["victoriametrics", "asapquery"])
         self.assertEqual(install.call_args.args[1:], ("install", "asapquery"))
@@ -247,11 +251,54 @@ class RunScopeTest(unittest.TestCase):
 
     def test_asapquery_whose_planner_fails_is_recorded_as_not_run(self):
         with mock.patch.object(scheduled.asapquery_system, "plan", side_effect=RuntimeError("refused")), \
+                mock.patch.object(scheduled.asapquery_system, "metric_labels", return_value={}), \
                 mock.patch.object(scheduled.systems, "system_bench", return_value="/install"):
             self.run_scope([], {}, {}, arm=[], asapquery="asapquery.yaml")
         self.assertEqual([engine for engine, _ in self.engine_flags], ["victoriametrics"])
         self.assertEqual(self.result["asapquery"]["summary"],
                          {"NotRun": {"error": "ASAPQuery's planner: refused"}})
+
+
+    def test_a_second_victoriametrics_is_a_candidate_asked_every_request_in_its_query_text(self):
+        files = scheduled.systems.SYSTEM_FILES
+        workloads, compares = self.run_scope(
+            [], {}, {}, arm=[], reference="vm-1", candidate="vm-2", query_text_candidate=True,
+            adapters={"vm-1": "victoriametrics", "vm-2": "victoriametrics"},
+            system_files={"vm-1": files["victoriametrics"], "vm-2": files["asapquery"]})
+        self.assertEqual([engine for engine, _ in self.engine_flags], ["vm-1", "vm-2"])
+        self.assertEqual([[os.path.basename(c) for c in candidates] for candidates, _ in compares],
+                         [["vm-2.requests.jsonl.zst"]])
+        self.assertEqual(self.references, ["vm-1.requests.jsonl.zst"])
+        self.assertEqual(self.result["reference"]["system"], "VictoriaMetrics (vm-1)")
+        self.assertEqual(self.result["arms"]["vm-2"]["candidate"]["system"], "VictoriaMetrics (vm-2)")
+        self.assertNotEqual(self.result["arms"]["vm-2"]["candidate"]["system_file_sha256"],
+                            self.result["reference"]["system_file_sha256"])
+        record, = scheduled.scheduled_records.records_of(
+            "w", {**self.result, "reference": {"system": "VictoriaMetrics (vm-1)", "summary": None},
+                  "arms": {"vm-2": {**self.result["arms"]["vm-2"], "comparison": None, "candidate": {
+                      "system": "VictoriaMetrics (vm-2)", "summary": None}}}}, "now")
+        self.assertEqual(record["arm"], "vm-2")
+
+    def test_asapquery_is_the_reference_when_its_system_file_is_given_as_one(self):
+        with mock.patch.object(scheduled.asapquery_system, "metric_labels", return_value={}), \
+                mock.patch.object(scheduled.asapquery_system, "plan", return_value=("planned", {})), \
+                mock.patch.object(scheduled.systems, "system_bench", return_value="/install"):
+            self.run_scope([("plan.json", ["q1"])], {}, {}, reference="asapquery")
+        self.assertEqual([engine for engine, _ in self.engine_flags], ["asapquery", "asapquery-backend"])
+        self.assertEqual(self.references, ["asapquery.requests.jsonl.zst"])
+        self.assertEqual(self.result["reference"]["system"], "ASAPQuery")
+
+    def test_a_flag_of_victoriametrics_is_given_as_a_server_flag(self):
+        started = []
+        with mock.patch.object(scheduled.systems, "system_bench",
+                               lambda args, verb, name, *options: started.append(options) or "/record"), \
+                mock.patch.object(scheduled.systems, "read_json", lambda path: {"reach": {}}), \
+                mock.patch.object(scheduled, "start_and_run", lambda args, key, start, *a: (start(), None)), \
+                tempfile.TemporaryDirectory() as directory:
+            args = arguments(directory)
+            args.victoriametrics_flag = ["-x=1"]
+            scheduled.run_victoriametrics(args, "victoriametrics", {}, directory, {}, "r")
+        self.assertEqual(started, [("--server-flag=-x=1",)])
 
 
 class SavedVictoriaMetricsRunTest(unittest.TestCase):
@@ -310,13 +357,13 @@ class PartsTest(unittest.TestCase):
 
 
 class ScheduledArgumentsTest(unittest.TestCase):
-    def test_the_reference_is_a_victoriametrics_system_file_and_the_candidate_a_backend_one(self):
+    def test_the_backend_is_not_a_reference(self):
         files = scheduled.systems.SYSTEM_FILES
         stderr = io.StringIO()
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
             scheduled.main(["--spec", "s.json", "--data-root", "d", "--reference", files["asapquery-backend"],
                             "--candidate", files["victoriametrics"]])
-        self.assertIn("--reference is a VictoriaMetrics system file", stderr.getvalue())
+        self.assertIn("answers only the queries its control_plane plans", stderr.getvalue())
 
     def test_periodic_queries_is_given_the_system_file(self):
         ran = []
@@ -324,7 +371,7 @@ class ScheduledArgumentsTest(unittest.TestCase):
             args = argparse.Namespace(**{**vars(arguments(directory)), **dict(
                 system_files={"victoriametrics": "/s/vm.yaml"}, max_core_busy=0.1, written_through_lag_ms=0,
                 senders=1, idle_check_interval_ms=1000, speed=None, request_timeout_seconds=None,
-                harness_late_limit_ms=None, flush_each_write=None, write_batch_samples=None,
+                benchmark_setting=["connect_timeout_seconds=9"], harness_late_limit_ms=None, flush_each_write=None, write_batch_samples=None,
                 write_flush_interval_ms=None, write_connections=None, network_interface=[])})
             path = os.path.join(directory, "run")
             summary = os.path.join(path, "results", "victoriametrics", "w__query-text.scheduled.json")
@@ -340,7 +387,26 @@ class ScheduledArgumentsTest(unittest.TestCase):
         self.assertEqual(result, {"requests": 1})
         self.assertEqual(ran[0][ran[0].index("--system") + 1], "/s/vm.yaml")
         self.assertEqual(ran[0][ran[0].index("--victoriametrics-scope") + 1], "r")
+        self.assertEqual(ran[0][-2:], ["--benchmark-setting", "connect_timeout_seconds=9"])
         self.assertNotIn("--cpu-and-memory", ran[0])
+
+
+class PlannerSettingsTest(unittest.TestCase):
+    ENTRY = {"id": "q", "evaluation_times_ms": [0, 60_000, 120_000, 185_000], "kinds": {"instant": 4}, "ranges": [],
+             "classes": [], "query": {"kind": "instant", "texts": [{"language": "PromQl", "text": "m"}]}}
+
+    def demand(self, *settings):
+        workload, _, _, _ = scheduled.planner_workload(
+            {"first_send_ms": 0, "last_send_ms": 185_000, "queries": [self.ENTRY]}, {"metrics": []}, "derived", 0.01,
+            0.05, [], *settings)
+        query, = workload["query_workload"]["repeating_queries"]
+        self.assertEqual(query["requirements"], {"accuracy": {"max_error": 0.01, "failure_probability": 0.05}})
+        return list(query["demand"])
+
+    def test_the_share_and_the_tolerance_decide_which_queries_repeat_at_a_fixed_interval(self):
+        self.assertEqual(self.demand(), ["estimated_rate"])
+        self.assertEqual(self.demand((0.9, 5000)), ["fixed_interval_at"])
+        self.assertEqual(self.demand((0.6, 1000)), ["fixed_interval_at"])
 
 
 class ScheduledFlagsTest(unittest.TestCase):

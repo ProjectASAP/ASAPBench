@@ -24,12 +24,30 @@
 # Usage:
 #   scripts/studies/export_atomic_costs.sh                              # asapbench from $ASAPBENCH, else PATH
 #   scripts/studies/export_atomic_costs.sh --asapbench <path>         # this asapbench
+#   RUNS=10 KLL_KS="200 500 800" scripts/studies/export_atomic_costs.sh  # other parameters
+#
+# Parameters, set as environment variables (default):
+#   CMS_DEPTHS           rows of the Count-Min configurations, space-separated (3 5)
+#   CMS_WIDTHS           their columns (512 1024 2048)
+#   HLL_PRECISIONS       lg_k of the HyperLogLog configurations (12 14)
+#   KLL_KS               k of the KLL configurations (200 500)
+#   RUNS                 measured runs of each cost run (5)
+#   WARMUP               discarded runs before them (3)
+#   CPU_WARMUP_SECONDS   seconds of CPU load before the first run (10)
+#   SIZE                 items per run (1000000)
+#   CARDINALITY          distinct keys (100000)
+#   SEED                 seed of the data (42)
+#   MERGE_SHARDS         sketches merged into one (16)
+#   OUT_DIR              output directory (out)
+# The default configurations are the grid of ASAPQuery's constants.rs.
+# Results made with other values cannot be compared with results made with the defaults.
 #
 # Output: out/atomic_costs.json (the flat AtomicCostTable ASAPQuery loads),
 # plus out/atomic_costs_grid.jsonl (the flattened MergedRecord rows, kept for
 # provenance / re-deriving the table without re-running the benchmark) and
 # out/atomic_costs_raw.jsonl (the un-flattened Records `flatten` folds into
-# it — see below for why there are two passes per grid point).
+# it — see below for why there are two passes per grid point), and
+# out/atomic_costs_parameters.json (the parameters used).
 
 set -euo pipefail
 
@@ -41,29 +59,35 @@ fi
 command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
 BINARY=$(command -v "$asapbench")
 
-OUT_DIR=out
+source "$(dirname "${BASH_SOURCE[0]}")/write_parameters.sh"
+
+: "${RUNS:=5}"
+: "${WARMUP:=3}"
+: "${CPU_WARMUP_SECONDS:=10}"
+: "${SIZE:=1000000}"
+: "${CARDINALITY:=100000}"
+: "${SEED:=42}"
+# > MIN_MERGE_SHARDS(2): several folds dilute per-call timer overhead/noise,
+# which single-fold runs are dominated by at this operation's sub-ms scale.
+: "${MERGE_SHARDS:=16}"
+
+# Mirrors ASAPQuery's asap-planner-rs/src/optimizer/constants.rs grid — kept
+# under these names so a diff against that file is a direct name-for-name
+# comparison instead of a guess at which literal means what.
+: "${CMS_DEPTHS:=3 5}"
+: "${CMS_WIDTHS:=512 1024 2048}"
+: "${HLL_PRECISIONS:=12 14}"
+: "${KLL_KS:=200 500}"
+: "${OUT_DIR:=out}"
+
 RAW_JSONL="$OUT_DIR/atomic_costs_raw.jsonl"
 GRID_JSONL="$OUT_DIR/atomic_costs_grid.jsonl"
 TABLE_JSON="$OUT_DIR/atomic_costs.json"
 mkdir -p "$OUT_DIR"
 rm -f "$RAW_JSONL" "$GRID_JSONL"
-
-RUNS=5
-WARMUP=3
-SIZE=1000000
-CARDINALITY=100000
-SEED=42
-# > MIN_MERGE_SHARDS(2): several folds dilute per-call timer overhead/noise,
-# which single-fold runs are dominated by at this operation's sub-ms scale.
-MERGE_SHARDS=16
-
-# Mirrors ASAPQuery's asap-planner-rs/src/optimizer/constants.rs grid — kept
-# under these names so a diff against that file is a direct name-for-name
-# comparison instead of a guess at which literal means what.
-CMS_DEPTHS=(3 5)
-CMS_WIDTHS=(512 1024 2048)
-HLL_PRECISIONS=(12 14)
-KLL_KS=(200 500)
+write_parameters CMS_DEPTHS CMS_WIDTHS HLL_PRECISIONS \
+    KLL_KS RUNS WARMUP CPU_WARMUP_SECONDS SIZE CARDINALITY SEED MERGE_SHARDS \
+    > "$OUT_DIR/atomic_costs_parameters.json"
 
 # Two invocations, not one: `--metrics` is crossed with every named
 # `--operations`, and accuracy only applies to `query` — asking for it
@@ -94,6 +118,7 @@ point() {
         --merge-shards "$MERGE_SHARDS" \
         --runs "$RUNS" \
         --warmup-runs "$WARMUP" \
+        --cpu-warmup-seconds "$CPU_WARMUP_SECONDS" \
         "${data[@]}"
     "$BINARY" sketch-bench run \
         --variant "$algorithm" \
@@ -108,19 +133,19 @@ point() {
 }
 
 echo "==> count-min-sketch-fastpath-vector2d (CMS_DEPTHS x CMS_WIDTHS)" >&2
-for depth in "${CMS_DEPTHS[@]}"; do
-    for width in "${CMS_WIDTHS[@]}"; do
+for depth in $CMS_DEPTHS; do
+    for width in $CMS_WIDTHS; do
         point count-min-sketch-fastpath-vector2d "rows=$depth cols=$width" frequency
     done
 done
 
 echo "==> hyperloglog (HLL_PRECISIONS)" >&2
-for lg_k in "${HLL_PRECISIONS[@]}"; do
+for lg_k in $HLL_PRECISIONS; do
     point hyperloglog "lg_k=$lg_k" cardinality
 done
 
 echo "==> kll-percall (KLL_KS)" >&2
-for k in "${KLL_KS[@]}"; do
+for k in $KLL_KS; do
     point kll-percall "k=$k" rank-error
 done
 

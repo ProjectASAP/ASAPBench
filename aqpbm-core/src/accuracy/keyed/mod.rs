@@ -14,8 +14,6 @@ use aqpbm_datagen::{ColumnItem, DataGenError, GeneratedTable};
 
 use crate::accuracy::{scalar_error, CountedValue};
 
-const KEYED_QUERY_REPEATS: usize = 4096;
-
 fn keyed_totals<K: CountedValue>(
     table: &GeneratedTable,
     key_column: usize,
@@ -42,7 +40,7 @@ fn truth_over<K: CountedValue>(
 }
 
 fn probes_over() -> Vec<()> {
-    vec![(); KEYED_QUERY_REPEATS]
+    vec![(); crate::settings::settings().keyed_query_repeats]
 }
 
 fn score_over(truth: f64, answers: &[f64]) -> BTreeMap<String, f64> {
@@ -82,7 +80,7 @@ mod tests {
 
     #[test]
     fn one_question_is_asked_the_same_number_of_times_by_all_four() {
-        let repeats = KEYED_QUERY_REPEATS;
+        let repeats = crate::settings::settings().keyed_query_repeats;
         assert_eq!(
             KeyedL1NormGT::<u64>::over_columns(0, 1).probes(&0.0).len(),
             repeats

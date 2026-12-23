@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
 
-use crate::harness::cgroup::{CgroupMemory, CgroupSource, SSH_OPTIONS};
+use crate::harness::cgroup::{ssh_options, CgroupMemory, CgroupSource};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostAccess {
@@ -99,7 +99,7 @@ impl HostReader {
             return Ok(HostReader::Local);
         };
         let mut child = Command::new(ssh_program)
-            .args(SSH_OPTIONS)
+            .args(ssh_options())
             .arg("--")
             .arg(destination)
             .arg(format!(

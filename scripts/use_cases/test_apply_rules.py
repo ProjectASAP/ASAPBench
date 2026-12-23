@@ -162,6 +162,29 @@ class SavedAnswersTest(unittest.TestCase):
             self.assertEqual(files(os.path.join(root, "saved")), files(os.path.join(root, "direct")))
             self.assertEqual([e["run_id"] for e in read_index(os.path.join(root, "saved"))], ["uc4-noraw-eps0.01"])
 
+    def test_changed_rule_parameters_get_a_run_of_their_own_and_are_recorded(self):
+        exact, approx = canary_document(EXACT), canary_document(APPROX, EXACT)
+        with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"):
+            for name, value in (("spec.json", {"metrics": [], "queries": []}), ("exact.json", exact),
+                                ("approx.json", approx)):
+                with open(os.path.join(root, name), "w") as f:
+                    json.dump(value, f)
+            apply_rules.save_record(root, "uc4-noraw-eps0.01", {
+                "answers_from": apply_rules.IN_PROCESS, "use_case": "4", "prefix": "uc4", "arm": "noraw-eps0.01",
+                "trial": 1, "policies": [bounds.PLAIN], "spec": os.path.join(root, "spec.json"),
+                "exact": "exact.json", "approx": "approx.json"})
+            data = os.path.join(root, "data")
+            apply_rules.main([root, "--grafana-data", data])
+            apply_rules.main([root, "--grafana-data", data, "--rule-parameter", "max_p99=0.48"])
+            runs = {e["run_id"]: e["details"] for e in read_index(data)}
+            self.assertEqual(sorted(runs), ["uc4-noraw-eps0.01", "uc4-noraw-eps0.01-max_p99-0.48"])
+            self.assertEqual([runs[r]["rule_parameters"]["max_p99"] for r in sorted(runs)], [0.5, 0.48])
+            self.assertLess(runs["uc4-noraw-eps0.01"]["fidelity"]["cloudwatch"]["agreement"], 1)
+            self.assertEqual(runs["uc4-noraw-eps0.01-max_p99-0.48"]["fidelity"]["cloudwatch"]["agreement"], 1)
+            for refused in ("no_such_name=1", "max_p99=x", "aws_waf_requests=3"):
+                with self.assertRaises(SystemExit):
+                    apply_rules.main([root, "--grafana-data", data, "--rule-parameter", refused])
+
     def test_a_directory_without_records_is_refused(self):
         with tempfile.TemporaryDirectory() as root, self.assertRaises(SystemExit), mock.patch("sys.stderr"):
             apply_rules.main([root, "--grafana-data", root])

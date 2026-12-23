@@ -11,7 +11,18 @@
 #                                   digest; its glibc must be at least the build host's
 #   ASAPBENCH_SETTING_PLAN_FILE     settings.plan_file: the plan the data plane runs
 #   ASAPBENCH_CORES, ASAPBENCH_MEMORY_NODE   resources.cores, resources.memory_node
+#   ASAPBENCH_MEMORY_LIMIT          resources.memory_limit, such as 8g (left out: none); swap is not allowed on top
+#   ASAPBENCH_SETTING_NO_FORWARD    settings.no_forward, default true: the data plane answers every query
+#                                   itself or refuses it; false needs one of the next two
+#   ASAPBENCH_SETTING_PROMETHEUS_URL   settings.prometheus_url: the server that answers forwarded queries
+#   ASAPBENCH_SETTING_RAW_STORE_URL    settings.raw_store_url: a VictoriaMetrics server that also gets every
+#                                   sample written to the data plane
+#   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, default 60
+#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
 #   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments
+#
+# restart comes back empty, for repeated periodic runs; it does not empty the server queries are
+# forwarded to.
 
 repository=${ASAPBENCH_VERSION_REPOSITORY:?version.repository}
 commit=${ASAPBENCH_VERSION_COMMIT:?version.commit}
@@ -19,6 +30,8 @@ image=${ASAPBENCH_VERSION_BASE_IMAGE:?version.base_image}
 build_dir=$ASAPBENCH_INSTALL_DIRECTORY
 container=asapbench-$ASAPBENCH_SYSTEM_NAME
 data_dir=$ASAPBENCH_STATE_DIRECTORY
+ready_timeout=$(seconds_setting ready_timeout_seconds 60)
+stop_timeout=$(seconds_setting stop_timeout_seconds 10)
 
 built() {
   local source=$build_dir/source
@@ -34,15 +47,12 @@ built() {
   done
 }
 
-cgroup_of() {
-  echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$1").scope"
+answering() {
+  curl -sf "http://$1/-/ready" >/dev/null
 }
 
-wait_ready() {
-  for _ in $(seq 1 60); do
-    curl -sf "http://$1/-/ready" >/dev/null && return 0; sleep 1
-  done
-  curl -sf "http://$1/-/ready" >/dev/null || { echo "the server did not start" >&2; docker logs "$2" >&2; exit 1; }
+listen_address_of() {
+  docker inspect -f '{{range .Args}}{{println .}}{{end}}' "$1" | sed -n '/^--listen$/{n;p;}'
 }
 
 install() {
@@ -73,22 +83,35 @@ down() {
 
 restart() {
   existing_state_directory
-  views=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/views"}}{{.Source}}{{end}}{{end}}' "$container") \
-    || { echo "no container $container; start it with: asapbench system-bench start" >&2; exit 1; }
-  [ "$views" = "$data_dir/views" ] \
-    || { echo "refused: container $container keeps its views in ${views:-no directory}, not $data_dir/views" >&2; exit 1; }
-  docker stop "$container" >/dev/null
+  require_container_directory "$container" /views "$data_dir/views"
+  docker stop -t "$stop_timeout" "$container" >/dev/null
   find "$data_dir/views" -mindepth 1 -delete
   docker start "$container" >/dev/null
-  wait_ready "$(docker inspect -f '{{range .Args}}{{println .}}{{end}}' "$container" | sed -n '/^--listen$/{n;p;}')" "$container"
+  wait_until "$ready_timeout" "$container" answering "$(listen_address_of "$container")"
   write_deployment_record
 }
 
 up() {
-  refuse_setting ASAPBENCH_MEMORY_LIMIT
   http_port=${ASAPBENCH_PORT_HTTP:?placement.ports.http}
   plan=$(realpath "${ASAPBENCH_SETTING_PLAN_FILE:?settings.plan_file: the plan the data plane runs}")
   [[ "$image" == *@sha256:* ]] || { echo "refused: version.base_image must be pinned by digest" >&2; exit 1; }
+  refuse_flags flags "plan listen view-dir no-forward prometheus-url raw-store-url" ${server_flags[@]+"${server_flags[@]}"}
+  no_forward=$(true_or_false settings.no_forward "${ASAPBENCH_SETTING_NO_FORWARD:-true}")
+  prometheus_url=${ASAPBENCH_SETTING_PROMETHEUS_URL:-}
+  raw_store_url=${ASAPBENCH_SETTING_RAW_STORE_URL:-}
+  if [ "$no_forward" = true ]; then
+    [ -z "$prometheus_url$raw_store_url" ] \
+      || { echo "refused: settings.prometheus_url and settings.raw_store_url need settings.no_forward: \"false\"" >&2; exit 1; }
+    forward=(--no-forward)
+  elif [ -n "$prometheus_url" ] && [ -z "$raw_store_url" ]; then
+    forward=(--prometheus-url "$prometheus_url")
+  elif [ -n "$raw_store_url" ] && [ -z "$prometheus_url" ]; then
+    forward=(--raw-store-url "$raw_store_url")
+  else
+    echo "refused: settings.no_forward: \"false\" needs one of settings.prometheus_url and settings.raw_store_url, where queries are forwarded to" >&2
+    exit 1
+  fi
+  container_resource_arguments "${ASAPBENCH_CORES:-}" "${ASAPBENCH_MEMORY_NODE:-}" "${ASAPBENCH_MEMORY_LIMIT:-}"
   built
   binary=$build_dir/target/release/data_plane
 
@@ -97,32 +120,22 @@ up() {
   new_state_directory
   mkdir -p "$data_dir/views"
   cp "$plan" "$data_dir/plan.json"
+  save_recipe_settings "no_forward=$no_forward" "prometheus_url=$prometheus_url" "raw_store_url=$raw_store_url"
 
-  pin=()
-  [ -z "${ASAPBENCH_CORES:-}" ] || pin+=(--cpuset-cpus "$ASAPBENCH_CORES")
-  [ -z "${ASAPBENCH_MEMORY_NODE:-}" ] || pin+=(--cpuset-mems "$ASAPBENCH_MEMORY_NODE")
   docker run -d --name "$container" --network host \
-    ${pin[@]+"${pin[@]}"} --user "$(id -u):$(id -g)" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$(id -u):$(id -g)" \
     -v "$binary:/usr/local/bin/data_plane:ro" -v "$data_dir/plan.json:/plan.json:ro" \
     -v "$data_dir/views:/views" \
-    "$image" /usr/local/bin/data_plane --plan /plan.json --no-forward \
+    "$image" /usr/local/bin/data_plane --plan /plan.json "${forward[@]}" \
     --listen "$ASAPBENCH_LISTEN_ADDRESS:$http_port" --view-dir /views ${server_flags[@]+"${server_flags[@]}"} >/dev/null
-  wait_ready "$ASAPBENCH_LISTEN_ADDRESS:$http_port" "$container"
+  wait_until "$ready_timeout" "$container" answering "$ASAPBENCH_LISTEN_ADDRESS:$http_port"
   write_deployment_record
 }
 
 write_deployment_record() {
-  group=$(cgroup_of "$container")
-  [ -d "$group" ] || { echo "no cgroup at $group (is docker on the systemd cgroup driver?)" >&2; exit 1; }
-  address=$(docker inspect -f '{{range .Args}}{{println .}}{{end}}' "$container" | sed -n '/^--listen$/{n;p;}')
-  image_id=$(docker inspect -f '{{.Image}}' "$container")
-  if docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" | grep -q "@${image##*@}\$"; then
-    running_image=$image
-  else
-    running_image=$(docker image inspect -f '{{index .RepoDigests 0}}' "$image_id")
-  fi
-  cores=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$container")
-  mems=$(docker inspect -f '{{.HostConfig.CpusetMems}}' "$container")
+  group=$(container_cgroup "$container")
+  require_memory_limit "$group" "${ASAPBENCH_MEMORY_LIMIT:-}"
+  address=$(listen_address_of "$container")
   cat > "$ASAPBENCH_DEPLOYMENT_RECORD" <<EOF
 {
   "reach": {"url": $(json_string "http://$address")},
@@ -130,17 +143,13 @@ write_deployment_record() {
   "version": {
     "repository": $(json_string "$(git -C "$build_dir/source" remote get-url origin)"),
     "commit": $(json_string "$(sed -n 's/^commit //p' "$build_dir/build.txt")"),
-    "base_image": $(json_string "$running_image"),
+    "base_image": $(json_string "$(running_image_of "$container" "$image")"),
     "data_plane_sha256": $(json_string "$(sha256sum "$build_dir/target/release/data_plane" | cut -d' ' -f1)"),
     "plan_sha256": $(json_string "$(sha256sum "$data_dir/plan.json" | cut -d' ' -f1)"),
     "data_plane_arguments": $(json_string "${ASAPBENCH_SERVER_FLAGS:-}")
   },
   "resources": {
-    "cores": $(json_string "$cores"),
-    "memory_node": $(json_string "$mems"),
-    "thread_siblings": $(json_string "$(thread_siblings "$cores")"),
-    "cpu_model": $(json_string "$(lscpu | sed -n 's/^Model name: *//p')"),
-    "kernel": $(json_string "$(uname -r)")
+    $(container_json_fields "$container" "$group")
   },
   "state_directory": $(json_string "$data_dir")
 }

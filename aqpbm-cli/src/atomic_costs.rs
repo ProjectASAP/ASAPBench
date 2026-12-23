@@ -444,6 +444,7 @@ mod tests {
             mode: Mode::Bench,
             runs: 5,
             source: Source::Cli,
+            benchmark_settings: None,
             sketch_config: Some(
                 serde_json::json!({"algorithm": "count-min-sketch", "params": {"rows": 3, "cols": 1024}}),
             ),

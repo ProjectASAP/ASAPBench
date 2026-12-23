@@ -6,10 +6,6 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::hash::Hash;
 
-/// Prefix lengths of the true ranking at which error is reported. Prefixes of
-/// one sorted array, so the whole curve costs one sort.
-pub(crate) const TOP_K_REPORTED: [usize; 4] = [1, 10, 100, 1000];
-
 /// The ranked keys, shuffled so probe order does not hand the baseline the
 /// locality encounter order would; fixed seed, so it is reproducible. No cap: a
 /// sampled population is not the truth. Generic over what a key is.
@@ -41,7 +37,10 @@ pub(crate) fn union_of<T: Clone, K: Eq + Hash>(
             out.push(t.clone());
         }
     }
-    let deepest = *TOP_K_REPORTED.last().unwrap_or(&0);
+    let deepest = *crate::settings::settings()
+        .top_k_reported
+        .last()
+        .unwrap_or(&0);
     for t in ranked.iter().take(deepest) {
         if seen.insert(key(t)) {
             out.push(t.clone());
@@ -122,7 +121,7 @@ pub(crate) fn error_curve<K>(
     pair: impl Fn(&K) -> (f64, f64),
     metrics: &mut BTreeMap<String, f64>,
 ) {
-    for k in TOP_K_REPORTED {
+    for &k in &crate::settings::settings().top_k_reported {
         if k > ranked.len() {
             break;
         }

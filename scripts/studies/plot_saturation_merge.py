@@ -3,6 +3,7 @@
 Usage: plot_saturation_merge.py saturation_merge_curve.csv OUT_DIR  (needs matplotlib)
 Writes merge_error_vs_N__<sketch>__<config>.png per sketch config and merge_ratio_at_nmax.png.
 """
+import argparse
 import csv
 import os
 import sys
@@ -11,10 +12,27 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
 from sketch_names import current  # noqa: E402
 
-rows = list(csv.DictReader(open(sys.argv[1])))
-out = sys.argv[2]
+EXPERIMENT_PARAMETERS = {
+    "seeds_description": Parameter("3 for Zipf, 10 for Pareto", "seeds behind each mean, for the "
+                                   "title; the script does not read it from the CSV"),
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = "These defaults are this script's own values."
+
+parser = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("merge_curve_csv")
+parser.add_argument("out_dir")
+named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
+args = parser.parse_args()
+named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
+rows = list(csv.DictReader(open(args.merge_curve_csv)))
+out = args.out_dir
 os.makedirs(out, exist_ok=True)
 INK, INK2, MUTED, SURF = "#0b0b0b", "#52514e", "#898781", "#fcfcfb"
 SHARD_COLORS = {"1": "#2a78d6", "4": "#eb6834", "16": "#1baf7a", "64": "#eda100"}
@@ -37,7 +55,7 @@ for r in rows:
         (int(r["n"]), float(r["seed_mean_error"]), float(r["seed_se"])))
 SHARDS = sorted({int(r["shards"]) for r in rows})
 if 1 not in SHARDS:
-    sys.exit(f"{sys.argv[1]} has no m=1 rows, the single-sketch baseline every ratio needs")
+    sys.exit(f"{args.merge_curve_csv} has no m=1 rows, the single-sketch baseline every ratio needs")
 MERGED = [m for m in SHARDS if m != 1]
 # ponytail: shard counts beyond the four fixed colours cycle tab10, which repeats past 10 more.
 extra = plt.get_cmap("tab10").colors
@@ -78,7 +96,7 @@ for sk, cfg in dict.fromkeys((k[0], k[1]) for k in curves):
     for a in axes[:, 0]:
         a.set_ylabel(METRIC.get(sk, "error"))
     fig.suptitle(f"{sk} ({keys[0][1]})\nerror after merging m contiguous shards vs one sketch (m=1); "
-                 "mean over seeds (3 for Zipf, 10 for Pareto), band = ±2 SE", x=0.01, ha="left", color=INK, fontsize=11)
+                 f"mean over seeds ({SETTINGS.seeds_description}), band = ±2 SE", x=0.01, ha="left", color=INK, fontsize=11)
     fig.savefig(os.path.join(out, f"merge_error_vs_N__{sk}__{cfg.replace(' ', '_')}.png"), dpi=110)
     plt.close(fig)
 
@@ -99,4 +117,5 @@ ax.set_ylabel("merged / single at N = max\n(precision for top-k: < 1 is worse)")
 ax.set_title("Each dot is one distribution; 1.0 = merging is exact", loc="left", fontsize=10)
 ax.legend(fontsize=8, labelcolor=INK2)
 fig.savefig(os.path.join(out, "merge_ratio_at_nmax.png"), dpi=110)
+named_parameters.write_used(os.path.join(out, "plot_saturation_merge.parameters.json"), __file__, vars(SETTINGS))
 print(out)

@@ -738,12 +738,61 @@ fn unpaced_senders_stop_sending_far_ahead_of_a_slow_request() {
     .unwrap();
     assert_eq!(summary.answered, count as u64);
     let ahead = (slow.latest_started_meanwhile_ms.load(Ordering::SeqCst) - 2000) as usize;
-    let limit = senders * aqpbm_core::harness::scheduled_run::UNPACED_REQUESTS_AHEAD_PER_SENDER
-        + senders * 5;
+    let limit =
+        senders * aqpbm_core::settings::settings().unpaced_requests_ahead_per_sender + senders * 5;
     assert!(ahead > 0 && ahead <= limit, "{ahead} > {limit}");
     let indexes: Vec<u64> = lines(&root.join("out").join(&summary.requests_file))
         .iter()
         .map(|r| r["index"].as_u64().unwrap())
         .collect();
     assert_eq!(indexes, (1..=count as u64).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_workload_or_settings_a_scheduled_run_would_not_use_are_refused() {
+    let refused = |change: fn(&mut WorkloadSpec), settings: ScheduledRunSettings| {
+        let root = scratch("refused");
+        let mut workload = setup(&root);
+        change(&mut workload);
+        run_scheduled(
+            &Recorder {
+                seen: Arc::default(),
+                fail_writing_past_ms: None,
+                slow_first: None,
+            },
+            &workload,
+            &root,
+            &aqpbm_core::harness::data::PreparedDataLocation::default(),
+            &ArmSpec {
+                name: "text".into(),
+                raw_data_retained: true,
+                engine_options: serde_json::json!({}),
+            },
+            &settings,
+            &Protocol {
+                warmup_runs: 0,
+                measured_runs: 1,
+                ..Protocol::default()
+            },
+            0,
+            &mut NoIdleCheck,
+            &root.join("out"),
+            "w__text",
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let error = refused(
+        |workload| workload.data_files.clear(),
+        ScheduledRunSettings::default(),
+    );
+    assert!(error.contains("no data_files"), "{error}");
+    let error = refused(
+        |_| {},
+        ScheduledRunSettings {
+            write_flush_interval_ms: 100,
+            ..ScheduledRunSettings::default()
+        },
+    );
+    assert!(error.contains("--senders 2 or more"), "{error}");
 }

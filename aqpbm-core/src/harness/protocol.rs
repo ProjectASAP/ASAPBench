@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::harness::cgroup::{CgroupCpu, CgroupError, CgroupSource, PROC_STAT};
 use crate::harness::engine::{CpuAccounting, EngineError, StepCost, StepReport};
 use crate::harness::fit::FitPoint;
+use crate::settings::{milliseconds, settings};
 
 /// The clocks the harness reads around a step.
 pub trait CpuClock {
@@ -411,10 +412,6 @@ pub fn processes_memory(proc_root: &Path, pids: &[u32]) -> Result<ProcessesMemor
     Ok(memory)
 }
 
-pub const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
-
-const READING_ABOVE_WAIT4_MARGIN_DIVISOR: u64 = 20;
-
 pub const SAMPLES_PROCESS_MEMORY: bool = cfg!(target_os = "linux");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -555,7 +552,7 @@ fn process_tree_peak_resident_bytes(proc_root: &Path, pid: u32) -> Option<u64> {
 #[cfg(target_os = "linux")]
 pub(crate) fn process_memory_sampler(pid: u32) -> Option<PeakMemorySampler> {
     Some(PeakMemorySampler::start(
-        MEMORY_SAMPLE_INTERVAL,
+        milliseconds(settings().process_memory_sample_interval_ms),
         move || process_tree_peak_resident_bytes(Path::new("/proc"), pid),
     ))
 }
@@ -742,7 +739,9 @@ fn child_peak_memory(
         .filter(|&harness| maximum_resident_set_size_bytes > harness)
         .map(|_| maximum_resident_set_size_bytes);
     let (bytes, source) = match (childs_own_peak_bytes, sampled_peak_bytes) {
-        (Some(own), Some(sampled)) if sampled > own + own / READING_ABOVE_WAIT4_MARGIN_DIVISOR => {
+        (Some(own), Some(sampled))
+            if sampled > own + (own as f64 * settings().sampled_memory_margin) as u64 =>
+        {
             (Some(sampled), PeakMemorySource::LargestReading)
         }
         (Some(own), _) => (Some(own), PeakMemorySource::Wait4MaximumResidentSetSize),
@@ -1121,7 +1120,7 @@ impl Default for OsLoadProbe {
     /// [`Protocol::run_job`]).
     fn default() -> Self {
         OsLoadProbe {
-            sample_interval: std::time::Duration::from_millis(100),
+            sample_interval: milliseconds(settings().idle_check_window_ms),
         }
     }
 }
@@ -1369,7 +1368,7 @@ impl Default for Protocol {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRecord {
-    pub core: usize,
+    pub core: Option<usize>,
     pub busy_before: f64,
     pub busy_after: f64,
     /// The 1-minute load average before and after; `None` when unreadable.
@@ -1415,8 +1414,8 @@ pub(crate) struct CoreLoad {
 }
 
 impl CoreLoad {
-    fn sample(probe: &mut dyn LoadProbe, core: usize) -> Result<Self, ProtocolError> {
-        let busy_fraction = probe.core_busy_fraction(core)?;
+    fn sample(probe: &mut dyn LoadProbe, core: Option<usize>) -> Result<Self, ProtocolError> {
+        let busy_fraction = probe.core_busy_fraction(core.unwrap_or(0))?;
         let loadavg = Some(probe.loadavg()).filter(|value| value.is_finite());
         Ok(CoreLoad {
             busy_fraction,
@@ -1437,7 +1436,7 @@ impl Protocol {
     /// process CPU for `Processes`, whose samples carry no thread CPU.
     pub fn run_job(
         &self,
-        core: usize,
+        core: impl Into<Option<usize>>,
         probe: &mut dyn LoadProbe,
         clock: &EngineClock,
         job: &mut dyn FnMut() -> Result<StepReport, EngineError>,
@@ -1447,12 +1446,13 @@ impl Protocol {
 
     pub fn run_job_after(
         &self,
-        core: usize,
+        core: impl Into<Option<usize>>,
         probe: &mut dyn LoadProbe,
         previous: Option<&JobRecord>,
         clock: &EngineClock,
         job: &mut dyn FnMut() -> Result<StepReport, EngineError>,
     ) -> Result<JobRecord, ProtocolError> {
+        let core = core.into();
         self.run_next_job(
             core,
             probe,
@@ -1470,27 +1470,28 @@ impl Protocol {
     /// before-sample and each job costs one sampling interval instead of two.
     pub(crate) fn run_next_job(
         &self,
-        core: usize,
+        core: impl Into<Option<usize>>,
         probe: &mut dyn LoadProbe,
         load_before: Option<CoreLoad>,
         clock: &EngineClock,
         job: &mut dyn FnMut() -> Result<StepReport, EngineError>,
     ) -> Result<JobRecord, ProtocolError> {
+        let core = core.into();
         self.check_run_count()?;
-        check_core_allowed(core)?;
+        core.map_or(Ok(()), check_core_allowed)?;
         let before = match load_before {
             Some(load) => load,
             None => CoreLoad::sample(probe, core)?,
         };
         if before.busy_fraction > self.max_core_busy_fraction {
             return Err(ProtocolError::CoreBusy {
-                core,
+                core: core.unwrap_or(0),
                 busy_fraction: before.busy_fraction,
                 loadavg: before.loadavg.unwrap_or(f64::NAN),
                 limit: self.max_core_busy_fraction,
             });
         }
-        let _pinned = pin_current_thread(core)?;
+        let _pinned = core.map(pin_current_thread).transpose()?;
         for _ in 0..self.warmup_runs {
             job()?;
         }
@@ -1520,7 +1521,7 @@ impl Protocol {
         }
         let after = CoreLoad::sample(probe, core)?;
         let mut marks = Vec::new();
-        if !PINS_THREADS {
+        if !PINS_THREADS || core.is_none() {
             marks.push(JobMark::NotPinned);
         }
         if !probe.checks_idle() {
@@ -1568,7 +1569,7 @@ pub(crate) fn job_over_runs(jobs: &[&JobRecord], clock: &EngineClock) -> JobReco
             .reduce(f64::max)
     };
     JobRecord {
-        core: jobs.first().map_or(0, |job| job.core),
+        core: jobs.first().and_then(|job| job.core),
         busy_before: highest(|job| job.busy_before),
         busy_after: highest(|job| job.busy_after),
         loadavg: [highest_loadavg(0), highest_loadavg(1)],
@@ -1600,12 +1601,13 @@ fn median_run(samples: &[StepCost], clock: &EngineClock) -> usize {
 /// `|size| calibratable.prepare_cost_target(&target, size)?()`.
 pub fn measure_sizes(
     protocol: &Protocol,
-    core: usize,
+    core: impl Into<Option<usize>>,
     probe: &mut dyn LoadProbe,
     clock: &EngineClock,
     sizes: &[u64],
     run: &mut dyn FnMut(u64) -> Result<u64, EngineError>,
 ) -> Result<Vec<FitPoint>, ProtocolError> {
+    let core = core.into();
     let mut load: Option<CoreLoad> = None;
     let mut points = Vec::with_capacity(sizes.len());
     for &size in sizes {

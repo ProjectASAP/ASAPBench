@@ -8,10 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::harness::schedule::{
     check_query, json_lines, kind_of, RequestKind, ScheduleEntry, ScheduleReadError, ScheduledQuery,
 };
+use crate::settings::settings;
 
 pub const QUERY_SCHEDULE_VERSION: u32 = 1;
-
-pub const MAX_EXPANDED_REQUESTS: usize = 100_000_000;
 
 fn sum_ms(a: i64, b: i64) -> Result<i64, String> {
     a.checked_add(b)
@@ -333,9 +332,10 @@ impl QuerySchedule {
             } else {
                 0
             };
-            if keyed.len() as i128 + count > MAX_EXPANDED_REQUESTS as i128 {
+            if keyed.len() as i128 + count > settings().max_schedule_requests as i128 {
                 return Err(at(format!(
-                    "expands the schedule to more than {MAX_EXPANDED_REQUESTS} requests; shorten the span or lengthen period_ms"
+                    "expands the schedule to more than {} requests; shorten the span or lengthen period_ms",
+                    settings().max_schedule_requests
                 )));
             }
             let mut send_ms = start_ms as i64;
@@ -1282,7 +1282,7 @@ non_repetitive:
             "too-many",
             "span: {start_ms: 0, duration_ms: 1000000000000}\nrepetitive:\n  - {query: up, period_ms: 1}\n"
         )
-        .contains(&format!("more than {MAX_EXPANDED_REQUESTS} requests")));
+        .contains(&format!("more than {} requests", settings().max_schedule_requests)));
         let last = expand_yaml(
             "last-period",
             &format!("span: {{start_ms: {}, duration_ms: 10}}\nrepetitive:\n  - {{query: up, period_ms: 4}}\n", i64::MAX - 10),

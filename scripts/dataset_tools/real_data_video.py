@@ -15,12 +15,19 @@ import re
 
 import data_root
 import video_spec
+import named_parameters
+from named_parameters import Parameter
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DAY = "2024-01-01T11_2024-01-02T11"
 SPEC = os.path.join(REPO, "usecase-study", "workloads", "uc3_video_real.json")
-WINDOW_START_MS = 1704132000000
 MINUTE = 60000
+EXPERIMENT_PARAMETERS = {
+    "window_start_ms": Parameter(1704132000000, "start of the part of the day used, milliseconds since 1970"),
+    "seed": Parameter(31, "seed of the workload", 0),
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = "These defaults, and --minutes 120, made the workload uc3_video_real.json."
 CHUNK_SECONDS = 2.002
 CDN, DEVICE = "puffer", "all"
 METRICS = {"bitrate": {"floor": True}, "buffering": {"non_negative": True}, "play_time": {},
@@ -104,12 +111,12 @@ def spec(converted, directory, minutes, out_root, workload):
         metrics.append({
             "name": name, "sample_interval_ms": max(1, round(minutes * MINUTE * groups / max(1, len(rows)))),
             "planned_series_count": groups, **flags,
-            "import": {"time_scale": 1, "origin_ns": WINDOW_START_MS * 10**6, "table": {
+            "import": {"time_scale": 1, "origin_ns": SETTINGS.window_start_ms * 10**6, "table": {
                 "source": "custom", "dataset": os.path.relpath(os.path.join(directory, f"{name}.csv.gz"), out_root),
                 "mode": "grouped", "group_columns": ["city", "isp", "cdn", "device"], "value_column": name,
                 "timestamp_column": "time", "timestamp_unit": "nanoseconds"}}})
-    return {"name": workload, "start_ms": WINDOW_START_MS, "duration_ms": minutes * MINUTE,
-            "seed": 31, "metrics": metrics, "queries": video_spec.queries()}
+    return {"name": workload, "start_ms": SETTINGS.window_start_ms, "duration_ms": minutes * MINUTE,
+            "seed": SETTINGS.seed, "metrics": metrics, "queries": video_spec.queries()}
 
 
 def main(argv=None):
@@ -119,12 +126,15 @@ def main(argv=None):
     parser.add_argument("--data-root", default=data_root.default(),
                         help=f"where the Puffer day is; default ${data_root.ENV}, else datasets/ in the current directory")
     parser.add_argument("--out-root", help="where converted/uc3 is written; default --data-root")
-    parser.add_argument("--spec", default=SPEC)
+    parser.add_argument("--spec", default=SPEC, help="the workload file; " + named_parameters.WORKLOAD_HELP)
+    named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
+    parser.formatter_class = named_parameters.HelpFormatter
     args = parser.parse_args(argv)
+    named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
     out_root = args.out_root or args.data_root
     out_dir = os.path.join(out_root, "converted", "uc3")
     os.makedirs(out_dir, exist_ok=True)
-    start_ns = WINDOW_START_MS * 1_000_000
+    start_ns = SETTINGS.window_start_ms * 1_000_000
     end_ns = start_ns + args.minutes * MINUTE * 1_000_000
     converted, rungs, devices = convert(args.data_root, start_ns, end_ns)
     for name, rows in converted.items():
@@ -136,6 +146,8 @@ def main(argv=None):
         workload = video_spec.workload_name(args.spec)
         json.dump(spec(converted, out_dir, args.minutes, out_root, workload), f, indent=1)
         f.write("\n")
+    named_parameters.write_used(named_parameters.path_beside_workload(args.spec), __file__,
+                                {"minutes": args.minutes, **vars(SETTINGS)})
 
 
 if __name__ == "__main__":

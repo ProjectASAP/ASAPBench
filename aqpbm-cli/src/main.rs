@@ -37,7 +37,13 @@ fn main() -> Result<()> {
             aqpbm_core::metrics::heap_track::enable();
         }
     }
+    let chosen = cli.benchmark_settings.iter().cloned().collect();
+    aqpbm_core::settings::choose(&chosen).map_err(anyhow::Error::msg)?;
     match cli.command {
+        Cmd::BenchmarkSettings => {
+            aqpbm_cli::cli::print_benchmark_settings();
+            Ok(())
+        }
         Cmd::SketchBench(command) => match command {
             #[cfg(feature = "sketch-bench")]
             SketchBenchCmd::Run(args) => sketchbench::run_sketchbench(args),

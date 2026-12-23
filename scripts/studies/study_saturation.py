@@ -11,7 +11,7 @@ baseline at every checkpoint N to find the crossover N* (see `n_star`).
 Frequency, top-k and cardinality sketches run on Zipf(theta) over K keys;
 quantile sketches run on Pareto(alpha, scale 1000) floored to i64 (the exact
 quantile baseline is i64 only), which is unbounded, so K is blank.
-`--cpu-warmup-seconds` is 0 here: the per-point cost numbers are
+`--cpu-warmup-seconds` is 0 here (cpu_warmup_seconds): the per-point cost numbers are
 indicative. The optimizer's costs come from --phase optimizer-cost (#174).
 
 --phase accuracy runs only the (parallel) accuracy runs; --phase cost reads
@@ -23,7 +23,7 @@ Older accuracy files (k = 32 only) read unchanged, but --phase cost and
 crossover over them need --topk-ks 32, so the grid matches the curves.
 --phase optimizer-cost measures each (sketch, config) of the families the
 optimizer plans (OPTIMIZER_FAMILIES) once, serially, at one
-shape (COST_*, the synthetic evaluation's dataset) with a cost and an
+shape (the cost_* parameters, the synthetic evaluation's dataset) with a cost and an
 accuracy pass, plus the exact accumulators, and reduces them to
 rqe_atomic_costs.json, the table rqe-optimizer loads; every row names its
 accuracy_metric. It runs no curves and ignores the grid arguments.
@@ -48,8 +48,9 @@ Writes, under --out:
       seed-mean error per N of the sketch merged from m contiguous shards
       (m=1 is the plain single-sketch query)
   rqe_atomic_costs.json (+ _raw, _grid .jsonl)       --phase optimizer-cost only
+  parameters-<phase>.json                            the flags and parameters used
   hydra_saturation.csv (+ hydra_accuracy.jsonl)      --phase hydra only: one row
-      per run, HYDRA_COLUMNS
+      per run, hydra_columns()
 """
 
 import argparse
@@ -65,22 +66,96 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from sketch_names import current
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
+from sketch_names import current  # noqa: E402
 
-FREQ_CONFIGS = [f"rows={r} cols={c}" for r in (3, 5) for c in (256, 1024, 4096, 16384)]
+EXPERIMENT_PARAMETERS = {
+    "frequency_configs": Parameter(
+        tuple(f"rows={r} cols={c}" for r in (3, 5) for c in (256, 1024, 4096, 16384)),
+        "configurations of Count-Min, CountSketch and Count-Min with a heap"),
+    "hyperloglog_configs": Parameter(("lg_k=12", "lg_k=14", "lg_k=16"),
+                                     "configurations of HyperLogLog"),
+    "kll_configs": Parameter(("k=25", "k=50", "k=100", "k=200", "k=400", "k=800"),
+                             "configurations of KLL"),
+    "ddsketch_configs": Parameter(
+        ("alpha=0.005", "alpha=0.01", "alpha=0.02", "alpha=0.05", "alpha=0.1"),
+        "configurations of DDSketch"),
+    "pareto_scale": Parameter(1000, "scale (smallest value) of the Pareto data"),
+    "cpu_warmup_seconds": Parameter(0, "seconds of CPU load before each run of the curves and of "
+                                       "the cost at the final size", 0),
+    "plateau_absolute_tolerance": Parameter(
+        1e-9, "smallest error difference that counts as leaving the plateau"),
+    "merge_shards": Parameter(16, "sketches merged into one in a cost run", 2),
+    "final_size_runs": Parameter(3, "measured runs of the cost at the final size, and of the exact "
+                                    "baseline at every size"),
+    "final_size_warmup_runs": Parameter(1, "discarded runs before them", 0),
+    "crossover_factors": Parameter(
+        (10, 100), "how many times the sketch's cost the exact answer must cost; the columns of "
+                   "crossover.csv are named after them"),
+    "cost_zipf_skew": Parameter(1.1, "--phase optimizer-cost: Zipf skew of the keys"),
+    "cost_distinct_keys": Parameter(10_000, "--phase optimizer-cost: distinct keys"),
+    "cost_pareto_shape": Parameter(2.0, "--phase optimizer-cost: Pareto shape of the values"),
+    "cost_items": Parameter(1_000_000, "--phase optimizer-cost: items per run"),
+    "cost_runs": Parameter(5, "--phase optimizer-cost: measured runs"),
+    "cost_warmup_runs": Parameter(3, "--phase optimizer-cost: discarded runs before them", 0),
+    "cost_seed": Parameter(42, "--phase optimizer-cost: seed of the data", 0),
+    "cost_heap_capacities": Parameter(
+        (32, 128, 512, 2048), "--phase optimizer-cost: heap capacities of each top-k "
+                              "configuration; the first is the one its accuracy is measured at"),
+    "hydra_rows": Parameter(3, "Hydra: rows of the grid"),
+    "hydra_frequency_cell": Parameter("cell_rows=3 cell_cols=512",
+                                      "Hydra: cell of the Count-Min and CountSketch grids"),
+    "hydra_quantile_cell": Parameter("cell_k=200", "Hydra: cell of the KLL grids"),
+    "hydra_univmon_cell": Parameter(
+        "cell_heap_size=64 cell_sketch_row=3 cell_sketch_col=256 cell_layer_size=8",
+        "Hydra: cell of the UnivMon grids"),
+    "hydra_univmon_cardinality_max_width": Parameter(
+        16384, "Hydra: widest grid UnivMon cardinality runs at"),
+    "hydra_eval_widths": Parameter((1024, 4096, 16384, 65536),
+                                   "Hydra, sweep eval and --phase optimizer-cost: grid widths"),
+    "hydra_eval_records": Parameter((100_000, 1_000_000, 10_000_000),
+                                    "Hydra, sweep eval: records per run"),
+    "hydra_eval_merge_shards": Parameter((1, 4, 16), "Hydra, sweep eval: sketches merged into one"),
+    "hydra_eval_seeds": Parameter(3, "Hydra, sweep eval: seeds, from 1"),
+    "hydra_generic_widths": Parameter((1024, 4096), "Hydra, sweep generic: grid widths"),
+    "hydra_generic_records": Parameter((1_000_000,), "Hydra, sweep generic: records per run"),
+    "hydra_generic_merge_shards": Parameter((1, 4),
+                                            "Hydra, sweep generic: sketches merged into one"),
+    "hydra_generic_seeds": Parameter(2, "Hydra, sweep generic: seeds, from 1"),
+    "hydra_coverage_shares": Parameter(
+        (0.01, 0.05), "Hydra: shares of the records a group must hold to count in the err_max_cov "
+                      "columns, which are named after them"),
+    "hydra_cost_runs": Parameter(3, "--phase optimizer-cost, Hydra: measured runs"),
+    "hydra_cost_warmup_runs": Parameter(1, "--phase optimizer-cost, Hydra: discarded runs", 0),
+    "hydra_wide_width": Parameter(16384, "--phase optimizer-cost, Hydra: grids wider than this "
+                                         "merge hydra_wide_merge_shards sketches"),
+    "hydra_wide_merge_shards": Parameter(4, "--phase optimizer-cost, Hydra: sketches merged into "
+                                            "one in those grids", 2),
+    "hydra_frequency_cell_bytes": Parameter(6_500, "Hydra, estimated memory per cell of the "
+                                                   "Count-Min and CountSketch grids"),
+    "hydra_hyperloglog_cell_bytes": Parameter(17_000, "Hydra, the same of the HyperLogLog grid"),
+    "hydra_quantile_cell_bytes": Parameter(10_000, "Hydra, the same of the KLL grids"),
+    "hydra_univmon_cell_bytes": Parameter(100_000, "Hydra, the same of the UnivMon grids"),
+    "hydra_record_bytes": Parameter(250, "Hydra, estimated memory per record of data"),
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = """These defaults are the values of the saturation study in docs/saturation_study.md. The flags
+above have defaults of their own; the study's commands there pass, for example, --n-max 1e7 --seeds 3."""
 
-# (family, variant, configs, comparator, error metric). The error metric is
+# (family, variant, parameter with the configs, comparator, error metric). The error metric is
 # also the cost table's accuracy_metric. HLL steps 4x in registers (asap HLL
 # is compiled at lg_k 12, 14, 16 only); KLL steps 2x in k and DDSketch adds
 # alpha 0.1, so a looser accuracy target has a cheaper config to move to.
 SKETCHES = [
-    ("frequency", "count-min-sketch-fastpath-vector2d", FREQ_CONFIGS, "frequency", "are_top100"),
-    ("frequency", "count-sketch-fastpath-vector2d", FREQ_CONFIGS, "frequency", "are_top100"),
-    ("topk", "count-min-sketch-heap-topk-fastpath-vector2d", FREQ_CONFIGS, "topk", "precision_at_k"),
-    ("cardinality", "hyperloglog", ["lg_k=12", "lg_k=14", "lg_k=16"], "cardinality", "relative_error"),
-    ("quantile", "kll-percall", ["k=25", "k=50", "k=100", "k=200", "k=400", "k=800"],
+    ("frequency", "count-min-sketch-fastpath-vector2d", "frequency_configs", "frequency", "are_top100"),
+    ("frequency", "count-sketch-fastpath-vector2d", "frequency_configs", "frequency", "are_top100"),
+    ("topk", "count-min-sketch-heap-topk-fastpath-vector2d", "frequency_configs", "topk", "precision_at_k"),
+    ("cardinality", "hyperloglog", "hyperloglog_configs", "cardinality", "relative_error"),
+    ("quantile", "kll-percall", "kll_configs",
      "rank-error", "mean_rank_err"),
-    ("quantile", "ddsketch", ["alpha=0.005", "alpha=0.01", "alpha=0.02", "alpha=0.05", "alpha=0.1"],
+    ("quantile", "ddsketch", "ddsketch_configs",
      # Mean over probes, like KLL: both answer the same quantile query.
      "relative-value-error", "mean_relative_value_error"),
 ]
@@ -93,30 +168,17 @@ EXACT = {
     "cardinality": ("hyperloglog", "lg_k=12"),
     "quantile": ("kll-cumulative-distribution", "k=200"),
 }
-CROSSOVER_FACTORS = (10, 100)
-
-MERGE_SHARDS = 16
-# Hydra cost rows wider than 16384 merge this many shards (see optimizer_cost).
-HYDRA_WIDE_MERGE_SHARDS = 4
 
 # --phase optimizer-cost: the one data shape every sketch's cost is measured
-# at, the synthetic evaluation's dataset (ProjectASAP/ASAPQuery#777):
-# Zipf(1.1) over 1e4 keys, quantiles on Pareto(a = 2, scale 1000), 1e6
-# items. Cost is taken as independent of the shape (#174).
-COST_THETA = 1.1
-COST_KEYS = 10_000
-COST_PARETO_ALPHA = 2.0
-COST_N = 1_000_000
-COST_RUNS, COST_WARMUP = 5, 3
-COST_SEED = 42
+# at (the cost_* parameters), the synthetic evaluation's dataset
+# (ProjectASAP/ASAPQuery#777). Cost is taken as independent of the shape (#174).
 COST_TABLE = "rqe_atomic_costs.json"
 # Families some rqe-optimizer capability plans; frequency sketches serve none.
 OPTIMIZER_FAMILIES = ("topk", "cardinality", "quantile")
-# Heap capacities the cost table measures each top-k config at. A deployment
+# cost_heap_capacities: a deployment
 # merging m windows keeps a heap of m · k (k = 32, the graded and answered
 # k); rqe-optimizer interpolates costs between these. Accuracy curves are
 # measured at the default heap, k.
-TOPK_HEAPS = (32, 128, 512, 2048)
 # The k a top-k answer is graded at: curves run at each, a config at k
 # carrying ` topk_k=k` (its heap defaults to k). TOPK_K is left implicit,
 # so its points keep their old keys. Kept equal to ASAPQuery rqe-optimizer's TOPK_K
@@ -146,18 +208,16 @@ EXACT_METRIC = "relative_error"
 # its per-group errors (--per-group-output), from which the coverage columns are
 # read. The other statistics run on the generic hydra_hier*.yaml sweep
 # (schema width 2, 3, 4).
-HYDRA_R = 3
 # Inner cells: the canonical ones (ASAPQuery rqe-optimizer/docs/rqe_optimizer_hydra.md §1), except
 # UnivMon's, whose 5 x 2048 x 8-layer cell (~650 KB) makes a 3 x 16384 grid
 # 32 GB; this one is ~100 KB.
-HYDRA_UNIVMON_CELL = "cell_heap_size=64 cell_sketch_row=3 cell_sketch_col=256 cell_layer_size=8"
 HYDRA_CELLS = {
-    "hydra-count-min-sketch": "cell_rows=3 cell_cols=512",
-    "hydra-count-sketch": "cell_rows=3 cell_cols=512",
-    "hydra-hyperloglog": "",
-    "hydra-kll": "cell_k=200",
-    "hydra-kll-cumulative-distribution": "cell_k=200",
-    **{f"hydra-univmon-{s}": HYDRA_UNIVMON_CELL
+    "hydra-count-min-sketch": "hydra_frequency_cell",
+    "hydra-count-sketch": "hydra_frequency_cell",
+    "hydra-hyperloglog": None,
+    "hydra-kll": "hydra_quantile_cell",
+    "hydra-kll-cumulative-distribution": "hydra_quantile_cell",
+    **{f"hydra-univmon-{s}": "hydra_univmon_cell"
        for s in ("cardinality", "l1-norm", "l2-norm", "entropy", "sum")},
 }
 # The statistic each variant answers, a column of hydra_saturation.csv.
@@ -172,27 +232,55 @@ HYDRA_STATISTICS = {
 # record of generated data plus its exact per-group truth: --hydra-mem-gb
 # admits a run only while the running ones' estimates fit. A merge holds all
 # m shard grids at once.
-HYDRA_CELL_BYTES = {"hydra-count-min-sketch": 6_500, "hydra-count-sketch": 6_500, "hydra-hyperloglog": 17_000,
-                    "hydra-kll": 10_000, "hydra-kll-cumulative-distribution": 10_000}
-HYDRA_UNIVMON_CELL_BYTES = 100_000
-HYDRA_RECORD_BYTES = 250
-# (sweep, datasets as (yaml stem, value dtype, variants), W, N, merge shards,
-# seeds). hydra_http_latency scales each service's latency by its own factor,
-# log-uniform in [1, 10] and redrawn per seed (hydra_spec offsets the seed);
+HYDRA_CELL_BYTES = {"hydra-count-min-sketch": "hydra_frequency_cell_bytes",
+                    "hydra-count-sketch": "hydra_frequency_cell_bytes",
+                    "hydra-hyperloglog": "hydra_hyperloglog_cell_bytes",
+                    "hydra-kll": "hydra_quantile_cell_bytes",
+                    "hydra-kll-cumulative-distribution": "hydra_quantile_cell_bytes"}
+# sweep: datasets as (yaml stem, value dtype, variants); its W, N, merge shards
+# and seeds are the parameters hydra_<sweep>_*. hydra_http_latency scales each
+# service's latency by its own factor, log-uniform in [1, 10] and redrawn per seed (hydra_spec offsets the seed);
 # no endpoint anomaly is injected.
 HYDRA_SWEEPS = {
-    "eval": ([("hydra_http", "i64", ["hydra-hyperloglog", "hydra-univmon-cardinality"]),
-              ("hydra_flows", "i64", ["hydra-hyperloglog", "hydra-univmon-cardinality"]),
-              ("hydra_http_latency", "f64", ["hydra-kll"])],
-             (1024, 4096, 16384, 65536), (100_000, 1_000_000, 10_000_000), (1, 4, 16), 3),
-    "generic": ([(stem, "i64", list(HYDRA_CELLS))
-                 for stem in ("hydra_hier_d2", "hydra_hier_d3", "hydra_hier")],
-                (1024, 4096), (1_000_000,), (1, 4), 2),
+    "eval": [("hydra_http", "i64", ["hydra-hyperloglog", "hydra-univmon-cardinality"]),
+             ("hydra_flows", "i64", ["hydra-hyperloglog", "hydra-univmon-cardinality"]),
+             ("hydra_http_latency", "f64", ["hydra-kll"])],
+    "generic": [(stem, "i64", list(HYDRA_CELLS))
+                for stem in ("hydra_hier_d2", "hydra_hier_d3", "hydra_hier")],
 }
-# The widest W a variant runs at: a UnivMon grid at 3 x 65536 is ~20 GB, 16
+# The widest W UnivMon cardinality runs at: a UnivMon grid at 3 x 65536 is ~20 GB, 16
 # of them in a merge more than a machine holds, and its error has saturated
 # by 16384 anyway.
-HYDRA_MAX_W = {"hydra-univmon-cardinality": 16384}
+HYDRA_MAX_W = {"hydra-univmon-cardinality": "hydra_univmon_cardinality_max_width"}
+
+
+def sketches():
+    return [(family, variant, getattr(SETTINGS, configs), comparator, metric)
+            for family, variant, configs, comparator, metric in SKETCHES]
+
+
+def hydra_too_wide(variant, w):
+    return variant in HYDRA_MAX_W and w > getattr(SETTINGS, HYDRA_MAX_W[variant])
+
+
+def check_curve_parameters(args):
+    """Exit when --out's curves are of Pareto data of another scale, which no CSV column names."""
+    if not (args.resume or args.phase in ("cost", "crossover")):
+        return
+    for phase in ("accuracy", "all"):
+        path = os.path.join(args.out, f"parameters-{phase}.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                saved = json.load(f)["parameters"]["pareto_scale"]
+            if saved != SETTINGS.pareto_scale:
+                sys.exit(f"{path}: the curves there were measured with pareto_scale={saved}, not "
+                         f"{SETTINGS.pareto_scale}; pass that value or a new --out")
+
+
+def write_parameters(args):
+    flags = {name: value for name, value in vars(args).items() if name != "parameter"}
+    named_parameters.write_used(os.path.join(args.out, f"parameters-{args.phase}.json"), __file__,
+                                {**flags, **vars(SETTINGS)})
 
 
 def filtered_configs(args, variant, configs):
@@ -209,7 +297,7 @@ def check_filters(args):
     """Exit on a --sketches or --configs name that matches nothing, so a typo
     does not silently measure nothing."""
     variants = {v for _, v, _, _, _ in SKETCHES} | set(HYDRA_CELLS)
-    configs = {c for _, _, cs, _, _ in SKETCHES for c in cs}
+    configs = {c for _, _, cs, _, _ in sketches() for c in cs}
     for name, known, flag in [(args.sketches, variants, "--sketches"),
                               (args.configs, configs, "--configs")]:
         unknown = sorted(set((name or "").split(",")) - known - {""})
@@ -220,14 +308,19 @@ def check_filters(args):
 HYDRA_DATAGEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "configs",
                              "datagen")
 HYDRA_TABLE = "hydra_saturation.csv"
-# Coverage thresholds τ: err_max_cov_τ is the worst error over the groups of
+# Coverage thresholds τ (hydra_coverage_shares): err_max_cov_τ is the worst error over the groups of
 # share >= τ plus the largest group (the eval's covers_share rule).
-HYDRA_COVERS = (0.01, 0.05)
 HYDRA_COLUMNS = [
     "variant", "statistic", "config", "R", "W", "dataset", "group_columns", "schema_width",
     "records", "fanned_mass", "merge_shards", "merge_split", "seed", "err_mean", "err_p50",
     "err_p90", "err_max", "groups_scored",
-] + [f"err_max_cov_{tau}" for tau in HYDRA_COVERS]
+]
+
+
+def hydra_columns():
+    return HYDRA_COLUMNS + [f"err_max_cov_{tau}" for tau in SETTINGS.hydra_coverage_shares]
+
+
 # What makes a row the same measurement, for --resume.
 HYDRA_KEY = ["variant", "config", "dataset", "group_columns", "records", "merge_shards",
              "seed"]
@@ -235,9 +328,8 @@ HYDRA_KEY = ["variant", "config", "dataset", "group_columns", "records", "merge_
 # at each eval W. Their accuracy column is the default grouping's err_max; the
 # optimizer reads Hydra accuracy from hydra_saturation.csv.
 HYDRA_COST_METRIC = "err_max"
-# Fewer passes than COST_RUNS: one pass inserts COST_N records into up to
+# hydra_cost_runs are fewer than cost_runs: one pass inserts cost_items records into up to
 # 2^4 - 1 subsets each, and a UnivMon grid's merge pass rebuilds 16 of them.
-HYDRA_COST_RUNS = (3, 1)
 
 SUMMARY_COLUMNS = [
     "family", "sketch", "config", "dist", "param", "cardinality", "n_sat",
@@ -247,7 +339,7 @@ SUMMARY_COLUMNS = [
 CROSSOVER_COLUMNS = [
     "family", "sketch", "config", "dist", "param", "cardinality", "n_sat",
     "sketch_memory_bytes", "sketch_cpu_secs",
-] + [f"{m}_n_star_{f}x" for m in ("memory", "cpu") for f in CROSSOVER_FACTORS]
+]
 CURVE_COLUMNS = [
     "family", "sketch", "config", "dist", "param", "cardinality", "n",
     "seed_mean_error", "seed_se",
@@ -361,7 +453,8 @@ def read_curve(path, points, ns, tolerance, tail):
                      "--topk-ks 32)")
         means = [e for _, e, _ in curve]
         ses = [se for _, _, se in curve]
-        results.append((p, n_saturation(ns, means, tolerance, tail, ses), means[-1]))
+        results.append((p, n_saturation(ns, means, tolerance, tail, ses,
+                                        SETTINGS.plateau_absolute_tolerance), means[-1]))
     return results
 
 
@@ -377,7 +470,8 @@ def mean_and_se(values):
 def run(binary, args):
     """Run asapbench sketch-bench run and return the last JSONL record it prints."""
     out = subprocess.run(
-        [binary, "sketch-bench", "run", "--cpu-warmup-seconds", "0"] + args,
+        [binary, "sketch-bench", "run", "--cpu-warmup-seconds",
+         str(SETTINGS.cpu_warmup_seconds)] + args,
         check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
     ).stdout
     return json.loads(out.strip().splitlines()[-1])
@@ -414,18 +508,18 @@ def cpu_secs(record, op):
 def cost_dataset(family):
     """The asapbench data arguments of --phase optimizer-cost's shape."""
     if family == "quantile":
-        return ["--dataset", "pareto", "--pareto-alpha", str(COST_PARETO_ALPHA),
-                "--pareto-scale", "1000", "--cardinality", "1", "--dtype", "i64",
-                "--size", str(COST_N)]
-    return ["--dataset", "zipf", "--zipf-s", str(COST_THETA), "--cardinality",
-            str(COST_KEYS), "--dtype", "i64", "--size", str(COST_N)]
+        return ["--dataset", "pareto", "--pareto-alpha", str(SETTINGS.cost_pareto_shape),
+                "--pareto-scale", str(SETTINGS.pareto_scale), "--cardinality", "1", "--dtype", "i64",
+                "--size", str(SETTINGS.cost_items)]
+    return ["--dataset", "zipf", "--zipf-s", str(SETTINGS.cost_zipf_skew), "--cardinality",
+            str(SETTINGS.cost_distinct_keys), "--dtype", "i64", "--size", str(SETTINGS.cost_items)]
 
 
 def optimizer_cost(args, families):
     """The optimizer's cost table: one serial cost pass and one accuracy pass
     per (sketch, config) at the COST_* shape, plus the exact accumulators,
     reduced by `asapbench sketch-bench atomic-costs` to --out/COST_TABLE. Each sketch
-    row's accuracy is then the mean over seeds 1..--seeds at COST_N, the
+    row's accuracy is then the mean over seeds 1..--seeds at cost_items, the
     same measurement as the curve's point there when --seeds matches the
     accuracy run's, so check_cost_table compares like with like. Exact rows
     keep their 0."""
@@ -436,9 +530,10 @@ def optimizer_cost(args, families):
     for path in (raw, grid, table):
         if os.path.exists(path):
             sys.exit(f"{path} exists; pick a new --out")
+    write_parameters(args)
 
     rows, metrics = [], {}
-    for family, variant, configs, comparator, metric in SKETCHES:
+    for family, variant, configs, comparator, metric in sketches():
         if family not in families or family not in OPTIMIZER_FAMILIES:
             continue
         configs = filtered_configs(args, variant, configs)
@@ -446,7 +541,7 @@ def optimizer_cost(args, families):
             continue
         metrics[variant] = metric
         for config in configs[:1] if args.one_config else configs:
-            heaps = [f" heap={h}" for h in TOPK_HEAPS] if family == "topk" else [""]
+            heaps = [f" heap={h}" for h in SETTINGS.cost_heap_capacities] if family == "topk" else [""]
             for heap in heaps:
                 rows.append((variant, "asap_sketchlib", ["--config", config + heap], comparator,
                              cost_dataset(family)))
@@ -457,18 +552,18 @@ def optimizer_cost(args, families):
         metrics[variant] = EXACT_METRIC
         rows.append((variant, "exact", [], comparator, ["--generated-table", spec, "--dtype", "i64"]))
     # Hydra: each eval variant on its datasets at the full schema, at each
-    # eval W, COST_N records (the spec as written, seed 1). Insert is per
+    # eval W, cost_items records (the spec as written, seed 1). Insert is per
     # record at that schema width, merge per grid, query per probe, memory
     # per grid; measured_at names the dataset.
     hydra_datasets = {}
     if "hydra" in families:
-        datasets, ws = HYDRA_SWEEPS["eval"][0], HYDRA_SWEEPS["eval"][1]
+        datasets, ws = HYDRA_SWEEPS["eval"], SETTINGS.hydra_eval_widths
         for stem, dtype, variants in datasets:
             with open(os.path.join(args.datagen, f"{stem}.yaml")) as f:
                 text = f.read()
-            spec = os.path.join(args.out, f"{stem}_n{COST_N}.yaml")
+            spec = os.path.join(args.out, f"{stem}_n{SETTINGS.cost_items}.yaml")
             with open(spec, "w") as f:
-                f.write(hydra_spec(text, COST_N, 1))
+                f.write(hydra_spec(text, SETTINGS.cost_items, 1))
             for variant in variants:
                 # --hydra-variants / --hydra-ws narrow these rows as they do
                 # the hydra phase (e.g. to leave out a variant whose 16-shard
@@ -478,7 +573,7 @@ def optimizer_cost(args, families):
                 metrics[variant] = HYDRA_COST_METRIC
                 hydra_ws = {int(x) for x in args.hydra_ws.split(",")} if args.hydra_ws else None
                 for w in ws[:1] if args.one_config else ws:
-                    if (hydra_ws and w not in hydra_ws) or w > HYDRA_MAX_W.get(variant, w):
+                    if (hydra_ws and w not in hydra_ws) or hydra_too_wide(variant, w):
                         continue
                     config = hydra_config(variant, w)
                     rows.append((variant, "asap_sketchlib", ["--config", config], None,
@@ -494,22 +589,24 @@ def optimizer_cost(args, families):
     def sketchbench(variant, library, config, data, passes):
         subprocess.run(
             [args.asapbench, "sketch-bench", "run", "--variant", variant, "--library", library]
-            + config + passes + data + ["--seed", str(COST_SEED), "--output", raw],
+            + config + passes + data + ["--seed", str(SETTINGS.cost_seed), "--output", raw],
             check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
     for variant, library, config, comparator, data in rows:
         print(f"  {variant} {' '.join(config[1:])}", file=sys.stderr)
         # Cost first: flatten keeps the first pass's query timings.
-        runs, warmup = HYDRA_COST_RUNS if variant.startswith("hydra-") else \
-            (COST_RUNS, COST_WARMUP)
+        runs, warmup = \
+            (SETTINGS.hydra_cost_runs, SETTINGS.hydra_cost_warmup_runs) \
+            if variant.startswith("hydra-") else (SETTINGS.cost_runs, SETTINGS.cost_warmup_runs)
         # A Hydra grid past 3 x 16384 holds GBs; 16 of them in one merge do
         # not fit, so it merges 4. Merge CPU is per fold either way, though
-        # each fold's operand holds 4x the items (a quarter of COST_N).
+        # each fold's operand holds 4x the items (a quarter of cost_items).
         wide = variant.startswith("hydra-") and \
-            int(re.search(r"cols=(\d+)", config[1]).group(1)) > 16384
+            int(re.search(r"cols=(\d+)", config[1]).group(1)) > SETTINGS.hydra_wide_width
         sketchbench(variant, library, config, data, [
             "--operations", "insert,query,merge", "--metrics", "throughput,cpu,memory",
-            "--merge-shards", str(HYDRA_WIDE_MERGE_SHARDS if wide else MERGE_SHARDS),
+            "--merge-shards", str(
+                SETTINGS.hydra_wide_merge_shards if wide else SETTINGS.merge_shards),
             "--runs", str(runs),
             "--warmup-runs", str(warmup)])
         sketchbench(variant, library, config, data, [
@@ -549,17 +646,18 @@ def optimizer_cost(args, families):
 
 def seed_mean_accuracy(args, table, rows, metrics):
     """Rewrite each sketch row's accuracy in `table` as the mean over seeds
-    1..--seeds of one accuracy run at COST_N: the run the curves make at that
+    1..--seeds of one accuracy run at cost_items: the run the curves make at that
     N. Top-k at heaps above k keep the base's: curves are measured at k."""
     def params(config):
         return {k: float(v) for k, v in (kv.split("=") for kv in config.split())}
 
+    base_heap = float(SETTINGS.cost_heap_capacities[0])
     means = {}
     for variant, library, config, comparator, data in rows:
         # Hydra rows keep their one pass: the optimizer reads Hydra's accuracy
         # from hydra_saturation.csv.
         if library == "exact" or variant.startswith("hydra-") or \
-                float(params(config[1]).get("heap", TOPK_HEAPS[0])) != TOPK_HEAPS[0]:
+                params(config[1]).get("heap", base_heap) != base_heap:
             continue
         errors = [error(run(args.asapbench, [
             "--variant", variant, "--library", library, *config,
@@ -603,7 +701,9 @@ def hydra_groupings(labels):
 
 
 def hydra_config(variant, w):
-    return " ".join(filter(None, [f"rows={HYDRA_R} cols={w}", HYDRA_CELLS[variant]]))
+    cell = HYDRA_CELLS[variant]
+    return " ".join(filter(None, [f"rows={SETTINGS.hydra_rows} cols={w}",
+                                  cell and getattr(SETTINGS, cell)]))
 
 
 def hydra_jobs(sweeps, specs, records=None):
@@ -613,13 +713,14 @@ def hydra_jobs(sweeps, specs, records=None):
     text; `records`, if given, replaces each sweep's record counts."""
     jobs = []
     for sweep in sweeps:
-        datasets, ws, ns, shards, seeds = HYDRA_SWEEPS[sweep]
+        ws, ns, shards, seeds = (getattr(SETTINGS, f"hydra_{sweep}_{name}")
+                                 for name in ("widths", "records", "merge_shards", "seeds"))
         ns = records or ns
-        for stem, dtype, variants in datasets:
+        for stem, dtype, variants in HYDRA_SWEEPS[sweep]:
             groupings = hydra_groupings(hydra_labels(specs[stem]))
             for variant, w, grouping, n, m, seed in itertools.product(
                     variants, ws, groupings, ns, shards, range(1, seeds + 1)):
-                if w > HYDRA_MAX_W.get(variant, w):
+                if hydra_too_wide(variant, w):
                     continue
                 jobs.append((stem, dtype, variant, hydra_config(variant, w), w, grouping, n,
                              m, seed))
@@ -629,8 +730,8 @@ def hydra_jobs(sweeps, specs, records=None):
 def hydra_mem_bytes(job):
     """A run's estimated peak memory: its m shard grids plus the data."""
     _, _, variant, _, w, _, n, m, _ = job
-    cell = HYDRA_CELL_BYTES.get(variant, HYDRA_UNIVMON_CELL_BYTES)
-    return m * HYDRA_R * w * cell + n * HYDRA_RECORD_BYTES
+    cell = getattr(SETTINGS, HYDRA_CELL_BYTES.get(variant, "hydra_univmon_cell_bytes"))
+    return m * SETTINGS.hydra_rows * w * cell + n * SETTINGS.hydra_record_bytes
 
 
 def read_per_group(path):
@@ -661,13 +762,14 @@ def hydra_row(job, labels, record, groups):
     records = int(acc["records"])
     return {
         "variant": variant, "statistic": HYDRA_STATISTICS[variant], "config": config,
-        "R": HYDRA_R, "W": w, "dataset": stem, "group_columns": ",".join(grouping),
+        "R": SETTINGS.hydra_rows, "W": w, "dataset": stem, "group_columns": ",".join(grouping),
         "schema_width": int(acc["schema_width"]), "records": records,
         "fanned_mass": int(acc["fanned_mass"]), "merge_shards": m,
         "merge_split": record["bench"].get("merge_split", ""), "seed": seed,
         **{k: acc.get(k, "") for k in ("err_mean", "err_p50", "err_p90", "err_max")},
         "groups_scored": int(acc["groups_scored"]),
-        **{f"err_max_cov_{tau}": covered_max(groups, records, tau) for tau in HYDRA_COVERS},
+        **{f"err_max_cov_{tau}": covered_max(groups, records, tau)
+           for tau in SETTINGS.hydra_coverage_shares},
     }
 
 
@@ -681,7 +783,7 @@ def hydra_row_parses(row):
     """Whether every column of a hydra_saturation.csv row holds a value of
     its type (a row cut off mid-write does not)."""
     try:
-        for c in HYDRA_COLUMNS:
+        for c in hydra_columns():
             if row.get(c) is None:
                 return False
             if c in HYDRA_INT_COLUMNS:
@@ -728,9 +830,10 @@ def hydra(args):
     # --jobs runs share the cores; polars' own pool would oversubscribe them.
     os.environ.setdefault("POLARS_MAX_THREADS", "1")
     os.makedirs(args.out, exist_ok=True)
+    write_parameters(args)
     specs = {}
     for sweep in args.hydra_sweeps.split(","):
-        for stem, _, _ in HYDRA_SWEEPS[sweep][0]:
+        for stem, _, _ in HYDRA_SWEEPS[sweep]:
             with open(os.path.join(args.datagen, f"{stem}.yaml")) as f:
                 specs[stem] = f.read()
     ns = [int(float(n)) for n in args.hydra_ns.split(",")] if args.hydra_ns else None
@@ -800,7 +903,7 @@ def hydra(args):
     # crash mid-rewrite cannot lose them; new rows append to it.
     with open(table + ".tmp", "w", newline="") as f, \
             open(os.path.join(args.out, "hydra_accuracy.jsonl"), "a") as raw:
-        writer = csv.DictWriter(f, HYDRA_COLUMNS)
+        writer = csv.DictWriter(f, hydra_columns())
         writer.writeheader()
         writer.writerows(kept)
         f.flush()
@@ -854,7 +957,7 @@ def main():
                         help="the k values top-k curves are graded at")
     parser.add_argument("--cost-shape", action=argparse.BooleanOptionalAction, default=True,
                         help="also run every config at --phase optimizer-cost's shape "
-                             "(COST_*), so the cost table is a point on a curve")
+                             "(the cost_* parameters), so the cost table is a point on a curve")
     parser.add_argument("--n-min", type=float, default=1e3)
     parser.add_argument("--n-max", type=float, default=1e8)
     parser.add_argument("--per-decade", type=int, default=4)
@@ -903,7 +1006,9 @@ def main():
     parser.add_argument("--hydra-groupings",
                         help="hydra: only these groupings, ';'-separated, labels by name "
                              "joined by ',' in schema order")
+    named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
     args = parser.parse_args()
+    named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
     check_filters(args)
     if args.phase == "hydra":
         return hydra(args)
@@ -926,7 +1031,7 @@ def main():
     # A point is (family, variant, config, comparator, metric, dataset args,
     # dist, param, cardinality).
     points = []
-    for family, variant, configs, comparator, metric in SKETCHES:
+    for family, variant, configs, comparator, metric in sketches():
         if family not in families:
             continue
         configs = filtered_configs(args, variant, configs)
@@ -938,11 +1043,12 @@ def main():
                        for c in configs for k in topk_ks]
         for config in configs:
             if family == "quantile":
-                extra = args.cost_shape and COST_PARETO_ALPHA not in alphas
-                for alpha in alphas + [COST_PARETO_ALPHA] * extra:
+                cost_alpha = SETTINGS.cost_pareto_shape
+                extra = args.cost_shape and cost_alpha not in alphas
+                for alpha in alphas + [cost_alpha] * extra:
                     # --cardinality is required by the CLI but ignored for pareto.
                     dataset = ["--dataset", "pareto", "--pareto-alpha", str(alpha),
-                               "--pareto-scale", "1000", "--cardinality", "1",
+                               "--pareto-scale", str(SETTINGS.pareto_scale), "--cardinality", "1",
                                "--dtype", "i64"]
                     points.append((family, variant, config, comparator, metric,
                                    dataset, "pareto", alpha, ""))
@@ -950,9 +1056,10 @@ def main():
             # Plus the cost table's shape as a full row and column (θ = 1.1 at
             # every K, K = 1e4 at every θ), so its rows are points on a curve
             # and the grid stays a full cross for the optimizer's bracketing.
-            grid_thetas = thetas + [COST_THETA] * (args.cost_shape and COST_THETA not in thetas)
-            grid_keys = cardinalities + [COST_KEYS] * (
-                args.cost_shape and COST_KEYS not in cardinalities)
+            cost_theta, cost_keys = SETTINGS.cost_zipf_skew, SETTINGS.cost_distinct_keys
+            grid_thetas = thetas + [cost_theta] * (args.cost_shape and cost_theta not in thetas)
+            grid_keys = cardinalities + [cost_keys] * (
+                args.cost_shape and cost_keys not in cardinalities)
             for theta, k in [(t, k) for t in grid_thetas for k in grid_keys]:
                 dataset = ["--dataset", "zipf", "--zipf-s", str(theta),
                            "--cardinality", str(k), "--dtype", "i64"]
@@ -966,6 +1073,8 @@ def main():
         if len(points) != len(wanted):
             sys.exit(f"--points-from names {len(wanted)} points but only {len(points)} "
                      "are in the grid; widen --families/--thetas/--cardinalities/--alphas")
+    check_curve_parameters(args)
+    write_parameters(args)
     print(f"{len(points)} points x {len(ns)} sizes x {len(seeds)} seeds", file=sys.stderr)
 
     def accuracy(point, n, seed, shards=1):
@@ -1051,7 +1160,8 @@ def main():
                         kept = done[point_key(variant, config, dist, param, k)]
                         means = [mean for _, mean, _ in kept]
                         n_sat = n_saturation(ns, means, args.tolerance, args.plateau_tail,
-                                             [se for _, _, se in kept])
+                                             [se for _, _, se in kept],
+                                             SETTINGS.plateau_absolute_tolerance)
                         results.append((point, n_sat, means[-1]))
                         continue
                     means, ses = [], []
@@ -1076,7 +1186,8 @@ def main():
                     curve_file.flush()
                     if shard_list:
                         merge_file.flush()
-                    n_sat = n_saturation(ns, means, args.tolerance, args.plateau_tail, ses)
+                    n_sat = n_saturation(ns, means, args.tolerance, args.plateau_tail, ses,
+                                         SETTINGS.plateau_absolute_tolerance)
                     results.append((point, n_sat, means[-1]))
                     print(f"  {variant} ({config}) {dist}={param} K={k}: n_sat={n_sat}",
                           file=sys.stderr)
@@ -1115,7 +1226,9 @@ def main():
                 "--variant", variant, "--library", "asap_sketchlib", "--config", config,
                 "--operations", "insert,query,merge",
                 "--metrics", "throughput,cpu,memory",
-                "--merge-shards", str(MERGE_SHARDS), "--runs", "3", "--warmup-runs", "1",
+                "--merge-shards", str(SETTINGS.merge_shards),
+                "--runs", str(SETTINGS.final_size_runs),
+                "--warmup-runs", str(SETTINGS.final_size_warmup_runs),
                 "--size", str(ns[-1]), "--seed", str(seeds[0]), "--flat",
             ] + dataset)
             cost_raw.write(json.dumps(
@@ -1171,7 +1284,8 @@ def main():
                     continue
                 base = [
                     "--variant", variant, "--library", "polars", "--config", config,
-                    "--runs", "3", "--warmup-runs", "1", "--size", str(n),
+                    "--runs", str(SETTINGS.final_size_runs),
+                    "--warmup-runs", str(SETTINGS.final_size_warmup_runs), "--size", str(n),
                     "--seed", str(seeds[0]), "--flat",
                 ] + point[5]
                 if rebuild:
@@ -1190,7 +1304,8 @@ def main():
 
     with open(os.path.join(args.out, "crossover.csv"), "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(CROSSOVER_COLUMNS)
+        writer.writerow(CROSSOVER_COLUMNS + [f"{m}_n_star_{x}x" for m in ("memory", "cpu")
+                                             for x in SETTINGS.crossover_factors])
         for (point, n_sat, _), record in measured:
             family, variant, config, _, _, dataset, dist, param, k = point
             per_n = [exact[(EXACT[family][0], tuple(dataset), n)] for n in ns]
@@ -1200,9 +1315,9 @@ def main():
             # scales with N; one query's CPU and memory are taken as constant.
             sketch_cpu = [insert * n / ns[-1] + query for n in ns]
             stars = [n_star(ns, [m for m, _ in per_n], [memory] * len(ns), x)
-                     for x in CROSSOVER_FACTORS]
+                     for x in SETTINGS.crossover_factors]
             stars += [n_star(ns, [c for _, c in per_n], sketch_cpu, x)
-                      for x in CROSSOVER_FACTORS]
+                      for x in SETTINGS.crossover_factors]
             writer.writerow([
                 family, variant, config, dist, param, k,
                 "not_saturated" if n_sat is None else n_sat, memory, insert + query,

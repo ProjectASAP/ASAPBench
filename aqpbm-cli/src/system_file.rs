@@ -228,7 +228,11 @@ impl SystemFile {
                 ("placement", file.placement.is_some()),
                 ("resources", !file.resources.is_empty()),
                 ("mounts", !file.mounts.is_empty()),
-                ("settings", !file.settings.is_empty()),
+                (
+                    "settings",
+                    !file.settings.is_empty()
+                        && !(file.started_by == StartedBy::Adapter && file.recipe.is_some()),
+                ),
             ];
             if let Some(field) = started
                 .into_iter()
@@ -456,6 +460,19 @@ impl SystemFile {
         }) {
             arguments.push(format!("--{restart_option}={}", record.restart));
         }
+        let version_option = format!("{}-version", self.adapter);
+        if let Some(record) = record.filter(|record| {
+            self.started_by == StartedBy::Benchmark
+                && !record.version.is_empty()
+                && declares(&version_option)
+        }) {
+            let version: Vec<String> = record
+                .version
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            arguments.push(format!("--{version_option}={}", version.join(" ")));
+        }
         let covered: Vec<String> = declared
             .get_arguments()
             .filter_map(|option| option.get_long())
@@ -602,7 +619,15 @@ fn chosen<M: Measurement>(command: Command, measurement: Option<&M>) -> Command 
 
 pub fn parse_command_line(mut words: Vec<OsString>) -> Result<Cli> {
     let mut command = Cli::command();
-    let path: Vec<Option<&str>> = (1..3)
+    let mut first = 1;
+    while let Some(word) = words.get(first).and_then(|word| word.to_str()) {
+        match word {
+            "--benchmark-setting" => first += 2,
+            word if word.starts_with("--benchmark-setting=") => first += 1,
+            _ => break,
+        }
+    }
+    let path: Vec<Option<&str>> = (first..first + 2)
         .map(|at| words.get(at).and_then(|word| word.to_str()))
         .collect();
     if let [Some("system-bench"), Some(name)] = path[..] {

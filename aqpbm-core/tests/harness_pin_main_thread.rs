@@ -59,7 +59,7 @@ fn main() {
                 },
             )
             .unwrap_or_else(|error| panic!("job on core {core}: {error}"));
-        assert_eq!(record.core, core);
+        assert_eq!(record.core, Some(core));
         assert_eq!(ran_on, core as i32, "the job on core {core} ran elsewhere");
     }
     println!("pin_main_thread: ok, re-pinned the main thread {cores:?}");

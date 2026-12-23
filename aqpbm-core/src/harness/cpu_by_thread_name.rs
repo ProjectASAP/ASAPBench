@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use crate::harness::cgroup::{shell_quoted, CgroupError, CgroupSource, SSH_OPTIONS};
+use crate::harness::cgroup::{shell_quoted, ssh_options, CgroupError, CgroupSource};
 
 pub const OTHER_THREADS: &str = "other";
 
@@ -245,7 +245,7 @@ impl ServerThreads {
             }
             Some((ssh_program, host)) => {
                 let mut command = Command::new(ssh_program);
-                command.args(SSH_OPTIONS).arg("--").arg(host).arg(script);
+                command.args(ssh_options()).arg("--").arg(host).arg(script);
                 command
             }
         };

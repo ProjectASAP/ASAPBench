@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use aqpbm_core::harness::data::{Sample as HarnessSample, SeriesLabels};
 use aqpbm_core::harness::engine::{EngineError, SampleWriter, TransferredBytes};
+use aqpbm_core::settings::{milliseconds, settings};
 use prost::Message;
 
 #[derive(Clone, PartialEq, Message)]
@@ -83,9 +84,9 @@ pub fn send_counted(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<(Sent
     }
 }
 
-pub const BUSY_RETRY_LIMIT: Duration = Duration::from_secs(60);
-
-const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+pub fn busy_retry_limit() -> Duration {
+    Duration::from_secs(settings().busy_retry_limit_seconds)
+}
 
 pub fn send_until_accepted(
     agent: &ureq::Agent,
@@ -115,7 +116,7 @@ pub fn send_until_accepted(
                 busy_limit.as_secs_f64()
             );
         }
-        std::thread::sleep(BUSY_RETRY_INTERVAL);
+        std::thread::sleep(milliseconds(settings().busy_retry_interval_ms));
     }
 }
 

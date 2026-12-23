@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use aqpbm_core::harness::engine::EngineError;
+use aqpbm_core::settings::settings;
 
 /// How to reach a ClickHouse server, for every kind of measurement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,9 +22,6 @@ pub(crate) struct Http {
     max_execution_seconds: String,
 }
 
-/// How long to wait to connect.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
 impl Http {
     pub(crate) fn new(connection: &ClickHouseConnection) -> Http {
         let statement_timeout = connection.statement_timeout;
@@ -31,8 +29,11 @@ impl Http {
             // The client waits a little longer than the server lets a
             // statement run, so the server's own timeout error arrives.
             agent: ureq::AgentBuilder::new()
-                .timeout_connect(CONNECT_TIMEOUT)
-                .timeout(statement_timeout + Duration::from_secs(5))
+                .timeout_connect(Duration::from_secs(settings().connect_timeout_seconds))
+                .timeout(
+                    statement_timeout
+                        + Duration::from_secs(settings().statement_timeout_margin_seconds),
+                )
                 .build(),
             url: connection.url.trim_end_matches('/').to_string(),
             max_execution_seconds: statement_timeout.as_secs().max(1).to_string(),

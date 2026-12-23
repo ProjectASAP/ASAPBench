@@ -2,6 +2,8 @@
 //! shared by offline benchmarks, runtime samplers, and the
 //! visualisation layer. Current version: [`SCHEMA_VERSION`].
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +93,8 @@ pub struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bench: Option<BenchSection>,
     pub source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_settings: Option<BTreeMap<String, serde_json::Value>>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -306,6 +310,8 @@ pub struct MergedRecord {
     pub mode: Mode,
     pub runs: usize,
     pub source: Source,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_settings: Option<BTreeMap<String, serde_json::Value>>,
 
     pub sketch_config: Option<serde_json::Value>,
     /// The data this run was measured over. The wire name stays `workload` while
@@ -453,6 +459,7 @@ impl Record {
             runs,
             bench: None,
             source: Source::Cli,
+            benchmark_settings: None,
             timestamp: Utc::now(),
         }
     }
@@ -498,6 +505,7 @@ pub fn merged_record_schema_json() -> String {
         mode: Mode::Bench,
         runs: 0,
         source: Source::Cli,
+        benchmark_settings: None,
         sketch_config: None,
         // Only this record's own key set is read below, so the dataset just
         // has to be constructible — its shape is described by schemars from

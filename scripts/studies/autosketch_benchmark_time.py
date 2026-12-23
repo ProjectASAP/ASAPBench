@@ -27,8 +27,20 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
 from sketch_names import current  # noqa: E402
 from study_saturation import SKETCHES, TOPK_K  # noqa: E402
+
+EXPERIMENT_PARAMETERS = {
+    "pareto_scale": Parameter(1000, "scale (smallest value) of the Pareto data"),
+    "runs": Parameter(1, "measured runs of each benchmark"),
+    "warmup_runs": Parameter(0, "discarded runs before them", 0),
+    "seed": Parameter(1, "seed of the data", 0),
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = "These defaults are this script's own values."
 
 COMPARATOR = {variant: comparator for _, variant, _, comparator, _ in SKETCHES}
 
@@ -46,7 +58,7 @@ def config_string(sketch, params):
 def dataset_args(probe):
     if probe["tail_index"] is not None:
         return ["--dataset", "pareto", "--pareto-alpha", str(probe["tail_index"]),
-                "--pareto-scale", "1000", "--cardinality", "1", "--dtype", "i64"]
+                "--pareto-scale", str(SETTINGS.pareto_scale), "--cardinality", "1", "--dtype", "i64"]
     return ["--dataset", "zipf", "--zipf-s", str(probe["zipf_s"]),
             "--cardinality", str(int(probe["distinct_keys"])), "--dtype", "i64"]
 
@@ -62,8 +74,9 @@ def measure(binary, probe, n):
     args = [binary, "sketch-bench", "run", "--variant", sketch, "--library", "asap_sketchlib",
             "--config", config_string(sketch, probe["params"]),
             "--operations", "query", "--metrics", "accuracy",
-            "--comparator", COMPARATOR[sketch], "--runs", "1", "--warmup-runs", "0",
-            "--size", str(int(n)), "--seed", "1"] + dataset_args(probe)
+            "--comparator", COMPARATOR[sketch], "--runs", str(SETTINGS.runs),
+            "--warmup-runs", str(SETTINGS.warmup_runs),
+            "--size", str(int(n)), "--seed", str(SETTINGS.seed)] + dataset_args(probe)
     started = time.monotonic()
     subprocess.run(args, check=True, capture_output=True, stdin=subprocess.DEVNULL)
     return time.monotonic() - started
@@ -77,11 +90,19 @@ def main():
     parser.add_argument("--n", type=float, default=1e8)
     parser.add_argument("--out", required=True, help="per-benchmark wall times (JSON)")
     parser.add_argument("results", nargs="+")
+    named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
     args = parser.parse_args()
+    named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
     times = {}
     if os.path.exists(args.out):
         with open(args.out) as f:
-            times = json.load(f)["secs"]
+            saved = json.load(f)
+        measured_with = (saved["n"], saved.get("parameters",
+                                               named_parameters.defaults(EXPERIMENT_PARAMETERS)))
+        if measured_with != (args.n, vars(SETTINGS)):
+            sys.exit(f"{args.out} holds times measured with --n {measured_with[0]:g} and "
+                     f"{measured_with[1]}; pass those values or a new --out")
+        times = saved["secs"]
     results = {}
     for path in args.results:
         with open(path) as f:
@@ -97,13 +118,14 @@ def main():
         times[key] = measure(args.asapbench, probe, args.n)
         print(f"{times[key]:8.1f} s  {key}", file=sys.stderr)
         with open(args.out, "w") as f:
-            json.dump({"n": args.n, "secs": times}, f, indent=1, sort_keys=True)
+            json.dump({"n": args.n, "parameters": vars(SETTINGS), "secs": times}, f, indent=1, sort_keys=True)
     for path, r in results.items():
         a = r["autosketch"]
         a["benchmark_secs_measured"] = sum(
             0.0 if p["sketch"].startswith("exact-") else times[bench_key(p)]
             for p in a["probed_configs"])
         a["benchmark_n"] = args.n
+        a["benchmark_parameters"] = vars(SETTINGS)
         with open(path, "w") as f:
             json.dump(r, f, indent=1)
         print(f"{path}: {a['benchmark_secs_measured']:.0f} s over "

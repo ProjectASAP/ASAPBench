@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-const READ_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_READ_BUFFER_BYTES: usize = 8 << 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeriesLine {
@@ -48,10 +48,14 @@ pub struct JsonLinesReader {
 
 impl JsonLinesReader {
     pub fn open(path: &Path) -> Result<JsonLinesReader> {
-        JsonLinesReader::open_observed(path, Box::new(|_| {}))
+        JsonLinesReader::open_observed(path, DEFAULT_READ_BUFFER_BYTES, Box::new(|_| {}))
     }
 
-    pub fn open_observed(path: &Path, observe: ByteObserver) -> Result<JsonLinesReader> {
+    pub fn open_observed(
+        path: &Path,
+        read_buffer_bytes: usize,
+        observe: ByteObserver,
+    ) -> Result<JsonLinesReader> {
         let file = Observed {
             inner: File::open(path).with_context(|| format!("opening {}", path.display()))?,
             observe,
@@ -62,17 +66,17 @@ impl JsonLinesReader {
             .unwrap_or_default();
         let input: Box<dyn BufRead + Send> = if name.ends_with(".gz") {
             Box::new(BufReader::with_capacity(
-                READ_BUFFER_BYTES,
+                read_buffer_bytes,
                 flate2::read::MultiGzDecoder::new(BufReader::new(file)),
             ))
         } else if name.ends_with(".zst") {
             Box::new(BufReader::with_capacity(
-                READ_BUFFER_BYTES,
+                read_buffer_bytes,
                 zstd::stream::read::Decoder::new(file)
                     .with_context(|| format!("opening {} as zstd", path.display()))?,
             ))
         } else {
-            Box::new(BufReader::with_capacity(READ_BUFFER_BYTES, file))
+            Box::new(BufReader::with_capacity(read_buffer_bytes, file))
         };
         Ok(JsonLinesReader {
             path: path.to_path_buf(),
@@ -257,6 +261,7 @@ mod tests {
         let counter = std::sync::Arc::clone(&seen);
         let reader = JsonLinesReader::open_observed(
             &path,
+            DEFAULT_READ_BUFFER_BYTES,
             Box::new(move |bytes| *counter.lock().unwrap() += bytes.len() as u64),
         )
         .unwrap();

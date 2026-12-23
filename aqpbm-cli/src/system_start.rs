@@ -25,7 +25,7 @@ Start a system whose system file says started_by: benchmark: run its recipe's in
 
 Before the start, placement.listen_address and every address in placement.components must be a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) address. After it: the listening sockets of the system's processes (the record's control groups or process ids, listed with ss -ltunp on their machines) and every listening socket on a port of placement.ports (such as a port Docker publishes for a container with a network of its own) are on one of those addresses or a loopback one; the record's control groups are readable (unless the system file says cpu_and_memory: not-measured); the cores, memory node and memory limit of resources are the ones applied; every field of version equals the one the record reports. If any check fails, the system is stopped and start fails. Interrupted (SIGINT, SIGTERM) or failing, start and run stop every system they started.
 
-The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it with its data deleted and writes the record again; reach and cpu_and_memory must not change), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory and thread_siblings. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only: asapbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
+The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it, either keeping its data or deleting it, and writes the record again; reach and cpu_and_memory must not change), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory, thread_siblings, seconds_setting, true_or_false, memory_bytes, container_resource_arguments, container_cgroup, require_memory_limit, wait_until, stop_keeping_data, with_default_flags, refuse_flags and container_json_fields. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only, and settings for it: asapbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
 
 Settings reach the recipe as environment variables:
   ASAPBENCH_SYSTEM_NAME              the system file's name without extension
@@ -47,7 +47,7 @@ Settings reach the recipe as environment variables:
   ASAPBENCH_SETTING_<NAME>           settings.<name>, a setting of the recipe, such as ASAPBENCH_SETTING_DATABASE; {plan_file} in it is --plan-file, or in system-bench run the plan the arm's plan source made for the workload; {data_start_ms} in it is --data-start-ms, or in system-bench run the time, in milliseconds, at which the workload's data starts; without one the setting is left out
 A setting the system file leaves out is not set.
 
-The deployment record (JSON) the recipe writes: reach (how the benchmark talks to the system, by the adapter's option names without the system's prefix, such as url), cpu_and_memory ({\"cgroup\": {\"directory\": ...}} or {\"process\": {\"id\": ...}}), or for a system of several processes components (a list of name, machine and cgroup_directory), version (what the running system reports, with the keys of the system file's version), resources (cores and memory_node as applied, and what else describes the machine), state_directory. The benchmark adds system_file, recipe, machine, state_directory_marker, listening_sockets, listening_sockets_checked, and the restart (when the recipe has a restart verb) and stop command lines. Measuring commands given the system file read the record for reach, cpu_and_memory and the restart command.";
+The deployment record (JSON) the recipe writes: reach (how the benchmark talks to the system, by the adapter's option names without the system's prefix, such as url), cpu_and_memory ({\"cgroup\": {\"directory\": ...}} or {\"process\": {\"id\": ...}}), or for a system of several processes components (a list of name, machine and cgroup_directory), version (what the running system reports, with the keys of the system file's version), resources (cores, memory_node and memory_limit as applied, and what else describes the machine), state_directory. The benchmark adds system_file, recipe, machine, state_directory_marker, listening_sockets, listening_sockets_checked, and the restart (when the recipe has a restart verb) and stop command lines. Measuring commands given the system file read the record for reach, cpu_and_memory and the restart command.";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeploymentRecord {
@@ -94,7 +94,33 @@ pub enum Machine {
     Ssh(String),
 }
 
-const SSH_OPTIONS: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+fn memory_bytes(text: &str) -> Result<u64> {
+    let lower = text.to_ascii_lowercase();
+    let digits = lower.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let power = match &lower[digits.len()..] {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => bail!("'{text}' is not a memory size such as 8g"),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| number.checked_mul(1 << power))
+        .ok_or_else(|| anyhow!("'{text}' is not a memory size such as 8g"))
+}
+
+fn ssh_options() -> [String; 4] {
+    let seconds = aqpbm_core::settings::settings().ssh_start_connect_timeout_seconds;
+    [
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={seconds}"),
+    ]
+}
 
 impl Machine {
     fn new(machine: &str) -> Machine {
@@ -122,7 +148,7 @@ impl Machine {
             Machine::Ssh(destination) => {
                 let mut command = Command::new("ssh");
                 command
-                    .args(SSH_OPTIONS)
+                    .args(ssh_options())
                     .arg("--")
                     .arg(destination)
                     .arg(line);
@@ -559,7 +585,7 @@ impl StartedSystem {
                 );
                 let mut command = Command::new("ssh");
                 command
-                    .args(SSH_OPTIONS)
+                    .args(ssh_options())
                     .arg("--")
                     .arg(destination)
                     .arg(line);
@@ -984,7 +1010,7 @@ impl StartedSystem {
         }
         if let Some(limit) = &resources.memory_limit {
             let applied = applied("memory_limit").unwrap_or_default();
-            if &applied != limit {
+            if memory_bytes(limit)? != memory_bytes(&applied).unwrap_or(0) {
                 bail!("resources.memory_limit: the system file says {limit}, the recipe applied '{applied}'");
             }
         }
@@ -1413,9 +1439,9 @@ pub fn check_cmd(args: StopArgs) -> Result<()> {
         "docker",
         None,
         match docker.as_str() {
-            "systemd 2" => "on the systemd cgroup driver with control groups v2 (for recipes that run Docker containers)".into(),
+            "systemd 2" | "cgroupfs 2" => "with control groups v2 (for recipes that run Docker containers)".into(),
             "none" => "not installed (for recipes that run Docker containers)".into(),
-            other => format!("{other} (recipes that run Docker containers need the systemd cgroup driver with control groups v2, as \"systemd 2\")"),
+            other => format!("{other} (recipes that run Docker containers need control groups v2, as \"systemd 2\")"),
         },
     );
     line(
@@ -1477,6 +1503,21 @@ pub fn check_cmd(args: StopArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_limits_are_compared_in_bytes() {
+        for (text, bytes) in [
+            ("8g", 8 << 30),
+            ("8GiB", 8 << 30),
+            ("512m", 512 << 20),
+            ("8589934592", 8 << 30),
+        ] {
+            assert_eq!(memory_bytes(text).unwrap(), bytes, "{text}");
+        }
+        for text in ["", "g", "8x", "max", "99999999999t"] {
+            assert!(memory_bytes(text).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn the_sockets_of_the_systems_processes_are_found_in_ss_output() {

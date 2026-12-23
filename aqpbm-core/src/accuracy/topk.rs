@@ -9,12 +9,6 @@ use aqpbm_datagen::{DataGenError, GeneratedTable};
 
 use super::{CountedValue, GroundTruth, StreamStats};
 
-/// How many times to put the one question. A heap dump of `k` items takes
-/// about a microsecond, so with one call per pass the CPU time read from
-/// `getrusage` around it is mostly the cost of the reading itself. As for
-/// `CardinalityGT`, the count is this statistic's knowledge, not the runner's.
-const QUERY_TIMING_REPEATS: usize = 1024;
-
 pub struct TopkGT<K> {
     pub k: usize,
     pub column: usize,
@@ -74,7 +68,7 @@ where
     }
 
     fn probes(&self, _truth: &TopkTruth<K>) -> Vec<()> {
-        vec![(); QUERY_TIMING_REPEATS]
+        vec![(); crate::settings::settings().top_k_query_repeats]
     }
 
     fn score(

@@ -96,6 +96,8 @@ impl BenchReport {
         );
         rec.bench = Some(self.bench.clone());
         rec.source = Source::Cli;
+        rec.benchmark_settings =
+            Some(crate::settings::settings().values(crate::settings::Area::Sketch));
         rec
     }
 

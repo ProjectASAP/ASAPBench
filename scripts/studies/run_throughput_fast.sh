@@ -2,15 +2,14 @@
 # Run asapbench's slim throughput path on the canonical four
 # algorithms (kll/count-min-sketch/count-sketch/hyperloglog):
 #
-#   kll-cumulative-distribution            k=200
-#   hyperloglog                            lg_k=14
-#   count-min-sketch-fastpath-fixedmatrix  rows=5 cols=2048
-#   count-sketch-fastpath-fixedmatrix      rows=5 cols=2048
+#   kll-cumulative-distribution
+#   hyperloglog
+#   count-min-sketch-fastpath-fixedmatrix
+#   count-sketch-fastpath-fixedmatrix
 #
-# Wraps the run in CPU pin / governor / pre-warm logic — single
-# core, performance governor, an optional no-turbo lock, and a 2s
-# busy-loop pre-warm so schedutil pins the core at max frequency
-# before the bench fires.
+# Wraps the run in CPU pin / governor logic — single core, performance
+# governor and an optional no-turbo lock. asapbench warms the core up
+# before the first run, so schedutil has it at max frequency.
 #
 # Usage:
 #   scripts/studies/run_throughput_fast.sh                           # all four
@@ -21,10 +20,21 @@
 #   PIN_CORE         core to taskset to              (default 2)
 #   LOCK_FREQUENCY   1 = `cpupower -g performance`   (default 0)
 #   DISABLE_TURBO    1 = echo 1 > intel_pstate/no_turbo (default 0)
-#   WARMUP_SECONDS   busy-loop pre-warm before exec  (default 2)
+#   WARMUP_SECONDS   seconds of CPU load on the core before the first run, the
+#                    --cpu-warmup-seconds of sketch-bench run  (default 12)
 #   RUNS             measured trials per algorithm      (default 10)
 #   WARMUP_RUNS      discarded trials per algorithm     (default 2)
-#   SIZE             items per trial                 (default 1_000_000)
+#   SIZE             items per trial                 (default 1000000)
+#   CARDINALITY      distinct keys                   (default 100000)
+#   KLL_CONFIG               (default k=200)
+#   HYPERLOGLOG_CONFIG       (default lg_k=14)
+#   COUNT_MIN_SKETCH_CONFIG  (default rows=5 cols=2048)
+#   COUNT_SKETCH_CONFIG      (default rows=5 cols=2048)
+#
+# The records go to stdout; the parameters used are printed to stderr as JSON.
+# docs/archive/PGO.md reports a run with these RUNS, WARMUP_RUNS, PIN_CORE and
+# configurations; it warmed the core up with 2 seconds of a loop of this script.
+# Results made with other values cannot be compared with results made with the defaults.
 
 set -euo pipefail
 
@@ -35,13 +45,22 @@ if [[ "${1:-}" == "--asapbench" ]]; then
 fi
 command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
 
-PIN_CORE="${PIN_CORE:-2}"
-LOCK_FREQUENCY="${LOCK_FREQUENCY:-0}"
-DISABLE_TURBO="${DISABLE_TURBO:-0}"
-WARMUP_SECONDS="${WARMUP_SECONDS:-2}"
-RUNS="${RUNS:-10}"
-WARMUP_RUNS="${WARMUP_RUNS:-2}"
-SIZE="${SIZE:-1000000}"
+source "$(dirname "${BASH_SOURCE[0]}")/write_parameters.sh"
+
+: "${PIN_CORE:=2}"
+: "${LOCK_FREQUENCY:=0}"
+: "${DISABLE_TURBO:=0}"
+: "${WARMUP_SECONDS:=12}"
+: "${RUNS:=10}"
+: "${WARMUP_RUNS:=2}"
+: "${SIZE:=1000000}"
+: "${CARDINALITY:=100000}"
+: "${KLL_CONFIG:=k=200}"
+: "${HYPERLOGLOG_CONFIG:=lg_k=14}"
+: "${COUNT_MIN_SKETCH_CONFIG:=rows=5 cols=2048}"
+: "${COUNT_SKETCH_CONFIG:=rows=5 cols=2048}"
+write_parameters PIN_CORE LOCK_FREQUENCY DISABLE_TURBO WARMUP_SECONDS RUNS WARMUP_RUNS \
+    SIZE CARDINALITY KLL_CONFIG HYPERLOGLOG_CONFIG COUNT_MIN_SKETCH_CONFIG COUNT_SKETCH_CONFIG >&2
 
 ALGORITHMS=("$@")
 if [[ ${#ALGORITHMS[@]} -eq 0 ]]; then
@@ -53,10 +72,10 @@ fi
 # detail; the impl is the library.
 config_for() {
     case "$1" in
-        kll)              echo "kll-cumulative-distribution|asap_sketchlib|k=200" ;;
-        hyperloglog)      echo "hyperloglog|asap_sketchlib|lg_k=14" ;;
-        count-min-sketch) echo "count-min-sketch-fastpath-fixedmatrix|asap_sketchlib|rows=5 cols=2048" ;;
-        count-sketch)     echo "count-sketch-fastpath-fixedmatrix|asap_sketchlib|rows=5 cols=2048" ;;
+        kll)              echo "kll-cumulative-distribution|asap_sketchlib|$KLL_CONFIG" ;;
+        hyperloglog)      echo "hyperloglog|asap_sketchlib|$HYPERLOGLOG_CONFIG" ;;
+        count-min-sketch) echo "count-min-sketch-fastpath-fixedmatrix|asap_sketchlib|$COUNT_MIN_SKETCH_CONFIG" ;;
+        count-sketch)     echo "count-sketch-fastpath-fixedmatrix|asap_sketchlib|$COUNT_SKETCH_CONFIG" ;;
         *) echo "unknown algorithm: $1" >&2; exit 1 ;;
     esac
 }
@@ -99,7 +118,7 @@ if [[ -r "${sibling_file}" ]]; then
     echo "# core=${PIN_CORE} smt_siblings=$(cat ${sibling_file})" >&2
 fi
 
-INPUT_FLAG=(--dataset uniform --size "${SIZE}" --cardinality 100000 --dtype i64)
+INPUT_FLAG=(--dataset uniform --size "${SIZE}" --cardinality "${CARDINALITY}" --dtype i64)
 
 run_one() {
     local algorithm="$1"
@@ -111,21 +130,17 @@ run_one() {
     local params="${rest#*|}"
 
     echo "# === ${variant} / ${impl} / ${params} ===" >&2
-    # Bash-quoted exec so the pre-warm busy-loop runs on the pinned core.
-    taskset -c "${PIN_CORE}" bash -c "
-end=\$((SECONDS+${WARMUP_SECONDS}))
-while [ \$SECONDS -lt \$end ]; do :; done
-exec '${BIN_PATH}' sketch-bench run \
-  --core '${PIN_CORE}' \
-  --variant '${variant}' \
-  --library '${impl}' \
-  --operations insert \
-  --metrics throughput \
-  --config '${params}' \
-  --runs ${RUNS} \
-  --warmup-runs ${WARMUP_RUNS} \
-  $(printf '%q ' "${INPUT_FLAG[@]}")
-"
+    taskset -c "${PIN_CORE}" "${BIN_PATH}" sketch-bench run \
+        --core "${PIN_CORE}" \
+        --variant "${variant}" \
+        --library "${impl}" \
+        --operations insert \
+        --metrics throughput \
+        --config "${params}" \
+        --runs "${RUNS}" \
+        --warmup-runs "${WARMUP_RUNS}" \
+        --cpu-warmup-seconds "${WARMUP_SECONDS}" \
+        "${INPUT_FLAG[@]}"
 }
 
 for algo in "${ALGORITHMS[@]}"; do

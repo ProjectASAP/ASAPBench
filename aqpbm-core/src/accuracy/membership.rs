@@ -6,9 +6,6 @@ use aqpbm_datagen::{ColumnItem, DataGenError, GeneratedTable, KeyOffset};
 
 use super::{curve, CountedValue, GroundTruth};
 
-const MEMBER_PROBES: usize = 10_000;
-const NON_MEMBER_PROBES: usize = 100_000;
-
 pub struct MembershipGT<K> {
     pub column: usize,
     pub key_offset: Option<KeyOffset>,
@@ -52,18 +49,18 @@ impl<K: CountedValue> GroundTruth for MembershipGT<K> {
             }
         }
         let mut members = curve::shuffled(&distinct);
-        members.truncate(MEMBER_PROBES);
+        members.truncate(crate::settings::settings().membership_member_probes);
         let absent = |k: &K| !seen.contains(&k.count_key());
         let non_members = match &self.key_offset {
             None => (0..)
                 .map(K::absent_candidate)
                 .filter(absent)
-                .take(NON_MEMBER_PROBES)
+                .take(crate::settings::settings().membership_non_member_probes)
                 .collect(),
             Some(offset) => (0..)
                 .map(|i| offset_key(offset, K::absent_candidate(i)))
                 .filter(|k| k.as_ref().map_or(true, absent))
-                .take(NON_MEMBER_PROBES)
+                .take(crate::settings::settings().membership_non_member_probes)
                 .collect::<Result<_, _>>()?,
         };
         Ok(MembershipTruth {
@@ -130,7 +127,10 @@ mod tests {
         assert_eq!(cmp["fpr"], 0.0);
         assert_eq!(cmp["fnr"], 0.0);
         assert_eq!(cmp["member_probes"], 4.0);
-        assert_eq!(cmp["non_member_probes"], NON_MEMBER_PROBES as f64);
+        assert_eq!(
+            cmp["non_member_probes"],
+            crate::settings::settings().membership_non_member_probes as f64
+        );
         assert_eq!(cmp["stream_distinct"], 4.0);
         let cmp = crate::accuracy::score_with(
             &gt,

@@ -17,6 +17,7 @@ use crate::harness::engine::Response;
 use crate::harness::series_fidelity::{
     SeriesFidelity, SeriesFidelityTally, SeriesMissingPoints, SeriesValue,
 };
+use crate::settings::{additional_percentiles, settings, Area, SettingValues};
 
 #[derive(Debug, Clone, Deserialize)]
 struct RequestLine {
@@ -51,9 +52,9 @@ impl Lines {
         Ok(Lines {
             path: path.display().to_string(),
             input: Box::new(BufReader::with_capacity(
-                1 << 20,
+                settings().file_buffer_bytes,
                 zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(
-                    FILE_READ_BYTES,
+                    settings().comparison_read_buffer_bytes,
                     file,
                 ))?,
             )),
@@ -78,10 +79,6 @@ impl Lines {
     }
 }
 
-const FILE_READ_BYTES: usize = 16 << 20;
-const BATCH_BYTES: usize = 8 << 20;
-const BATCH_LINES: usize = 1024;
-
 fn request_line(path: &str, text: &str) -> Result<RequestLine> {
     serde_json::from_str(text).with_context(|| format!("parsing a line of {path}"))
 }
@@ -93,7 +90,11 @@ fn read_in_batches<'scope>(
     mut lines: Lines,
     stop: &'scope AtomicBool,
 ) -> Receiver<TextBatch> {
-    let (tx, rx) = mpsc::sync_channel::<TextBatch>(4);
+    let (tx, rx) = mpsc::sync_channel::<TextBatch>(settings().comparison_batches_ahead);
+    let (most_bytes, most_lines) = (
+        settings().comparison_batch_bytes,
+        settings().comparison_batch_lines,
+    );
     scope.spawn(move || {
         let mut batch = Vec::new();
         let mut bytes = 0;
@@ -102,7 +103,7 @@ fn read_in_batches<'scope>(
                 Ok(Some(text)) => {
                     bytes += text.len();
                     batch.push(text);
-                    if bytes >= BATCH_BYTES || batch.len() >= BATCH_LINES {
+                    if bytes >= most_bytes || batch.len() >= most_lines {
                         if tx.send(Ok(std::mem::take(&mut batch))).is_err() {
                             return;
                         }
@@ -187,31 +188,40 @@ pub struct Agreement {
     pub relative_error_p90: Option<f64>,
     pub relative_error_p99: Option<f64>,
     pub relative_error_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub relative_error_additional: BTreeMap<String, f64>,
     pub window_before_data: u64,
 }
 
-const ERROR_PERCENTILE_ACCURACY: f64 = 0.001;
-
-#[derive(Default)]
 struct ErrorDistribution {
+    log_gamma: f64,
     zeros: u64,
     buckets: BTreeMap<i32, u64>,
     count: u64,
     max: Option<f64>,
 }
 
-impl ErrorDistribution {
-    fn log_gamma() -> f64 {
-        ((1.0 + ERROR_PERCENTILE_ACCURACY) / (1.0 - ERROR_PERCENTILE_ACCURACY)).ln()
+impl Default for ErrorDistribution {
+    fn default() -> Self {
+        let accuracy = settings().error_percentile_accuracy;
+        ErrorDistribution {
+            log_gamma: ((1.0 + accuracy) / (1.0 - accuracy)).ln(),
+            zeros: 0,
+            buckets: BTreeMap::new(),
+            count: 0,
+            max: None,
+        }
     }
+}
 
+impl ErrorDistribution {
     fn add(&mut self, error: f64) {
         self.count += 1;
         self.max = Some(self.max.map_or(error, |max| max.max(error)));
         if error == 0.0 {
             self.zeros += 1;
         } else {
-            let index = (error.ln() / Self::log_gamma()).ceil() as i32;
+            let index = (error.ln() / self.log_gamma).ceil() as i32;
             *self.buckets.entry(index).or_default() += 1;
         }
     }
@@ -225,7 +235,7 @@ impl ErrorDistribution {
         if rank < self.zeros {
             return Some(0.0);
         }
-        let log_gamma = Self::log_gamma();
+        let log_gamma = self.log_gamma;
         let mut seen = self.zeros;
         for (index, count) in &self.buckets {
             seen += count;
@@ -273,6 +283,8 @@ impl Tally {
         self.agreement.relative_error_p90 = self.errors.at(0.9);
         self.agreement.relative_error_p99 = self.errors.at(0.99);
         self.agreement.relative_error_max = self.errors.at(1.0);
+        self.agreement.relative_error_additional =
+            additional_percentiles(|fraction| self.errors.at(fraction));
         self.agreement
     }
 }
@@ -548,23 +560,17 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
     })
 }
 
-const LIMIT_WORDS: [&str; 7] = [
-    "-search.max",
-    "maxQueryDuration",
-    "too many",
-    "cannot select more than",
-    "exceeds",
-    "limit",
-    "timeout",
-];
-
 fn failure_kind(line: &RequestLine) -> &'static str {
     let error = line.error.as_deref().unwrap_or_default();
     if line.status.is_none() && error.starts_with("not planned:") {
         "not_planned"
     } else if line.status.is_none() && error.starts_with("not sent:") {
         "not_sent"
-    } else if LIMIT_WORDS.iter().any(|word| error.contains(word)) {
+    } else if settings()
+        .limit_error_texts
+        .iter()
+        .any(|text| error.contains(text))
+    {
         "limit"
     } else if line
         .status
@@ -606,6 +612,8 @@ pub struct ScheduledComparison {
     pub failures: BTreeMap<String, BTreeMap<String, u64>>,
     pub unpaired_requests: u64,
     pub queries_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_settings: Option<SettingValues>,
 }
 
 #[derive(Serialize)]
@@ -784,7 +792,10 @@ fn pair_parts(
 }
 
 fn comparison_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |threads| threads.get())
+    match settings().comparison_threads {
+        0 => std::thread::available_parallelism().map_or(1, |threads| threads.get()),
+        threads => threads,
+    }
 }
 
 pub fn compare_scheduled(
@@ -862,7 +873,7 @@ fn compare_with(
     let lines_name = format!("{name}.compared.jsonl.zst");
     let mut lines_out = zstd::stream::write::Encoder::new(
         BufWriter::new(File::create(out_directory.join(&lines_name))?),
-        3,
+        settings().result_compression_level,
     )?;
     let mut overall = Tally::default();
     let mut clean = Tally::default();
@@ -871,10 +882,11 @@ fn compare_with(
     let mut queries: HashMap<String, QueryTally> = HashMap::new();
     let mut failures: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let stop = AtomicBool::new(false);
-    let (work_tx, work_rx) = mpsc::sync_channel::<(u64, Work)>(2 * workers);
+    let queue = settings().comparison_queue_per_thread * workers;
+    let (work_tx, work_rx) = mpsc::sync_channel::<(u64, Work)>(queue);
     let work_rx = Mutex::new(work_rx);
     type Done = (u64, Result<(RequestLine, RequestLine, Compared)>);
-    let (done_tx, done_rx) = mpsc::sync_channel::<Done>(2 * workers);
+    let (done_tx, done_rx) = mpsc::sync_channel::<Done>(queue);
     let unpaired = std::thread::scope(|scope| -> Result<u64> {
         let stop = &stop;
         let reader: ScopedJoinHandle<'_, Result<u64>> = match candidate {
@@ -1015,6 +1027,7 @@ fn compare_with(
         serde_json::to_string_pretty(&per_query)?,
     )?;
     let comparison = ScheduledComparison {
+        benchmark_settings: Some(settings().values(Area::System)),
         reference: reference.display().to_string(),
         candidate: candidate_name,
         candidate_parts,
@@ -1064,7 +1077,7 @@ mod tests {
             let exact = errors[((errors.len() - 1) as f64 * fraction).round() as usize];
             let estimate = distribution.at(fraction).unwrap();
             assert!(
-                (estimate - exact).abs() <= exact * ERROR_PERCENTILE_ACCURACY,
+                (estimate - exact).abs() <= exact * settings().error_percentile_accuracy,
                 "{fraction}: {estimate} against {exact}"
             );
         }

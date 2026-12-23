@@ -81,6 +81,7 @@ use crate::prometheus_api::query_text_arm::{
 };
 use crate::prometheus_api::remote_write::{PointerMap, RemoteWriteSampleWriter};
 use aqpbm_core::harness::protocol::Protocol;
+use aqpbm_core::settings::{milliseconds, settings};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VictoriaMetricsAddress {
@@ -111,6 +112,7 @@ pub struct VictoriaMetricsServer {
 
 /// A VictoriaMetrics server; see the module docs.
 pub struct VictoriaMetricsEngine {
+    query_parameters: Vec<(String, String)>,
     server: VictoriaMetricsServer,
     http: VictoriaMetricsConnection,
     endpoints: Endpoints,
@@ -130,16 +132,6 @@ static INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 pub const CLUSTER_REFUSES_PLAN_FILES: &str = "an arm with a plan file loads stream aggregation into the server, which a single-node VictoriaMetrics server runs but the cluster's vminsert does not (it has no -streamAggr.config): run it on a single-node server";
 
-const STORED_ROWS_TIMEOUT: Duration = Duration::from_secs(60);
-const STORED_ROWS_SETTLED: Duration = Duration::from_secs(1);
-const STORED_ROWS_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-/// How long to wait for the server to apply a reloaded config.
-const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often a wait polls the server's `/metrics`.
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// The least time a slice reaches the server before its window ends.
-const BEFORE_WINDOW_END_MARGIN_MS: i64 = 100;
 /// How far before a range MetricsQL reads a series for an instant query:
 /// its silence interval (5 min) plus the larger of the range and the step
 /// (5 min by default), where it finds the sample before the range that
@@ -147,10 +139,17 @@ const BEFORE_WINDOW_END_MARGIN_MS: i64 = 100;
 /// plus its longest range after the previous arm's newest sample, so no arm
 /// reads another arm's samples of the same series.
 const PREVIOUS_SAMPLE_LOOKBACK_MS: i64 = 600_000;
-/// The least time between installing an arm and its first data, so the
-/// data starts after the reloaded config's first tick.
-const START_MARGIN_MS: i64 = 2_000;
-const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn default_query_parameters() -> Vec<(String, String)> {
+    vec![("nocache".into(), "1".into())]
+}
+
+fn borrowed(parameters: &[(String, String)]) -> Vec<(&str, &str)> {
+    parameters
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect()
+}
 
 impl VictoriaMetricsEngine {
     /// Connects to the server and reads its version.
@@ -190,6 +189,7 @@ impl VictoriaMetricsEngine {
             .app_version
             .ok_or_else(|| EngineError("the server's /metrics has no vm_app_version".into()))?;
         Ok(VictoriaMetricsEngine {
+            query_parameters: default_query_parameters(),
             description: EngineDescription {
                 id: "victoriametrics".into(),
                 version,
@@ -217,7 +217,7 @@ impl VictoriaMetricsEngine {
         restart_and_wait(
             "VictoriaMetrics",
             Some(command),
-            RESTART_READY_TIMEOUT,
+            Duration::from_secs(settings().restart_ready_timeout_seconds),
             || {
                 self.endpoints
                     .component_metrics_urls
@@ -246,6 +246,7 @@ impl VictoriaMetricsEngine {
         }
         self.restart_after_the_first_install()?;
         let mut installed = VictoriaMetricsQueryTextArm {
+            query_parameters: self.query_parameters.clone(),
             agent: self.http.agent.clone(),
             endpoints: self.endpoints.clone(),
             arm_installed: Arc::clone(&self.arm_installed),
@@ -375,6 +376,7 @@ impl EngineUnderTest for VictoriaMetricsEngine {
         self.restart_after_the_first_install()?;
         // From here on, dropping the arm unloads its config and frees the engine.
         let mut installed = VictoriaMetricsArm {
+            query_parameters: self.query_parameters.clone(),
             http: self.http.clone(),
             cgroup,
             stream_aggregation_config,
@@ -510,7 +512,7 @@ fn data_start_ms(workload: &WorkloadSpec) -> i64 {
 
 /// The offset from data time to wall time: the smallest multiple of
 /// `step_ms` that puts the data start's step boundary (the data start
-/// rounded down to a multiple of `step_ms`) at least [`START_MARGIN_MS`]
+/// rounded down to a multiple of `step_ms`) at least the `victoriametrics_start_margin_ms` setting
 /// after `now_ms`. So the data's first window starts on a tick after the
 /// config's load, even for a data start that is not a window end. Example:
 /// now 1,000,000,500 ms, data from 10,000 ms, step 60,000 ms: 1,000,020,000
@@ -519,7 +521,7 @@ fn data_start_ms(workload: &WorkloadSpec) -> i64 {
 pub fn wall_offset_ms(now_ms: i64, data_start_ms: i64, step_ms: u64) -> i64 {
     let step = step_ms as i64;
     let boundary = data_start_ms.div_euclid(step) * step;
-    let earliest = now_ms + START_MARGIN_MS - boundary;
+    let earliest = now_ms + settings().victoriametrics_start_margin_ms - boundary;
     earliest.div_euclid(step) * step
         + if earliest.rem_euclid(step) == 0 {
             0
@@ -841,6 +843,7 @@ pub fn answer_metric_name(plan: &PlanFile, root: NodeId, query: &MetricsQlQuery)
 
 /// The installed arm: its stream aggregations, queries and wall offset.
 struct VictoriaMetricsArm {
+    query_parameters: Vec<(String, String)>,
     http: VictoriaMetricsConnection,
     cgroup: CgroupSource,
     stream_aggregation_config: PathBuf,
@@ -883,7 +886,8 @@ impl VictoriaMetricsArm {
                 EngineError(format!("writing the stream-aggregation config: {error}"))
             })?;
         self.http.post("/-/reload")?;
-        let deadline = Instant::now() + RELOAD_TIMEOUT;
+        let deadline =
+            Instant::now() + Duration::from_secs(settings().victoriametrics_reload_timeout_seconds);
         loop {
             let metrics = self.metrics()?;
             if metrics.config_reload_errors > before.config_reload_errors {
@@ -899,14 +903,14 @@ impl VictoriaMetricsArm {
                 if aggregations == 0 {
                     // Nothing to see for an empty config: give the reload
                     // its few milliseconds.
-                    std::thread::sleep(POLL_INTERVAL);
+                    std::thread::sleep(milliseconds(settings().victoriametrics_poll_interval_ms));
                 }
                 return Ok(());
             }
             if Instant::now() > deadline {
                 return Err(EngineError("the server did not reload its config".into()));
             }
-            std::thread::sleep(POLL_INTERVAL);
+            std::thread::sleep(milliseconds(settings().victoriametrics_poll_interval_ms));
         }
     }
 
@@ -968,7 +972,7 @@ impl VictoriaMetricsArm {
                 self.flush_counts = (tick, metrics.flushes_by_position);
                 return Ok(());
             }
-            std::thread::sleep(POLL_INTERVAL);
+            std::thread::sleep(milliseconds(settings().victoriametrics_poll_interval_ms));
         }
     }
 }
@@ -997,12 +1001,13 @@ impl InstalledArm for VictoriaMetricsArm {
             for aggregation in &self.aggregations {
                 let width = aggregation.interval_ms as i64;
                 let window_end = (wall_end + width - 1).div_euclid(width) * width;
-                if now >= window_end - BEFORE_WINDOW_END_MARGIN_MS {
+                if now >= window_end - settings().victoriametrics_window_end_margin_ms {
                     return Err(EngineError(format!(
                         "pacing: the slice ending at data time {} ms was sent {} ms before its \
-                         {width} ms window ended, under {BEFORE_WINDOW_END_MARGIN_MS} ms",
+                         {width} ms window ended, under {} ms",
                         slice.end_ms,
-                        window_end - now
+                        window_end - now,
+                        settings().victoriametrics_window_end_margin_ms
                     )));
                 }
             }
@@ -1043,10 +1048,9 @@ impl InstalledArm for VictoriaMetricsArm {
                 continue;
             }
             let asked = Instant::now();
-            let body = self.http.get(
-                "/api/v1/query",
-                &[("query", &query.expr), ("time", &time), ("nocache", "1")],
-            )?;
+            let mut parameters = vec![("query", query.expr.as_str()), ("time", time.as_str())];
+            parameters.extend(borrowed(&self.query_parameters));
+            let body = self.http.get("/api/v1/query", &parameters)?;
             query_wall_ns.insert(query.id.clone(), asked.elapsed().as_nanos() as u64);
             let series = parse_answer(&body, query.metric_name.as_deref())
                 .map_err(|e| EngineError(format!("query {}: {e}", query.id)))?;
@@ -1282,7 +1286,8 @@ impl Endpoints {
         let Some(target) = target else {
             return Ok(None);
         };
-        let deadline = Instant::now() + STORED_ROWS_TIMEOUT;
+        let deadline = Instant::now()
+            + Duration::from_secs(settings().victoriametrics_stored_rows_timeout_seconds);
         let mut settled: Option<(u64, Instant)> = None;
         loop {
             let Some(stored) = self.stored_rows(agent)? else {
@@ -1296,17 +1301,22 @@ impl Endpoints {
                 _ => Some((stored, Instant::now())),
             };
             if stored >= expected
-                || settled.is_some_and(|(_, since)| since.elapsed() >= STORED_ROWS_SETTLED)
+                || settled.is_some_and(|(_, since)| {
+                    since.elapsed()
+                        >= milliseconds(settings().victoriametrics_stored_rows_settled_ms)
+                })
             {
                 return Ok(Some(StoredRowsTarget::starting_at(stored, &inserts)));
             }
             if Instant::now() > deadline {
                 return Err(EngineError(format!(
                     "the storage nodes stored {stored} of the {expected} rows expected within {} s of the last write",
-                    STORED_ROWS_TIMEOUT.as_secs()
+                    Duration::from_secs(settings().victoriametrics_stored_rows_timeout_seconds).as_secs()
                 )));
             }
-            std::thread::sleep(STORED_ROWS_POLL_INTERVAL);
+            std::thread::sleep(milliseconds(
+                settings().victoriametrics_stored_rows_poll_interval_ms,
+            ));
         }
     }
 
@@ -1413,6 +1423,7 @@ impl SeriesRouting {
 }
 
 struct VictoriaMetricsQueryTextArm {
+    query_parameters: Vec<(String, String)>,
     agent: ureq::Agent,
     endpoints: Endpoints,
     arm_installed: Arc<AtomicBool>,
@@ -1591,7 +1602,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
             &self.endpoints.select_base,
             &self.queries,
             at_ms,
-            &[("nocache", "1")],
+            &borrowed(&self.query_parameters),
         )
     }
 
@@ -1601,7 +1612,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
             &self.endpoints.select_base,
             request,
             &[QueryLanguage::MetricsQl, QueryLanguage::PromQl],
-            &[("nocache", "1")],
+            &borrowed(&self.query_parameters),
         )
     }
 
@@ -1610,7 +1621,7 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
             self.agent.clone(),
             self.endpoints.select_base.clone(),
             vec![QueryLanguage::MetricsQl, QueryLanguage::PromQl],
-            vec![("nocache".into(), "1".into())],
+            self.query_parameters.clone(),
         ))
     }
 
@@ -1680,7 +1691,7 @@ impl VictoriaMetricsConnection {
     pub fn new(url: &str, timeout: Duration, idle_connections: usize) -> VictoriaMetricsConnection {
         VictoriaMetricsConnection {
             agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(5))
+                .timeout_connect(Duration::from_secs(settings().connect_timeout_seconds))
                 .max_idle_connections(idle_connections)
                 .max_idle_connections_per_host(idle_connections)
                 .timeout(timeout)
@@ -1763,9 +1774,16 @@ pub struct VictoriaMetricsOptions {
     pub cgroup: ServerCgroupOptions,
     #[arg(
         long,
-        help = "A shell command that restarts the VictoriaMetrics server with its data deleted, e.g. `asapbench system-bench restart systems/victoriametrics.yaml` (a system file with started_by: benchmark gives it from its deployment record), run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm without a plan file can run with warm-up and more than one measured run (engine `victoriametrics`)"
+        help = "A shell command that restarts the VictoriaMetrics server with its data deleted, e.g. `asapbench system-bench restart systems/victoriametrics.yaml` (a system file with started_by: benchmark gives it from its deployment record), run before every install after the first and followed by a wait of up to 120 s (the benchmark setting restart_ready_timeout_seconds) for the server to answer: each run of an arm then starts on an empty server, so an arm without a plan file can run with warm-up and more than one measured run (engine `victoriametrics`)"
     )]
     pub victoriametrics_restart_command: Option<String>,
+    #[arg(
+        long = "victoriametrics-query-parameter",
+        value_parser = super::parse_setting,
+        default_value = "nocache=1",
+        help = "An HTTP parameter sent with every query, as name=value, for example latency_offset=0s (repeatable); giving any replaces the default, which turns the server's rollup result cache off"
+    )]
+    pub victoriametrics_query_parameters: Vec<(String, String)>,
     #[arg(
         long,
         default_value_t = 600,
@@ -1775,7 +1793,7 @@ pub struct VictoriaMetricsOptions {
     #[arg(
         long,
         default_value_t = 1,
-        help = "Write each chunk over this many connections at once; a series always goes over the same one, so its samples stay in time order (arms without a plan file, written without --speed)"
+        help = "Write each chunk over this many connections at once; a series always goes over the same one, so its samples stay in time order (arms without a plan file)"
     )]
     pub write_connections: usize,
 }
@@ -1828,6 +1846,7 @@ pub fn periodic_queries(
     )?;
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
     engine.restart_command = options.victoriametrics_restart_command;
+    engine.query_parameters = options.victoriametrics_query_parameters;
     Ok(Box::new(engine))
 }
 

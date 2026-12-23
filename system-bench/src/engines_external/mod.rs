@@ -41,6 +41,14 @@ pub(crate) fn parse_setting(text: &str) -> Result<(String, String), String> {
     }
 }
 
+pub(crate) fn settings_object(settings: &[(String, String)]) -> serde_json::Value {
+    settings
+        .iter()
+        .map(|(name, value)| (name.clone(), serde_json::Value::from(value.as_str())))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 /// A node's position in the plan file's DAG.
 pub type NodeId = usize;
 

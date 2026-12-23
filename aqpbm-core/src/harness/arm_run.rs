@@ -196,10 +196,11 @@ pub fn run_arm(
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
-    core: usize,
+    core: impl Into<Option<usize>>,
     probe: &mut dyn LoadProbe,
     clocks: &MeasurementClocks,
 ) -> Result<ArmResult, ArmRunError> {
+    let core = core.into();
     protocol.check_run_count()?;
     let data_ms = workload.data_duration_ms();
     if data_ms == 0 {
@@ -444,7 +445,7 @@ fn steps_on_every_install_at_once(
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
-    core: usize,
+    core: Option<usize>,
     probe: &mut dyn LoadProbe,
     clock: &EngineClock,
     server: Option<(&ServerGroup, &mut ServerBaseline)>,
@@ -527,7 +528,7 @@ fn steps_one_install_at_a_time(
     arm: &ArmSpec,
     schedule: &ArmSchedule,
     protocol: &Protocol,
-    core: usize,
+    core: Option<usize>,
     probe: &mut dyn LoadProbe,
     clock: &EngineClock,
     mut server: Option<(&ServerGroup, &mut ServerBaseline)>,

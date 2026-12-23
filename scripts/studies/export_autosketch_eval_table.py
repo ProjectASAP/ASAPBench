@@ -50,12 +50,57 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+import recommend_config  # noqa: E402
+import study_saturation  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
 from recommend_config import (  # noqa: E402
-    DEFAULT_TARGETS, FAMILIES, KIND_FAMILIES, MERGE_INEXACT, cost_of, error_at, grid_point,
+    FAMILIES, KIND_FAMILIES, MERGE_INEXACT, cost_of, default_targets, error_at, grid_point,
     load_merge_curves, load_saturation, nominal_size, num, read_summary)
-from study_saturation import COST_KEYS, COST_PARETO_ALPHA, COST_THETA, load_curves  # noqa: E402
+from study_saturation import load_curves  # noqa: E402
 
-SHARD_COUNTS = [1, 4, 16, 64]
+COST_SHAPE = study_saturation.EXPERIMENT_PARAMETERS
+EXPERIMENT_PARAMETERS = {
+    **recommend_config.EXPERIMENT_PARAMETERS,
+    "shard_counts": Parameter((1, 4, 16, 64), "sketches merged into one, per error of "
+                                              "asap_error_by_m; 1 is the plain sketch"),
+    "boom_chunks": Parameter(20, "equal parts a BOOM series is cut into, one per evaluation"),
+    "curves_first_items": Parameter(1e3, "items at the first point of the accuracy curves; a group "
+                                         "with fewer is refused or left out"),
+    "top_k_min_curve_keys": Parameter(1_000, "--random-manifest: fewest distinct keys of the "
+                                             "top-k curves"),
+    "synthetic_series": Parameter(COST_SHAPE["cost_distinct_keys"].default,
+                                  "--synthetic: series of each metric"),
+    "synthetic_jobs": Parameter(10, "--synthetic: jobs the series are divided into"),
+    "synthetic_zipf_skew": Parameter(COST_SHAPE["cost_zipf_skew"].default,
+                                     "--synthetic: Zipf skew of the keys"),
+    "synthetic_pareto_shape": Parameter(COST_SHAPE["cost_pareto_shape"].default,
+                                        "--synthetic: Pareto shape of the values"),
+    "synthetic_windows": Parameter(("15m", "1h", "6h", "24h"), "--synthetic: lookbacks"),
+    "synthetic_interval_seconds": Parameter(60, "--synthetic: seconds between evaluations"),
+    "synthetic_quantiles": Parameter(("0.5", "0.75", "0.9", "0.95", "0.99"),
+                                     "--synthetic: quantiles asked for"),
+    "synthetic_template_sets": Parameter(("all", "classic", "multigroup"),
+                                         "--synthetic: sets of query templates"),
+    "dashboard_quantiles": Parameter(("0.5", "0.9", "0.99"),
+                                     "--synthetic, template set dashboard: quantiles"),
+    "dashboard_fixed_windows": Parameter(("15m", "1h"), "--synthetic, template set dashboard: "
+                                                        "lookbacks of its fixed panel"),
+    "replica_counts": Parameter((1, 8), "--synthetic: replicas of the template set that read one "
+                                        "metric"),
+    "metric_counts": Parameter((1, 8, 16), "--synthetic: copies of the template set that each read "
+                                           "their own metric"),
+    "replica_windows": Parameter(3, "--synthetic: lookbacks a replica draws"),
+    "replica_quantiles": Parameter(3, "--synthetic: quantiles a replica draws"),
+    "replica_intervals_seconds": Parameter((10, 60, 300), "--synthetic: seconds between "
+                                                          "evaluations a replica draws one of"),
+    "replica_seed": Parameter(7, "--synthetic: seed of those draws", 0),
+    "schema_windows": Parameter(("5m", "15m"),
+                                "--synthetic: lookbacks of the multi-grouping templates"),
+    "flows_rate_multiple": Parameter(2, "--synthetic: records per second of the metric flows, as a "
+                                        "multiple of the metric http's"),
+}
 CAPABILITY = {"cms": "freq", "countsketch": "freq", "topk": "topk",
               "kll": "quantile", "dd": "quantile"}
 
@@ -87,7 +132,7 @@ def config_row(q, family, key, cost_key, curves, curves_big, sat, sat_big, merge
         curve = curves_big[key]
     single, single_flag = error_at(curve, n)
     by_m, m_flags = {}, {}
-    for m in SHARD_COUNTS:
+    for m in SETTINGS.shard_counts:
         if m == 1 or family not in MERGE_INEXACT:
             by_m[str(m)], m_flags[str(m)] = single, single_flag
             continue
@@ -115,7 +160,6 @@ def config_row(q, family, key, cost_key, curves, curves_big, sat, sat_big, merge
     }
 
 
-BOOM_CHUNKS = 20
 STEP_UNIT_SECS = {"S": 1, "T": 60, "H": 3600, "D": 86400}
 
 
@@ -131,21 +175,21 @@ def boom_query(r):
     match = re.search(r"-(\d*)([SDHT])\]$", r["query_id"])
     step = int(match.group(1) or 1) * STEP_UNIT_SECS[match.group(2)]
     rows, variates = num(r["rows_total"]), num(r["K_total"])
-    n = rows / BOOM_CHUNKS
-    span = round(rows / variates / BOOM_CHUNKS * step)
+    n = rows / SETTINGS.boom_chunks
+    span = round(rows / variates / SETTINGS.boom_chunks * step)
     alpha_rank, alpha_memory = num(r["worst_alpha_rank"]), num(r["worst_alpha_memory"])
-    assumptions = [f"N = rows_total / {BOOM_CHUNKS} chunks",
-                   f"lookback = interval = one chunk ({rows / variates / BOOM_CHUNKS:g} "
+    assumptions = [f"N = rows_total / {SETTINGS.boom_chunks} chunks",
+                   f"lookback = interval = one chunk ({rows / variates / SETTINGS.boom_chunks:g} "
                    f"steps of {step} s)"]
     if alpha_rank is None:
         alpha_rank, alpha_memory = math.inf, 0.0
         assumptions.append("no alpha fit: hardest grid alpha for error, easiest for memory")
     q = {"dataset": r["dataset"], "query_id": r["query_id"], "kind": r["kind"],
-         "range": f"chunk_of_{BOOM_CHUNKS}", "range_s": span, "step_s": span,
+         "range": f"chunk_of_{SETTINGS.boom_chunks}", "range_s": span, "step_s": span,
          "theta": None, "K": None, "min_N": n, "max_N": n,
          "alpha_rank": alpha_rank, "alpha_memory": alpha_memory,
          "tail_class": r.get("tail_class", ""), "assumptions": assumptions}
-    for t, default in DEFAULT_TARGETS.items():
+    for t, default in default_targets().items():
         q[t] = default if num(r.get(t)) is None else num(r.get(t))
     return q
 
@@ -209,14 +253,7 @@ def rqe_entry(q, curves, curves_big, sat, sat_big, merge):
 # The data is the cost table's (study_saturation.py --phase optimizer-cost):
 # Zipf θ over C keys, and quantiles on Pareto a, so costs, curves and the
 # evaluation share one dataset.
-SYNTHETIC_SERIES = COST_KEYS
-SYNTHETIC_JOBS = 10
 SYNTHETIC_SAMPLES_PER_SEC = 200
-SYNTHETIC_THETA = COST_THETA
-SYNTHETIC_ALPHA = COST_PARETO_ALPHA
-SYNTHETIC_WINDOWS = "15m,1h,6h,24h"
-SYNTHETIC_INTERVAL = 60
-SYNTHETIC_QUANTILES = ["0.5", "0.75", "0.9", "0.95", "0.99"]
 SYNTHETIC_FAMILIES = {"sum": ["exact-sum"], "rate": ["exact-increase"], "topk": ["topk"],
                       "quantile": ["kll", "dd"], "cardinality": ["hll"]}
 SYNTHETIC_SKETCHES = {**FAMILIES, "hll": ("hyperloglog", "target_hll_rel_err", False)}
@@ -227,28 +264,21 @@ SERIES_LABELS = ["job", "label_0"]  # a classic metric's labels
 # Capabilities an expression-tree leaf can read (no rate); a topk leaf is
 # named topk_by_value.
 LEAF_CAPABILITIES = {"sum", "quantile", "cardinality", "topk"}
-DASHBOARD_QUANTILES = ["0.5", "0.9", "0.99"]
-DASHBOARD_FIXED_WINDOWS = ["15m", "1h"]  # D5
-# Shared replicas: each replica draws windows, quantiles and an interval.
-SHARED_WINDOWS = 3
-SHARED_QUANTILES = 3
-SHARED_INTERVALS = [10, 60, 300]
-SHARED_SEED = 7
 # "classic" is the mixed set (templates 1-6, 8 and 10; 7 and 9 are dropped,
 # see synthetic_queries()); "all" adds the multi-grouping
 # templates below; "multigroup" is the multi-grouping templates alone.
 TEMPLATE_SETS = ["dashboard", "classic", "all", "multigroup"]
-# Workload grid (#777 section 6): for each of SYNTHETIC_TEMPLATE_SETS, the
+# Workload grid (#777 section 6): for each of synthetic_template_sets, the
 # default point, then each scaling dimension alone. One accuracy level, 95% in each family's metric
 # (the runner's p95). `shared` replicas read one metric (the sharing benefit);
 # `metrics` copies of the template set each read their own metric, so RQEs
 # grow as m times the set's (planning time vs. RQEs).
 SYNTHETIC_DEFAULT = {"templates": "all", "shared": 1, "metrics": 1, "target": "p95"}
-SYNTHETIC_GRID = {
-    "shared": [1, 8],
-    "metrics": [1, 8, 16],
-}
-SYNTHETIC_TEMPLATE_SETS = ["all", "classic", "multigroup"]
+
+
+def synthetic_grid():
+    return {"shared": SETTINGS.replica_counts, "metrics": SETTINGS.metric_counts}
+
 
 # Multi-grouping templates (ASAPQuery rqe-optimizer/docs/rqe_optimizer_hydra.md): two
 # metrics with an ordered label schema, each value read at several groupings
@@ -271,12 +301,12 @@ SCHEMAS = {
             {"name": "endpoint", "cardinality": 25, "child_of": "service", "skew": 1.1},
             {"name": "status", "cardinality": 4, "skew": 2.0},
         ],
-        "rate": SYNTHETIC_SERIES * SYNTHETIC_SAMPLES_PER_SEC,
+        "rate": None,
         "values": {
             "user_id": {"zipf": 0.8, "keys": 1_000_000},
             # Each service's latencies scaled by its own factor; one endpoint
             # is 10x slower (the anomaly). Scaling keeps the tail index.
-            "latency": {"pareto": SYNTHETIC_ALPHA, "scaled_by": "service",
+            "latency": {"pareto": COST_SHAPE["cost_pareto_shape"].default, "scaled_by": "service",
                         "anomaly": {"label": "endpoint", "factor": 10}},
         },
     },
@@ -286,7 +316,7 @@ SCHEMAS = {
             {"name": "dst_port", "cardinality": 1000, "skew": 1.2},
             {"name": "proto", "cardinality": 3, "skew": 0.0},
         ],
-        "rate": 2 * SYNTHETIC_SERIES * SYNTHETIC_SAMPLES_PER_SEC,
+        "rate": None,
         "values": {
             # Uniform background sources, plus a DDoS burst: a tail subnet
             # (the least popular, value 999) gets 5% of the traffic from 1e4
@@ -297,10 +327,58 @@ SCHEMAS = {
         },
     },
 }
-SCHEMA_WINDOWS = "5m,15m"
-SCHEMA_MIN_COVERED_N = 1e3
+
+
+def schema_numbers():
+    """(parameter name, the part of SCHEMAS that holds the number, its key, what it is)"""
+    for metric, schema in SCHEMAS.items():
+        for label in schema["labels"]:
+            under = f" under each {label['child_of']}" if "child_of" in label else ""
+            yield (f"{metric}_{label['name']}_count", label, "cardinality",
+                   f"values of the label {label['name']}{under}")
+            yield (f"{metric}_{label['name']}_skew", label, "skew",
+                   f"Zipf skew of the label {label['name']}")
+        for value, shape in schema["values"].items():
+            for key, meaning in (("zipf", "Zipf skew"), ("pareto", "Pareto shape"),
+                                 ("keys", "distinct values")):
+                if key in shape:
+                    yield f"{metric}_{value}_{key}", shape, key, f"{meaning} of {value}"
+    burst = SCHEMAS["flows"]["values"]["src_ip"]["burst"]
+    yield "flows_burst_share", burst, "share", "share of the records in the burst"
+    yield "flows_burst_keys", burst, "keys", "distinct sources of the burst"
+    yield ("http_anomaly_factor", SCHEMAS["http"]["values"]["latency"]["anomaly"], "factor",
+           "times the latency of the slow endpoint is multiplied")
+
+
+EXPERIMENT_PARAMETERS.update(
+    (name, Parameter(part[key], f"--synthetic, metric {name.split('_')[0]}: {meaning}"))
+    for name, part, key, meaning in schema_numbers())
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = """The defaults of --synthetic are the workload of ProjectASAP/ASAPQuery#777, section 6. The Hydra
+accuracy it is compared with was measured on configs/datagen/hydra_http*.yaml and hydra_flows.yaml,
+which have the same label counts and skews."""
+
+
+def set_rates():
+    """The schema metrics' records per second."""
+    http = SETTINGS.synthetic_series * SYNTHETIC_SAMPLES_PER_SEC
+    SCHEMAS["http"]["rate"] = http
+    SCHEMAS["flows"]["rate"] = SETTINGS.flows_rate_multiple * http
+
+
+def use_parameters(changed):
+    named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, changed)
+    for name in vars(recommend_config.SETTINGS):
+        setattr(recommend_config.SETTINGS, name, getattr(SETTINGS, name))
+    for name, part, key, _ in schema_numbers():
+        part[key] = getattr(SETTINGS, name)
+    SCHEMAS["flows"]["values"]["src_ip"]["burst"]["value"] = SETTINGS.flows_dst_subnet_count - 1
+    set_rates()
+
+
+use_parameters({})
 # Set by --samples-per-sec: a schema RQE whose smallest covered group falls
-# below SCHEMA_MIN_COVERED_N is left out (logged) instead of failing.
+# below curves_first_items is left out (logged) instead of failing.
 SKIP_BELOW_CURVES = False
 # Set by --keep-duplicate-queries: every template's copy of a query is an
 # RQE. Otherwise only the strictest copy is, since the engine answers one
@@ -327,9 +405,8 @@ def set_samples_per_sec(rate, skip_below_curves):
     and scales the schema metrics' rates with it; with `skip_below_curves`,
     schema RQEs below the curves' first N are left out."""
     global SYNTHETIC_SAMPLES_PER_SEC, SKIP_BELOW_CURVES
-    for schema in SCHEMAS.values():
-        schema["rate"] = schema["rate"] // SYNTHETIC_SAMPLES_PER_SEC * rate
     SYNTHETIC_SAMPLES_PER_SEC, SKIP_BELOW_CURVES = rate, skip_below_curves
+    set_rates()
 
 
 def all_subsets(metric, names=None):
@@ -429,10 +506,10 @@ def synthetic_plan():
     """Per template set, the default point and every dimension varied alone,
     each a full dict."""
     points = []
-    for templates in SYNTHETIC_TEMPLATE_SETS:
+    for templates in SETTINGS.synthetic_template_sets:
         default = {**SYNTHETIC_DEFAULT, "templates": templates}
         points.append(default)
-        for dim, values in SYNTHETIC_GRID.items():
+        for dim, values in synthetic_grid().items():
             points += [{**default, dim: v} for v in values]
     unique = []
     for p in points:
@@ -465,7 +542,7 @@ def rqe_leaf(rqe, metric, capability, lookback_s, grouping, phi=None, k=None, va
     return {"rqe": leaf}
 
 
-def synthetic_queries(windows=SYNTHETIC_WINDOWS, interval=SYNTHETIC_INTERVAL,
+def synthetic_queries(windows=None, interval=None,
                       templates="dashboard", quantiles=None, dataset=None,
                       range_with_interval=False, seen=None, metric=None, e2e=None):
     """The `synthetic` queries as read_summary-shaped query-ranges, one per RQE.
@@ -490,7 +567,9 @@ def synthetic_queries(windows=SYNTHETIC_WINDOWS, interval=SYNTHETIC_INTERVAL,
     query's RQE expression tree (rqe_leaf()); a rate query has none. Values are
     read from the gauge `data`, increments from the counter `data_total`.
     """
-    rate = SYNTHETIC_SERIES * SYNTHETIC_SAMPLES_PER_SEC  # samples/s over all series
+    windows = windows or ",".join(SETTINGS.synthetic_windows)
+    interval = interval or SETTINGS.synthetic_interval_seconds
+    rate = SETTINGS.synthetic_series * SYNTHETIC_SAMPLES_PER_SEC  # samples/s over all series
     scrape = 1 / SYNTHETIC_SAMPLES_PER_SEC  # an instant query's lookback, in s
     dataset = dataset or "synthetic/" + point_id({"templates": templates, "shared": 1})
     ranges = [(w, WINDOW_SECS[w]) for w in windows.split(",")]
@@ -517,29 +596,30 @@ def synthetic_queries(windows=SYNTHETIC_WINDOWS, interval=SYNTHETIC_INTERVAL,
         seen.add((query_id, rng))
         out.append({
             "dataset": dataset, "query_id": query_id, "kind": kind,
-            "range": rng, "range_s": s, "step_s": t, "theta": SYNTHETIC_THETA, "K": keys,
+            "range": rng, "range_s": s, "step_s": t, "theta": SETTINGS.synthetic_zipf_skew, "K": keys,
             "min_N": rate * s / groups, "max_N": rate * s / groups,
-            "alpha_rank": SYNTHETIC_ALPHA, "alpha_memory": SYNTHETIC_ALPHA, "tail_class": "",
+            "alpha_rank": SETTINGS.synthetic_pareto_shape,
+            "alpha_memory": SETTINGS.synthetic_pareto_shape, "tail_class": "",
             "families": SYNTHETIC_FAMILIES[capability], "capability": capability,
             "stream": stream, "metric": metric or "data", "groups": groups,
             "arrival_rate": rate,
             "assumptions": [],
-            **DEFAULT_TARGETS,
+            **default_targets(),
         })
         return rqe
 
-    C, J = SYNTHETIC_SERIES, SYNTHETIC_JOBS
+    C, J = SETTINGS.synthetic_series, SETTINGS.synthetic_jobs
     gauge = metric or "data"
     counter = f"{gauge}_total"
     if templates == "dashboard":
-        quantiles = quantiles or DASHBOARD_QUANTILES
+        quantiles = quantiles or SETTINGS.dashboard_quantiles
         for rng, s in ranges:
             for q in quantiles:
                 add(f"quantile_over_time_p{q}", "series/dist", "quantile", label(rng), s,
                     interval, C)
         for q in quantiles:
             add(f"quantile_by_job_p{q}", "job/dist", "quantile", "1s", scrape, 1, J)
-        for rng, s in [(w, WINDOW_SECS[w]) for w in DASHBOARD_FIXED_WINDOWS]:
+        for rng, s in [(w, WINDOW_SECS[w]) for w in SETTINGS.dashboard_fixed_windows]:
             if (rng, s) not in ranges:
                 continue
             for q in ["0.99", "0.5"]:  # D5, the same RQEs as D1's
@@ -549,7 +629,7 @@ def synthetic_queries(windows=SYNTHETIC_WINDOWS, interval=SYNTHETIC_INTERVAL,
     if templates == "multigroup":
         return schema_queries(interval, dataset, range_with_interval, seen, metric, e2e)
     assert templates in ("classic", "all"), templates
-    quantiles = quantiles or SYNTHETIC_QUANTILES
+    quantiles = quantiles or SETTINGS.synthetic_quantiles
     add("sum_by_job", "job/value", "sum", "1s", scrape, 1, J, promql=f"sum by (job) ({gauge})",
         grouping=["job"])
     for q in quantiles:
@@ -611,7 +691,7 @@ def strictest_templates():
 
 def schema_queries(interval, dataset, range_with_interval, seen, metric=None, e2e=None):
     """SCHEMA_TEMPLATES as synthetic_queries' query-ranges, over
-    SCHEMA_WINDOWS, repeating every `interval` seconds. A metric's values are
+    schema_windows, repeating every `interval` seconds. A metric's values are
     its streams (`http/user_id`); each RQE names its `grouping` and
     `covers_share`, and carries its metric's schema. With `metric`, the
     schema metrics are named under it (`data_1/http`).
@@ -639,7 +719,7 @@ def schema_queries(interval, dataset, range_with_interval, seen, metric=None, e2
             query_id = f"t{n}_{what}_by_{','.join(grouping)}"
             if metric:
                 query_id = f"{query_id}_{metric}"
-            for w in SCHEMA_WINDOWS.split(","):
+            for w in SETTINGS.schema_windows:
                 s = WINDOW_SECS[w]
                 rng = f"{w}@{interval}s" if range_with_interval else w
                 if (query_id, rng) in seen:
@@ -653,7 +733,7 @@ def schema_queries(interval, dataset, range_with_interval, seen, metric=None, e2
                 # the curves (their first N is 1e3). Below them the runner
                 # can't serve the RQE, so a lower --samples-per-sec leaves it
                 # (and its e2e query) out.
-                if SKIP_BELOW_CURVES and covered_min_n < SCHEMA_MIN_COVERED_N:
+                if SKIP_BELOW_CURVES and covered_min_n < SETTINGS.curves_first_items:
                     # A weaker template's copy might fit, but serving the
                     # query at a weaker target would change the workload.
                     if not KEEP_DUPLICATE_QUERIES and copies > 1:
@@ -665,7 +745,7 @@ def schema_queries(interval, dataset, range_with_interval, seen, metric=None, e2
                           f"group holds {covered_min_n:.0f} items, below the curves' first N",
                           file=sys.stderr)
                     continue
-                assert covered_min_n >= SCHEMA_MIN_COVERED_N, (query_id, rng, covered_min_n)
+                assert covered_min_n >= SETTINGS.curves_first_items, (query_id, rng, covered_min_n)
                 if e2e is not None:
                     query = schema_query(full.replace("/", "_"), value, capability, what,
                                          grouping)
@@ -690,7 +770,7 @@ def schema_queries(interval, dataset, range_with_interval, seen, metric=None, e2
                     "covered_min_N": covered_min_n, "max_covered_share": max_share,
                     "covered_max_N": schema["rate"] * s * max_share,
                     "assumptions": [],
-                    **DEFAULT_TARGETS,
+                    **default_targets(),
                 })
     return out
 
@@ -713,18 +793,20 @@ def asapquery_sql(query, window_secs):
 
 def shared_queries(point, e2e=None):
     """`point["shared"]` replicas of the point's template set on the same streams.
-    Replica i draws SHARED_WINDOWS of the windows, SHARED_QUANTILES of the
-    set's quantiles and an interval from SHARED_INTERVALS (seeded); identical
+    Replica i draws replica_windows of the windows, replica_quantiles of the
+    set's quantiles and an interval from replica_intervals_seconds (seeded); identical
     RQEs across replicas are kept once."""
     dataset = "synthetic/" + point_id(point)
-    windows = SYNTHETIC_WINDOWS.split(",")
-    pool = DASHBOARD_QUANTILES if point["templates"] == "dashboard" else SYNTHETIC_QUANTILES
+    windows = SETTINGS.synthetic_windows
+    pool = (SETTINGS.dashboard_quantiles if point["templates"] == "dashboard"
+            else SETTINGS.synthetic_quantiles)
     seen, out = set(), []
     for i in range(point["shared"]):
-        rng = random.Random(f"{SHARED_SEED}/{i}")
-        picked = rng.sample(windows, min(SHARED_WINDOWS, len(windows)))
-        quantiles = sorted(rng.sample(pool, min(SHARED_QUANTILES, len(pool))), key=float)
-        interval = rng.choice(SHARED_INTERVALS)
+        rng = random.Random(f"{SETTINGS.replica_seed}/{i}")
+        picked = rng.sample(windows, min(SETTINGS.replica_windows, len(windows)))
+        quantiles = sorted(rng.sample(pool, min(SETTINGS.replica_quantiles, len(pool))),
+                           key=float)
+        interval = rng.choice(SETTINGS.replica_intervals_seconds)
         out += synthetic_queries(",".join(sorted(picked, key=WINDOW_SECS.get)), interval,
                                  point["templates"], quantiles, dataset, True, seen, e2e=e2e)
     return out
@@ -790,9 +872,9 @@ def e2e_block(qs, queries):
     `samples_per_sec_per_series`, as its scrape rate.
     Classic queries are PromQL; each classic metric is a gauge (`value` and
     `dist` streams) and a counter `<metric>_total` (`increment` streams), with
-    labels in SCHEMAS' format: `label_0` has SYNTHETIC_SERIES /
-    SYNTHETIC_JOBS values under each `job` (`child_of`), so there are
-    SYNTHETIC_SERIES series. Schema queries are schema_queries()' fields, one
+    labels in SCHEMAS' format: `label_0` has synthetic_series /
+    synthetic_jobs values under each `job` (`child_of`), so there are
+    synthetic_series series. Schema queries are schema_queries()' fields, one
     per distinct query (with every RQE it reads, sorted; one reading several
     has no `expr`, as no single leaf names them); each schema metric
     is a `records` table (`http`, or `data_1_http` under metric `data_1`)
@@ -811,15 +893,15 @@ def e2e_block(qs, queries):
             unique[key] = {**merged, "rqes": sorted(unique[key]["rqes"] + q["rqes"])}
         else:
             unique[key] = q
-    labels = [{"name": "job", "cardinality": SYNTHETIC_JOBS},
-              {"name": "label_0", "cardinality": SYNTHETIC_SERIES // SYNTHETIC_JOBS,
+    labels = [{"name": "job", "cardinality": SETTINGS.synthetic_jobs},
+              {"name": "label_0", "cardinality": SETTINGS.synthetic_series // SETTINGS.synthetic_jobs,
                "child_of": "job"}]
-    keys = {"zipf": SYNTHETIC_THETA, "keys": SYNTHETIC_SERIES}
+    keys = {"zipf": SETTINGS.synthetic_zipf_skew, "keys": SETTINGS.synthetic_series}
     metrics = {}
     for gauge in dict.fromkeys(q["metric"] for q in qs if "schema" not in q):
         common = {"labels": labels, "samples_per_sec_per_series": SYNTHETIC_SAMPLES_PER_SEC}
         metrics[gauge] = {"type": "gauge", **common,
-                          "values": {"value": keys, "dist": {"pareto": SYNTHETIC_ALPHA}}}
+                          "values": {"value": keys, "dist": {"pareto": SETTINGS.synthetic_pareto_shape}}}
         metrics[f"{gauge}_total"] = {"type": "counter", **common,
                                      "values": {"increment": keys}}
     for q in qs:
@@ -835,10 +917,7 @@ def e2e_block(qs, queries):
 # (asap-tools random_workloads.py), and the streams their capabilities read.
 RANDOM_SUPPORT = "common-promql"
 RANDOM_STREAMS = {"sum": "value", "quantile": "dist", "topk_by_value": "value"}
-# The fewest distinct keys the top-k curves measure; a heap over fewer keys
-# is read there, which overstates its error.
-TOPK_MIN_CURVE_KEYS = 1_000
-# DEFAULT_TARGETS' accuracy level (the runner's p95), the only SLA exported.
+# default_targets()' accuracy level (the runner's p95), the only SLA exported.
 RANDOM_ACCURACY_SLA = 0.95
 # The one quantile shape random_workloads.py writes: an avg of per-series
 # quantiles, grouped by the RQE's grouping_labels.
@@ -937,7 +1016,7 @@ def random_manifest_table(manifest, revision, inputs):
             continue
         if rqe["accuracy_sla"] != RANDOM_ACCURACY_SLA:
             raise ValueError(f"{query['id']}: accuracy_sla {rqe['accuracy_sla']}; only "
-                             f"{RANDOM_ACCURACY_SLA} (DEFAULT_TARGETS) is exported")
+                             f"{RANDOM_ACCURACY_SLA} (default_targets()) is exported")
         grouping = rqe["grouping_labels"]
         pooled = rqe.get("pooled", False)
         if pooled and capability not in ("quantile", "topk_by_value"):
@@ -982,18 +1061,19 @@ def random_manifest_table(manifest, revision, inputs):
         # A sketch's accuracy is read off the curves, which start at this N;
         # exact accumulators read none.
         exact = all(family in EXACT_SKETCH for family in families)
-        if not exact and n_items < SCHEMA_MIN_COVERED_N:
+        if not exact and n_items < SETTINGS.curves_first_items:
             print(f"left out {query['id']}: {n_items:g} items per group per window, "
-                  f"below the curves' first N ({SCHEMA_MIN_COVERED_N:g})", file=sys.stderr)
+                  f"below the curves' first N ({SETTINGS.curves_first_items:g})", file=sys.stderr)
             continue
         query_id, keys, assumptions = query["id"], None, []
         if capability == "topk_by_value":
             query_id = f"topk{rqe['k']}_{query_id}"
             keys = labels_cardinality(labels, grouping) if pooled else series // groups
-            if keys < TOPK_MIN_CURVE_KEYS:
+            # A heap over fewer keys is read there, which overstates its error.
+            if keys < SETTINGS.top_k_min_curve_keys:
                 assumptions.append(f"{keys} keys per heap read at the curves' "
-                                   f"{TOPK_MIN_CURVE_KEYS}")
-                keys = TOPK_MIN_CURVE_KEYS
+                                   f"{SETTINGS.top_k_min_curve_keys}")
+                keys = SETTINGS.top_k_min_curve_keys
         kind = "values" if capability == "quantile" else "keys"
         q = {
             "dataset": dataset, "query_id": query_id, "kind": kind,
@@ -1011,7 +1091,7 @@ def random_manifest_table(manifest, revision, inputs):
             "covered_min_N": n_items, "max_covered_share": 1 / groups,
             "covered_max_N": n_items,
             "assumptions": assumptions,
-            **DEFAULT_TARGETS,
+            **default_targets(),
         }
         rqes.append(synthetic_entry(q))
         shared[key] = rqes[-1]["id"]
@@ -1107,7 +1187,7 @@ def build(args):
     return {
         "schema_version": 1,
         "plan": "ProjectASAP/ASAPQuery#777",
-        "shard_counts": SHARD_COUNTS,
+        "shard_counts": list(SETTINGS.shard_counts),
         "inputs": {os.path.basename(os.path.dirname(p)) + "/" + os.path.basename(p): sha256(p)
                    for p in inputs},
         "sketch_bench_revision": args.revision,
@@ -1143,7 +1223,15 @@ def main(argv=None):
                              f"(asap-tools random_workloads.py), its {RANDOM_SUPPORT} queries, "
                              "to --out instead")
     parser.add_argument("--out", required=True)
+    named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
     args = parser.parse_args(argv)
+    changed = dict(args.parameter)
+    for name, known in (("synthetic_windows", WINDOW_SECS), ("schema_windows", WINDOW_SECS),
+                        ("dashboard_fixed_windows", WINDOW_SECS),
+                        ("synthetic_template_sets", TEMPLATE_SETS)):
+        unknown = sorted(set(changed.get(name, ())) - set(known))
+        if unknown:
+            parser.error(f"--parameter {name}: no {', '.join(unknown)}; there is {', '.join(known)}")
     ignored = ["synthetic", "summary", "samples_per_sec", "keep_duplicate_queries",
                "curves", "curves_big", "saturation", "saturation_big", "merge_curves"]
     if args.random_manifest and any(getattr(args, name) not in (None, False)
@@ -1158,6 +1246,7 @@ def main(argv=None):
     global KEEP_DUPLICATE_QUERIES
     KEEP_DUPLICATE_QUERIES = args.keep_duplicate_queries
     try:
+        use_parameters(changed)
         if args.samples_per_sec is not None:
             default = SYNTHETIC_SAMPLES_PER_SEC
             set_samples_per_sec(args.samples_per_sec, True)
@@ -1168,6 +1257,13 @@ def main(argv=None):
         return run(args, parser)
     finally:
         KEEP_DUPLICATE_QUERIES = False
+        use_parameters({})
+
+
+def write_parameters(path):
+    named_parameters.write_used(path, __file__, {
+        "samples_per_sec": SYNTHETIC_SAMPLES_PER_SEC,
+        "keep_duplicate_queries": KEEP_DUPLICATE_QUERIES, **vars(SETTINGS)})
 
 
 def run(args, parser):
@@ -1184,6 +1280,7 @@ def run(args, parser):
         with open(os.path.join(args.out, "plan.tsv"), "w") as f:
             for name, target, result in plan:
                 f.write(f"{name}\t{target}\t{result}\n")
+        write_parameters(os.path.join(args.out, "parameters.json"))
         print(f"Done. {len(tables)} `synthetic` tables and {len(plan)} planned runs in "
               f"{args.out}", file=sys.stderr)
         return 0
@@ -1201,6 +1298,7 @@ def run(args, parser):
     with open(args.out, "w") as f:
         json.dump(table, f, indent=1, sort_keys=True)
         f.write("\n")
+    write_parameters(args.out + ".parameters.json")
     n = sum(len(w["rqes"]) for w in table["workloads"])
     print(f"Done. {n} RQEs in {args.out}", file=sys.stderr)
     return 0

@@ -8,6 +8,7 @@ use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
     InstalledArm, PlanSummary, SampleChunk, SampleWriter, StepReport, WorkloadSpec,
 };
+use aqpbm_core::settings::settings;
 
 use crate::prometheus_api::query_text_arm::{connection_writers, write_chunk, ConnectionWriters};
 use crate::prometheus_api::remote_write::RemoteWriteSampleWriter;
@@ -82,11 +83,9 @@ impl StreamingConfig {
     }
 }
 
-const CONNECTION_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
-
 fn agent(request_timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
+        .timeout_connect(Duration::from_secs(settings().connect_timeout_seconds))
         .timeout(request_timeout)
         .build()
 }
@@ -102,7 +101,10 @@ impl AsapqueryPrecomputeEngine {
         }
         let streaming_config = StreamingConfig::read(&server.streaming_config)?;
         let base = server.url.trim_end_matches('/').to_string();
-        match agent(CONNECTION_CHECK_TIMEOUT).get(&base).call() {
+        match agent(Duration::from_secs(settings().connect_timeout_seconds))
+            .get(&base)
+            .call()
+        {
             Ok(_) | Err(ureq::Error::Status(..)) => {}
             Err(error) => {
                 return Err(EngineError(format!(

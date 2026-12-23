@@ -16,9 +16,9 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sketch_names import current  # noqa: E402
-from study_saturation import COST_KEYS, COST_PARETO_ALPHA, COST_THETA  # noqa: E402
+from study_saturation import SETTINGS as STUDY  # noqa: E402
 from export_autosketch_eval_table import (  # noqa: E402
-    SCHEMA_TEMPLATES, SCHEMAS, SYNTHETIC_DEFAULT, SYNTHETIC_GRID, SYNTHETIC_TEMPLATE_SETS,
+    SCHEMA_TEMPLATES, SCHEMAS, SYNTHETIC_DEFAULT, SETTINGS, synthetic_grid,
     all_subsets, boom_query, e2e_block, group_coverage, grouping_cardinality, label_shares, main,
     metric_queries, queries_per_instance, random_expr, random_manifest_table,
     shared_queries, synthetic_entry, synthetic_plan, synthetic_queries)
@@ -118,7 +118,7 @@ class ExportTest(unittest.TestCase):
         with open(os.path.join(out, "plan.tsv")) as f:
             plan = [line.rstrip("\n").split("\t") for line in f]
         self.assertEqual(len(plan), len(synthetic_plan()))
-        self.assertEqual(len(os.listdir(out)), len({row[0] for row in plan}) + 1)
+        self.assertEqual(len(os.listdir(out)), len({row[0] for row in plan}) + 2)
         default = "synthetic-templatesall-shared1.json"
         self.assertIn([default, "p95", default[:-5] + "-tp95.json"], plan)
         with open(os.path.join(out, "synthetic-templatesall-shared1.json")) as f:
@@ -132,10 +132,10 @@ class ExportTest(unittest.TestCase):
         self.assertNotIn("configs", family)
         self.assertEqual(rqes["sum_by_job/1s"]["label_set"]["groups"], 10)
         top = rqes["topk32_sum_by_label0_sum_over_time/15m"]["families"][0]
-        self.assertEqual((top["grid_param"], top["grid_K"]), (COST_THETA, COST_KEYS))
+        self.assertEqual((top["grid_param"], top["grid_K"]), (STUDY.cost_zipf_skew, STUDY.cost_distinct_keys))
         kll, dd = rqes["quantile_over_time_p0.5/15m"]["families"]
         self.assertEqual((kll["sketch"], kll["grid_param"], kll["grid_K"]),
-                         ("kll-percall", COST_PARETO_ALPHA, None))
+                         ("kll-percall", STUDY.cost_pareto_shape, None))
         self.assertEqual(dd["sketch"], "ddsketch")
         # Every table carries the e2e block; `all` has classic and schema metrics.
         with open(os.path.join(out, default)) as f:
@@ -485,7 +485,7 @@ class SchemaTemplatesTest(unittest.TestCase):
         self.assertIsNone(rqes["t17_distinct_users_by_service,endpoint/15m"]
                           ["covers_share"])
         kll, dd = rqes["t16_p99_latency_by_region,service,endpoint/5m"]["families"]
-        self.assertEqual((kll["grid_param"], kll["grid_K"]), (COST_PARETO_ALPHA, None))
+        self.assertEqual((kll["grid_param"], kll["grid_K"]), (STUDY.cost_pareto_shape, None))
         self.assertEqual(rqes["t11_distinct_src_by_dst_subnet/5m"]["covers_share"], 0.05)
         self.assertEqual((r["covered_groups"], r["min_covered_share"], r["max_covered_share"],
                           r["covered_min_N"], r["covered_max_N"]),
@@ -580,13 +580,13 @@ class SyntheticPlanTest(unittest.TestCase):
     def test_plan_is_the_default_and_each_dimension_alone(self):
         plan = synthetic_plan()
         self.assertEqual(plan[0], SYNTHETIC_DEFAULT)
-        for templates in SYNTHETIC_TEMPLATE_SETS:
+        for templates in SETTINGS.synthetic_template_sets:
             default = {**SYNTHETIC_DEFAULT, "templates": templates}
-            for dim, values in SYNTHETIC_GRID.items():
+            for dim, values in synthetic_grid().items():
                 for v in values:
                     self.assertIn({**default, dim: v}, plan)
-        self.assertEqual(len(plan), len(SYNTHETIC_TEMPLATE_SETS)
-                         * (1 + sum(len(v) - 1 for v in SYNTHETIC_GRID.values())))
+        self.assertEqual(len(plan), len(SETTINGS.synthetic_template_sets)
+                         * (1 + sum(len(v) - 1 for v in synthetic_grid().values())))
 
 
 class DashboardAndSharedTest(unittest.TestCase):

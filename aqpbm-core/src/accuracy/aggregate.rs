@@ -10,6 +10,7 @@ use aqpbm_datagen::{DataGenError, GeneratedTable};
 
 use super::subpopulation::{group_labels, Group};
 use super::{f64_values, GroundTruth};
+use crate::harness::benchmark_external::relative_error;
 
 /// Score key for how many groups one accumulator held. `atomic_costs` reads
 /// it to price memory and merge per group.
@@ -106,13 +107,7 @@ impl GroundTruth for AggregateGT {
                 let &Ok(est) = answer else {
                     return f64::INFINITY;
                 };
-                let exact = truth[g];
-                let abs_err = (est - exact).abs();
-                if exact != 0.0 {
-                    abs_err / exact.abs()
-                } else {
-                    abs_err
-                }
+                relative_error(est, truth[g])
             })
             .collect();
         let worst = errors.iter().copied().fold(0.0, f64::max);
@@ -134,5 +129,21 @@ mod tests {
     fn increase_adds_the_value_before_each_reset() {
         // 5 - 1, plus 4 dropped at the reset to 2.
         assert_eq!(Aggregate::Increase.exact(&[1.0, 4.0, 2.0, 5.0]), 8.0);
+    }
+
+    #[test]
+    fn a_miss_against_a_zero_truth_is_unbounded() {
+        let group: Group = vec!["a".to_string()];
+        let truth = BTreeMap::from([(group.clone(), 0.0)]);
+        let scored = |answer| {
+            AggregateGT {
+                value_column: 0,
+                group_columns: vec![0],
+                aggregate: Aggregate::Sum,
+            }
+            .score(&truth, std::slice::from_ref(&group), &[Ok(answer)])
+        };
+        assert_eq!(scored(1.0)["relative_error"], f64::INFINITY);
+        assert_eq!(scored(0.0)["relative_error"], 0.0);
     }
 }

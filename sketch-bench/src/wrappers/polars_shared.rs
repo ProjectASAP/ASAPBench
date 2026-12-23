@@ -4,6 +4,7 @@
 
 use crate::wrappers::hll::CardinalityValue;
 use ::polars::prelude::*;
+use aqpbm_core::settings::settings;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -202,7 +203,7 @@ impl PolarsColumnItem for String {
     }
 }
 
-/// Polars-backed quantile baseline. The heavy work — one sort plus a 101-point
+/// Polars-backed quantile baseline. The heavy work — one sort plus the
 /// quantile grid — lives in `prepare`, which the runner times separately.
 /// Insert is pure `Vec::push`; per-call `query()` is an array lookup.
 ///
@@ -212,16 +213,14 @@ impl PolarsColumnItem for String {
 /// sets aligned.
 pub struct PolarsQuantileCore<T: PolarsColumnItem = i64> {
     buf: Vec<T>,
-    quantiles: [f64; 101],
-    off_grid: Vec<(f64, f64)>,
+    quantiles: Vec<(f64, f64)>,
 }
 
 impl<T: PolarsColumnItem> Default for PolarsQuantileCore<T> {
     fn default() -> Self {
         Self {
             buf: Vec::new(),
-            quantiles: [0.0; 101],
-            off_grid: Vec::new(),
+            quantiles: Vec::new(),
         }
     }
 }
@@ -235,18 +234,16 @@ impl<T: PolarsColumnItem> PolarsQuantileCore<T> {
         self.finalize_with(&[]);
     }
     pub fn finalize_with(&mut self, fractions: &[f64]) {
-        let off_grid: Vec<f64> = fractions
-            .iter()
-            .copied()
-            .filter(|&p| Self::grid_index(p) as f64 / 100.0 != p)
-            .collect();
+        let mut asked = settings().quantile_grid();
+        asked.extend_from_slice(fractions);
+        asked.sort_by(f64::total_cmp);
+        asked.dedup();
         let series = T::polars_column(&self.buf);
         let df = DataFrame::new(vec![series]).expect("DataFrame::new");
-        let exprs: Vec<Expr> = (0..=100)
-            .map(|i| i as f64 / 100.0)
-            .chain(off_grid.iter().copied())
+        let exprs: Vec<Expr> = asked
+            .iter()
             .enumerate()
-            .map(|(i, p)| {
+            .map(|(i, &p)| {
                 col("v")
                     .quantile(lit(p), QuantileMethod::Linear)
                     .alias(format!("q{i}"))
@@ -265,23 +262,22 @@ impl<T: PolarsColumnItem> PolarsQuantileCore<T> {
                 .expect("cast to f64");
             c.f64().expect("f64 chunked").get(0).unwrap_or(0.0)
         };
-        for (i, quantile) in self.quantiles.iter_mut().enumerate() {
-            *quantile = answer(i);
-        }
-        self.off_grid = off_grid
+        self.quantiles = asked
             .iter()
             .enumerate()
-            .map(|(i, &p)| (p, answer(101 + i)))
+            .map(|(i, &p)| (p, answer(i)))
             .collect();
     }
-    fn grid_index(p: f64) -> usize {
-        (p * 100.0).round().clamp(0.0, 100.0) as usize
-    }
     pub fn query(&self, p: f64) -> f64 {
-        match self.off_grid.iter().find(|(fraction, _)| *fraction == p) {
-            Some(&(_, value)) => value,
-            None => self.quantiles[Self::grid_index(p)],
-        }
+        let after = self
+            .quantiles
+            .partition_point(|&(fraction, _)| fraction < p);
+        let nearest = [after.checked_sub(1), Some(after)]
+            .into_iter()
+            .flatten()
+            .filter_map(|at| self.quantiles.get(at))
+            .min_by(|a, b| (a.0 - p).abs().total_cmp(&(b.0 - p).abs()));
+        nearest.map_or(0.0, |&(_, value)| value)
     }
     pub fn memory_bytes(&self) -> usize {
         self.buf.capacity() * std::mem::size_of::<T>()

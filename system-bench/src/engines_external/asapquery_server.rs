@@ -4,6 +4,7 @@
 //! the query engine's ingest endpoint and to the raw store.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use aqpbm_core::harness::cgroup::CgroupSource;
@@ -15,7 +16,9 @@ use aqpbm_core::harness::engine::{
 };
 use aqpbm_core::harness::protocol::Protocol;
 use aqpbm_core::harness::server_machines::ServerComponent;
+use aqpbm_core::settings::settings;
 
+use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use super::victoriametrics_server::{ServerMetrics, VictoriaMetricsConnection};
 use crate::prometheus_api::query_text_arm::{
@@ -42,9 +45,20 @@ pub struct AsapqueryEngine {
     server: AsapqueryServer,
     agent: ureq::Agent,
     raw_store: VictoriaMetricsConnection,
+    pub version: String,
+    restart_command: Option<String>,
+    installed_once: AtomicBool,
 }
 
 impl AsapqueryEngine {
+    fn answers(&self) -> bool {
+        self.raw_store.force_flush().is_ok()
+            && matches!(
+                self.agent.get(&self.server.query_url).call(),
+                Ok(_) | Err(ureq::Error::Status(..))
+            )
+    }
+
     pub fn new(
         server: AsapqueryServer,
         request_senders: usize,
@@ -52,7 +66,7 @@ impl AsapqueryEngine {
         // Writes go to two endpoints, each over `write_connections`.
         let idle_connections = 2 * server.write_connections + request_senders;
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
+            .timeout_connect(Duration::from_secs(settings().connect_timeout_seconds))
             .max_idle_connections(idle_connections)
             .max_idle_connections_per_host(idle_connections)
             .timeout(server.request_timeout)
@@ -69,6 +83,9 @@ impl AsapqueryEngine {
             server,
             agent,
             raw_store,
+            version: "unreported".into(),
+            restart_command: None,
+            installed_once: AtomicBool::new(false),
         })
     }
 }
@@ -77,7 +94,7 @@ impl EngineUnderTest for AsapqueryEngine {
     fn description(&self) -> EngineDescription {
         EngineDescription {
             id: "asapquery".into(),
-            version: "unreported".into(),
+            version: self.version.clone(),
             version_dirty: false,
             build_profile: "server".into(),
         }
@@ -123,12 +140,29 @@ impl EngineUnderTest for AsapqueryEngine {
                     .into(),
             ));
         }
+        let queries = queries_to_ask(workload, &[QueryLanguage::PromQl])?;
+        if self.installed_once.swap(true, Ordering::SeqCst) {
+            let Some(command) = self.restart_command.as_deref() else {
+                return Err(EngineError(
+                    "ASAPQuery keeps every sample written to it: restart it before the next arm, \
+                     and run this system with --warmup-runs 0 --runs 1, or give \
+                     --asapquery-restart-command"
+                        .into(),
+                ));
+            };
+            restart_and_wait(
+                "ASAPQuery",
+                Some(command),
+                Duration::from_secs(settings().restart_ready_timeout_seconds),
+                || self.answers(),
+            )?;
+        }
         Ok(Box::new(AsapqueryArm {
             agent: self.agent.clone(),
             query_url: self.server.query_url.trim_end_matches('/').to_string(),
             ingest_url: self.server.ingest_url.trim_end_matches('/').to_string(),
             raw_store: self.raw_store.clone(),
-            queries: queries_to_ask(workload, &[QueryLanguage::PromQl])?,
+            queries,
             ingest_writers: connection_writers(self.server.write_connections),
             raw_store_writers: connection_writers(self.server.write_connections),
         }))
@@ -223,6 +257,12 @@ impl InstalledArm for AsapqueryArm {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct AsapqueryOptions {
+    #[arg(
+        long,
+        default_value = "unreported",
+        help = "The server's version, recorded in the result as given, for example a git commit; a system file with started_by: benchmark gives it from its deployment record"
+    )]
+    pub asapquery_version: String,
     /// ASAPQuery's query engine PromQL HTTP interface, e.g.
     /// `http://127.0.0.1:8088` (system `asapquery`).
     #[arg(long)]
@@ -244,6 +284,11 @@ pub struct AsapqueryOptions {
     /// The raw store's control group (cgroup v2) directory (system `asapquery`).
     #[arg(long, requires = "asapquery_query_engine_cgroup_directory")]
     pub asapquery_raw_store_cgroup_directory: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "A shell command that restarts ASAPQuery's query engine and raw store with their data deleted, e.g. `asapbench system-bench restart systems/asapquery.yaml` (a system file with started_by: benchmark gives it from its deployment record), run before every install after the first and followed by a wait of up to 120 s (the benchmark setting restart_ready_timeout_seconds) for both to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (system `asapquery`)"
+    )]
+    pub asapquery_restart_command: Option<String>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,
     #[arg(
@@ -274,9 +319,11 @@ pub fn periodic_queries(
             "system asapquery needs --asapquery-url, --asapquery-ingest-url and --asapquery-raw-store-url"
         );
     };
-    if protocol.warmup_runs + protocol.measured_runs != 1 {
+    if protocol.warmup_runs + protocol.measured_runs != 1
+        && options.asapquery_restart_command.is_none()
+    {
         anyhow::bail!(
-            "system asapquery keeps every sample written to it: run one arm per server start with --warmup-runs 0 --runs 1"
+            "system asapquery keeps every sample written to it: run one arm per server start with --warmup-runs 0 --runs 1, or give --asapquery-restart-command"
         );
     }
     if options.asapquery_query_engine_cgroup_directory.is_some()
@@ -294,7 +341,7 @@ pub fn periodic_queries(
     if options.write_connections == 0 {
         anyhow::bail!("--write-connections must be at least 1");
     }
-    Ok(Box::new(AsapqueryEngine::new(
+    let mut engine = AsapqueryEngine::new(
         AsapqueryServer {
             query_url,
             ingest_url,
@@ -306,5 +353,8 @@ pub fn periodic_queries(
             write_connections: options.write_connections,
         },
         request_senders(matches),
-    )?))
+    )?;
+    engine.version = options.asapquery_version;
+    engine.restart_command = options.asapquery_restart_command;
+    Ok(Box::new(engine))
 }

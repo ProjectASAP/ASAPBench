@@ -3,15 +3,35 @@
 #
 # Runs the four sketch families (hyperloglog, kll, count-min-sketch, count-sketch) from
 # asap_sketchlib across two workloads (zipf, uniform), each at the three
-# configs in grid() below. Each config is run twice: insert throughput,
+# configs in the *_CONFIGS variables below. Each config is run twice: insert throughput,
 # CPU and memory, then query accuracy (asapbench crosses operations with
 # metrics, and insert has no accuracy). Emits one JSONL file per
-# (algorithm, workload) in output/profiles/, plus a combined all.jsonl.
+# (algorithm, workload) in output/profiles/, plus a combined all.jsonl, and
+# the parameters used in parameters.json.
 #
 # Usage:
 #   scripts/studies/run_profiles.sh                              # asapbench from $ASAPBENCH, else PATH
 #   scripts/studies/run_profiles.sh --asapbench <path>         # this asapbench
 #   ALGORITHMS="hyperloglog kll" scripts/studies/run_profiles.sh  # subset of algorithms
+#   SIZE=100000 RUNS=3 scripts/studies/run_profiles.sh            # other parameters
+#
+# Parameters, set as environment variables (default):
+#   ALGORITHMS                 algorithms, space-separated (hyperloglog kll count-min-sketch count-sketch)
+#   HYPERLOGLOG_CONFIGS        configurations, separated by | (lg_k=12|lg_k=14|lg_k=16)
+#   KLL_CONFIGS                (k=50|k=200|k=800)
+#   COUNT_MIN_SKETCH_CONFIGS   (rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192)
+#   COUNT_SKETCH_CONFIGS       (rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192)
+#   RUNS                       measured runs of each configuration (5)
+#   WARMUP                     discarded runs before them (2)
+#   CPU_WARMUP_SECONDS         seconds of CPU load before the first run (10)
+#   PIN_CORE                   core the measuring thread is pinned to (2)
+#   SIZE                       items per run (1000000)
+#   CARDINALITY                distinct keys (100000)
+#   ZIPF_S                     Zipf skew of the zipf workload (1.1)
+#   SEED                       seed of the data (42)
+#   OUT_DIR                    output directory (output/profiles)
+# The defaults are this script's own values.
+# Results made with other values cannot be compared with results made with the defaults.
 #
 # ── Key JSONL fields for analysis ──────────────────────────────
 # Identity:
@@ -63,32 +83,38 @@ if [[ "${1:-}" == "--asapbench" ]]; then
 fi
 command -v "$asapbench" >/dev/null || { echo "no $asapbench on PATH; give --asapbench or set ASAPBENCH" >&2; exit 1; }
 BINARY=$(command -v "$asapbench")
-ALGORITHMS_DEFAULT="hyperloglog kll count-min-sketch count-sketch"
+source "$(dirname "${BASH_SOURCE[0]}")/write_parameters.sh"
 
-# The variant and the three configs each algorithm is profiled at.
+: "${ALGORITHMS:=hyperloglog kll count-min-sketch count-sketch}"
+: "${HYPERLOGLOG_CONFIGS:=lg_k=12|lg_k=14|lg_k=16}"
+: "${KLL_CONFIGS:=k=50|k=200|k=800}"
+: "${COUNT_MIN_SKETCH_CONFIGS:=rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192}"
+: "${COUNT_SKETCH_CONFIGS:=rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192}"
+: "${RUNS:=5}"
+: "${WARMUP:=2}"
+: "${CPU_WARMUP_SECONDS:=10}"
+: "${PIN_CORE:=2}"
+: "${SIZE:=1000000}"
+: "${CARDINALITY:=100000}"
+: "${ZIPF_S:=1.1}"
+: "${SEED:=42}"
+: "${OUT_DIR:=output/profiles}"
+
+# The variant and the configs each algorithm is profiled at.
 grid() {
     case "$1" in
-        hyperloglog)      echo "hyperloglog|lg_k=12|lg_k=14|lg_k=16" ;;
-        kll)              echo "kll-percall|k=50|k=200|k=800" ;;
-        count-min-sketch) echo "count-min-sketch-regularpath-vector2d|rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192" ;;
-        count-sketch)     echo "count-sketch-regularpath-vector2d|rows=5 cols=512|rows=5 cols=2048|rows=5 cols=8192" ;;
+        hyperloglog)      echo "hyperloglog|$HYPERLOGLOG_CONFIGS" ;;
+        kll)              echo "kll-percall|$KLL_CONFIGS" ;;
+        count-min-sketch) echo "count-min-sketch-regularpath-vector2d|$COUNT_MIN_SKETCH_CONFIGS" ;;
+        count-sketch)     echo "count-sketch-regularpath-vector2d|$COUNT_SKETCH_CONFIGS" ;;
         *) echo "unknown algorithm: $1" >&2; exit 1 ;;
     esac
 }
-ALGORITHMS="${ALGORITHMS:-$ALGORITHMS_DEFAULT}"
 
-# ── Tune these ──────────────────────────────────────────────────
-RUNS=5
-WARMUP=2
-PIN_CORE="${PIN_CORE:-2}"
-SIZE=1000000
-CARDINALITY=100000
-ZIPF_S=1.1
-SEED=42
-# ────────────────────────────────────────────────────────────────
-
-OUT_DIR=output/profiles
 mkdir -p "$OUT_DIR"
+write_parameters ALGORITHMS HYPERLOGLOG_CONFIGS KLL_CONFIGS \
+    COUNT_MIN_SKETCH_CONFIGS COUNT_SKETCH_CONFIGS RUNS WARMUP CPU_WARMUP_SECONDS PIN_CORE SIZE \
+    CARDINALITY ZIPF_S SEED > "$OUT_DIR/parameters.json"
 
 # Truncate existing output files so reruns don't append duplicates
 # (the CLI opens with O_APPEND; clean slate on each script run).
@@ -113,6 +139,7 @@ bench() {
             --variant  "$variant" --library asap_sketchlib --config "$config" \
             --runs      "$RUNS" \
             --warmup-runs "$WARMUP" \
+            --cpu-warmup-seconds "$CPU_WARMUP_SECONDS" \
             --core      "$PIN_CORE" \
             --operations insert --metrics throughput,cpu,memory \
             --output    "$OUT_DIR/${algorithm}_${label}.jsonl" \

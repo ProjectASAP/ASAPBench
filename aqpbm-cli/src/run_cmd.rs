@@ -36,7 +36,7 @@ use crate::system_start::{
 #[derive(Parser, Debug)]
 pub struct RunArgs {
     #[arg(
-        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: series_missing_points (drop-series or drop-points: the --series-missing-points of periodic-report and compare-scheduled); speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds, visibility_probe_interval_ms, visibility_timeout_ms: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
+        help = "The comparison file, YAML: name, measurement (one-shot-queries, periodic-queries or write-throughput), workloads, arms (system, arm, options, query_variant, queries, runs, plan), repetition (runs, warmup_runs, cold_first_run), truth, baselines, table_files_directory, duckdb_program, data_root, max_core_busy, placeholders, cpus, cpu_frequency_governor, core (periodic queries: the --core of periodic-queries), benchmark_settings (the benchmark's own settings by name, those of --benchmark-setting, which overrides them), speed, schedule, load, cpu_and_memory_sample_interval_ms (each measurement's --cpu-and-memory-sample-interval-ms: the system's CPU and memory sampled this often, the summaries written to cpu-and-memory-over-time.csv); periodic queries: series_missing_points (drop-series or drop-points: the --series-missing-points of periodic-report and compare-scheduled); speed runs the workloads' time this many times faster (periodic-queries --speed), and a comparison whose workloads have a schedule has a schedule block (written_through, written_through_lag_ms, senders, idle_check_interval_ms, samples_per_write, harness_late_limit_ms, flush_each_write, write_batch_samples, write_flush_interval_ms, network_interface: the flags of periodic-queries; query_data_age_bounds_ms: that of compare-scheduled; schedule: {} takes their defaults): run prepares the workloads' data files, describes each schedule into schedules/, runs every arm once and compares each arm's answers with the truth arm's into scheduled-comparisons/; write throughput: load (writers, max_event_time_lead_ms, samples_per_request, target_samples_per_second, warmup_seconds, measure_seconds, stop_grace_seconds, visibility_probe_interval_ms, visibility_timeout_ms: the flags of write-throughput), each run one measurement on a freshly started system; an arm's system is a system file (YAML), a system's name, or asapplanner-in-process (periodic queries planned and run in this process with ASAPPlanner, in an asapbench built with --features planeval), and an arm is named <system's adapter or name>/<arm>; an arm of periodic queries may say where its plan comes from: plan: {source: none (the query text), file (file: a plan file per workload, or for a system started with its plan a directory of plan files) or command (command: a command that writes {plan_file}, run once per workload before any arm runs), substitutions_allowed}, with {workload}, {workload_file}, {workload_directory}, {plan_file}, {run_directory}, {install_directory} and the names under placeholders replaced; a system whose system file has {plan_file} in its settings starts with the plan instead, once per workload, and one with {data_start_ms} in its flags or settings starts with the time, in milliseconds, at which the workload's data starts; relative paths in it are relative to the current directory"
     )]
     pub comparison: PathBuf,
     #[arg(
@@ -122,6 +122,18 @@ pub struct Comparison {
     pub cpu_and_memory_sample_interval_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_missing_points: Option<SeriesMissingPoints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub benchmark_settings: BTreeMap<String, Value>,
+}
+
+fn setting_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().map(setting_text).collect::<Vec<_>>().join(","),
+        value => value.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -341,6 +353,18 @@ pub fn read_comparison(args: &RunArgs) -> Result<Comparison> {
             arm.system = file.display().to_string();
         }
     }
+    for (name, text) in aqpbm_core::settings::chosen() {
+        comparison
+            .benchmark_settings
+            .insert(name, Value::String(text));
+    }
+    let settings = comparison
+        .benchmark_settings
+        .iter()
+        .map(|(name, value)| (name.clone(), setting_text(value)))
+        .collect();
+    aqpbm_core::settings::choose(&settings)
+        .map_err(|error| anyhow!("{}: {error}", path.display()))?;
     check_comparison(&comparison)?;
     if !args.only.is_empty() {
         let names: Vec<String> = comparison.arms.iter().map(Arm::name).collect();
@@ -445,12 +469,12 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
     use Measurement::{
         OneShotQueries as OneShot, PeriodicQueries as Periodic, WriteThroughput as Write,
     };
-    let fields: [(&str, bool, &[Measurement]); 13] = [
+    let fields: [(&str, bool, &[Measurement]); 14] = [
         ("baselines", !comparison.baselines.is_empty(), &[OneShot]),
         (
             "cpu_frequency_governor",
             comparison.cpu_frequency_governor.is_some(),
-            &[OneShot, Write],
+            &[OneShot, Periodic, Write],
         ),
         (
             "repetition.cold_first_run",
@@ -473,6 +497,7 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
             comparison.repetition.warmup_runs.is_some(),
             &[Periodic],
         ),
+        ("core", comparison.core.is_some(), &[Periodic]),
         ("speed", comparison.speed.is_some(), &[Periodic]),
         ("schedule", comparison.schedule.is_some(), &[Periodic]),
         (
@@ -1677,14 +1702,14 @@ fn make_plans(run: &Path, comparison: &Comparison, workloads: &[WorkloadSpec]) -
                 PlanSource::File => {
                     let text = plan.file.as_deref().unwrap_or_default();
                     let path = std::path::absolute(replace_placeholders(text, &values)?)?;
-                    if !path.is_file() {
+                    if !path.is_file() && !(path.is_dir() && arm.takes_plan_at_start()) {
                         bail!(
                             "arm {}: plan.file {text} is {}, and there is no such file",
                             arm.name(),
                             path.display()
                         );
                     }
-                    std::fs::copy(&path, &plan_file).with_context(|| {
+                    copy_plan(&path, &plan_file).with_context(|| {
                         format!("copying {} to {}", path.display(), plan_file.display())
                     })?;
                     None
@@ -1698,7 +1723,11 @@ fn make_plans(run: &Path, comparison: &Comparison, workloads: &[WorkloadSpec]) -
                 None => eprintln!("{} {}: plan", workload.name, arm.arm),
                 Some(reason) => {
                     eprintln!("{} {}: no plan ({reason})", workload.name, arm.arm);
-                    let _ = std::fs::remove_file(&plan_file);
+                    let _ = if plan_file.is_dir() {
+                        std::fs::remove_dir_all(&plan_file)
+                    } else {
+                        std::fs::remove_file(&plan_file)
+                    };
                     write_new_json(&no_plan, &NoPlanRecord { reason })?;
                 }
             }
@@ -1742,6 +1771,18 @@ fn placeholder_values<'a>(
     values
 }
 
+fn copy_plan(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_file() {
+        return std::fs::copy(from, to).map(|_| ());
+    }
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        copy_plan(&entry.path(), &to.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
 fn plan_by_command(
     run: &Path,
     arm: &Arm,
@@ -1771,7 +1812,11 @@ fn plan_by_command(
         Ok(status) => status,
         Err(error) => return Ok(Some(format!("running {}: {error}", words[0]))),
     };
-    let written = std::fs::metadata(plan_file).is_ok_and(|file| file.len() > 0);
+    let written = if plan_file.is_dir() {
+        arm.takes_plan_at_start() && std::fs::read_dir(plan_file)?.next().is_some()
+    } else {
+        std::fs::metadata(plan_file).is_ok_and(|file| file.len() > 0)
+    };
     if status.success() && written {
         return Ok(None);
     }
@@ -1802,7 +1847,7 @@ fn start_plan(run: &Path, arm: &Arm, workload: &str) -> Result<StartPlan> {
     }
     let directory = plans_directory(run, arm);
     let plan_file = directory.join(format!("{workload}.plan.json"));
-    if plan_file.is_file() {
+    if plan_file.exists() {
         return Ok(StartPlan::Plan(plan_file));
     }
     let no_plan = directory.join(format!("{workload}.no-plan.json"));
@@ -1880,6 +1925,12 @@ fn run_periodic_arms(
                 arm.runs.unwrap_or(comparison.repetition.runs).to_string(),
             ];
             step.extend(common_periodic_flags(comparison, args));
+            if let Some(core) = &comparison.core {
+                step.extend(["--core".to_string(), setting_text(core)]);
+            }
+            if let Some(governor) = &comparison.cpu_frequency_governor {
+                step.extend(["--cpu-frequency-governor".to_string(), governor.clone()]);
+            }
             step.extend(speed_and_schedule_flags(comparison));
             step.extend(sample_interval_flags(comparison));
             let measurement = registry::find::<PeriodicQueries>(arm.adapter())
@@ -1966,6 +2017,11 @@ fn run_in_process(
         arm.runs.unwrap_or(comparison.repetition.runs).to_string(),
     ];
     step.extend(common_periodic_flags(comparison, args));
+    if let Some(core) = comparison.core.as_ref().map(setting_text) {
+        if core != "none" {
+            step.extend(["--core".to_string(), core]);
+        }
+    }
     step.extend(option_arguments(
         IN_PROCESS_SYSTEM,
         &in_process_options(),
@@ -1974,8 +2030,11 @@ fn run_in_process(
     )?);
     append_command_line(run, &step_command_line(&step))?;
     let parsed = parse_step::<InProcessStep>(&step)?;
-    system_bench::planeval::plan_in_process::plan_in_process(parsed.args)
-        .with_context(|| format!("arm {} on workload {}", arm.name(), workload.name))?;
+    crate::benchmark_external_cmd::holding_governor(
+        comparison.cpu_frequency_governor.as_deref(),
+        || system_bench::planeval::plan_in_process::plan_in_process(parsed.args),
+    )
+    .with_context(|| format!("arm {} on workload {}", arm.name(), workload.name))?;
     println!("{}", output.display());
     Ok(())
 }
@@ -2000,6 +2059,13 @@ fn step_command_line(step: &[String]) -> Vec<String> {
         .into_iter()
         .map(String::from)
         .chain(step.iter().cloned())
+        .chain(
+            aqpbm_core::settings::chosen()
+                .into_iter()
+                .flat_map(|(name, value)| {
+                    ["--benchmark-setting".to_string(), format!("{name}={value}")]
+                }),
+        )
         .collect()
 }
 
@@ -2381,3 +2447,21 @@ fn give_back_to_sudo_user(run: &Path, created: &[PathBuf], comparison: &Comparis
 
 #[cfg(not(unix))]
 fn give_back_to_sudo_user(_run: &Path, _created: &[PathBuf], _comparison: &Comparison) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_that_is_a_directory_is_copied_with_every_file() {
+        let root = std::env::temp_dir().join(format!("asapbench-copy-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("plan/more")).unwrap();
+        std::fs::write(root.join("plan/a.yaml"), "a").unwrap();
+        std::fs::write(root.join("plan/more/b.yaml"), "b").unwrap();
+        copy_plan(&root.join("plan"), &root.join("copy")).unwrap();
+        assert_eq!(std::fs::read(root.join("copy/a.yaml")).unwrap(), b"a");
+        assert_eq!(std::fs::read(root.join("copy/more/b.yaml")).unwrap(), b"b");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

@@ -99,6 +99,7 @@ fn result(
             version_dirty: false,
             build_profile: String::new(),
         },
+        benchmark_settings: None,
         harness_version: None,
         machine: None,
         workload: "clickbench".into(),

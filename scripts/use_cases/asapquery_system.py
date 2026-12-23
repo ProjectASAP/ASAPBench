@@ -12,6 +12,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 NAME = "ASAPQuery"
 PLANNED_FILES = ("inference_config.yaml", "streaming_config.yaml")
+SINGLE_EVALUATION_INTERVAL_MS = 60_000
+MINIMUM_INTERVAL_MS = 1000
+AGGREGATE_CLEANUP = "read_based"
 DESTINATION = re.compile(r"query='(.*)' destination=(\w+)")
 
 
@@ -19,11 +22,34 @@ def promql_text(entry):
     return next((t["text"] for t in entry["query"]["texts"] if t["language"] == "PromQl"), None)
 
 
-def repeat_interval_ms(evaluation_times_ms):
+def add_arguments(parser):
+    """What ASAPQuery's planner is asked for."""
+    parser.add_argument("--asapquery-accuracy-sla", type=float, default=0.95,
+                        help="the accuracy each query asks ASAPQuery's planner for; default 0.95")
+    parser.add_argument("--asapquery-latency-sla-ms", type=int, default=1000,
+                        help="the latency, in ms, each query asks ASAPQuery's planner for; default 1000")
+    parser.add_argument("--asapquery-aggregate-cleanup", default=AGGREGATE_CLEANUP, metavar="POLICY",
+                        help="aggregate_cleanup policy in ASAPQuery's planner input: when its query engine drops the "
+                             f"sketches it holds; default {AGGREGATE_CLEANUP}")
+    parser.add_argument("--asapquery-single-evaluation-interval-ms", type=int, default=SINGLE_EVALUATION_INTERVAL_MS,
+                        help="the repeat interval, in ms, ASAPQuery's planner is given for a query evaluated once; "
+                             f"default {SINGLE_EVALUATION_INTERVAL_MS}")
+    parser.add_argument("--asapquery-minimum-interval-ms", type=int, default=MINIMUM_INTERVAL_MS,
+                        help="the shortest repeat interval, in ms, ASAPQuery's planner is given; "
+                             f"default {MINIMUM_INTERVAL_MS}")
+
+
+def settings_of(args):
+    return {name: getattr(args, name) for name in (
+        "asapquery_accuracy_sla", "asapquery_latency_sla_ms", "asapquery_aggregate_cleanup",
+        "asapquery_single_evaluation_interval_ms", "asapquery_minimum_interval_ms")}
+
+
+def repeat_interval_ms(evaluation_times_ms, single=SINGLE_EVALUATION_INTERVAL_MS, minimum=MINIMUM_INTERVAL_MS):
     """The median gap between a query's evaluations; ASAPQuery's planner takes one repeat interval per query."""
     times = sorted(set(evaluation_times_ms))
     gaps = [b - a for a, b in zip(times, times[1:])]
-    return max(1000, int(statistics.median(gaps))) if gaps else 60_000
+    return max(minimum, int(statistics.median(gaps))) if gaps else single
 
 
 def metric_labels(prepared):
@@ -38,14 +64,14 @@ def metric_labels(prepared):
     return {metric: sorted(names) for metric, names in sorted(labels.items())}
 
 
-def controller_config(queries, labels, accuracy_sla, latency_sla_ms):
+def controller_config(queries, labels, accuracy_sla, latency_sla_ms, aggregate_cleanup=AGGREGATE_CLEANUP):
     """ASAPQuery's planner input: each query in a group of its own, with its repeat interval."""
     return {"query_groups": [{"id": number, "queries": [text], "repetition_delay_ms": interval,
                               "controller_options": {"accuracy_sla": accuracy_sla,
                                                      "latency_sla_ms": latency_sla_ms}}
                              for number, (_, text, interval) in enumerate(queries, start=1)],
             "metrics": [{"metric": metric, "labels": names} for metric, names in labels.items()],
-            "aggregate_cleanup": {"policy": "read_based"}}
+            "aggregate_cleanup": {"policy": aggregate_cleanup}}
 
 
 def run_planner(args, config, out):
@@ -69,21 +95,24 @@ def planned_query_texts(out):
         return [q["query"] for q in (yaml.safe_load(f) or {}).get("queries") or []]
 
 
-def plan(args, described, prepared, workdir):
+def plan(args, described, labels, root):
     """Plans each query alone, then every query the planner accepted alone together. Returns the planned directory
     and, per query id, what ASAPQuery's planner did: `planned` (it wrote a query config), `no config` (it ran but
     wrote none, so the query engine forwards the query) or the planner's error (forwarded too)."""
-    root = os.path.join(workdir, "asapquery-planning")
     shutil.rmtree(root, ignore_errors=True)
-    labels = metric_labels(prepared)
-    queries = [(entry["id"], promql_text(entry), repeat_interval_ms(entry["evaluation_times_ms"]))
+    queries = [(entry["id"], promql_text(entry),
+                repeat_interval_ms(entry["evaluation_times_ms"], args.asapquery_single_evaluation_interval_ms,
+                                   args.asapquery_minimum_interval_ms))
                for entry in described["queries"] if promql_text(entry) is not None]
+
+    def planned(members, name):
+        return run_planner(args, controller_config(members, labels, args.asapquery_accuracy_sla,
+                                                   args.asapquery_latency_sla_ms, args.asapquery_aggregate_cleanup),
+                           os.path.join(root, name))
 
     def probe(item):
         number, query = item
-        out, error = run_planner(args, controller_config([query], labels, args.asapquery_accuracy_sla,
-                                                         args.asapquery_latency_sla_ms),
-                                 os.path.join(root, f"q{number}"))
+        out, error = planned([query], f"q{number}")
         if error:
             return query[0], error
         return query[0], "planned" if planned_query_texts(out) else "no config"
@@ -91,9 +120,7 @@ def plan(args, described, prepared, workdir):
     with ThreadPoolExecutor(max_workers=args.probe_parallel) as pool:
         outcome = dict(pool.map(probe, enumerate(queries)))
     accepted = [query for query in queries if outcome[query[0]] in ("planned", "no config")]
-    out, error = run_planner(args, controller_config(accepted, labels, args.asapquery_accuracy_sla,
-                                                     args.asapquery_latency_sla_ms),
-                             os.path.join(root, "together"))
+    out, error = planned(accepted, "together")
     if error:
         raise RuntimeError(f"ASAPQuery's planner refused the queries it accepted one by one: {error}")
     return out, outcome
@@ -113,8 +140,8 @@ def destinations(log_directory, described):
     return {entry["id"]: by_text.get(promql_text(entry), {}) for entry in described["queries"]}
 
 
-def check_tools(parser):
-    if not shutil.which("zstd"):
+def check_tools(parser, reads_prepared_data=True):
+    if reads_prepared_data and not shutil.which("zstd"):
         parser.error("ASAPQuery's planner needs the metrics' label names, read from the prepared data with zstd")
     try:
         import yaml  # noqa: F401

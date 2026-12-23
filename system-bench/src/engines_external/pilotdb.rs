@@ -29,6 +29,8 @@ pub struct PilotDbOnDuckDb {
     pub failure_probability: f64,
     pub threads: Option<u32>,
     pub scratch_directory: PathBuf,
+    pub settings: Vec<(String, String)>,
+    pub pilot_sample_rate_percent: f64,
 }
 
 pub struct PilotDbEngine {
@@ -139,10 +141,12 @@ impl PilotDbEngine {
         let scratch = self.scratch_directory()?;
         let relative_error = self.setup.relative_error.to_string();
         let failure_probability = self.setup.failure_probability.to_string();
-        let threads = self
-            .setup
-            .threads
-            .map_or_else(String::new, |threads| threads.to_string());
+        let mut config = super::settings_object(&self.setup.settings);
+        if let Some(threads) = self.setup.threads {
+            config["threads"] = threads.into();
+        }
+        let config = config.to_string();
+        let pilot_sample_rate_percent = self.setup.pilot_sample_rate_percent.to_string();
         let process = KeptProcess::start(
             "PilotDB",
             Command::new(&self.setup.python)
@@ -153,7 +157,8 @@ impl PilotDbEngine {
                     self.database(),
                     &relative_error,
                     &failure_probability,
-                    &threads,
+                    &config,
+                    &pilot_sample_rate_percent,
                 ])
                 .arg(&scratch.0)
                 .current_dir(&scratch.0),
@@ -277,6 +282,8 @@ impl OneShotQueryEngine for PilotDbEngine {
             "relative_error": self.setup.relative_error,
             "failure_probability": self.setup.failure_probability,
             "threads": self.setup.threads,
+            "settings": super::settings_object(&self.setup.settings),
+            "pilot_sample_rate_percent": self.setup.pilot_sample_rate_percent,
         })
     }
 
@@ -346,6 +353,17 @@ pub struct PilotDbOptions {
         help = "The probability PilotDB allows that an answer misses the relative error target, as a fraction: 0.05 is 5%"
     )]
     pub pilotdb_failure_probability: f64,
+    #[arg(
+        long,
+        help = "The directory PilotDB's working files go to; omitted: the system's directory for temporary files"
+    )]
+    pub pilotdb_scratch_directory: Option<PathBuf>,
+    #[arg(
+        long,
+        default_value_t = 0.05,
+        help = "The rate, in percent, at which the installed PilotDB takes its pilot sample, recorded as the sample rate of an answer that came from the pilot sample alone; PilotDB fixes it in its own code, so this describes it and does not change it"
+    )]
+    pub pilotdb_pilot_sample_rate_percent: f64,
 }
 
 pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn OneShotQueryEngine>> {
@@ -356,6 +374,10 @@ pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn On
         relative_error: options.pilotdb_relative_error,
         failure_probability: options.pilotdb_failure_probability,
         threads: options.database.duckdb_threads,
-        scratch_directory: std::env::temp_dir(),
+        scratch_directory: options
+            .pilotdb_scratch_directory
+            .unwrap_or_else(std::env::temp_dir),
+        settings: options.database.duckdb_settings,
+        pilot_sample_rate_percent: options.pilotdb_pilot_sample_rate_percent,
     })?))
 }

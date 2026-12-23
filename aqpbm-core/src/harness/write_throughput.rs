@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
@@ -22,9 +22,11 @@ use crate::harness::machine::MachineDescription;
 use crate::harness::protocol::{
     processes_memory, CpuClock, MeasurementClocks, OsCpuClock, ProcessesMemory, ProtocolError,
 };
+use crate::settings::{additional_percentiles, settings, Area, SettingValues};
 
-const BATCHES_AHEAD: usize = 8;
-const LONGEST_SLEEP: Duration = Duration::from_millis(20);
+fn longest_sleep() -> Duration {
+    Duration::from_millis(settings().write_longest_sleep_ms)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +70,8 @@ pub struct VisibilityDelays {
     pub delay_ms_p95: Option<f64>,
     pub delay_ms_p99: Option<f64>,
     pub delay_ms_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delay_ms_additional: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +80,8 @@ pub struct WriteThroughputResult {
     pub engine: EngineDescription,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_settings: Option<SettingValues>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineDescription>,
     pub workload: String,
@@ -243,7 +249,7 @@ impl Shared {
         {
             guard = self
                 .event_time_changed
-                .wait_timeout(guard, LONGEST_SLEEP)
+                .wait_timeout(guard, longest_sleep())
                 .unwrap()
                 .0;
         }
@@ -284,7 +290,7 @@ impl Shared {
             }
             acknowledged = self
                 .acknowledged_advanced
-                .wait_timeout(acknowledged, LONGEST_SLEEP)
+                .wait_timeout(acknowledged, longest_sleep())
                 .unwrap()
                 .0;
         }
@@ -421,13 +427,13 @@ fn sleep_until(due: Instant, shared: &Shared) {
         if now >= due || shared.stopped() {
             return;
         }
-        std::thread::sleep((due - now).min(LONGEST_SLEEP));
+        std::thread::sleep((due - now).min(longest_sleep()));
     }
 }
 
 fn sleep_until_stopped(shared: &Shared) {
     while !shared.stopped() {
-        std::thread::sleep(LONGEST_SLEEP);
+        std::thread::sleep(longest_sleep());
     }
 }
 
@@ -436,7 +442,7 @@ fn next_batch(batches: &Receiver<Vec<Sample>>, shared: &Shared) -> Option<Vec<Sa
         if shared.stopped() {
             return None;
         }
-        match batches.recv_timeout(LONGEST_SLEEP) {
+        match batches.recv_timeout(longest_sleep()) {
             Ok(batch) => return Some(batch),
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
@@ -588,7 +594,7 @@ fn probe_once(
         }
         let next = sent_at + Duration::from_millis(probe.interval_ms);
         while Instant::now() < next && !shared.failed() {
-            std::thread::sleep((next - Instant::now()).min(LONGEST_SLEEP));
+            std::thread::sleep((next - Instant::now()).min(longest_sleep()));
         }
     }
 }
@@ -647,6 +653,7 @@ fn visibility_delays(query: String, probes: Vec<ProbeOutcome>) -> VisibilityDela
         delay_ms_p95: at(0.95),
         delay_ms_p99: at(0.99),
         delay_ms_max: at(1.0),
+        delay_ms_additional: additional_percentiles(at),
         query,
         probes,
     }
@@ -667,6 +674,12 @@ pub fn run_write_throughput(
         return Err(WriteThroughputError::Load(format!(
             "engine {} runs in the harness process, so its CPU cannot be told apart from the writers'",
             description.id
+        )));
+    }
+    if !workload.metrics.is_empty() {
+        return Err(WriteThroughputError::Load(format!(
+            "workload {} has metrics, which a write-throughput measurement does not write: give its series as data",
+            workload.name
         )));
     }
     if workload.data.is_empty() {
@@ -755,7 +768,7 @@ pub fn run_write_throughput(
         let samples_per_second = load
             .target_samples_per_second
             .map(|rate| rate * slice.len() as f64 / series.count as f64);
-        let (sender, receiver) = sync_channel(BATCHES_AHEAD);
+        let (sender, receiver) = sync_channel(settings().write_batches_ahead);
         let generator_series = Arc::clone(&series);
         let samples_per_request = load.samples_per_request;
         spawn_watched(
@@ -897,6 +910,7 @@ pub fn run_write_throughput(
     Ok(WriteThroughputResult {
         engine: description,
         harness_version: None,
+        benchmark_settings: Some(settings().values(Area::System)),
         machine: None,
         workload: workload.name.clone(),
         arm: arm.name.clone(),

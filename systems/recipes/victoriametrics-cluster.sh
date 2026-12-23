@@ -8,7 +8,10 @@
 # directory the benchmark made (it holds the marker file). The deployment record's reach.deployment is
 # <state directory>/cluster.json, the file `--victoriametrics-deployment` reads.
 #
-# Verbs: install (downloads the release into the install directory), up, down.
+# Verbs: install (downloads the release into the install directory), up, restart, down. restart comes back
+# empty, for repeated periodic runs: it stops the units, deletes the data on every machine and starts units
+# of the same names, so every control group keeps its path; it refuses a system file whose components, flags
+# or settings changed since up.
 #
 # placement.components, one item per line, fields separated by spaces:
 #   machine <name> <local | SSH destination> <network interface | ->
@@ -21,8 +24,10 @@
 # `-` writes to every storage node and receives the data of every other group. A select reads the storage nodes
 # of its groups (`*`: every one) and answers the scopes it lists (`-`: every scope no other select lists).
 # A flag gives every component of that kind one more command-line flag, such as the query limits a
-# single-node server is started with (`select -search.maxPointsPerTimeseries=1000000`). The flags the
-# recipe sets itself and every flag that names an address are refused.
+# single-node server is started with (`select -search.maxPointsPerTimeseries=1000000`). A flag the recipe
+# passes with a default is replaced: -loggerLevel=WARN of every kind, -retentionPeriod=100y of storage,
+# -search.latencyOffset=0 and -search.disableCache=true of select. The other flags the recipe sets itself
+# and every flag that names an address are refused.
 #
 # Example:
 #   machine a local eth1
@@ -46,6 +51,18 @@
 #   ASAPBENCH_VERSION_VMINSERT_SHA256, ASAPBENCH_VERSION_VMSELECT_SHA256, ASAPBENCH_VERSION_VMSTORAGE_SHA256
 #                                    version.vminsert_sha256, ...: of each binary in it
 #   ASAPBENCH_SETTING_TENANT         settings.tenant: the tenant written to cluster.json
+#   ASAPBENCH_SETTING_STORAGE_CORES, ASAPBENCH_SETTING_INSERT_CORES, ASAPBENCH_SETTING_SELECT_CORES
+#                                    settings.storage_cores, ...: the cores of each component of that kind
+#                                    (left out: every core), set with taskset, as a user's systemd often may
+#                                    not set them
+#   ASAPBENCH_SETTING_STORAGE_MEMORY_NODE, ASAPBENCH_SETTING_INSERT_MEMORY_NODE, ASAPBENCH_SETTING_SELECT_MEMORY_NODE
+#                                    settings.storage_memory_node, ...: likewise, set with numactl --membind
+#   ASAPBENCH_SETTING_STORAGE_MEMORY_LIMIT, ASAPBENCH_SETTING_INSERT_MEMORY_LIMIT, ASAPBENCH_SETTING_SELECT_MEMORY_LIMIT
+#                                    settings.storage_memory_limit, ...: of each component of that kind, such as
+#                                    8g (left out: none); swap is not allowed on top
+#   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, of each component, default 60
+#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds: how long a stopped component has
+#                                    before it is killed (left out: systemd's default, 90 unless configured)
 
 version=${ASAPBENCH_VERSION_RELEASE:?version.release}
 asset=victoria-metrics-linux-amd64-$version-cluster.tar.gz
@@ -62,6 +79,9 @@ marker=$ASAPBENCH_STATE_DIRECTORY_MARKER
 state_dir=$ASAPBENCH_STATE_DIRECTORY
 download_dir=$ASAPBENCH_INSTALL_DIRECTORY
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=10)
+ready_timeout=$(seconds_setting ready_timeout_seconds 60)
+stop_timeout=""
+[ -z "${ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS:-}" ] || stop_timeout=$(seconds_setting stop_timeout_seconds 90)
 
 port_number() {
   [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
@@ -102,7 +122,12 @@ down() {
     return 0
   fi
   [ -f "$state_dir/started.txt" ] || { echo "nothing was started from $state_dir" >&2; return 0; }
-  status=0
+  stop_units || return 1
+  rm -f "$state_dir/started.txt"
+}
+
+stop_units() {
+  local status=0 access unit
   while read -r access unit; do
     [ -n "$unit" ] || continue
     if on "$access" "systemctl --user stop $(printf %q "$unit.scope") 2>/dev/null; case \$(systemctl --user is-active $(printf %q "$unit.scope") 2>/dev/null) in inactive|failed|unknown) exit 0;; *) exit 1;; esac"; then
@@ -111,21 +136,44 @@ down() {
       echo "could not stop $unit on $access" >&2; status=1
     fi
   done < "$state_dir/started.txt"
-  [ "$status" = 0 ] && rm -f "$state_dir/started.txt"
   return "$status"
 }
 
-up() {
-  refuse_setting ASAPBENCH_CORES
-  refuse_setting ASAPBENCH_MEMORY_NODE
-  refuse_setting ASAPBENCH_MEMORY_LIMIT
+kind_setting() {
+  local name
+  name=ASAPBENCH_SETTING_$(printf '%s_%s' "$1" "$2" | tr '[:lower:]' '[:upper:]')
+  printf '%s' "${!name:-}"
+}
+
+inputs() {
+  local kind what flag
+  printf '%s\n' "${ASAPBENCH_COMPONENTS:-}" "tenant $tenant"
+  for flag in ${server_flags[@]+"${server_flags[@]}"}; do printf 'flag %s\n' "$flag"; done
+  for kind in storage insert select; do
+    for what in cores memory_node memory_limit; do printf '%s\n' "${kind}_$what $(kind_setting "$kind" "$what")"; done
+  done
+  printf '%s\n' "stop_timeout_seconds $stop_timeout"
+}
+
+read_components() {
+  local resource name value kind
+  for resource in cores memory_node memory_limit; do
+    name=ASAPBENCH_$(printf '%s' "$resource" | tr '[:lower:]' '[:upper:]')
+    [ -z "${!name:-}" ] \
+      || { echo "refused: resources.$resource ${!name}: this system is several components; give settings.storage_$resource, settings.insert_$resource and settings.select_$resource" >&2; exit 1; }
+    for kind in storage insert select; do
+      value=$(kind_setting "$kind" "$resource")
+      if [ "$resource" = memory_limit ]; then memory_bytes "$value"; else cpu_numbers "$value"; fi >/dev/null \
+        || { echo "refused: settings.${kind}_$resource $value" >&2; exit 1; }
+    done
+  done
   tenant=${ASAPBENCH_SETTING_TENANT:?settings.tenant}
   [[ "$tenant" =~ ^[0-9]+$ ]] || { echo "settings.tenant must be a number" >&2; exit 1; }
-  declare -A machine_access machine_interface component_machine component_address component_kind
+  declare -gA machine_access machine_interface component_machine component_address component_kind
   machines=(); storages=(); inserts=(); selects=()
-  declare -A storage_ports storage_group insert_port insert_groups select_port select_groups select_scopes
+  declare -gA storage_ports storage_group insert_port insert_groups select_port select_groups select_scopes
   storage_flags=(); insert_flags=(); select_flags=()
-  script_flags=" storageDataPath retentionPeriod loggerLevel httpListenAddr vminsertAddr vmselectAddr storageNode cacheDataPath search.latencyOffset search.disableCache "
+  script_flags=" storageDataPath httpListenAddr vminsertAddr vmselectAddr storageNode cacheDataPath "
   line_number=0
   while IFS= read -r line || [ -n "$line" ]; do
     line_number=$((line_number + 1))
@@ -179,24 +227,6 @@ up() {
       || { echo "component $name is on machine ${component_machine[$name]}, which placement.components does not name" >&2; exit 1; }
   done
 
-  in_groups() {
-    local group=$1 groups=$2
-    [ "$groups" = "*" ] && return 0
-    [[ ",$groups," == *",$group,"* ]]
-  }
-
-  storage_nodes_for() {
-    local groups=$1 port_index=$2 nodes=() name ports
-    for name in "${storages[@]}"; do
-      if [ "$groups" = - ] || in_groups "${storage_group[$name]}" "$groups"; then
-        read -r -a ports <<<"${storage_ports[$name]}"
-        nodes+=("${component_address[$name]}:${ports[$port_index]}")
-      fi
-    done
-    [ "${#nodes[@]}" -gt 0 ] || { echo "routing groups $groups have no storage node" >&2; exit 1; }
-    (IFS=,; echo "${nodes[*]}")
-  }
-
   for name in "${inserts[@]}"; do storage_nodes_for "${insert_groups[$name]}" 1 >/dev/null; done
   for name in "${selects[@]}"; do
     groups=${select_groups[$name]}; [ "$groups" = "*" ] && groups=-
@@ -210,7 +240,157 @@ up() {
     done
   done
 
+}
+
+in_groups() {
+  local group=$1 groups=$2
+  [ "$groups" = "*" ] && return 0
+  [[ ",$groups," == *",$group,"* ]]
+}
+
+storage_nodes_for() {
+  local groups=$1 port_index=$2 nodes=() name ports
+  for name in "${storages[@]}"; do
+    if [ "$groups" = - ] || in_groups "${storage_group[$name]}" "$groups"; then
+      read -r -a ports <<<"${storage_ports[$name]}"
+      nodes+=("${component_address[$name]}:${ports[$port_index]}")
+    fi
+  done
+  [ "${#nodes[@]}" -gt 0 ] || { echo "routing groups $groups have no storage node" >&2; exit 1; }
+  (IFS=,; echo "${nodes[*]}")
+}
+
+json_list() {
+  local value=$1 out="" item
+  [ "$value" = - ] || [ "$value" = "*" ] && { echo "[]"; return; }
+  IFS=, read -r -a items <<<"$value"
+  for item in "${items[@]}"; do out+="${out:+, }\"$item\""; done
+  echo "[$out]"
+}
+
+component_resources() {
+  local name=$1 group access read_back cores memory_node limit swap swaps
+  local kind=${component_kind[$name]}
+  group=$(printf %q "${component_cgroup[$name]}")
+  access=${machine_access[${component_machine[$name]}]}
+  read_back=$(on "$access" "id=\$(head -n 1 $group/cgroup.procs) && [ -n \"\$id\" ] \
+    && echo \"cores \$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' /proc/\$id/status)\" \
+    && echo \"memory_node \$(sed -n '1s/^[^ ]* \\([^ ]*\\).*/\\1/p' /proc/\$id/numa_maps 2>/dev/null)\" \
+    && echo \"memory_limit \$(cat $group/memory.max 2>/dev/null || echo max)\" \
+    && echo \"swap \$(cat $group/memory.swap.max 2>/dev/null || echo none)\" \
+    && echo \"swaps \$(wc -l < /proc/swaps)\"") \
+    || { echo "$name: its processes and limits cannot be read from $group on ${component_machine[$name]}" >&2; return 1; }
+  cores=$(sed -n 's/^cores //p' <<<"$read_back")
+  memory_node=$(sed -n 's/^memory_node //p' <<<"$read_back")
+  limit=$(sed -n 's/^memory_limit //p' <<<"$read_back")
+  swap=$(sed -n 's/^swap //p' <<<"$read_back")
+  swaps=$(sed -n 's/^swaps *//p' <<<"$read_back")
+  if [ -z "$(kind_setting "$kind" cores)" ]; then
+    cores=""
+  elif [ "$(cpu_numbers "$cores")" != "$(cpu_numbers "$(kind_setting "$kind" cores)")" ]; then
+    echo "$name: settings.${kind}_cores $(kind_setting "$kind" cores) is not in effect: it runs on $cores" >&2
+    return 1
+  fi
+  if [ -z "$(kind_setting "$kind" memory_node)" ]; then
+    memory_node=""
+  elif [[ "$memory_node" != bind* ]] \
+    || [ "$(cpu_numbers "${memory_node##*:}")" != "$(cpu_numbers "$(kind_setting "$kind" memory_node)")" ]; then
+    echo "$name: settings.${kind}_memory_node $(kind_setting "$kind" memory_node) is not in effect: its memory policy is ${memory_node:-unknown}" >&2
+    return 1
+  else
+    memory_node=${memory_node##*:}
+  fi
+  [ "$limit" != max ] || limit=""
+  if [ "$limit" != "$(memory_bytes "$(kind_setting "$kind" memory_limit)")" ]; then
+    echo "$name: settings.${kind}_memory_limit $(kind_setting "$kind" memory_limit) is not in effect: $group has ${limit:-none}" >&2
+    return 1
+  fi
+  if [ -n "$limit" ] && [ "$swap" != 0 ] && { [ "$swap" != none ] || [ "$swaps" -gt 1 ]; }; then
+    echo "$name: settings.${kind}_memory_limit does not hold: swap may be used on top" >&2
+    return 1
+  fi
+  printf '%s: {"cores": %s, "memory_node": %s, "memory_limit": %s}' "$(json_string "$name")" \
+    "$(json_string "$cores")" "$(json_string "$memory_node")" "$(json_string "$limit")"
+}
+
+start_component() {
+  local name=$1 binary=$2 flag cores memory_node limit
+  shift 2
+  local machine=${component_machine[$name]} kind=${component_kind[$name]} access unit command
+  access=${machine_access[$machine]}
+  unit=asapbench-$ASAPBENCH_SYSTEM_NAME-$name-$run_id
+  cores=$(kind_setting "$kind" cores)
+  memory_node=$(kind_setting "$kind" memory_node)
+  limit=$(memory_bytes "$(kind_setting "$kind" memory_limit)")
+  command="cd $(printf %q "$state_dir") || exit 1; nohup systemd-run --user --scope --quiet --collect --unit=$(printf %q "$unit")"
+  [ -z "$limit" ] || command+=" -p MemoryMax=$limit -p MemorySwapMax=0"
+  [ -z "$stop_timeout" ] || command+=" -p TimeoutStopSec=$stop_timeout"
+  command+=" --"
+  [ -z "$cores" ] || command+=" taskset -c $cores"
+  [ -z "$memory_node" ] || command+=" numactl --membind=$memory_node"
+  command+=" $(printf %q "$state_dir/bin/$binary")"
+  for flag in "$@"; do command+=" $(printf %q "$flag")"; done
+  command+=" > $(printf %q "$state_dir/logs/$name.log") 2>&1 < /dev/null &"
+  grep -qxF -- "$access $unit" "$started" || echo "$access $unit" >> "$started"
+  on "$access" "$command"
+  local group=""
+  for _ in $(seq 1 50); do
+    group=$(on "$access" "systemctl --user show -p ControlGroup --value $(printf %q "$unit.scope") 2>/dev/null" || true)
+    [ -n "$group" ] && break
+    sleep 0.2
+  done
+  [ -n "$group" ] || { echo "$name did not start on $machine (see $state_dir/logs/$name.log there)" >&2; return 1; }
+  component_cgroup[$name]=/sys/fs/cgroup$group
+}
+
+wait_healthy() {
+  local name=$1 url=$2
+  wait_until "$ready_timeout" "" curl -sf -o /dev/null "$url/health" && return 0
+  echo "$name at $url did not answer /health (see $state_dir/logs/$name.log on ${component_machine[$name]})" >&2
+  return 1
+}
+
+restart() {
+  existing_state_directory
+  read_components
+  started=$state_dir/started.txt
+  [ -s "$started" ] || { echo "nothing was started from $state_dir; start it with: asapbench system-bench start $ASAPBENCH_SYSTEM_FILE" >&2; exit 1; }
+  run_id=$(cat "$state_dir/run-id.txt")
+  [ "$(inputs)" = "$(cat "$state_dir/inputs.txt")" ] \
+    || { echo "refused: the components, flags or settings of the system file changed since the start; stop and start it" >&2; exit 1; }
+  q=$(printf %q "$state_dir")
   for machine in "${used_machines[@]}"; do
+    on "${machine_access[$machine]}" "[ -f $q/$marker ] && [ -d $q/data ]" \
+      || { echo "refused: $state_dir on $machine was not made by up" >&2; exit 1; }
+  done
+  stop_units
+  while read -r access unit; do
+    on "$access" "for try in \$(seq 1 50); do [ \"\$(systemctl --user show -p LoadState --value $(printf %q "$unit.scope") 2>/dev/null)\" = loaded ] || exit 0; systemctl --user reset-failed $(printf %q "$unit.scope") 2>/dev/null; sleep 0.2; done; exit 1" \
+      || { echo "$unit on $access is stopped but systemd still holds it" >&2; exit 1; }
+  done < "$started"
+  for machine in "${used_machines[@]}"; do
+    on "${machine_access[$machine]}" "[ -f $q/$marker ] && find $q/data -mindepth 1 -delete"
+  done
+  start_components
+  write_deployment_record
+}
+
+up() {
+  read_components
+  for machine in "${used_machines[@]}"; do
+    on "${machine_access[$machine]}" "[ -f /sys/fs/cgroup/cgroup.controllers ]" \
+      || { echo "machine $machine does not mount control groups v2 at /sys/fs/cgroup; the benchmark reads CPU and memory only from control groups v2" >&2; exit 1; }
+    for name in "${!component_machine[@]}"; do
+      [ "${component_machine[$name]}" = "$machine" ] || continue
+      if [ -n "$(kind_setting "${component_kind[$name]}" cores)" ]; then
+        on "${machine_access[$machine]}" "command -v taskset >/dev/null" \
+          || { echo "refused: settings.${component_kind[$name]}_cores: machine $machine has no taskset (util-linux)" >&2; exit 1; }
+      fi
+      if [ -n "$(kind_setting "${component_kind[$name]}" memory_node)" ]; then
+        on "${machine_access[$machine]}" "command -v numactl >/dev/null" \
+          || { echo "refused: settings.${component_kind[$name]}_memory_node: machine $machine has no numactl" >&2; exit 1; }
+      fi
+    done
     if [ "$(on "${machine_access[$machine]}" "loginctl show-user \"\$(id -un)\" -p Linger --value 2>/dev/null || true")" != yes ]; then
       echo "warning: machine $machine does not keep this user's services after the last login session ends (Linger is not yes), so its components stop then: keep a login session open on it while the cluster runs, or enable lingering (loginctl enable-linger)" >&2
     fi
@@ -244,72 +424,52 @@ up() {
   run_id=$(date +%s)-$$
   started=$state_dir/started.txt
   : > "$started"
-  declare -A component_cgroup
-  start_component() {
-    local name=$1 binary=$2; shift 2
-    local machine=${component_machine[$name]} access unit command
-    access=${machine_access[$machine]}
-    unit=asapbench-$ASAPBENCH_SYSTEM_NAME-$name-$run_id
-    command="cd $(printf %q "$state_dir") || exit 1; nohup systemd-run --user --scope --quiet --collect --unit=$(printf %q "$unit")"
-    command+=" -- $(printf %q "$state_dir/bin/$binary")"
-    for flag in "$@"; do command+=" $(printf %q "$flag")"; done
-    command+=" > $(printf %q "$state_dir/logs/$name.log") 2>&1 < /dev/null &"
-    echo "$access $unit" >> "$started"
-    on "$access" "$command"
-    local group=""
-    for _ in $(seq 1 50); do
-      group=$(on "$access" "systemctl --user show -p ControlGroup --value $(printf %q "$unit.scope") 2>/dev/null" || true)
-      [ -n "$group" ] && break
-      sleep 0.2
-    done
-    [ -n "$group" ] || { echo "$name did not start on $machine (see $state_dir/logs/$name.log there)" >&2; return 1; }
-    component_cgroup[$name]=/sys/fs/cgroup$group
-  }
+  echo "$run_id" > "$state_dir/run-id.txt"
+  inputs > "$state_dir/inputs.txt"
+  save_recipe_settings "tenant=$tenant" "flags=${server_flags[*]+"${server_flags[*]}"}"
+  start_components
+  write_deployment_record
+}
 
-  wait_healthy() {
-    local name=$1 url=$2
-    for _ in $(seq 1 60); do
-      curl -sf "$url/health" >/dev/null && return 0
-      sleep 1
-    done
-    echo "$name at $url did not answer /health (see $state_dir/logs/$name.log on ${component_machine[$name]})" >&2
-    return 1
-  }
-
+start_components() {
+  declare -gA component_cgroup=()
   for name in "${storages[@]}"; do
     read -r -a ports <<<"${storage_ports[$name]}"
     address=${component_address[$name]}
-    start_component "$name" vmstorage-prod \
-      "-storageDataPath=$state_dir/data/$name" -retentionPeriod=100y -loggerLevel=WARN \
+    with_default_flags -retentionPeriod=100y -loggerLevel=WARN -- ${storage_flags[@]+"${storage_flags[@]}"}
+    start_component "$name" vmstorage-prod "-storageDataPath=$state_dir/data/$name" \
       "-httpListenAddr=$address:${ports[0]}" "-vminsertAddr=$address:${ports[1]}" "-vmselectAddr=$address:${ports[2]}" \
-      ${storage_flags[@]+"${storage_flags[@]}"}
+      "${flags[@]}"
   done
   for name in "${storages[@]}"; do
     read -r -a ports <<<"${storage_ports[$name]}"
     wait_healthy "$name" "http://${component_address[$name]}:${ports[0]}"
   done
   for name in "${inserts[@]}"; do
-    start_component "$name" vminsert-prod -loggerLevel=WARN \
+    with_default_flags -loggerLevel=WARN -- ${insert_flags[@]+"${insert_flags[@]}"}
+    start_component "$name" vminsert-prod \
       "-httpListenAddr=${component_address[$name]}:${insert_port[$name]}" \
-      "-storageNode=$(storage_nodes_for "${insert_groups[$name]}" 1)" ${insert_flags[@]+"${insert_flags[@]}"}
+      "-storageNode=$(storage_nodes_for "${insert_groups[$name]}" 1)" "${flags[@]}"
   done
   for name in "${selects[@]}"; do
     groups=${select_groups[$name]}; [ "$groups" = "*" ] && groups=-
-    start_component "$name" vmselect-prod -loggerLevel=WARN -search.latencyOffset=0 -search.disableCache=true \
+    with_default_flags -loggerLevel=WARN -search.latencyOffset=0 -search.disableCache=true \
+      -- ${select_flags[@]+"${select_flags[@]}"}
+    start_component "$name" vmselect-prod \
       "-cacheDataPath=$state_dir/data/$name-cache" \
       "-httpListenAddr=${component_address[$name]}:${select_port[$name]}" \
-      "-storageNode=$(storage_nodes_for "$groups" 2)" ${select_flags[@]+"${select_flags[@]}"}
+      "-storageNode=$(storage_nodes_for "$groups" 2)" "${flags[@]}"
   done
   for name in "${inserts[@]}"; do wait_healthy "$name" "http://${component_address[$name]}:${insert_port[$name]}"; done
   for name in "${selects[@]}"; do wait_healthy "$name" "http://${component_address[$name]}:${select_port[$name]}"; done
+}
 
-  json_list() {
-    local value=$1 out="" item
-    [ "$value" = - ] || [ "$value" = "*" ] && { echo "[]"; return; }
-    IFS=, read -r -a items <<<"$value"
-    for item in "${items[@]}"; do out+="${out:+, }\"$item\""; done
-    echo "[$out]"
-  }
+write_deployment_record() {
+  component_limits=""
+  for name in "${storages[@]}" "${inserts[@]}" "${selects[@]}"; do
+    limits=$(component_resources "$name")
+    component_limits+="${component_limits:+, }$limits"
+  done
 
   {
     echo "{"
@@ -383,8 +543,8 @@ up() {
     "vmstorage_sha256": $(json_string "$(binary_sha256 vmstorage-prod)")
   },
   "resources": {
-    "cpu_model": $(json_string "$(lscpu | sed -n 's/^Model name: *//p')"),
-    "kernel": $(json_string "$(uname -r)")
+    "components": {$component_limits},
+    $(machine_json_fields)
   },
   "state_directory": $(json_string "$state_dir")
 }

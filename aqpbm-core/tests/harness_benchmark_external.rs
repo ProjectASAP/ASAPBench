@@ -156,7 +156,7 @@ fn run_fake(run: &RunDirectory, only: Option<&[String]>) -> Result<Vec<EngineRun
             data_root: std::path::Path::new("."),
             prepared: &aqpbm_core::harness::data::PreparedDataLocation::default(),
             protocol: &protocol,
-            core: 0,
+            core: Some(0),
             probe: &mut IdleProbe,
             clocks: &clocks,
             args: vec!["test".into()],
@@ -375,7 +375,7 @@ fn answers(values: &[(&str, f64)]) -> Answers {
 
 fn job(cost: StepCost) -> JobRecord {
     JobRecord {
-        core: 0,
+        core: Some(0),
         busy_before: 0.0,
         busy_after: 0.0,
         loadavg: [None, None],
@@ -1417,7 +1417,7 @@ fn an_engine_whose_cpu_is_not_measured_runs_with_empty_cpu_and_memory() {
             data_root: Path::new("."),
             prepared: &aqpbm_core::harness::data::PreparedDataLocation::default(),
             protocol: &protocol,
-            core: 0,
+            core: Some(0),
             probe: probe.as_mut(),
             clocks: &clocks,
             args: vec!["test".into()],

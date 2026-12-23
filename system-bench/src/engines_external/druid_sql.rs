@@ -6,14 +6,13 @@ use aqpbm_core::harness::engine::{EngineDescription, EngineError, SqlDialect};
 use aqpbm_core::harness::one_shot::{
     OneShotCpuAccounting, OneShotQueryEngine, QueryRun, ResultTable, ResultValue,
 };
+use aqpbm_core::settings::{milliseconds, settings};
 use serde_json::{json, Map, Value};
 
 use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 
 pub const DIALECT: &str = "Druid";
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DruidServer {
@@ -127,8 +126,11 @@ impl DruidEngine {
 
     pub fn new(server: DruidServer) -> Result<DruidEngine, EngineError> {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(CONNECT_TIMEOUT)
-            .timeout(server.statement_timeout + Duration::from_secs(5))
+            .timeout_connect(Duration::from_secs(settings().connect_timeout_seconds))
+            .timeout(
+                server.statement_timeout
+                    + Duration::from_secs(settings().statement_timeout_margin_seconds),
+            )
             .build();
         let url = server.url.trim_end_matches('/').to_string();
         let mut engine = DruidEngine {
@@ -270,7 +272,7 @@ impl DruidEngine {
                     self.server.load_timeout
                 )));
             }
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(milliseconds(settings().druid_load_poll_interval_ms));
         }
     }
 
@@ -369,7 +371,7 @@ impl OneShotQueryEngine for DruidEngine {
                     self.server.idle_timeout
                 )));
             }
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(milliseconds(settings().idle_poll_interval_ms));
         }
     }
 

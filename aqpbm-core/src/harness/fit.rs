@@ -54,7 +54,7 @@ pub enum FitFlag {
 /// measured value), so the constants do not depend on the order given. A
 /// constant no point exercises (all its terms 0, or collinear with the
 /// others) is `ConstantNotIdentified` and set to 0. Every point the fit
-/// misses by more than [`RESIDUAL_TOLERANCE`] of its measured value is
+/// misses by more than the `fit_residual_tolerance` setting of its measured value is
 /// flagged.
 pub fn fit_constants(names: &[&str], points: &[FitPoint]) -> Result<ConstantsFit, FitError> {
     if points.is_empty() {
@@ -126,7 +126,7 @@ pub fn fit_constants(names: &[&str], points: &[FitPoint]) -> Result<ConstantsFit
     }
     for point in &ordered {
         let relative_residual = (predict(&values, &point.terms) - point.measured) / point.measured;
-        if relative_residual.abs() > RESIDUAL_TOLERANCE {
+        if relative_residual.abs() > crate::settings::settings().fit_residual_tolerance {
             flags.push(FitFlag::ResidualAboveTolerance {
                 setting: point.setting.clone(),
                 relative_residual,
@@ -142,10 +142,6 @@ pub fn fit_constants(names: &[&str], points: &[FitPoint]) -> Result<ConstantsFit
         flags,
     })
 }
-
-/// A point the fit misses by more than this share of its measured value is
-/// flagged: 0.10 is 10%.
-pub const RESIDUAL_TOLERANCE: f64 = 0.10;
 
 /// `terms · constants`.
 fn predict(constants: &[f64], terms: &[f64]) -> f64 {

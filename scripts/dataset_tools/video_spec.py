@@ -4,20 +4,38 @@ import argparse
 import itertools
 import json
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(REPO, "usecase-study", "workloads", "uc3_video.json")
 
 START_MS = 1767225600000
 MINUTE = 60000
-DIMENSIONS = {
-    "city": ([f"city-{i}" for i in range(6)], 0.9),
-    "isp": ([f"isp-{i}" for i in range(3)], 0.8),
-    "cdn": (["cdn-0", "cdn-1"], 0.7),
-    "device": (["mobile", "tv"], 0.7),
+EXPERIMENT_PARAMETERS = {
+    "sessions_per_minute": Parameter(6000, "sessions that report each minute"),
+    "cities": Parameter(6, "cities; an incident is in the second", 2),
+    "city_skew": Parameter(0.9, "Zipf skew of the sessions over the cities"),
+    "isps": Parameter(3, "internet service providers; an incident is in the third", 3),
+    "isp_skew": Parameter(0.8, "Zipf skew of the sessions over the providers"),
+    "cdns": Parameter(2, "content delivery networks; an incident is in the second", 2),
+    "cdn_skew": Parameter(0.7, "Zipf skew of the sessions over the networks"),
+    "device_skew": Parameter(0.7, "Zipf skew of the sessions over mobile and tv"),
+    "bitrate_levels": Parameter(10, "bitrate levels"),
+    "bitrate_skew": Parameter(1.0, "Zipf skew of the bitrate levels"),
+    "buffering_mean": Parameter(0.3, "mean of the buffering time, seconds"),
+    "buffering_standard_deviation": Parameter(0.6, "its standard deviation, seconds"),
+    "play_time_lowest": Parameter(55, "lowest play time in a minute, seconds", 0),
+    "play_time_highest": Parameter(60, "highest play time in a minute, seconds"),
+    "startup_pareto_shape": Parameter(3.0, "Pareto shape of the startup time"),
+    "startup_pareto_scale": Parameter(1.0, "its scale (smallest value), seconds"),
+    "devices_per_session": Parameter(3, "device identifiers of a group, as a multiple of its "
+                                        "sessions per minute"),
+    "seed": Parameter(31, "seed of the workload; the groups' distributions have their own", 0),
 }
-SESSIONS_PER_MINUTE = 6000
-RUNGS = 10
 
 INCIDENTS = (
     {"name": "buffering", "match": {"city": "city-0", "cdn": "cdn-1"}, "metric": "buffering",
@@ -33,29 +51,72 @@ INCIDENTS = (
 )
 
 
+MEANINGS = {"start_minute": "minute it starts", "end_minute": "minute it ends",
+            "ramp_minutes": "minutes it takes to grow to full size and to go away again",
+            "share": "share of the sessions affected",
+            "lower_bound": "lowest value of an affected session", "upper_bound": "highest value",
+            "factor": "times the value is multiplied"}
+
+
+def incident_numbers():
+    for incident in INCIDENTS:
+        change = incident["change"]
+        mix = change.get("mix", {})
+        for part in (incident, mix, mix.get("distribution", {}), change.get("scale", {})):
+            for key in part.keys() & MEANINGS.keys():
+                yield f"{incident['name']}_incident_{key}", part, key
+
+
+EXPERIMENT_PARAMETERS.update(sorted(
+    (name, Parameter(part[key], f"{name.split('_')[0]} incident: {MEANINGS[key]}", 0))
+    for name, part, key in incident_numbers()))
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = "These defaults are the synthetic workload of docs/phase2-use-cases/video-experience.md."
+
+
+def use_parameters(changed):
+    named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, changed)
+    for name, part, key in incident_numbers():
+        part[key] = getattr(SETTINGS, name)
+
+
+def dimensions():
+    return {
+        "city": ([f"city-{i}" for i in range(SETTINGS.cities)], SETTINGS.city_skew),
+        "isp": ([f"isp-{i}" for i in range(SETTINGS.isps)], SETTINGS.isp_skew),
+        "cdn": ([f"cdn-{i}" for i in range(SETTINGS.cdns)], SETTINGS.cdn_skew),
+        "device": (["mobile", "tv"], SETTINGS.device_skew),
+    }
+
+
 def zipf_weights(n, skew):
     raw = [1 / (k + 1) ** skew for k in range(n)]
     return [w / sum(raw) for w in raw]
 
 
 def subpopulations():
-    names = list(DIMENSIONS)
-    weights = {d: dict(zip(values, zipf_weights(len(values), skew))) for d, (values, skew) in DIMENSIONS.items()}
-    for combo in itertools.product(*(DIMENSIONS[d][0] for d in names)):
+    groups = dimensions()
+    names = list(groups)
+    weights = {d: dict(zip(values, zipf_weights(len(values), skew))) for d, (values, skew) in groups.items()}
+    for combo in itertools.product(*(groups[d][0] for d in names)):
         labels = dict(zip(names, combo))
         share = 1.0
         for d in names:
             share *= weights[d][labels[d]]
-        yield labels, max(1, round(SESSIONS_PER_MINUTE * share))
+        yield labels, max(1, round(SETTINGS.sessions_per_minute * share))
 
 
 def baselines(sessions, seed):
     return {
-        "bitrate": {"kind": "zipf", "skewness": 1.0, "population_size": RUNGS, "seed": seed},
-        "buffering": {"kind": "normal", "mean": 0.3, "standard_deviation": 0.6, "seed": seed + 1},
-        "play_time": {"kind": "uniform", "lower_bound": 55, "upper_bound": 60, "seed": seed + 2},
-        "startup_time": {"kind": "pareto", "alpha": 3.0, "scale": 1.0, "seed": seed + 3},
-        "device_id": {"kind": "uniform", "lower_bound": 0, "upper_bound": 3 * sessions, "seed": seed + 4},
+        "bitrate": {"kind": "zipf", "skewness": SETTINGS.bitrate_skew,
+                    "population_size": SETTINGS.bitrate_levels, "seed": seed},
+        "buffering": {"kind": "normal", "mean": SETTINGS.buffering_mean,
+                      "standard_deviation": SETTINGS.buffering_standard_deviation, "seed": seed + 1},
+        "play_time": {"kind": "uniform", "lower_bound": SETTINGS.play_time_lowest,
+                      "upper_bound": SETTINGS.play_time_highest, "seed": seed + 2},
+        "startup_time": {"kind": "pareto", "alpha": SETTINGS.startup_pareto_shape,
+                         "scale": SETTINGS.startup_pareto_scale, "seed": seed + 3},
+        "device_id": {"kind": "uniform", "lower_bound": 0, "upper_bound": SETTINGS.devices_per_session * sessions, "seed": seed + 4},
     }
 
 
@@ -116,18 +177,23 @@ def spec(duration_minutes, workload=workload_name(OUT)):
             series.append(group)
         metrics.append({"name": name, "sample_interval_ms": mean_interval, **flags, "series": series})
     return {"name": workload, "start_ms": START_MS, "duration_ms": duration_minutes * MINUTE,
-            "seed": 31, "metrics": metrics, "queries": queries()}
+            "seed": SETTINGS.seed, "metrics": metrics, "queries": queries()}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Write the video experience workload: one series per "
                                                  "subpopulation of city, ISP, CDN and device")
-    parser.add_argument("--out", default=OUT)
+    parser.add_argument("--out", default=OUT, help="the workload file; " + named_parameters.WORKLOAD_HELP)
     parser.add_argument("--minutes", type=int, default=120)
+    named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
+    parser.formatter_class = named_parameters.HelpFormatter
     args = parser.parse_args(argv)
+    use_parameters(args.parameter)
     with open(args.out, "w") as f:
         json.dump(spec(args.minutes, workload_name(args.out)), f, indent=1)
         f.write("\n")
+    named_parameters.write_used(named_parameters.path_beside_workload(args.out), __file__,
+                                {"minutes": args.minutes, **vars(SETTINGS)})
 
 
 if __name__ == "__main__":

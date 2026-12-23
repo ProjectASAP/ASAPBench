@@ -117,9 +117,18 @@ pub struct PeriodicQueriesArgs {
         help = "Only this workload of the run directory's workloads/, by name (repeatable); every workload by default"
     )]
     pub workloads: Vec<String>,
-    /// The core the harness pins each step to.
-    #[arg(long, default_value_t = 0)]
-    pub core: usize,
+    #[arg(
+        long,
+        default_value = "0",
+        value_parser = parse_core,
+        help = "The core the harness pins each step to, or none: do not pin; the idle check then watches only an external server's cores"
+    )]
+    pub core: CoreChoice,
+    #[arg(
+        long,
+        help = "A CPU frequency governor held on every CPU during the measurement and restored afterwards, for example performance; needs root; omitted: the governor is left as it is"
+    )]
+    pub cpu_frequency_governor: Option<String>,
     /// Runs discarded before measuring, per step.
     #[arg(long, default_value_t = Protocol::default().warmup_runs)]
     pub warmup_runs: u32,
@@ -377,7 +386,7 @@ pub struct OneShotQueriesArgs {
     pub runs: u32,
     #[arg(
         long,
-        help = "Before each query's first run, restart a server engine with its restart command and drop the page cache, as ClickBench's cold runs; needs root"
+        help = "Before each query's first run, restart a server engine with its restart command and drop the page cache of the machine the server's control group is read on (this one, or over SSH with --server-ssh-host), as ClickBench's cold runs; needs root there"
     )]
     pub cold_first_run: bool,
     #[arg(
@@ -456,6 +465,39 @@ pub struct PeriodicReportArgs {
     pub block_samples: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreChoice(pub Option<usize>);
+
+fn parse_core(text: &str) -> Result<CoreChoice, String> {
+    if text == "none" {
+        return Ok(CoreChoice(None));
+    }
+    text.parse()
+        .map(|core| CoreChoice(Some(core)))
+        .map_err(|_| format!("'{text}' is neither a core number nor none"))
+}
+
+pub fn holding_governor<T>(
+    governor: Option<&str>,
+    measure: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let cpu_root = std::path::Path::new(LINUX_CPU_ROOT);
+    let held = governor
+        .map(|governor| HeldGovernor::hold(cpu_root, governor))
+        .transpose()?;
+    if let Some(held) = &held {
+        held.restore_on_interrupt_or_panic();
+    }
+    let measured = measure();
+    let restored = held.map_or(Ok(()), HeldGovernor::restore);
+    if let (Err(error), Err(_)) = (&restored, &measured) {
+        eprintln!("restoring the CPU frequency governor: {error}");
+    }
+    let measured = measured?;
+    restored?;
+    Ok(measured)
+}
+
 pub fn compare_scheduled_cmd(args: CompareScheduledArgs) -> Result<()> {
     let comparison = match &args.not_answered {
         Some(path) => {
@@ -527,31 +569,19 @@ pub fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
         drop_caches: &args.drop_caches_file,
         cpu_and_memory_sample_interval_ms: args.cpu_and_memory_sample_interval_ms,
     };
-    let cpu_root = std::path::Path::new(LINUX_CPU_ROOT);
-    let held = args
-        .cpu_frequency_governor
-        .as_deref()
-        .map(|governor| HeldGovernor::hold(cpu_root, governor))
-        .transpose()?;
-    if let Some(held) = &held {
-        held.restore_on_interrupt_or_panic();
-    }
-    let in_effect = governors(cpu_root).unwrap_or_default();
     let machine = this_machine(args.memory_type.as_deref());
-    let measured = run_one_shot_queries(engine.as_mut(), &workload, &setup, &mut |line| {
-        eprintln!("{line}")
-    });
-    let restored = held.map_or(Ok(()), HeldGovernor::restore);
-    if let (Err(error), Err(_)) = (&restored, &measured) {
-        eprintln!("restoring the CPU frequency governor: {error}");
-    }
-    let mut result = measured?;
-    result.cpu_frequency_governors = in_effect;
+    let mut result = holding_governor(args.cpu_frequency_governor.as_deref(), || {
+        let in_effect = governors(std::path::Path::new(LINUX_CPU_ROOT)).unwrap_or_default();
+        let mut result = run_one_shot_queries(engine.as_mut(), &workload, &setup, &mut |line| {
+            eprintln!("{line}")
+        })?;
+        result.cpu_frequency_governors = in_effect;
+        Ok(result)
+    })?;
     result.harness_version = Some(system_bench::HARNESS_VERSION.to_string());
     result.machine = machine;
     let path = run_directory.write_one_shot(&result)?;
     println!("{}", path.display());
-    restored?;
     Ok(())
 }
 
@@ -620,37 +650,25 @@ pub fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
                 timeout_ms: args.visibility_timeout_ms.unwrap_or(30_000),
             }),
     };
-    let cpu_root = std::path::Path::new(LINUX_CPU_ROOT);
-    let held = args
-        .cpu_frequency_governor
-        .as_deref()
-        .map(|governor| HeldGovernor::hold(cpu_root, governor))
-        .transpose()?;
-    if let Some(held) = &held {
-        held.restore_on_interrupt_or_panic();
-    }
-    let in_effect = governors(cpu_root).unwrap_or_default();
     let machine = this_machine(args.memory_type.as_deref());
-    let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
-    let measured = run_write_throughput(
-        engine.as_ref(),
-        &workload,
-        &arm,
-        &load,
-        &clocks,
-        args.cpu_and_memory_sample_interval_ms,
-    );
-    let restored = held.map_or(Ok(()), HeldGovernor::restore);
-    if let (Err(error), Err(_)) = (&restored, &measured) {
-        eprintln!("restoring the CPU frequency governor: {error}");
-    }
-    let mut result = measured?;
-    result.cpu_frequency_governors = in_effect;
+    let mut result = holding_governor(args.cpu_frequency_governor.as_deref(), || {
+        let in_effect = governors(std::path::Path::new(LINUX_CPU_ROOT)).unwrap_or_default();
+        let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
+        let mut result = run_write_throughput(
+            engine.as_ref(),
+            &workload,
+            &arm,
+            &load,
+            &clocks,
+            args.cpu_and_memory_sample_interval_ms,
+        )?;
+        result.cpu_frequency_governors = in_effect;
+        Ok(result)
+    })?;
     result.harness_version = Some(system_bench::HARNESS_VERSION.to_string());
     result.machine = machine;
     run_directory.append_write_throughput(&result)?;
     println!("{}", serde_json::to_string(&result)?);
-    restored?;
     Ok(())
 }
 
@@ -703,32 +721,39 @@ pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
     let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
     // The idle check watches the server's cores for an external server, the
     // harness core for an in-process engine.
-    let mut probe = load_probe_for(&engine.cpu_accounting(), &ProcessCpuFiles::os())?;
+    let mut probe = match (engine.cpu_accounting(), args.core.0) {
+        (CpuAccounting::CallingThread, None) => {
+            Box::new(aqpbm_core::harness::protocol::NoIdleCheck) as Box<_>
+        }
+        (accounting, _) => load_probe_for(&accounting, &ProcessCpuFiles::os())?,
+    };
     workloads(&run_directory)?;
     let only = (!args.arms.is_empty()).then_some(args.arms.as_slice());
     let only_workloads = (!args.workloads.is_empty()).then_some(args.workloads.as_slice());
-    let cells = run_engine(
-        &run_directory,
-        engine.as_ref(),
-        only,
-        only_workloads,
-        EngineRunSetup {
-            data_root: &args.data_root,
-            prepared: &PreparedDataLocation {
-                root: args.prepared_root.clone(),
-                block_samples: args.block_samples,
+    let cells = holding_governor(args.cpu_frequency_governor.as_deref(), || {
+        Ok(run_engine(
+            &run_directory,
+            engine.as_ref(),
+            only,
+            only_workloads,
+            EngineRunSetup {
+                data_root: &args.data_root,
+                prepared: &PreparedDataLocation {
+                    root: args.prepared_root.clone(),
+                    block_samples: args.block_samples,
+                },
+                protocol: &protocol,
+                core: args.core.0,
+                probe: probe.as_mut(),
+                clocks: &clocks,
+                args: std::env::args().collect(),
+                harness_version: system_bench::HARNESS_VERSION.to_string(),
+                machine: this_machine(args.memory_type.as_deref()),
+                scheduled,
+                cpu_and_memory_sample_interval_ms: args.cpu_and_memory_sample_interval_ms,
             },
-            protocol: &protocol,
-            core: args.core,
-            probe: probe.as_mut(),
-            clocks: &clocks,
-            args: std::env::args().collect(),
-            harness_version: system_bench::HARNESS_VERSION.to_string(),
-            machine: this_machine(args.memory_type.as_deref()),
-            scheduled,
-            cpu_and_memory_sample_interval_ms: args.cpu_and_memory_sample_interval_ms,
-        },
-    )?;
+        )?)
+    })?;
     for cell in cells {
         println!("{} {} {:?}", cell.workload, cell.variant, cell.outcome);
     }
@@ -856,9 +881,15 @@ mod tests {
             "--write-batch-samples",
             "100",
             "--write-flush-interval-ms",
-            "50"
+            "50",
+            "--senders",
+            "2"
         ]))
         .is_ok());
+        let error = scheduled_settings(&run_args(&["--write-flush-interval-ms", "50"]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--senders 2 or more"), "{error}");
         assert!(scheduled_settings(&run_args(&[])).is_ok());
     }
 

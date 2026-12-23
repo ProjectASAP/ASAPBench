@@ -17,6 +17,7 @@ use crate::prometheus_api::query_text_arm::{
     ConnectionWriters, QueryToAsk, Replay,
 };
 use aqpbm_core::harness::protocol::Protocol;
+use aqpbm_core::settings::settings;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AsapqueryBackendServer {
@@ -28,14 +29,13 @@ pub struct AsapqueryBackendServer {
 }
 
 pub struct AsapqueryBackendEngine {
+    pub version: String,
     server: AsapqueryBackendServer,
     connection: AsapqueryBackendConnection,
     installed_once: AtomicBool,
     restart_command: Option<String>,
     cpu_by_thread_name: Vec<ThreadGroup>,
 }
-
-const RESTART_READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub struct AsapqueryBackendConnection {
@@ -52,7 +52,7 @@ impl AsapqueryBackendConnection {
     ) -> AsapqueryBackendConnection {
         AsapqueryBackendConnection {
             agent: ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(5))
+                .timeout_connect(Duration::from_secs(settings().connect_timeout_seconds))
                 .max_idle_connections(idle_connections)
                 .max_idle_connections_per_host(idle_connections)
                 .timeout(request_timeout)
@@ -135,6 +135,7 @@ impl AsapqueryBackendEngine {
             installed_once: AtomicBool::new(false),
             restart_command: None,
             cpu_by_thread_name: Vec::new(),
+            version: "unreported".into(),
         })
     }
 }
@@ -143,7 +144,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
     fn description(&self) -> EngineDescription {
         EngineDescription {
             id: "asapquery-backend".into(),
-            version: "unreported".into(),
+            version: self.version.clone(),
             version_dirty: false,
             build_profile: "server".into(),
         }
@@ -189,7 +190,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
             restart_and_wait(
                 "ASAPQuery-backend",
                 Some(command),
-                RESTART_READY_TIMEOUT,
+                Duration::from_secs(settings().restart_ready_timeout_seconds),
                 || self.connection.status().is_ok(),
             )?;
         }
@@ -280,6 +281,12 @@ impl InstalledArm for AsapqueryBackendArm {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct AsapqueryBackendOptions {
+    #[arg(
+        long,
+        default_value = "unreported",
+        help = "The server's version, recorded in the result as given, for example a git commit; a system file with started_by: benchmark gives it from its deployment record"
+    )]
+    pub asapquery_backend_version: String,
     /// The ASAPQuery-backend server's HTTP interface, e.g.
     /// `http://10.0.0.1:8080` (engine `asapquery-backend`).
     #[arg(long)]
@@ -299,7 +306,7 @@ pub struct AsapqueryBackendOptions {
     pub server_cpu_by_thread_name: Vec<String>,
     #[arg(
         long,
-        help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `asapbench system-bench restart systems/asapquery-backend.yaml` (a system file with started_by: benchmark gives it from its deployment record; a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
+        help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `asapbench system-bench restart systems/asapquery-backend.yaml` (a system file with started_by: benchmark gives it from its deployment record; a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s (the benchmark setting restart_ready_timeout_seconds) for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
     )]
     pub asapquery_backend_restart_command: Option<String>,
     #[arg(
@@ -311,7 +318,7 @@ pub struct AsapqueryBackendOptions {
     #[arg(
         long,
         default_value_t = 1,
-        help = "Write each chunk over this many connections at once; a series always goes over the same one, so its samples stay in time order (arms without a plan file, written without --speed)"
+        help = "Write each chunk over this many connections at once; a series always goes over the same one, so its samples stay in time order (arms without a plan file)"
     )]
     pub write_connections: usize,
 }
@@ -355,5 +362,6 @@ pub fn periodic_queries(
     )?;
     engine.restart_command = options.asapquery_backend_restart_command;
     engine.cpu_by_thread_name = cpu_by_thread_name;
+    engine.version = options.asapquery_backend_version;
     Ok(Box::new(engine))
 }

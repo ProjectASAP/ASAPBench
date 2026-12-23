@@ -15,6 +15,7 @@ from unittest import mock
 import apply_rules
 import run_use_case
 import run_use_case_on_systems
+from named_parameters import Parameter
 from run_use_case_on_systems import (answered_query, backend_arms, backend_commit, backend_rev, cell_of,
                                      cost_comparison, describe_backend_plan, evaluation_counts, evaluation_steps,
                                      harness_measurements, latency, merged_exact, merged_groups, plan_groups,
@@ -62,7 +63,7 @@ class ArmsTest(unittest.TestCase):
             raise Planned
 
         with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
-                mock.patch.object(run_use_case_on_systems, "installed_backend", lambda args: "/b"), \
+                mock.patch.object(run_use_case_on_systems, "installed_backend", lambda args, key: "/b"), \
                 mock.patch.object(run_use_case_on_systems.in_process, "run_binary", planeval):
             with self.assertRaises(Planned):
                 run_use_case_on_systems.main(["2", "--arm", "raw-eps0.01", "--runs-root", root])
@@ -106,12 +107,12 @@ class SystemFilesTest(unittest.TestCase):
         self.assertEqual(calls[0][2][-2:], ["--server-flag=--query-threads=2", "--data-start-ms=0"])
 
     def test_no_arm_forwards_queries_to_a_raw_store(self):
-        args = argparse.Namespace(candidate="asapquery-backend")
+        args = argparse.Namespace(candidate="asapquery-backend", failure_probability=0.01)
         self.assertIsNone(run_use_case_on_systems.arm_details(args, "raw-eps0.01")["raw_store"])
 
     def test_the_record_start_prints_is_read_and_a_failed_start_tells_the_recipes_last_line(self):
         with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"):
-            args = argparse.Namespace(system_files={"asapquery-backend": "backend.yaml"})
+            args = argparse.Namespace(system_files={"asapquery-backend": "backend.yaml"}, benchmark_setting=[])
             args.asapbench = fake_asapbench(root, "/state/deployment.json\n", "install\n", 0)
             self.assertEqual(run_use_case_on_systems.system_bench(args, "start", "asapquery-backend"),
                              "/state/deployment.json")
@@ -138,7 +139,12 @@ class SystemFilesTest(unittest.TestCase):
                           "victoriametrics": files["victoriametrics"]})
         self.assertEqual((args.reference, args.candidate), ("asapquery-backend", "victoriametrics"))
         cluster = os.path.join(run_use_case_on_systems.REPO, "systems", "victoriametrics-cluster.yaml")
-        for reference, candidate, error in ((files["victoriametrics"], cluster, "the same system"),
+        args = argparse.Namespace(reference=files["victoriametrics"], candidate=cluster)
+        self.assertEqual(run_use_case_on_systems.system_files(parser, args),
+                         {"victoriametrics": files["victoriametrics"], "victoriametrics-cluster": cluster})
+        self.assertEqual([run_use_case_on_systems.display_name(args, key) for key in (args.reference, args.candidate)],
+                         ["VictoriaMetrics", "VictoriaMetrics (victoriametrics-cluster)"])
+        for reference, candidate, error in ((files["victoriametrics"], files["victoriametrics"], "the same system"),
                                             (os.path.join(run_use_case_on_systems.REPO, "systems", "clickhouse.yaml"),
                                              files["asapquery-backend"], "a system file of clickhouse"),
                                             ("missing.yaml", files["asapquery-backend"], "no system file")):
@@ -162,11 +168,13 @@ class SystemFilesTest(unittest.TestCase):
     def test_periodic_queries_is_given_the_system_file(self):
         ran = []
         args = argparse.Namespace(asapbench="asapbench", system_files={"victoriametrics": "/s/vm.yaml"},
-                                  max_core_busy=0.1, data_root="d", speed=None)
+                                  max_core_busy=0.1, data_root="d", speed=None,
+                                  benchmark_setting=["connect_timeout_seconds=9"])
         with mock.patch.object(run_use_case_on_systems.subprocess, "run", lambda cmd, **k: ran.append(cmd)), \
                 mock.patch("sys.stderr"):
             run_use_case_on_systems.benchmark_external(args, "victoriametrics", "run")
         self.assertEqual(ran[0][ran[0].index("--system") + 1], "/s/vm.yaml")
+        self.assertEqual(ran[0][-2:], ["--benchmark-setting", "connect_timeout_seconds=9"])
         self.assertNotIn("--cpu-and-memory", ran[0])
 
 
@@ -291,7 +299,7 @@ class PlanTest(unittest.TestCase):
 
 
 def planner(unplannable, conflicts, too_slow=None, asked=None):
-    def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout=None):
+    def control_plane(binary, spec, queries, arm, workdir, name, timeout=None, **_):
         ids = {q["id"] for q in queries}
         if asked is not None:
             asked.append((sorted(ids), timeout))
@@ -465,11 +473,11 @@ class BenchmarkExternalTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
                 mock.patch.object(run_use_case_on_systems, "start_system", start), \
-                mock.patch.object(run_use_case_on_systems, "refused_queries", lambda url, queries, at_ms: {}), \
+                mock.patch.object(run_use_case_on_systems, "refused_queries", lambda url, queries, at_ms, *rest: {}), \
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
             document, summary = run_use_case_on_systems.run_unplanned(
-                argparse.Namespace(speed=None, keep_data=True), "victoriametrics", "spec.json", spec, root, None)
+                argparse.Namespace(speed=None, keep_data=True, query_check_timeout_seconds=60), "victoriametrics", "spec.json", spec, root, None)
             self.assertEqual(sorted(os.listdir(os.path.join(root, "victoriametrics-each-query-run", "workloads"))),
                              ["p95.json", "p99.json"])
         self.assertEqual(started, ["victoriametrics", "victoriametrics"])
@@ -506,14 +514,15 @@ class BenchmarkExternalTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
                 mock.patch.object(run_use_case_on_systems, "plan_groups",
-                                  lambda binary, spec_, arm, workdir, calls=None, timeout=None: (
+                                  lambda binary, spec_, arm, workdir, **asked: (
                                       [("plan.json", {}, list(spec_["queries"]))], {})), \
                 mock.patch.object(run_use_case_on_systems, "start_backend",
-                                  lambda args, spec_, plan: FakeServer(data=os.path.join(root, "v"))), \
+                                  lambda args, spec_, plan, key: FakeServer(data=os.path.join(root, "v"))), \
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", ran_in(started)), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
             asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
-                argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800),
+                argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800,
+                                      failure_probability=0.01),
                 "asapquery-backend", "spec.json",
                 spec, "noraw", root, None)
         self.assertEqual(started, ["noraw", "noraw-query-q1", "noraw-query-q2", "noraw-query-q3"])
@@ -640,10 +649,11 @@ class VictoriaMetricsRefusalTest(unittest.TestCase):
 
         entropy = {"id": "entropy", "texts": [{"language": "PromQl", "text": "entropy_over_time(b[1m])"}]}
         with mock.patch.object(run_use_case_on_systems, "get", get_):
-            self.assertEqual(run_use_case_on_systems.refused_queries("http://vm", [text_query("q1"), entropy], 0),
+            self.assertEqual(run_use_case_on_systems.refused_queries("http://vm", [text_query("q1"), entropy], 0, "MetricsQl",
+                                                                     60),
                              {"entropy": 'unsupported function "entropy_over_time"'})
             with self.assertRaises(urllib.error.HTTPError):
-                run_use_case_on_systems.refused_queries("http://vm", [text_query("broken")], 0)
+                run_use_case_on_systems.refused_queries("http://vm", [text_query("broken")], 0, "MetricsQl", 60)
 
     def test_the_server_runs_only_the_queries_it_accepts_and_lists_the_others_as_unsupported(self):
         spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [],
@@ -659,10 +669,10 @@ class VictoriaMetricsRefusalTest(unittest.TestCase):
                 mock.patch.object(run_use_case_on_systems, "start_system",
                                   lambda args, name, plan_file=None, flags=(): FakeServer(data=os.path.join(root, "d"))), \
                 mock.patch.object(run_use_case_on_systems, "refused_queries",
-                                  lambda url, queries, at_ms: {"q2": "unsupported function"}), \
+                                  lambda url, queries, at_ms, *rest: {"q2": "unsupported function"}), \
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
-            args = argparse.Namespace(speed=None, keep_data=True)
+            args = argparse.Namespace(speed=None, keep_data=True, query_check_timeout_seconds=60)
             document, summary = run_use_case_on_systems.run_unplanned(args, "victoriametrics", "spec.json", spec,
                                                                       root, None)
         self.assertEqual(asked, ["q1", "q3"])
@@ -681,8 +691,8 @@ class VictoriaMetricsRefusalTest(unittest.TestCase):
             with mock.patch.object(run_use_case_on_systems, "start_system",
                                    lambda args, name, plan_file=None, flags=(): FakeServer()), \
                     mock.patch.object(run_use_case_on_systems, "refused_queries",
-                                      lambda url, queries, at_ms: {"q1": "unsupported function"}):
-                document, _ = run_use_case_on_systems.run_unplanned(argparse.Namespace(speed=None, keep_data=True),
+                                      lambda url, queries, at_ms, *rest: {"q1": "unsupported function"}):
+                document, _ = run_use_case_on_systems.run_unplanned(argparse.Namespace(speed=None, keep_data=True, query_check_timeout_seconds=60),
                                                                     "victoriametrics", "spec.json", spec, root, None)
         self.assertEqual((document["harness_version"], document["machine"]), (None, None))
         self.assertEqual(document["queries"][0]["unsupported"], "unsupported function")
@@ -723,11 +733,11 @@ class EvaluationIntervalsTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root, \
                 mock.patch.object(run_use_case_on_systems, "start_system", start), \
-                mock.patch.object(run_use_case_on_systems, "refused_queries", lambda url, queries, at_ms: {}), \
+                mock.patch.object(run_use_case_on_systems, "refused_queries", lambda url, queries, at_ms, *rest: {}), \
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", lambda *a, **k: None), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
             document, summary = run_use_case_on_systems.run_unplanned(
-                argparse.Namespace(speed=None, keep_data=True), "victoriametrics", "spec.json", spec, root, None)
+                argparse.Namespace(speed=None, keep_data=True, query_check_timeout_seconds=60), "victoriametrics", "spec.json", spec, root, None)
             self.assertEqual(sorted(os.listdir(os.path.join(root, "victoriametrics-run", "workloads"))),
                              ["victoriametrics-every-10000ms.json", "victoriametrics-every-60000ms.json"])
         self.assertEqual(started, ["victoriametrics"])
@@ -740,13 +750,14 @@ class EvaluationIntervalsTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root, \
                 mock.patch.object(run_use_case_on_systems, "plan_groups",
-                                  lambda binary, spec_, arm, workdir, calls=None, timeout=None: (
+                                  lambda binary, spec_, arm, workdir, **asked: (
                                       [("plan.json", {}, list(spec_["queries"]))], {})), \
                 mock.patch.object(run_use_case_on_systems, "start_backend",
-                                  lambda args, spec_, plan: FakeServer(data=os.path.join(root, "v"))), \
+                                  lambda args, spec_, plan, key: FakeServer(data=os.path.join(root, "v"))), \
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", ran_in(started)), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
-            args = argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800)
+            args = argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800,
+                                      failure_probability=0.01)
             asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
                 args, "asapquery-backend", "spec.json", spec, "noraw", root, None)
         self.assertEqual(started, ["noraw-every-10000ms", "noraw-every-60000ms"])
@@ -757,7 +768,7 @@ class EvaluationIntervalsTest(unittest.TestCase):
 
 class ReferenceBackendTest(unittest.TestCase):
     def systems(self, root, planned, unplannable):
-        def plan_groups_(binary, spec, arm, workdir, calls=None, timeout=None):
+        def plan_groups_(binary, spec, arm, workdir, **asked):
             members = [q for q in spec["queries"] if q["id"] in planned]
             return ([("plan.json", {}, members)] if members else []), {i: "refused" for i in unplannable}
 
@@ -774,10 +785,10 @@ class ReferenceBackendTest(unittest.TestCase):
         patches = [mock.patch.object(run_use_case_on_systems, name, value) for name, value in (
             ("plan_groups", plan_groups_), ("cell_of", cell_of_), ("scored", scored_),
             ("benchmark_external", lambda *a, **k: None),
-            ("start_backend", lambda args, spec, plan: FakeServer(data=os.path.join(root, "v"))),
+            ("start_backend", lambda args, spec, plan, key: FakeServer(data=os.path.join(root, "v"))),
             ("start_system", lambda args, name, plan_file=None, flags=(): FakeServer(
                 {"url": "http://127.0.0.1:1"}, os.path.join(root, "d"))),
-            ("refused_queries", lambda url, queries, at_ms: {}),
+            ("refused_queries", lambda url, queries, at_ms, *rest: {}),
             ("backend_rev", lambda backend_dir: ("8263b22b", None)),
             ("engine_run_record", lambda path, engine: {"harness_version": "0.1.0+fb194821",
                                                         "machine": {"cpu_model": "Test CPU"}}))]
@@ -789,7 +800,10 @@ class ReferenceBackendTest(unittest.TestCase):
     def args(self, root):
         return argparse.Namespace(reference="asapquery-backend", candidate="victoriametrics", backend_dir=root,
                                   data_root="d", speed=None, keep_data=True, arm=None,
-                                  trials=1, asapbench="asapbench", max_core_busy=0.1, joint_plan_timeout=1800)
+                                  trials=1, asapbench="asapbench", benchmark_setting=[], max_core_busy=0.1, joint_plan_timeout=1800,
+                                  failure_probability=0.01, query_check_timeout_seconds=60,
+                                  system_files={key: run_use_case_on_systems.SYSTEM_FILES[key]
+                                                for key in ("asapquery-backend", "victoriametrics")})
 
     def test_a_spec_runs_with_the_backend_as_reference_and_is_scored_against_its_answers(self):
         spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
@@ -876,6 +890,69 @@ class ReferenceBackendTest(unittest.TestCase):
                                  {("q1", "approx"), ("q1", "exact")})
 
 
+class QueryTextCandidateTest(unittest.TestCase):
+    systems, args = ReferenceBackendTest.systems, ReferenceBackendTest.args
+
+    def test_two_victoriametrics_files_are_run_and_reported_under_their_file_names(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
+        files = run_use_case_on_systems.SYSTEM_FILES
+        with tempfile.TemporaryDirectory() as root:
+            args = argparse.Namespace(**{**vars(self.args(None)), "reference": "vm-1", "candidate": "vm-2",
+                                         "adapters": {"vm-1": "victoriametrics", "vm-2": "victoriametrics"},
+                                         "system_files": {"vm-1": files["victoriametrics"],
+                                                          "vm-2": files["victoriametrics"]}})
+            self.systems(root, set(), set())
+            with mock.patch("sys.stderr"):
+                run_use_case_on_systems.run_spec_trial(args, os.path.join(root, "spec.json"), spec, "x", root)
+            with open(os.path.join(root, "vm-2-summary.json")) as f:
+                report = json.load(f)
+        self.assertEqual((report["reference"], report["candidate"]),
+                         ("VictoriaMetrics (vm-1)", "VictoriaMetrics (vm-2)"))
+        self.assertEqual(report["system files"]["VictoriaMetrics (vm-2)"]["file"], files["victoriametrics"])
+        self.assertEqual(report["settings"]["query_check_timeout_seconds"], 60)
+        self.assertIsNone(report["backend_rev"])
+
+    def test_asapquery_is_planned_from_the_workload_file_and_started_with_the_plan(self):
+        spec = {"name": "x", "start_ms": 0, "duration_ms": 1000,
+                "metrics": [{"name": "m", "series": [{"labels": {"vm": "a"}}], "label_from_value": "client"}],
+                "queries": [{**text_query("q1"), "evaluation_interval_ms": 500}]}
+        started, planned = [], []
+        with tempfile.TemporaryDirectory() as root:
+            args = argparse.Namespace(**{**vars(self.args(None)), "candidate": "asapquery"})
+            self.systems(root, set(), set())
+            with mock.patch.object(run_use_case_on_systems, "start_system",
+                                   lambda args, name, plan_file=None: started.append((name, plan_file))
+                                   or FakeServer({"url": "http://127.0.0.1:1"}, os.path.join(root, "d"))), \
+                    mock.patch.object(run_use_case_on_systems, "system_bench", lambda *a: "/install"), \
+                    mock.patch.object(run_use_case_on_systems.asapquery_system, "plan",
+                                      lambda own, described, labels, out: planned.append((described, labels))
+                                      or ("planned", {"q1": "planned"})):
+                document, summary = run_use_case_on_systems.run_unplanned(args, "asapquery", "s.json", spec, root, None)
+        self.assertEqual(started, [("asapquery", "planned")])
+        (described, labels), = planned
+        self.assertEqual((labels, described["queries"][0]["evaluation_times_ms"]),
+                         ({"m": ["client", "vm"]}, [500, 1000]))
+        self.assertEqual((document["system"], summary["planner decisions"]), ("ASAPQuery", {"q1": "planned"}))
+
+
+class SettingsTest(unittest.TestCase):
+    def test_the_failure_probability_reaches_the_planner_workload_and_the_records(self):
+        spec = {**SPEC, "queries": [QUERY]}
+        with tempfile.TemporaryDirectory() as root:
+            plan_groups("false", spec, "noraw-eps0.05", root,
+                        failure_probability=0.2)
+            with open(os.path.join(root, "noraw-eps0.05-workload.json")) as f:
+                query, = json.load(f)["query_workload"]["repeating_queries"]
+        self.assertEqual(query["requirements"]["accuracy"]["failure_probability"], 0.2)
+        args = argparse.Namespace(candidate="asapquery-backend", failure_probability=0.2)
+        self.assertEqual(run_use_case_on_systems.arm_details(args, "noraw-eps0.05")["failure_probability"], 0.2)
+
+    def test_runs_against_another_reference_have_names_of_their_own(self):
+        for reference, name in (("victoriametrics", "systems-bulk"), ("asapquery", "systems-bulk-against-asapquery")):
+            self.assertEqual(run_use_case_on_systems.systems_name(argparse.Namespace(reference=reference), "bulk"),
+                             name)
+
+
 class SavedAnswersTest(unittest.TestCase):
     def test_each_arm_saves_its_answers_and_a_record_that_apply_rules_reads(self):
         answer = {"time": 60000, "series": {}, "value": 1.0}
@@ -884,9 +961,10 @@ class SavedAnswersTest(unittest.TestCase):
         spec = {"name": "x", "start_ms": 0, "duration_ms": 1000, "metrics": [], "queries": [text_query("q1")]}
         summary = {"cpu seconds": None}
         case = {"signal": lambda query: "s", "split": {}, "dashboard": "d",
-                "derive": lambda rows, planned, policy, widen: []}
+                "derive": lambda rows, planned, policy, widen: [], "parameters": {"limit": 1.0}}
         with tempfile.TemporaryDirectory() as root, mock.patch("sys.stderr"), \
-                mock.patch.dict(apply_rules.USE_CASES, {"x": case}), \
+                mock.patch.object(apply_rules.cases, "load", lambda: {"x": argparse.Namespace(
+                    PARAMETERS={"limit": Parameter(1.0, "a limit")}, case=lambda p: {**case, "parameters": p})}), \
                 mock.patch.object(run_use_case_on_systems, "run_reference",
                                   lambda *a: (document, summary, {}, {})), \
                 mock.patch.object(run_use_case_on_systems, "run_system",
@@ -896,8 +974,10 @@ class SavedAnswersTest(unittest.TestCase):
             with open(spec_path, "w") as f:
                 json.dump(spec, f)
             data = os.path.join(root, "data")
-            args = argparse.Namespace(reference="victoriametrics", candidate="asapquery-backend", backend_dir="/b",
-                                      use_case="x", speed=None, grafana_data=data)
+            args = argparse.Namespace(benchmark_setting=[], reference="victoriametrics", candidate="asapquery-backend", backend_dir="/b",
+                                      use_case="x", speed=None, grafana_data=data, failure_probability=0.01,
+                                      max_core_busy=0.1, joint_plan_timeout=1800, query_check_timeout_seconds=60,
+                                      system_files={"victoriametrics": spec_path})
             run_use_case_on_systems.run_case_trial(args, case, ["noraw"], spec_path, spec, "ucx-systems-bulk", root,
                                                    document, None, 1)
             with open(os.path.join(root, "rules", "ucx-systems-bulk-noraw.json")) as f:
@@ -909,10 +989,17 @@ class SavedAnswersTest(unittest.TestCase):
             with open(os.path.join(data, "runs", "index.json")) as f:
                 written = json.load(f)
             self.assertEqual([e["run_id"] for e in written], ["ucx-systems-bulk-noraw"])
+            self.assertEqual((written[0]["details"]["rule_parameters"], record["rule_parameters"]),
+                             ({"limit": 1.0}, {"limit": 1.0}))
             again = os.path.join(root, "again")
             apply_rules.main([root, "--grafana-data", again])
             with open(os.path.join(again, "runs", "index.json")) as f:
                 self.assertEqual(json.load(f), written)
+            apply_rules.apply_record(os.path.join(root, "rules", "ucx-systems-bulk-noraw.json"), again,
+                                     {"limit": 2.0})
+            with open(os.path.join(again, "runs", "index.json")) as f:
+                changed = {e["run_id"]: e["details"] for e in json.load(f)}["ucx-systems-bulk-noraw-limit-2"]
+            self.assertEqual((changed["rule_parameters"], changed["arm_name"]), ({"limit": 2.0}, "noraw-limit-2"))
 
 
 class TrialsTest(unittest.TestCase):
@@ -945,7 +1032,7 @@ class ClusterReferenceTest(unittest.TestCase):
             started = FakeServer({"deployment": path})
             with mock.patch.object(run_use_case_on_systems, "start_system",
                                    lambda args, name, plan_file=None, flags=(): started):
-                server, data, base = run_use_case_on_systems.victoriametrics_reference(argparse.Namespace())
+                server, data, base = run_use_case_on_systems.query_text_server(argparse.Namespace(), "victoriametrics")
             self.assertIs(server, started)
             self.assertIsNone(data)
             self.assertEqual(base, "http://10.0.0.2:8491/select/2/prometheus")

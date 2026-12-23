@@ -13,25 +13,28 @@
 #   ASAPBENCH_PORT_HTTP        placement.ports.http
 #   ASAPBENCH_VERSION_IMAGE    version.image, pinned by digest
 #   ASAPBENCH_CORES, ASAPBENCH_MEMORY_NODE   resources.cores, resources.memory_node
-#   ASAPBENCH_SERVER_FLAGS     flags
+#   ASAPBENCH_MEMORY_LIMIT     resources.memory_limit, such as 8g (left out: none); swap is not allowed on top
+#   ASAPBENCH_SERVER_FLAGS     flags, each -name=value; one the recipe passes itself with a default
+#                              (-retentionPeriod=100y, -loggerLevel=WARN, -streamAggr.keepInput=true)
+#                              is replaced, and one for an address, -storageDataPath or
+#                              -streamAggr.config is refused
+#   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, default 60
+#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
+#
+# restart comes back empty, for repeated periodic runs.
 #
 # Every start begins from an empty state directory. The recipe only deletes a state
 # directory the benchmark made (it holds the marker file). The
-# container runs as the invoking user, with no CPU quota and no memory limit.
+# container runs as the invoking user, with no CPU quota.
 
 image=${ASAPBENCH_VERSION_IMAGE:?version.image}
 container=asapbench-$ASAPBENCH_SYSTEM_NAME
 data_dir=$ASAPBENCH_STATE_DIRECTORY
+ready_timeout=$(seconds_setting ready_timeout_seconds 60)
+stop_timeout=$(seconds_setting stop_timeout_seconds 10)
 
-wait_healthy() {
-  for _ in $(seq 1 60); do
-    curl -sf "http://$1/health" >/dev/null && return 0; sleep 1
-  done
-  curl -sf "http://$1/health" >/dev/null || { echo "the server did not start" >&2; docker logs "$2" >&2; exit 1; }
-}
-
-cgroup_of() {
-  echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$1").scope"
+healthy() {
+  curl -sf "http://$1/health" >/dev/null
 }
 
 listen_address_of() {
@@ -49,22 +52,22 @@ down() {
 
 restart() {
   existing_state_directory
-  storage=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/storage"}}{{.Source}}{{end}}{{end}}' "$container") \
-    || { echo "no container $container; start it with: asapbench system-bench start" >&2; exit 1; }
-  [ -n "$storage" ] && [ "$(realpath "$storage")" = "$(realpath "$data_dir/storage")" ] \
-    || { echo "refused: container $container keeps its data in ${storage:-no directory}, not $data_dir/storage" >&2; exit 1; }
-  docker stop "$container" >/dev/null
+  require_container_directory "$container" /storage "$data_dir/storage"
+  docker stop -t "$stop_timeout" "$container" >/dev/null
   find "$data_dir/storage" -mindepth 1 -delete
   echo "[]" > "$data_dir/config/stream-aggregation.yaml"
   docker start "$container" >/dev/null
-  wait_healthy "$(listen_address_of "$container")" "$container"
+  wait_until "$ready_timeout" "$container" healthy "$(listen_address_of "$container")"
   write_deployment_record
 }
 
 up() {
-  refuse_setting ASAPBENCH_MEMORY_LIMIT
   [[ "$image" == *@sha256:* ]] || { echo "refused: version.image must be pinned by digest" >&2; exit 1; }
   http_port=${ASAPBENCH_PORT_HTTP:?placement.ports.http}
+  refuse_flags flags "*Addr* storageDataPath streamAggr.config" ${server_flags[@]+"${server_flags[@]}"}
+  with_default_flags -streamAggr.keepInput=true -retentionPeriod=100y -loggerLevel=WARN \
+    -- ${server_flags[@]+"${server_flags[@]}"}
+  container_resource_arguments "${ASAPBENCH_CORES:-}" "${ASAPBENCH_MEMORY_NODE:-}" "${ASAPBENCH_MEMORY_LIMIT:-}"
   require_own_state_directory
   docker rm -f "$container" >/dev/null 2>&1 || true
   new_state_directory
@@ -72,37 +75,23 @@ up() {
   # The config directory is bind-mounted (not the file), so the harness's
   # temporary-file-and-rename replacement is seen by the server.
   echo "[]" > "$data_dir/config/stream-aggregation.yaml"
+  save_recipe_settings ""
 
-  pin=()
-  [ -z "${ASAPBENCH_CORES:-}" ] || pin+=(--cpuset-cpus "$ASAPBENCH_CORES")
-  [ -z "${ASAPBENCH_MEMORY_NODE:-}" ] || pin+=(--cpuset-mems "$ASAPBENCH_MEMORY_NODE")
   docker run -d --name "$container" --network host \
-    ${pin[@]+"${pin[@]}"} --user "$(id -u):$(id -g)" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$(id -u):$(id -g)" \
     -v "$data_dir/storage:/storage" -v "$data_dir/config:/config:ro" \
     "$image" \
     -httpListenAddr="$ASAPBENCH_LISTEN_ADDRESS:$http_port" -storageDataPath=/storage \
-    -streamAggr.config=/config/stream-aggregation.yaml -streamAggr.keepInput=true \
-    ${server_flags[@]+"${server_flags[@]}"} -retentionPeriod=100y \
-    -loggerLevel=WARN >/dev/null
-  wait_healthy "$ASAPBENCH_LISTEN_ADDRESS:$http_port" "$container"
+    -streamAggr.config=/config/stream-aggregation.yaml "${flags[@]}" >/dev/null
+  wait_until "$ready_timeout" "$container" healthy "$ASAPBENCH_LISTEN_ADDRESS:$http_port"
   write_deployment_record
 }
 
 write_deployment_record() {
-  group=$(cgroup_of "$container")
-  [ -d "$group" ] || { echo "no cgroup at $group (is docker on the systemd cgroup driver?)" >&2; exit 1; }
+  group=$(container_cgroup "$container")
+  require_memory_limit "$group" "${ASAPBENCH_MEMORY_LIMIT:-}"
   address=$(listen_address_of "$container")
-  image_id=$(docker inspect -f '{{.Image}}' "$container")
-  if docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" | grep -q "@${image##*@}\$"; then
-    running_image=$image
-  else
-    running_image=$(docker image inspect -f '{{index .RepoDigests 0}}' "$image_id")
-  fi
   reported=$(curl -sf "http://$address/metrics" | sed -n 's/^vm_app_version{version="\([^"]*\)".*/\1/p')
-  cores=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$container")
-  mems=$(docker inspect -f '{{.HostConfig.CpusetMems}}' "$container")
-  siblings=$(thread_siblings "$cores")
-  cpu_model=$(lscpu | sed -n 's/^Model name: *//p')
   cat > "$ASAPBENCH_DEPLOYMENT_RECORD" <<EOF
 {
   "reach": {
@@ -111,16 +100,12 @@ write_deployment_record() {
   },
   "cpu_and_memory": {"cgroup": {"directory": $(json_string "$group")}},
   "version": {
-    "image": $(json_string "$running_image"),
-    "image_id": $(json_string "$image_id"),
+    "image": $(json_string "$(running_image_of "$container" "$image")"),
+    "image_id": $(json_string "$(docker inspect -f '{{.Image}}' "$container")"),
     "reported": $(json_string "$reported")
   },
   "resources": {
-    "cores": $(json_string "$cores"),
-    "memory_node": $(json_string "$mems"),
-    "thread_siblings": $(json_string "$siblings"),
-    "cpu_model": $(json_string "$cpu_model"),
-    "kernel": $(json_string "$(uname -r)")
+    $(container_json_fields "$container" "$group")
   },
   "state_directory": $(json_string "$data_dir")
 }
