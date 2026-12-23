@@ -38,6 +38,7 @@ pub mod one_shot_report;
 #[cfg(feature = "import")]
 pub mod prepared_data;
 pub mod protocol;
+pub mod query_arrival_rates;
 pub mod records;
 pub mod run_directory;
 pub mod schedule;

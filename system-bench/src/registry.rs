@@ -41,6 +41,7 @@ pub struct WriteThroughput {
 
 pub struct OneShotQueries {
     pub dialect: &'static str,
+    pub arrival_rates: bool,
     pub options: fn(Command) -> Command,
     pub build: fn(&ArgMatches) -> Result<Box<dyn OneShotQueryEngine>>,
 }
@@ -61,6 +62,7 @@ pub const SYSTEMS: &[System] = &[
         write_throughput: None,
         one_shot_queries: Some(OneShotQueries {
             dialect: duckdb_command_line::DIALECT,
+            arrival_rates: false,
             options: DuckDbOptions::augment_args,
             build: duckdb_command_line::one_shot_queries,
         }),
@@ -74,6 +76,7 @@ pub const SYSTEMS: &[System] = &[
         write_throughput: None,
         one_shot_queries: Some(OneShotQueries {
             dialect: clickhouse_query_text::DIALECT,
+            arrival_rates: true,
             options: ClickHouseQueryTextOptions::augment_args,
             build: clickhouse_query_text::one_shot_queries,
         }),
@@ -123,6 +126,7 @@ pub const SYSTEMS: &[System] = &[
         write_throughput: None,
         one_shot_queries: Some(OneShotQueries {
             dialect: duckdb_command_line::DIALECT,
+            arrival_rates: false,
             options: PilotDbOptions::augment_args,
             build: pilotdb::one_shot_queries,
         }),
@@ -133,6 +137,7 @@ pub const SYSTEMS: &[System] = &[
         write_throughput: None,
         one_shot_queries: Some(OneShotQueries {
             dialect: postgresql_command_line::DIALECT,
+            arrival_rates: false,
             options: PostgreSqlOptions::augment_args,
             build: postgresql_command_line::one_shot_queries,
         }),
@@ -143,6 +148,7 @@ pub const SYSTEMS: &[System] = &[
         write_throughput: None,
         one_shot_queries: Some(OneShotQueries {
             dialect: druid_sql::DIALECT,
+            arrival_rates: true,
             options: DruidOptions::augment_args,
             build: druid_sql::one_shot_queries,
         }),
@@ -185,6 +191,14 @@ pub fn names<M: Measurement>() -> Vec<&'static str> {
     SYSTEMS
         .iter()
         .filter(|system| M::of(system).is_some())
+        .map(|system| system.name)
+        .collect()
+}
+
+pub fn takes_arrival_rates() -> Vec<&'static str> {
+    SYSTEMS
+        .iter()
+        .filter(|system| OneShotQueries::of(system).is_some_and(|queries| queries.arrival_rates))
         .map(|system| system.name)
         .collect()
 }

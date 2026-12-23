@@ -1113,3 +1113,151 @@ fn every_shipped_comparison_file_reads() {
         assert!(error.contains(expected), "{}: {error}", path.display());
     }
 }
+
+fn stub_clickhouse() -> String {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let answer = |stream: std::net::TcpStream| {
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut stream = stream;
+        loop {
+            let mut length = 0;
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            line.clear();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line.trim() != "" {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            let sql = String::from_utf8(body).unwrap();
+            let answer = if sql.contains("version()") {
+                "26.1.1\n"
+            } else if sql.contains("system.merges") {
+                "0\n"
+            } else {
+                "k,s\n1,30\n2,5\n"
+            };
+            if write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{answer}",
+                answer.len()
+            )
+            .is_err()
+            {
+                return;
+            }
+        }
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            std::thread::spawn(move || answer(stream.unwrap()));
+        }
+    });
+    url
+}
+
+#[test]
+fn a_one_shot_comparison_with_arrivals_sends_the_queries_at_each_rate() {
+    let fixture = Fixture::new("arrivals");
+    let url = stub_clickhouse();
+    let duckdb = fixture.0.join("duckdb");
+    let duckdb = duckdb.display();
+    let clickhouse = |arm: &str, rest: &str| {
+        format!(
+            "  - system: clickhouse\n    arm: {arm}\n    options: {{clickhouse_url: \"{url}\", cpu_and_memory: not-measured}}\n{rest}"
+        )
+    };
+    let duckdb_arm = |arm: &str| {
+        format!(
+            "  - system: duckdb\n    arm: {arm}\n    options: {{duckdb_program: {duckdb}, duckdb_database: \"{{run_directory}}/{arm}.duckdb\"}}\n"
+        )
+    };
+    let arrivals = "arrivals: {rates_per_second: [10, 40], senders: 4, warmup_seconds: 0.1, measure_seconds: 1}\n";
+    let write = |arms: String, rest: &str| {
+        let path = fixture.0.join("arrivals.yaml");
+        std::fs::write(
+            &path,
+            format!(
+                "name: stub-arrivals\nmeasurement: one-shot-queries\nworkloads: [events.json]\nduckdb_program: {duckdb}\narms:\n{arms}repetition: {{runs: 1}}\ntruth: duckdb/exact\nbenchmark_settings: {{idle_poll_interval_ms: 10}}\n{rest}"
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let arms = duckdb_arm("exact")
+        + &clickhouse("exact", "")
+        + &clickhouse("approximate", "    query_variant: approximate\n");
+    let comparison = write(arms.clone(), arrivals);
+    let run = |comparison: &Path| {
+        fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", "run"])
+    };
+    let output = run(&comparison);
+    let stdout = succeeded(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("clickhouse/exact events: highest rate kept 40 queries per second"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("arm duckdb/exact runs the queries one at a time only"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the arms did not send the same queries"),
+        "{stderr}"
+    );
+    let results = fixture.0.join("run/results");
+    let result = json(&results.join("clickhouse/events__exact.arrival-rates.json"));
+    assert_eq!(result["queries"], serde_json::json!(["by-key", "total"]));
+    assert_eq!(result["rates"][1]["planned"], 40);
+    assert_eq!(result["rates"][1]["answered"], 40);
+    assert_eq!(result["arrivals"]["arrival_times"], "evenly-spaced");
+    let approximate = json(&results.join("clickhouse/events__approximate.arrival-rates.json"));
+    assert_eq!(approximate["queries"], serde_json::json!(["by-key"]));
+    assert!(!results
+        .join("duckdb/events__exact.arrival-rates.json")
+        .exists());
+    let csv = std::fs::read_to_string(fixture.0.join("run/arrival-rates.csv")).unwrap();
+    assert_eq!(csv.lines().count(), 5, "{csv}");
+    assert!(csv.starts_with("system,arm,workload,queries,rate_per_second,kept_up,"));
+    let commands = std::fs::read_to_string(fixture.0.join("run/command-lines.txt")).unwrap();
+    assert!(commands.contains("--arrival-rates-per-second=10,40"));
+    let again = succeeded(&run(&comparison));
+    assert!(again.contains("clickhouse/approximate events: highest rate kept 40"));
+
+    for (arms, rest, expected) in [
+        (
+            arms.clone() + &duckdb_arm("second"),
+            arrivals.to_string(),
+            "duckdb answers one query at a time",
+        ),
+        (
+            arms.clone(),
+            "arrivals: {rates_per_second: [2, 1]}\n".to_string(),
+            "above the one before it",
+        ),
+        (
+            arms.clone(),
+            "arrivals: {rates_per_second: [1], pace: 2}\n".to_string(),
+            "unknown field `pace`",
+        ),
+        (
+            arms.clone(),
+            "arrivals: {rates_per_second: [1], measure_seconds: 1}\n".to_string(),
+            "measure at least 2 s",
+        ),
+    ] {
+        let comparison = write(arms, &rest);
+        let error = failure(&fixture.asapbench(&[comparison.to_str().unwrap()]));
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}

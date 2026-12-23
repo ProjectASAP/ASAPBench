@@ -145,3 +145,79 @@ fn a_real_druid_ingests_counts_and_answers_exactly_or_with_its_defaults() {
     assert!(error.0.contains("missing"), "{error}");
     assert!(engine.restart().is_err());
 }
+
+#[test]
+fn a_query_sender_reuses_its_connections_and_reports_errors_and_cut_answers() {
+    use std::io::{BufRead, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connections);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut length = 0;
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    while line.trim() != "" {
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let body = String::from_utf8(body).unwrap();
+                    let (status, answer) = if body.contains("broken") {
+                        ("400 Bad Request", "{\"error\":\"no column\"}")
+                    } else if body.contains("cut") {
+                        ("200 OK", "[[\"n\"],[\"BIGINT\"],")
+                    } else if body.contains("\"useCache\":false") {
+                        ("200 OK", "[[\"n\"],[\"BIGINT\"],[1]]")
+                    } else {
+                        ("200 OK", "{\"version\":\"38\"}")
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{answer}",
+                        answer.len()
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+    let engine = DruidEngine::new(server(url, Vec::new())).unwrap();
+    let sender = engine.query_sender(4).unwrap();
+    let before = connections.load(Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..25 {
+                    let sent = sender("SELECT 1;");
+                    assert!(sent.outcome.is_ok(), "{:?}", sent.outcome);
+                    assert!(sent.answer_read_at.is_some());
+                }
+            });
+        }
+    });
+    assert!(connections.load(Ordering::SeqCst) - before <= 4);
+    let broken = sender("SELECT broken").outcome.unwrap_err();
+    assert!(
+        broken.contains("400") && broken.contains("no column"),
+        "{broken}"
+    );
+    let cut = sender("SELECT cut").outcome.unwrap_err();
+    assert!(cut.contains("not a complete result"), "{cut}");
+}

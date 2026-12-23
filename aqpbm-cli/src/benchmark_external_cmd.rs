@@ -26,6 +26,12 @@ use aqpbm_core::harness::prepared_data::writer_shares;
 use aqpbm_core::harness::protocol::{
     load_probe_for, MeasurementClocks, OsCpuClock, ProcessCpuFiles, Protocol,
 };
+use aqpbm_core::harness::query_arrival_rates::{
+    default_after_a_rate_not_kept, default_arrival_times, default_backlog_growth_limit_fraction,
+    default_harness_late_limit_ms, default_measure_seconds, default_query_order, default_senders,
+    default_warmup_seconds, run_arrival_rates, AfterARateNotKept, ArrivalSettings, ArrivalTimes,
+    QueryOrder,
+};
 use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
 use aqpbm_core::harness::scheduled_run::check_write_batching;
@@ -432,7 +438,134 @@ pub struct OneShotQueriesArgs {
     )]
     pub memory_type: Option<String>,
     #[command(flatten)]
+    pub arrivals: ArrivalArgs,
+    #[command(flatten)]
     pub systems: SystemOptions<OneShotQueries>,
+}
+
+fn named<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(text.to_string()))
+        .map_err(|error| error.to_string())
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ArrivalArgs {
+    #[arg(
+        long = "arrival-rates-per-second",
+        value_delimiter = ',',
+        help = "After the runs one at a time, send the queries that succeeded at each of these rates in turn, in queries per second, rising, for example 0.5,1,2,4; each query is sent at its planned time whether or not earlier ones are answered, and results/<system>/<workload>__<arm>.arrival-rates.json says how fast they were answered and which rates the system kept up with; clickhouse and druid only; omitted: no arrival rates"
+    )]
+    pub rates_per_second: Vec<f64>,
+    #[arg(
+        long = "arrival-senders",
+        default_value_t = default_senders(),
+        help = "The most queries unanswered at the system at once; a query that arrives when all senders wait for answers waits too, and its latency includes that"
+    )]
+    pub senders: usize,
+    #[arg(
+        long = "arrival-warmup-seconds",
+        default_value_t = default_warmup_seconds(),
+        help = "How long queries are sent at each rate before it is measured, in seconds"
+    )]
+    pub warmup_seconds: f64,
+    #[arg(
+        long = "arrival-measure-seconds",
+        default_value_t = default_measure_seconds(),
+        help = "How long each rate is measured, in seconds; the lowest rate must hold at least one arrival of every query"
+    )]
+    pub measure_seconds: f64,
+    #[arg(
+        long = "arrival-times",
+        value_parser = named::<ArrivalTimes>,
+        default_value_t = default_arrival_times(),
+        help = "evenly-spaced (every 1/rate seconds) or poisson (independent exponential gaps with that mean)"
+    )]
+    pub arrival_times: ArrivalTimes,
+    #[arg(
+        long = "arrival-query-order",
+        value_parser = named::<QueryOrder>,
+        default_value_t = default_query_order(),
+        help = "shuffled (every query once in each cycle, in a new order each time) or listed (the workload's order)"
+    )]
+    pub query_order: QueryOrder,
+    #[arg(
+        long = "arrival-seed",
+        default_value_t = 0,
+        help = "The seed of the arrival times and the query order; arms with the same queries, rates and seed get the same arrivals"
+    )]
+    pub seed: u64,
+    #[arg(
+        long = "after-a-rate-not-kept",
+        value_parser = named::<AfterARateNotKept>,
+        default_value_t = default_after_a_rate_not_kept(),
+        help = "stop (leave out the higher rates) or continue"
+    )]
+    pub after_a_rate_not_kept: AfterARateNotKept,
+    #[arg(
+        long = "backlog-growth-limit-fraction",
+        default_value_t = default_backlog_growth_limit_fraction(),
+        help = "The system keeps up with a rate when no query fails and the unanswered queries grow during the measurement by at most this fraction of the arrivals (never less than one query)"
+    )]
+    pub backlog_growth_limit_fraction: f64,
+    #[arg(
+        long = "arrival-latency-limit-ms",
+        help = "A rate is also not kept when the 99th percentile of the latency from the planned arrival is above this; omitted: no limit"
+    )]
+    pub latency_limit_ms: Option<f64>,
+    #[arg(
+        long = "arrival-harness-late-limit-ms",
+        default_value_t = default_harness_late_limit_ms(),
+        help = "A rate at which the 99th percentile of the benchmark's own delay in handing over a query is above this is not counted as kept"
+    )]
+    pub harness_late_limit_ms: f64,
+}
+
+impl ArrivalArgs {
+    fn settings(&self) -> Option<ArrivalSettings> {
+        (!self.rates_per_second.is_empty()).then(|| ArrivalSettings {
+            rates_per_second: self.rates_per_second.clone(),
+            senders: self.senders,
+            warmup_seconds: self.warmup_seconds,
+            measure_seconds: self.measure_seconds,
+            arrival_times: self.arrival_times,
+            query_order: self.query_order,
+            seed: self.seed,
+            after_a_rate_not_kept: self.after_a_rate_not_kept,
+            backlog_growth_limit_fraction: self.backlog_growth_limit_fraction,
+            latency_limit_ms: self.latency_limit_ms,
+            harness_late_limit_ms: self.harness_late_limit_ms,
+        })
+    }
+}
+
+pub fn arrival_flags(arrivals: &ArrivalSettings) -> Vec<String> {
+    let rates: Vec<String> = arrivals
+        .rates_per_second
+        .iter()
+        .map(f64::to_string)
+        .collect();
+    let mut flags = vec![
+        format!("--arrival-rates-per-second={}", rates.join(",")),
+        format!("--arrival-senders={}", arrivals.senders),
+        format!("--arrival-warmup-seconds={}", arrivals.warmup_seconds),
+        format!("--arrival-measure-seconds={}", arrivals.measure_seconds),
+        format!("--arrival-times={}", arrivals.arrival_times),
+        format!("--arrival-query-order={}", arrivals.query_order),
+        format!("--arrival-seed={}", arrivals.seed),
+        format!("--after-a-rate-not-kept={}", arrivals.after_a_rate_not_kept),
+        format!(
+            "--backlog-growth-limit-fraction={}",
+            arrivals.backlog_growth_limit_fraction
+        ),
+        format!(
+            "--arrival-harness-late-limit-ms={}",
+            arrivals.harness_late_limit_ms
+        ),
+    ];
+    if let Some(limit) = arrivals.latency_limit_ms {
+        flags.push(format!("--arrival-latency-limit-ms={limit}"));
+    }
+    flags
 }
 
 #[derive(Parser, Debug)]
@@ -584,17 +717,65 @@ pub fn one_shot_queries_cmd(args: OneShotQueriesArgs) -> Result<()> {
         drop_caches: &args.drop_caches_file,
         cpu_and_memory_sample_interval_ms: args.cpu_and_memory_sample_interval_ms,
     };
+    let arrivals = args.arrivals.settings();
+    if let Some(arrivals) = &arrivals {
+        if !system.arrival_rates {
+            bail!(
+                "{} answers one query at a time here, so it takes no queries at an arrival rate; systems that do: {}",
+                args.system,
+                registry::takes_arrival_rates().join(", ")
+            );
+        }
+        if args.cold_first_run {
+            bail!("--cold-first-run restarts the system for each query's first run; run it without --arrival-rates-per-second");
+        }
+        let dialect = engine.dialect();
+        let answerable = workload
+            .one_shot_queries
+            .iter()
+            .filter(|query| args.queries.is_empty() || args.queries.contains(&query.id))
+            .filter(|query| {
+                query
+                    .sql_for(&dialect, args.query_variant.as_deref())
+                    .is_some()
+            })
+            .count();
+        arrivals
+            .check_for_queries(answerable)
+            .map_err(anyhow::Error::msg)?;
+    }
     let machine = this_machine(args.memory_type.as_deref());
-    let mut result = holding_governor(args.cpu_frequency_governor.as_deref(), || {
+    let (mut result, at_rates) = holding_governor(args.cpu_frequency_governor.as_deref(), || {
         let in_effect = governors(std::path::Path::new(LINUX_CPU_ROOT)).unwrap_or_default();
-        let mut result = run_one_shot_queries(engine.as_mut(), &workload, &setup, &mut |line| {
-            eprintln!("{line}")
-        })?;
-        result.cpu_frequency_governors = in_effect;
-        Ok(result)
+        let progress = &mut |line: &str| eprintln!("{line}");
+        let mut result = run_one_shot_queries(engine.as_mut(), &workload, &setup, progress)?;
+        result.cpu_frequency_governors = in_effect.clone();
+        let at_rates = arrivals
+            .as_ref()
+            .map(|arrivals| {
+                run_arrival_rates(
+                    engine.as_mut(),
+                    &result,
+                    arrivals,
+                    args.cpu_and_memory_sample_interval_ms,
+                    progress,
+                )
+            })
+            .transpose()?
+            .map(|(mut at_rates, records)| {
+                at_rates.cpu_frequency_governors = in_effect;
+                (at_rates, records)
+            });
+        Ok((result, at_rates))
     })?;
     result.harness_version = Some(system_bench::HARNESS_VERSION.to_string());
     result.machine = machine;
+    if let Some((mut at_rates, records)) = at_rates {
+        at_rates.harness_version = result.harness_version.clone();
+        at_rates.machine = result.machine.clone();
+        let path = run_directory.write_arrival_rates(&at_rates, &records)?;
+        println!("{}", path.display());
+    }
     let path = run_directory.write_one_shot(&result)?;
     println!("{}", path.display());
     Ok(())

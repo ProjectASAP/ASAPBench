@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use crate::harness::data::DataRecord;
 use crate::harness::one_shot::OneShotResult;
 use crate::harness::protocol::{JobMark, JobRecord};
+use crate::harness::query_arrival_rates::{ArrivalRatesResult, ArrivalRecord};
 use crate::harness::records::{ArmResult, RunRecord};
 use crate::harness::write_throughput::WriteThroughputResult;
 
@@ -136,7 +137,51 @@ impl RunDirectory {
         Ok(path)
     }
 
+    pub fn write_arrival_rates(
+        &self,
+        result: &ArrivalRatesResult,
+        records: &[ArrivalRecord],
+    ) -> Result<PathBuf, RunDirectoryError> {
+        check_result_name("engine", &result.engine.id, false)?;
+        check_result_name("workload", &result.workload, true)?;
+        check_result_name("configuration", &result.configuration, true)?;
+        let dir = self.path.join("results").join(&result.engine.id);
+        std::fs::create_dir_all(&dir).map_err(|source| io(&dir, source))?;
+        let stem = format!("{}__{}", result.workload, result.configuration);
+        let lines_path = dir.join(format!("{stem}{ARRIVALS_SUFFIX}"));
+        let mut lines = Vec::new();
+        for record in records {
+            serde_json::to_writer(&mut lines, record).map_err(|source| {
+                RunDirectoryError::Json {
+                    path: lines_path.clone(),
+                    source,
+                }
+            })?;
+            lines.push(b'\n');
+        }
+        let path = dir.join(format!("{stem}{ARRIVAL_RATES_SUFFIX}"));
+        for unfinished in [&lines_path, &path] {
+            if unfinished.is_file() {
+                std::fs::remove_file(unfinished).map_err(|source| io(unfinished, source))?;
+            }
+        }
+        std::fs::write(&lines_path, lines).map_err(|source| io(&lines_path, source))?;
+        write_json(&path, result)?;
+        Ok(path)
+    }
+
+    pub fn read_arrival_rates(&self) -> Result<Vec<ArrivalRatesResult>, RunDirectoryError> {
+        self.read_results(ARRIVAL_RATES_SUFFIX)
+    }
+
     pub fn read_one_shot_results(&self) -> Result<Vec<OneShotResult>, RunDirectoryError> {
+        self.read_results(ONE_SHOT_SUFFIX)
+    }
+
+    fn read_results<T: serde::de::DeserializeOwned>(
+        &self,
+        suffix: &str,
+    ) -> Result<Vec<T>, RunDirectoryError> {
         let results = self.path.join("results");
         let mut paths = Vec::new();
         for engine in std::fs::read_dir(&results).map_err(|source| io(&results, source))? {
@@ -149,7 +194,7 @@ impl RunDirectory {
                 if file
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(ONE_SHOT_SUFFIX))
+                    .is_some_and(|name| name.ends_with(suffix))
                 {
                     paths.push(file);
                 }
@@ -292,6 +337,8 @@ fn io(path: &Path, source: std::io::Error) -> RunDirectoryError {
 }
 
 const ONE_SHOT_SUFFIX: &str = ".one-shot.json";
+const ARRIVAL_RATES_SUFFIX: &str = ".arrival-rates.json";
+const ARRIVALS_SUFFIX: &str = ".arrivals.jsonl";
 
 /// Writes `value` as pretty JSON with a final newline to a new file; an
 /// existing file is refused (`create_new`), so a result is never overwritten.
