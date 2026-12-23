@@ -326,6 +326,12 @@ fn asapquery_backend_writes_closes_panes_and_asks_the_promql() {
 
 #[test]
 fn asapquery_writes_every_sample_to_its_engine_and_its_raw_store_and_asks_its_engine() {
+    for speed in [None, Some(600.0)] {
+        check_asapquery_writes(speed);
+    }
+}
+
+fn check_asapquery_writes(speed: Option<f64>) {
     let (engine_url, engine_seen) = recording_server();
     let (store_url, store_seen) = recording_server();
     let engine = AsapqueryEngine::new(
@@ -338,6 +344,7 @@ fn asapquery_writes_every_sample_to_its_engine_and_its_raw_store_and_asks_its_en
             raw_store_cgroup: Some(cgroup()),
             request_timeout: Duration::from_secs(5),
             write_connections: 1,
+            speed,
         },
         1,
     )
@@ -354,15 +361,29 @@ fn asapquery_writes_every_sample_to_its_engine_and_its_raw_store_and_asks_its_en
     };
     assert!(engine.install(&workload(), &with_plan).is_err());
     let mut arm = engine.install(&workload(), &query_text_arm()).unwrap();
+    let started = std::time::Instant::now();
     arm.ingest(&chunk()).unwrap();
+    if speed.is_some() {
+        assert!(started.elapsed() >= Duration::from_millis(50));
+    }
     arm.flush().unwrap();
     let (answers, _) = arm.evaluate(60_000).unwrap();
     check_answers(&answers);
     arm.footprint().unwrap();
     let engine_requests = engine_seen.lock().unwrap();
     let store_requests = store_seen.lock().unwrap();
-    check_writes(&engine_requests);
-    check_writes(&store_requests);
+    if speed.is_some() {
+        for requests in [&engine_requests, &store_requests] {
+            let writes = requests
+                .iter()
+                .filter(|r| r.target == "/api/v1/write")
+                .count();
+            assert_eq!(writes, 1 + 21, "a busy answer, then a batch per second");
+        }
+    } else {
+        check_writes(&engine_requests);
+        check_writes(&store_requests);
+    }
     assert!(engine_requests
         .iter()
         .any(|r| r.target.starts_with("/api/v1/query?") && r.target.contains("time=60.000")));

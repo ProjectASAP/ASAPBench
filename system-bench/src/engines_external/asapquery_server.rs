@@ -22,8 +22,8 @@ use super::restart_command::restart_and_wait;
 use super::server_cgroup::ServerCgroupOptions;
 use super::victoriametrics_server::{ServerMetrics, VictoriaMetricsConnection};
 use crate::prometheus_api::query_text_arm::{
-    ask_every_query, connection_writers, queries_to_ask, request_senders, samples_in_time_order,
-    write_samples, ConnectionWriters, QueryToAsk,
+    ask_every_query, check_speed, connection_writers, queries_to_ask, replay_batches,
+    request_senders, samples_in_time_order, write_samples, ConnectionWriters, QueryToAsk, Replay,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +39,7 @@ pub struct AsapqueryServer {
     pub raw_store_cgroup: Option<CgroupSource>,
     pub request_timeout: Duration,
     pub write_connections: usize,
+    pub speed: Option<f64>,
 }
 
 pub struct AsapqueryEngine {
@@ -165,6 +166,11 @@ impl EngineUnderTest for AsapqueryEngine {
             queries,
             ingest_writers: connection_writers(self.server.write_connections),
             raw_store_writers: connection_writers(self.server.write_connections),
+            replay: self
+                .server
+                .speed
+                .filter(|_| workload.schedule.is_none())
+                .map(|speed| Replay::new(speed, workload.data_start_ms().unwrap_or(0))),
         }))
     }
 }
@@ -177,18 +183,21 @@ struct AsapqueryArm {
     queries: Vec<QueryToAsk>,
     ingest_writers: ConnectionWriters,
     raw_store_writers: ConnectionWriters,
+    replay: Option<Replay>,
 }
 
-impl InstalledArm for AsapqueryArm {
-    fn plan_summary(&self) -> PlanSummary {
-        PlanSummary::default()
+impl AsapqueryArm {
+    fn wait_until(&mut self, data_ms: i64) {
+        if let Some(replay) = &mut self.replay {
+            replay.wait_until(data_ms);
+        }
     }
 
-    /// Writes the chunk to the query engine and to the raw store at once; the
-    /// step ends when both accepted it.
-    fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
-        let ordered = samples_in_time_order(&chunk.samples);
-        let samples: Vec<&aqpbm_core::harness::data::Sample> = ordered.iter().collect();
+    fn write_to_both(
+        &mut self,
+        samples: &[aqpbm_core::harness::data::Sample],
+    ) -> Result<TransferredBytes, EngineError> {
+        let samples: Vec<&aqpbm_core::harness::data::Sample> = samples.iter().collect();
         let (agent, samples) = (&self.agent, &samples);
         let (ingest, raw_store) = std::thread::scope(|scope| {
             let ingest = scope.spawn(|| {
@@ -202,10 +211,32 @@ impl InstalledArm for AsapqueryArm {
             );
             (ingest.join().expect("ingest writer"), raw_store)
         });
-        let (ingest, raw_store) = (ingest?, raw_store?);
-        let mut transferred = TransferredBytes::default();
-        transferred.add(ingest);
-        transferred.add(raw_store);
+        let mut transferred = ingest?;
+        transferred.add(raw_store?);
+        Ok(transferred)
+    }
+}
+
+impl InstalledArm for AsapqueryArm {
+    fn plan_summary(&self) -> PlanSummary {
+        PlanSummary::default()
+    }
+
+    /// Writes the chunk to the query engine and to the raw store at once; the
+    /// step ends when both accepted it.
+    fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
+        let ordered = samples_in_time_order(&chunk.samples);
+        let transferred = if self.replay.is_some() {
+            let mut transferred = TransferredBytes::default();
+            for batch in replay_batches(&ordered) {
+                self.wait_until(batch[batch.len() - 1].ts_ms);
+                transferred.add(self.write_to_both(batch)?);
+            }
+            self.wait_until(chunk.end_ms);
+            transferred
+        } else {
+            self.write_to_both(&ordered)?
+        };
         Ok(StepReport {
             transferred_bytes: Some(transferred),
             ..StepReport::default()
@@ -289,6 +320,11 @@ pub struct AsapqueryOptions {
         help = "A shell command that restarts ASAPQuery's query engine and raw store with their data deleted, e.g. `asapbench system-bench restart systems/asapquery.yaml` (a system file with started_by: benchmark gives it from its deployment record), run before every install after the first and followed by a wait of up to 120 s (the benchmark setting restart_ready_timeout_seconds) for both to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (system `asapquery`)"
     )]
     pub asapquery_restart_command: Option<String>,
+    #[arg(
+        long,
+        help = "Replay the data of a workload without a schedule at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write; a workload with a schedule is paced by its schedule at the same speed instead; omitted writes as fast as the server accepts"
+    )]
+    pub speed: Option<f64>,
     #[command(flatten)]
     pub cgroup: ServerCgroupOptions,
     #[arg(
@@ -338,6 +374,7 @@ pub fn periodic_queries(
         options.server_cgroup_directory = directory;
         options.source()
     };
+    check_speed(options.speed)?;
     if options.write_connections == 0 {
         anyhow::bail!("--write-connections must be at least 1");
     }
@@ -351,6 +388,7 @@ pub fn periodic_queries(
             raw_store_cgroup: component(options.asapquery_raw_store_cgroup_directory),
             request_timeout: Duration::from_secs(options.request_timeout_seconds),
             write_connections: options.write_connections,
+            speed: options.speed,
         },
         request_senders(matches),
     )?;
