@@ -6,8 +6,8 @@ User runs it through `asapbench system-bench`.
 
 There are three kinds of measurement at this moment:
 
-- periodic queries: queries evaluated again and again over a window, while data arrives
-- one-shot queries: queries asked once over loaded tables, as ClickBench asks them
+- periodic queries: queries evaluated again and again over a window, while data arrives; a workload with a request schedule instead sends each request at its scheduled time (scheduled replay, see [schedule YAML](./schedule-yaml.md))
+- one-shot queries: queries asked once over loaded tables, as ClickBench asks them; on ClickHouse and Druid, the same queries can also be sent at given arrival rates
 - write throughput: how many samples per second a system acknowledges under concurrent writers
 
 Not every system supports every measurement:
@@ -45,8 +45,9 @@ For write throughput, `asapbench system-bench run` loads a system from a compari
 
 Each system's results are written to `results/<system>/` in the run directory:
 
-- periodic queries: `<workload>__<arm>.cell.json`, and the arm's result beside it when the cell ran (or `<workload>__<arm>.requests.jsonl.zst` for scheduled replay); each run also writes `engine-run-<UTC>.json`
-- one-shot queries: `<workload>__<arm>.one-shot.json` (and `<workload>__<arm>.arrival-rates.json` when run at arrival rates)
+- periodic queries: `<workload>__<arm>.cell.json`, and the arm's result `<workload>__<arm>.json` beside it when the cell ran; each run also writes `engine-run-<UTC>.json`
+  - scheduled replay writes `<workload>__<arm>.scheduled.json` as the arm's result, one line per request in `<workload>__<arm>.requests.jsonl.zst` and one per write in `<workload>__<arm>.writes.jsonl.zst`
+- one-shot queries: `<workload>__<arm>.one-shot.json` (at arrival rates also `<workload>__<arm>.arrival-rates.json`, and one line per arrival in `<workload>__<arm>.arrivals.jsonl`; `system-bench run` joins the arms in `arrival-rates.csv`)
 - write throughput: `write-throughput.jsonl`
 
 Reports join the results of every system:
@@ -70,8 +71,8 @@ An adapter talks to the system: it loads data, sends queries and reads answers.
 An adapter never times anything; the harness does.
 The VictoriaMetrics, ASAPQuery, ASAPQuery-backend and ASAPQuery precompute engine adapters share a Prometheus Remote Write client and query client in [prometheus_api](../system-bench/src/prometheus_api/).
 
-Servers are started by `asapbench system-bench start systems/<system>.yaml` (or automatically by `system-bench run`), except the ASAPQuery precompute engine.
-`asapbench system-bench write-throughput` expects that engine already running, and takes its URL and process id.
+Servers are started by `asapbench system-bench start systems/<system>.yaml` (or automatically by `system-bench run`), except the ASAPQuery precompute engine and a system file with `started_by: someone-else`, such as `systems/postgresql.yaml`: start those yourself.
+`asapbench system-bench write-throughput` takes the precompute engine's URL and process id.
 DuckDB and PilotDB are installed by `asapbench system-bench install systems/duckdb.yaml` and `systems/pilotdb.yaml`.
 
 ### Plan file translation

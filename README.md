@@ -153,6 +153,7 @@ Operator level:
 System level:
 
 - [system-bench](./docs/system-bench.md): adapters for external systems and the registry of systems.
+- [schedule YAML](./docs/schedule-yaml.md): the file that says which requests a scheduled replay sends, and when.
 - [planeval](./docs/planeval.md): part of `system-bench`; runs ASAPPlanner's plans in process.
 - [Capability files](./system-bench/capabilities/README.md): part of `system-bench`; what ClickHouse and VictoriaMetrics can run.
 - [Harness](./docs/aqpbm-core-harness.md): part of `aqpbm-core`; how every system-level measurement is taken.

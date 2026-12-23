@@ -557,11 +557,17 @@ At system level, `asapbench` writes into the run directory:
   results/<system>/engine-run-<time>.json                one per run of a system: name, version, machine, settings
   results/<system>/<workload>__<arm>.cell.json           one per periodic arm: whether it ran, and the error if not
   results/<system>/<workload>__<arm>.json                the periodic arm's result, if it ran
+  results/<system>/<workload>__<arm>.scheduled.json      the result of a scheduled replay, with one line per request
+                                                         in <workload>__<arm>.requests.jsonl.zst and one per write
+                                                         in <workload>__<arm>.writes.jsonl.zst
   results/<system>/<workload>__<arm>.one-shot.json       one per one-shot arm
+  results/<system>/<workload>__<arm>.arrival-rates.json  one per one-shot arm run at arrival rates, with one line per
+                                                         arrival in <workload>__<arm>.arrivals.jsonl
   results/<system>/write-throughput.jsonl                one line per write-throughput measurement
   status.log                                             one line per step: CPU core, how busy it was, load average
   summary.csv, summary.md, accuracy.csv, scores.csv, fidelity.csv  written by `periodic-report`
   one-shot-summary.csv, one-shot-summary.md, one-shot-tables.csv  written by `one-shot-report`
+  arrival-rates.csv                                      written by `system-bench run`, one row per arm and rate
 ```
 
 `engine-run-<time>.json`, the one-shot results and the write-throughput lines record `harness_version` (the ASAPBench version and build that wrote them) and `machine`.
