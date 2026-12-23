@@ -978,6 +978,78 @@ fn a_write_throughput_comparison_with_a_visibility_probe_records_and_prints_the_
 }
 
 #[test]
+fn a_write_throughput_comparison_writes_recorded_data_files_split_by_writer() {
+    let fixture = Fixture::new("write-throughput-files");
+    let (url, writes) = stub_victoriametrics();
+    let comparison = fixture.write_throughput_comparison(
+        &format!(
+            "  - system: victoriametrics\n    arm: recorded\n    options: {{victoriametrics_url: \"{url}\", cpu_and_memory: not-measured}}\n"
+        ),
+        "repetition: {runs: 1}\n\
+         data_root: recorded\n\
+         load: {writers: 2, max_event_time_lead_ms: 5000, samples_per_request: 4, target_samples_per_second: 800, warmup_seconds: 0, measure_seconds: 1, stop_grace_seconds: 5}\n",
+    );
+    let recorded = fixture.0.join("recorded");
+    std::fs::create_dir_all(&recorded).unwrap();
+    let write_lines = |samples: i64| {
+        let lines: String = (0..3)
+            .map(|series| {
+                let times: Vec<i64> = (1..=samples).map(|step| step * 1000 + series).collect();
+                let values = vec![1; times.len()];
+                format!(
+                    "{}\n",
+                    serde_json::json!({"metric": {"__name__": "m", "s": series.to_string()}, "values": values, "timestamps": times})
+                )
+            })
+            .collect();
+        std::fs::write(recorded.join("m.jsonl"), lines).unwrap();
+    };
+    let workload = |extra: serde_json::Value| {
+        let mut workload = serde_json::json!({
+            "name": "series",
+            "data_files": [{"format": "victoriametrics-json-lines", "path": "m.jsonl"}]
+        });
+        workload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        std::fs::write(fixture.0.join("series.json"), workload.to_string()).unwrap();
+    };
+    workload(serde_json::json!({}));
+    write_lines(1000);
+    let run = |directory: &str| {
+        fixture.asapbench(&[comparison.to_str().unwrap(), "--run-directory", directory])
+    };
+    succeeded(&run("run"));
+    assert!(writes.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    let results = std::fs::read_to_string(
+        fixture
+            .0
+            .join("run/results/victoriametrics/write-throughput.jsonl"),
+    )
+    .unwrap();
+    let result: serde_json::Value = serde_json::from_str(results.lines().next().unwrap()).unwrap();
+    assert_eq!(result["series"], 3);
+    let waited = result["writers_waited_for_data_fraction"].as_f64().unwrap();
+    assert!((0.0..=1.1).contains(&waited), "{waited}");
+    let shares: Vec<_> = std::fs::read_dir(fixture.0.join("run/prepared-data"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(shares.len(), 1);
+    assert!(shares[0].starts_with("series-2-writers-"), "{shares:?}");
+
+    write_lines(20);
+    let error = failure(&run("too-short"));
+    assert!(error.contains("ran out of samples"), "{error}");
+
+    let generated: serde_json::Value = serde_json::from_str(&write_throughput_workload()).unwrap();
+    workload(serde_json::json!({"data": generated["data"]}));
+    let error = failure(&run("both"));
+    assert!(error.contains("either data"), "{error}");
+}
+
+#[test]
 fn a_write_throughput_comparison_run_cannot_take_is_refused_before_anything_runs() {
     let fixture = Fixture::new("write-throughput-refused");
     let arm = "  - system: victoriametrics\n    arm: a\n    options: {victoriametrics_url: \"http://127.0.0.1:1\", cpu_and_memory: not-measured}\n";

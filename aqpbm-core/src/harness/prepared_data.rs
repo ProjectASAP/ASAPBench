@@ -694,6 +694,237 @@ fn build_generated(
     Ok(manifest)
 }
 
+#[derive(Debug, Clone)]
+pub struct WriterShare {
+    pub file: PreparedFile,
+    pub sample_fraction: f64,
+}
+
+fn writer_of_each_series(set: &PreparedSet, writers: usize) -> HashMap<&SeriesLabels, usize> {
+    let mut samples: HashMap<&SeriesLabels, u64> = HashMap::new();
+    for entry in set.files.iter().flat_map(|file| &file.series) {
+        *samples.entry(&entry.labels).or_default() += entry.samples;
+    }
+    let mut largest_first: Vec<(&SeriesLabels, u64)> = samples.into_iter().collect();
+    largest_first.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut loads: BinaryHeap<Reverse<(u64, usize)>> =
+        (0..writers).map(|writer| Reverse((0, writer))).collect();
+    largest_first
+        .into_iter()
+        .map(|(labels, samples)| {
+            let Reverse((load, writer)) = loads.pop().expect("at least one writer");
+            loads.push(Reverse((load + samples, writer)));
+            (labels, writer)
+        })
+        .collect()
+}
+
+struct WriterFile {
+    directory: PathBuf,
+    blocks: BlockWriter,
+    series: Vec<PreparedSeries>,
+    ids: HashMap<*const SeriesLabels, u32>,
+    samples: u64,
+}
+
+impl WriterFile {
+    fn create(directory: PathBuf, block_samples: usize) -> Result<WriterFile> {
+        fs::create_dir_all(directory.join("blocks"))
+            .with_context(|| format!("creating {}", directory.display()))?;
+        Ok(WriterFile {
+            blocks: BlockWriter {
+                directory: directory.join("blocks"),
+                block_samples: block_samples.max(1),
+                blocks: Vec::new(),
+                current: None,
+            },
+            directory,
+            series: Vec::new(),
+            ids: HashMap::new(),
+            samples: 0,
+        })
+    }
+
+    fn push(&mut self, sample: &Sample) -> Result<()> {
+        let id = *self
+            .ids
+            .entry(Arc::as_ptr(&sample.labels))
+            .or_insert_with(|| {
+                self.series.push(PreparedSeries {
+                    labels: (*sample.labels).clone(),
+                    samples: 0,
+                    first_ms: sample.ts_ms,
+                    last_ms: sample.ts_ms,
+                    min_value: sample.value,
+                    max_value: sample.value,
+                });
+                (self.series.len() - 1) as u32
+            });
+        let entry = &mut self.series[id as usize];
+        entry.samples += 1;
+        entry.last_ms = sample.ts_ms;
+        entry.min_value = entry.min_value.min(sample.value);
+        entry.max_value = entry.max_value.max(sample.value);
+        self.samples += 1;
+        self.blocks.push(&Record {
+            ts: sample.ts_ms,
+            id,
+            value: sample.value,
+        })
+    }
+
+    fn finish(mut self, source: SourceRecord) -> Result<()> {
+        self.blocks.finish_current()?;
+        write_series(&self.directory, &self.series)?;
+        write_manifest(
+            &self.directory,
+            &PreparedManifest {
+                format_version: PREPARED_FORMAT_VERSION,
+                source,
+                block_samples: self.blocks.block_samples,
+                lines: 0,
+                series: self.series.len() as u64,
+                samples: self.samples,
+                null_values: 0,
+                empty_labels: 0,
+                first_ms: self.series.iter().map(|entry| entry.first_ms).min(),
+                last_ms: self.series.iter().map(|entry| entry.last_ms).max(),
+                blocks: self.blocks.blocks,
+            },
+        )
+    }
+}
+
+fn write_writer_shares(
+    set: &PreparedSet,
+    (after_ms, through_ms): (i64, i64),
+    writers: usize,
+    source: &SourceRecord,
+    directory: &Path,
+    block_samples: usize,
+) -> Result<()> {
+    let writer_of = writer_of_each_series(set, writers);
+    let mut writer_of_pointer: HashMap<*const SeriesLabels, usize> = HashMap::new();
+    let mut files = (0..writers)
+        .map(|writer| WriterFile::create(directory.join(format!("writer-{writer}")), block_samples))
+        .collect::<Result<Vec<WriterFile>>>()?;
+    let mut cursor = set.cursor(after_ms, through_ms)?;
+    loop {
+        let samples = cursor.take_through(through_ms, 1 << 16)?;
+        if samples.is_empty() {
+            break;
+        }
+        for sample in &samples {
+            let writer = *writer_of_pointer
+                .entry(Arc::as_ptr(&sample.labels))
+                .or_insert_with(|| writer_of[&*sample.labels]);
+            files[writer].push(sample)?;
+        }
+    }
+    if let Some(empty) = files.iter().position(|file| file.samples == 0) {
+        bail!(
+            "writer {empty} of {writers} has no sample in ({after_ms}, {through_ms}]: use fewer writers than the {} series that have one",
+            files.iter().map(|file| file.series.len()).sum::<usize>()
+        );
+    }
+    for file in files {
+        file.finish(source.clone())?;
+    }
+    Ok(())
+}
+
+fn prepare_writer_shares(
+    set: &PreparedSet,
+    workload: &WorkloadSpec,
+    writers: usize,
+    root: &Path,
+    block_samples: usize,
+) -> Result<Vec<WriterShare>> {
+    if writers == 0 {
+        bail!("writers must be at least 1");
+    }
+    let span = match (workload.start_ms, workload.duration_ms) {
+        (None, None) => {
+            let (first, last) = set
+                .span_ms()
+                .with_context(|| format!("workload {}: its data files are empty", workload.name))?;
+            (first - 1, last)
+        }
+        _ => scheduled_span(workload)?,
+    };
+    let sources: Vec<(&str, &Option<String>)> = set
+        .files
+        .iter()
+        .map(|file| (file.manifest.source.sha256.as_str(), &file.region))
+        .collect();
+    let description = serde_json::to_string(&(
+        PREPARED_FORMAT_VERSION,
+        block_samples,
+        span,
+        writers,
+        &sources,
+    ))?;
+    let source = SourceRecord {
+        path: format!("data files of workload {}, split by writer", workload.name),
+        bytes: 0,
+        modified_unix_ns: 0,
+        sha256: hex(&Sha256::digest(description.as_bytes())),
+    };
+    let key = format!(
+        "{}-{writers}-writers-{}",
+        workload.name,
+        &source.sha256[..24]
+    );
+    let target = root.join(&key);
+    if !target.is_dir() {
+        let partial = root.join(format!("{key}.partial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&partial);
+        fs::create_dir_all(&partial).with_context(|| format!("creating {}", partial.display()))?;
+        if let Err(error) =
+            write_writer_shares(set, span, writers, &source, &partial, block_samples)
+        {
+            let _ = fs::remove_dir_all(&partial);
+            return Err(error);
+        }
+        fs::rename(&partial, &target)
+            .with_context(|| format!("moving {} to {}", partial.display(), target.display()))?;
+    }
+    let files = (0..writers)
+        .map(|writer| {
+            PreparedFile::open(
+                source.path.clone(),
+                None,
+                &target.join(format!("writer-{writer}")),
+            )
+        })
+        .collect::<Result<Vec<PreparedFile>>>()?;
+    let samples: u64 = files.iter().map(|file| file.manifest.samples).sum();
+    Ok(files
+        .into_iter()
+        .map(|file| WriterShare {
+            sample_fraction: file.manifest.samples as f64 / samples as f64,
+            file,
+        })
+        .collect())
+}
+
+pub fn writer_shares(
+    workload: &WorkloadSpec,
+    data_root: &Path,
+    location: &PreparedDataLocation,
+    writers: usize,
+    root: &Path,
+) -> Result<Vec<WriterShare>> {
+    let set = PreparedSet::open_prepared(&workload.data_files, data_root, location)?;
+    prepare_writer_shares(
+        &set,
+        workload,
+        writers,
+        root,
+        location.options().block_samples,
+    )
+}
+
 pub fn prepare_generated(
     workload: &WorkloadSpec,
     data_root: &Path,
@@ -1911,5 +2142,48 @@ mod tests {
         .unwrap();
         assert_eq!(set.files[0].manifest.series, 5);
         assert_eq!(all_samples(&set).len(), 2 * 100);
+    }
+
+    #[test]
+    fn data_files_are_split_so_that_each_series_and_every_sample_has_one_writer() {
+        let root = scratch("writer-shares");
+        fs::write(root.join("day.jsonl"), DAY).unwrap();
+        fs::write(root.join("history.jsonl"), HISTORY).unwrap();
+        let files = [
+            data_file("day.jsonl", None),
+            data_file("history.jsonl", None),
+        ];
+        let set = PreparedSet::prepare(&files, &root, &root.join("p"), &small_options()).unwrap();
+        let mut workload = generated_workload();
+        workload.start_ms = None;
+        workload.duration_ms = None;
+        let split =
+            |writers| prepare_writer_shares(&set, &workload, writers, &root.join("shares"), 3);
+        let shares = split(2).unwrap();
+        let mut held: Vec<(i64, SeriesLabels, f64)> = Vec::new();
+        let mut series: Vec<SeriesLabels> = Vec::new();
+        for share in shares {
+            assert!(share.sample_fraction > 0.0 && share.sample_fraction < 1.0);
+            series.extend(share.file.series.iter().map(|entry| entry.labels.clone()));
+            let own = all_samples(&PreparedSet {
+                files: vec![share.file],
+            });
+            assert!(own.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+            held.extend(own);
+        }
+        assert_eq!(series.len(), 2);
+        assert_ne!(series[0], series[1]);
+        let order = |a: &(i64, SeriesLabels, f64), b: &(i64, SeriesLabels, f64)| {
+            (a.0, &a.1).cmp(&(b.0, &b.1))
+        };
+        let mut expected = all_samples(&set);
+        held.sort_by(order);
+        expected.sort_by(order);
+        assert_eq!(held, expected);
+        split(2).unwrap();
+        assert_eq!(fs::read_dir(root.join("shares")).unwrap().count(), 1);
+        let error = split(3).unwrap_err().to_string();
+        assert!(error.contains("use fewer writers"), "{error}");
+        assert_eq!(fs::read_dir(root.join("shares")).unwrap().count(), 1);
     }
 }

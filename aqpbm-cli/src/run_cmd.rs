@@ -482,7 +482,11 @@ fn check_comparison(comparison: &Comparison) -> Result<()> {
             comparison.repetition.cold_first_run,
             &[OneShot],
         ),
-        ("data_root", comparison.data_root.is_some(), &[Periodic]),
+        (
+            "data_root",
+            comparison.data_root.is_some(),
+            &[Periodic, Write],
+        ),
         (
             "max_core_busy",
             comparison.max_core_busy.is_some(),
@@ -1331,6 +1335,9 @@ fn run_write_throughput_arms(
                     arm.arm.clone(),
                 ];
                 step.extend(load_flags(load));
+                if let Some(directory) = &comparison.data_root {
+                    step.extend(["--data-root".to_string(), directory.display().to_string()]);
+                }
                 step.extend(sample_interval_flags(comparison));
                 if let Some(governor) = &comparison.cpu_frequency_governor {
                     step.extend(["--cpu-frequency-governor".to_string(), governor.clone()]);
@@ -2246,8 +2253,8 @@ fn check_write_throughput_workload(workload: &WorkloadSpec) -> Result<()> {
     if !result_name(&workload.name) {
         bail!("the name must be letters, digits, '-', '_' and '.', not start with '.', and not contain '__'");
     }
-    if workload.data.is_empty() || !workload.data_files.is_empty() || workload.schedule.is_some() {
-        bail!("a write-throughput workload generates the series it writes: it has data (each metric's description) and no data_files or schedule");
+    if workload.data.is_empty() == workload.data_files.is_empty() || workload.schedule.is_some() {
+        bail!("a write-throughput workload has either data (each metric's description, generated while it is written) or data_files (recorded samples), and no schedule");
     }
     Ok(())
 }

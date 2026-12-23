@@ -19,6 +19,8 @@ use crate::harness::engine::{
     WorkloadSpec,
 };
 use crate::harness::machine::MachineDescription;
+#[cfg(feature = "import")]
+use crate::harness::prepared_data::{PreparedSet, WriterShare};
 use crate::harness::protocol::{
     processes_memory, CpuClock, MeasurementClocks, OsCpuClock, ProcessesMemory, ProtocolError,
 };
@@ -96,6 +98,8 @@ pub struct WriteThroughputResult {
     pub server_memory_after: Option<CgroupMemory>,
     pub server_process_memory_after: Option<ProcessesMemory>,
     pub widest_event_time_lead_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writers_waited_for_data_fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub cpu_frequency_governors: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +175,7 @@ struct Shared {
     event_time_ms: Vec<AtomicI64>,
     data_ran_out: AtomicBool,
     widest_lead_ms: AtomicI64,
+    waited_for_data_ns: AtomicU64,
     event_time_changed: Condvar,
     event_time_lock: Mutex<()>,
     acknowledged: Mutex<Acknowledged>,
@@ -421,6 +426,144 @@ fn generate_batches(
     shared.run_out();
 }
 
+#[cfg(feature = "import")]
+fn read_batches(
+    share: WriterShare,
+    samples_per_request: usize,
+    batches: SyncSender<Vec<Sample>>,
+    shared: &Shared,
+) {
+    let set = PreparedSet {
+        files: vec![share.file],
+    };
+    let mut cursor = match set.cursor(i64::MIN, i64::MAX) {
+        Ok(cursor) => cursor,
+        Err(error) => return shared.fail(WriteThroughputError::Load(format!("{error:#}"))),
+    };
+    loop {
+        match cursor.take_through(i64::MAX, samples_per_request) {
+            Ok(batch) if batch.is_empty() => return shared.run_out(),
+            Ok(batch) => {
+                if batches.send(batch).is_err() {
+                    return;
+                }
+            }
+            Err(error) => return shared.fail(WriteThroughputError::Load(format!("{error:#}"))),
+        }
+    }
+}
+
+type BatchSource = Box<dyn FnOnce(SyncSender<Vec<Sample>>, &Shared) + Send>;
+
+struct WriterData {
+    source: BatchSource,
+    fraction: f64,
+}
+
+struct DataToWrite {
+    series: usize,
+    start_ms: i64,
+    writers: Vec<WriterData>,
+}
+
+fn generated_data(
+    workload: &WorkloadSpec,
+    load: &WriteLoad,
+) -> Result<DataToWrite, WriteThroughputError> {
+    let first = &workload.data[0].description;
+    if let Some(other) = workload.data.iter().find(|record| {
+        record.description.start_ms != first.start_ms
+            || record.description.sample_interval_ms != first.sample_interval_ms
+    }) {
+        return Err(WriteThroughputError::Load(format!(
+            "metric {} starts at {} ms every {} ms, metric {} at {} ms every {} ms: every metric \
+             of a write-throughput workload needs the same start and sample interval, so event \
+             time advances alike in every writer",
+            workload.data[0].metric,
+            first.start_ms,
+            first.sample_interval_ms,
+            other.metric,
+            other.description.start_ms,
+            other.description.sample_interval_ms
+        )));
+    }
+    let series = Arc::new(Series::generate(&workload.data)?);
+    if series.count < load.writers {
+        return Err(too_few_series(workload, load, series.count));
+    }
+    let writers = (0..load.writers)
+        .map(|index| {
+            let slice =
+                index * series.count / load.writers..(index + 1) * series.count / load.writers;
+            let fraction = slice.len() as f64 / series.count as f64;
+            let series = Arc::clone(&series);
+            let samples_per_request = load.samples_per_request;
+            WriterData {
+                source: Box::new(move |batches, shared: &Shared| {
+                    generate_batches(&series, slice, samples_per_request, batches, shared)
+                }),
+                fraction,
+            }
+        })
+        .collect();
+    Ok(DataToWrite {
+        series: series.count,
+        start_ms: series.start_ms,
+        writers,
+    })
+}
+
+fn too_few_series(
+    workload: &WorkloadSpec,
+    load: &WriteLoad,
+    series: usize,
+) -> WriteThroughputError {
+    WriteThroughputError::Load(format!(
+        "{} writers need at least as many series; workload {} has {series}",
+        load.writers, workload.name
+    ))
+}
+
+#[cfg(feature = "import")]
+fn data_from_files(
+    workload: &WorkloadSpec,
+    load: &WriteLoad,
+    shares: Vec<WriterShare>,
+) -> Result<DataToWrite, WriteThroughputError> {
+    if shares.len() != load.writers {
+        return Err(WriteThroughputError::Load(format!(
+            "workload {} was split for {} writers, not {}",
+            workload.name,
+            shares.len(),
+            load.writers
+        )));
+    }
+    if load.visibility_probe.is_some() {
+        return Err(WriteThroughputError::Load(format!(
+            "workload {} writes data files, whose series do not all have a sample at the same times, so the visibility probe cannot count them; leave the probe out",
+            workload.name
+        )));
+    }
+    let samples_per_request = load.samples_per_request;
+    Ok(DataToWrite {
+        series: shares.iter().map(|share| share.file.series.len()).sum(),
+        start_ms: shares
+            .iter()
+            .filter_map(|share| share.file.manifest.first_ms)
+            .min()
+            .unwrap_or(0),
+        writers: shares
+            .into_iter()
+            .map(|share| WriterData {
+                fraction: share.sample_fraction,
+                source: Box::new(move |batches, shared: &Shared| {
+                    read_batches(share, samples_per_request, batches, shared)
+                }),
+            })
+            .collect(),
+    })
+}
+
 fn sleep_until(due: Instant, shared: &Shared) {
     loop {
         let now = Instant::now();
@@ -442,7 +585,18 @@ fn next_batch(batches: &Receiver<Vec<Sample>>, shared: &Shared) -> Option<Vec<Sa
         if shared.stopped() {
             return None;
         }
-        match batches.recv_timeout(longest_sleep()) {
+        let received = match batches.try_recv() {
+            Ok(batch) => return Some(batch),
+            Err(_) => {
+                let waiting = Instant::now();
+                let received = batches.recv_timeout(longest_sleep());
+                shared
+                    .waited_for_data_ns
+                    .fetch_add(waiting.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                received
+            }
+        };
+        match received {
             Ok(batch) => return Some(batch),
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
@@ -667,6 +821,68 @@ pub fn run_write_throughput(
     clocks: &MeasurementClocks,
     cpu_and_memory_sample_interval_ms: Option<u64>,
 ) -> Result<WriteThroughputResult, WriteThroughputError> {
+    if !workload.data_files.is_empty() {
+        return Err(WriteThroughputError::Load(format!(
+            "workload {} has data_files, which are split by writer before the measurement",
+            workload.name
+        )));
+    }
+    write_data(
+        engine,
+        workload,
+        arm,
+        load,
+        clocks,
+        cpu_and_memory_sample_interval_ms,
+        || {
+            if workload.data.is_empty() {
+                return Err(WriteThroughputError::Load(format!(
+                    "workload {} has no data",
+                    workload.name
+                )));
+            }
+            generated_data(workload, load)
+        },
+    )
+}
+
+#[cfg(feature = "import")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_write_throughput_of_files(
+    engine: &dyn EngineUnderTest,
+    workload: &WorkloadSpec,
+    shares: Vec<WriterShare>,
+    arm: &ArmSpec,
+    load: &WriteLoad,
+    clocks: &MeasurementClocks,
+    cpu_and_memory_sample_interval_ms: Option<u64>,
+) -> Result<WriteThroughputResult, WriteThroughputError> {
+    if !workload.data.is_empty() {
+        return Err(WriteThroughputError::Load(format!(
+            "workload {} has data and data_files: a write-throughput measurement writes one of them",
+            workload.name
+        )));
+    }
+    write_data(
+        engine,
+        workload,
+        arm,
+        load,
+        clocks,
+        cpu_and_memory_sample_interval_ms,
+        || data_from_files(workload, load, shares),
+    )
+}
+
+fn write_data(
+    engine: &dyn EngineUnderTest,
+    workload: &WorkloadSpec,
+    arm: &ArmSpec,
+    load: &WriteLoad,
+    clocks: &MeasurementClocks,
+    cpu_and_memory_sample_interval_ms: Option<u64>,
+    make_data: impl FnOnce() -> Result<DataToWrite, WriteThroughputError>,
+) -> Result<WriteThroughputResult, WriteThroughputError> {
     check_load(load)?;
     let description = engine.description();
     let accounting = engine.cpu_accounting();
@@ -682,36 +898,8 @@ pub fn run_write_throughput(
             workload.name
         )));
     }
-    if workload.data.is_empty() {
-        return Err(WriteThroughputError::Load(format!(
-            "workload {} has no data",
-            workload.name
-        )));
-    }
-    let first = &workload.data[0].description;
-    if let Some(other) = workload.data.iter().find(|record| {
-        record.description.start_ms != first.start_ms
-            || record.description.sample_interval_ms != first.sample_interval_ms
-    }) {
-        return Err(WriteThroughputError::Load(format!(
-            "metric {} starts at {} ms every {} ms, metric {} at {} ms every {} ms: every metric \
-             of a write-throughput workload needs the same start and sample interval, so event \
-             time advances alike in every writer",
-            workload.data[0].metric,
-            first.start_ms,
-            first.sample_interval_ms,
-            other.metric,
-            other.description.start_ms,
-            other.description.sample_interval_ms
-        )));
-    }
-    let series = Arc::new(Series::generate(&workload.data)?);
-    if series.count < load.writers {
-        return Err(WriteThroughputError::Load(format!(
-            "{} writers need at least as many series; workload {} has {}",
-            load.writers, workload.name, series.count
-        )));
-    }
+    let data = make_data()?;
+    let series_count = data.series;
     let clock = clocks.clock_for(&accounting)?;
     let mut installed = engine.install(workload, arm)?;
     let writers = installed.sample_writers(load.writers).ok_or_else(|| {
@@ -743,7 +931,7 @@ pub fn run_write_throughput(
         None => None,
     };
 
-    let start_ms = series.start_ms;
+    let start_ms = data.start_ms;
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
         acknowledged_samples: AtomicU64::new(0),
@@ -752,6 +940,7 @@ pub fn run_write_throughput(
             .collect(),
         data_ran_out: AtomicBool::new(false),
         widest_lead_ms: AtomicI64::new(0),
+        waited_for_data_ns: AtomicU64::new(0),
         event_time_changed: Condvar::new(),
         event_time_lock: Mutex::new(()),
         acknowledged: Mutex::new(Acknowledged {
@@ -763,27 +952,17 @@ pub fn run_write_throughput(
     });
     let started = Instant::now();
     let (done, finished) = std::sync::mpsc::channel();
-    for (index, writer) in writers.into_iter().enumerate() {
-        let slice = index * series.count / load.writers..(index + 1) * series.count / load.writers;
+    for (index, (writer, own)) in writers.into_iter().zip(data.writers).enumerate() {
         let samples_per_second = load
             .target_samples_per_second
-            .map(|rate| rate * slice.len() as f64 / series.count as f64);
+            .map(|rate| rate * own.fraction);
         let (sender, receiver) = sync_channel(settings().write_batches_ahead);
-        let generator_series = Arc::clone(&series);
-        let samples_per_request = load.samples_per_request;
+        let source = own.source;
         spawn_watched(
             format!("the generator of writer {index}"),
             Arc::clone(&shared),
             done.clone(),
-            move |shared| {
-                generate_batches(
-                    &generator_series,
-                    slice,
-                    samples_per_request,
-                    sender,
-                    shared,
-                )
-            },
+            move |shared| source(sender, shared),
         );
         let max_lead_ms = load.max_event_time_lead_ms as i64;
         spawn_watched(
@@ -809,6 +988,7 @@ pub fn run_write_throughput(
     let harness_clock = OsCpuClock;
     sleep_until(started + Duration::from_millis(load.warmup_ms), &shared);
     let acknowledged_before = shared.acknowledged_samples.load(Ordering::Relaxed);
+    let waited_before = shared.waited_for_data_ns.load(Ordering::Relaxed);
     let acknowledged_started = Instant::now();
     let sampler = cpu_and_memory_sample_interval_ms
         .zip(SampledSource::of_accounting(
@@ -827,7 +1007,7 @@ pub fn run_write_throughput(
         let (shared, probing, series_count) = (
             Arc::clone(&shared),
             Arc::clone(&probing),
-            series.count as u64,
+            series_count as u64,
         );
         std::thread::spawn(move || {
             let probes = probe_visibility(send, &query, series_count, probe, &shared, &probing);
@@ -840,6 +1020,7 @@ pub fn run_write_throughput(
     );
     let acknowledged_after = shared.acknowledged_samples.load(Ordering::Relaxed);
     let acknowledged_window = acknowledged_started.elapsed();
+    let waited_after = shared.waited_for_data_ns.load(Ordering::Relaxed);
     let engine_cpu_after = engine_clock.process_cpu_ns();
     let engine_window = engine_started.elapsed();
     let cpu_and_memory_over_time = sampler.map(CpuAndMemorySampler::finish);
@@ -882,7 +1063,7 @@ pub fn run_write_throughput(
     }
     if shared.data_ran_out.load(Ordering::Relaxed) {
         return Err(WriteThroughputError::Load(format!(
-            "workload {} ran out of samples before the measurement ended; lengthen its duration_ms",
+            "workload {} ran out of samples before the measurement ended; lengthen its duration_ms, or with data files use a shorter warm-up and measurement or a lower target rate",
             workload.name
         )));
     }
@@ -914,7 +1095,7 @@ pub fn run_write_throughput(
         machine: None,
         workload: workload.name.clone(),
         arm: arm.name.clone(),
-        series: series.count as u64,
+        series: series_count as u64,
         load: load.clone(),
         acknowledged_samples_per_second: (acknowledged_after - acknowledged_before) as f64
             / seconds,
@@ -925,6 +1106,11 @@ pub fn run_write_throughput(
         server_memory_after,
         server_process_memory_after,
         widest_event_time_lead_ms: shared.widest_lead_ms.load(Ordering::Relaxed),
+        writers_waited_for_data_fraction: Some(
+            (waited_after - waited_before) as f64
+                / acknowledged_window.as_nanos() as f64
+                / load.writers as f64,
+        ),
         cpu_frequency_governors: BTreeSet::new(),
         cpu_and_memory_over_time,
         visibility,

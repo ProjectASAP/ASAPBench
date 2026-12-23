@@ -22,6 +22,7 @@ use aqpbm_core::harness::one_shot::{
 use aqpbm_core::harness::one_shot_report::{
     one_shot_report, write_one_shot_report, ConfigurationName,
 };
+use aqpbm_core::harness::prepared_data::writer_shares;
 use aqpbm_core::harness::protocol::{
     load_probe_for, MeasurementClocks, OsCpuClock, ProcessCpuFiles, Protocol,
 };
@@ -29,7 +30,9 @@ use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
 use aqpbm_core::harness::scheduled_run::check_write_batching;
 use aqpbm_core::harness::series_fidelity::SeriesMissingPoints;
-use aqpbm_core::harness::write_throughput::{run_write_throughput, VisibilityProbe, WriteLoad};
+use aqpbm_core::harness::write_throughput::{
+    run_write_throughput, run_write_throughput_of_files, VisibilityProbe, WriteLoad,
+};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::Parser;
 use system_bench::engines_external::server_cgroup::check_cpu_and_memory;
@@ -339,6 +342,18 @@ pub struct WriteThroughputArgs {
         help = "The machine's memory type recorded in the result, for example Registered-DDR4; omitted: read from the EDAC DIMM types, else unknown-memory"
     )]
     pub memory_type: Option<String>,
+    #[arg(
+        long,
+        env = "ASAP_DATASETS",
+        default_value = "datasets",
+        help = "Directory that the paths of the workload's data files are relative to"
+    )]
+    pub data_root: PathBuf,
+    #[arg(
+        long,
+        help = "Directory that holds the data files' time-ordered copies; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared; the copy split by writer goes under <run directory>/prepared-data"
+    )]
+    pub prepared_root: Option<PathBuf>,
     #[command(flatten)]
     pub systems: SystemOptions<WriteThroughput>,
 }
@@ -650,18 +665,43 @@ pub fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
                 timeout_ms: args.visibility_timeout_ms.unwrap_or(30_000),
             }),
     };
+    let shares = (!workload.data_files.is_empty())
+        .then(|| {
+            writer_shares(
+                &workload,
+                &args.data_root,
+                &PreparedDataLocation {
+                    root: args.prepared_root.clone(),
+                    ..PreparedDataLocation::default()
+                },
+                args.writers,
+                &args.run_directory.join("prepared-data"),
+            )
+        })
+        .transpose()?;
     let machine = this_machine(args.memory_type.as_deref());
     let mut result = holding_governor(args.cpu_frequency_governor.as_deref(), || {
         let in_effect = governors(std::path::Path::new(LINUX_CPU_ROOT)).unwrap_or_default();
         let clocks = MeasurementClocks::with_calling_thread(&OsCpuClock);
-        let mut result = run_write_throughput(
-            engine.as_ref(),
-            &workload,
-            &arm,
-            &load,
-            &clocks,
-            args.cpu_and_memory_sample_interval_ms,
-        )?;
+        let mut result = match shares {
+            Some(shares) => run_write_throughput_of_files(
+                engine.as_ref(),
+                &workload,
+                shares,
+                &arm,
+                &load,
+                &clocks,
+                args.cpu_and_memory_sample_interval_ms,
+            )?,
+            None => run_write_throughput(
+                engine.as_ref(),
+                &workload,
+                &arm,
+                &load,
+                &clocks,
+                args.cpu_and_memory_sample_interval_ms,
+            )?,
+        };
         result.cpu_frequency_governors = in_effect;
         Ok(result)
     })?;
