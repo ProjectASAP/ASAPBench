@@ -299,6 +299,22 @@ pub(crate) fn kind_of(
     Ok(kind)
 }
 
+pub(crate) fn check_range(
+    query: &ScheduledQuery,
+    kind: RequestKind,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<(), String> {
+    if start_ms > end_ms {
+        return Err(format!(
+            "a {} request of query {} starts at {start_ms}, after its end {end_ms}",
+            kind.name(),
+            query.id
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn request_of(
     query: &Arc<ScheduledQuery>,
     entry: &ScheduleEntry,
@@ -313,6 +329,14 @@ pub(crate) fn request_of(
             )
         })
     };
+    if kind != RequestKind::Instant {
+        check_range(
+            query,
+            kind,
+            need(entry.start_ms, "start_ms")?,
+            need(entry.end_ms, "end_ms")?,
+        )?;
+    }
     Ok(match kind {
         RequestKind::Instant => Request::Instant {
             texts: query.texts.clone().into(),
@@ -501,6 +525,18 @@ mod tests {
         );
         assert!(requests[0].window_starts_before(1000));
         assert!(!requests[3].window_starts_before(-1_000_000));
+    }
+
+    #[test]
+    fn refuses_a_range_that_ends_before_it_starts() {
+        let root = scratch(
+            "backwards",
+            QUERIES,
+            r#"{"send_ms":1,"query":"b","start_ms":9,"end_ms":8,"step_ms":1}"#,
+        );
+        let error = read_schedule(&files(ScheduleFilter::default()), &root).unwrap_err();
+        assert_eq!(error.line, 1);
+        assert!(error.message.contains("after its end 8"), "{error}");
     }
 
     #[test]

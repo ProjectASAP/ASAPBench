@@ -96,6 +96,7 @@ pub struct ArmSpec {
 #[serde(deny_unknown_fields)]
 pub struct WorkloadSpec {
     pub name: String,
+    #[serde(default)]
     pub queries: Vec<WorkloadQuery>,
     #[serde(default)]
     pub data: Vec<DataRecord>,

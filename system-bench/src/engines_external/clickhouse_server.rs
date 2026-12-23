@@ -427,7 +427,7 @@ fn sql_text(request: &Request) -> Result<&str, RequestError> {
         .map(|text| text.text.as_str())
         .ok_or_else(|| {
             refused(format!(
-                "no SQL text for ClickHouse: the query needs a text with language Sql and dialect {DIALECT}"
+                "no SQL text for ClickHouse: the query needs a text with language Sql and either dialect {DIALECT} or no dialect"
             ))
         })
 }

@@ -49,8 +49,7 @@ repetitive:
       }
     }
   ],
-  "schedule": {"query_schedule": "cpu.schedule.yaml"},
-  "queries": []
+  "schedule": {"query_schedule": "cpu.schedule.yaml"}
 }
 ```
 
@@ -196,7 +195,7 @@ A `range`, `labels` or `label_values` request covers `[start, end]`. Its start i
 - else `end - range_span_ms`
 - with neither, the request is refused
 
-The parser does not check that the start is before the end.
+A start after the end is refused. A start equal to the end is accepted.
 
 With the defaults, a request asks about the moment it is sent: `query_data_age_ms` is 0.
 `query_data_age_ms: 1000` asks about one second before the send time.
@@ -302,7 +301,7 @@ A query without `lookback_ms` counts as lookback 0 in `earliest_read_ms` and is 
 
 ### Limits
 
-- A file may expand to at most `max_schedule_requests` requests, by default 100,000,000. The count covers the requests of rules; single requests are not counted. Change it with `--benchmark-setting max_schedule_requests=<n>`.
+- A file may expand to at most `max_schedule_requests` requests, by default 100,000,000. The count covers the requests of rules and single requests, those of a `from_file` file included. Change it with `--benchmark-setting max_schedule_requests=<n>`.
 - Every computed time must fit a 64-bit signed integer.
 
 ### Names
@@ -407,8 +406,9 @@ Refused when the file is read:
 | `period_ms` is 0 or below | `period_ms 0 is not positive` |
 | A `range` request has no `step_ms`, or `step_ms: 0` | `needs a positive step_ms` |
 | A `range`, `labels` or `label_values` request has neither `range_span_ms` nor `start_ms` | `needs range_span_ms or start_ms` |
+| A `range`, `labels` or `label_values` request starts after its end, for example with a negative `range_span_ms` | `after its end` |
 | A request's `kind` cannot send the query, see [Request kind](#request-kind) | `a labels request cannot run the instant query up` |
-| The rules expand to more than `max_schedule_requests` requests | `expands the schedule to more than` |
+| The file expands to more than `max_schedule_requests` requests | `expands the schedule to more than` |
 | A computed time does not fit a 64-bit signed integer | `outside the range of a 64-bit integer` |
 | A `from_file` file is missing, or one of its lines is not a valid request | the file's path and the line number |
 
@@ -601,6 +601,5 @@ The run directory gets:
 - **Expecting data at the first request.** The workload writes samples after its `start_ms`, exclusive. A request sent exactly at that time finds no data.
 - **Expecting the whole data to be written.** With `written_through: send-time`, samples after the last request's send time are not written.
 - **No `lookback_ms`.** Without it a request is never marked `window_before_data`, even when its window starts before the data.
-- **A workload JSON without `"queries": []`.** `run` adds the field. `describe-schedule` and `prepare-data` refuse a workload without it: ``missing field `queries` ``.
 - **A comparison file without a `schedule:` block,** or with `repetition` other than `runs: 1` and `warmup_runs: 0`.
 - **A ClickHouse text whose last column is not named `value`,** or a `range` text without a `ts_ms` column. The request fails.
