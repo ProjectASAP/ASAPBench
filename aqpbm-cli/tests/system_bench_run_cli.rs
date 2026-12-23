@@ -714,6 +714,47 @@ fn a_scheduled_comparison_prepares_and_describes_each_workload_runs_each_arm_onc
 }
 
 #[test]
+fn a_scheduled_comparison_replays_the_series_its_workload_generates() {
+    let fixture = Fixture::new("scheduled-generated");
+    let comparison = fixture.scheduled_comparison(SCHEDULED_COMPARISON);
+    let path = fixture.0.join("scheduled/w.workload.json");
+    let mut workload = json(&path);
+    workload.as_object_mut().unwrap().remove("data_files");
+    workload["data"] = serde_json::json!([{"metric": "m", "description": {
+        "labels": [{"name": "job", "cardinality": 3}],
+        "series_num": 3,
+        "start_ms": 0,
+        "sample_interval_ms": 1000,
+        "duration_ms": 5000,
+        "value_distribution": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 1.0, "seed": 0},
+        "counter": false,
+        "seed": 1
+    }}]);
+    std::fs::write(&path, workload.to_string()).unwrap();
+    let arguments = [comparison.to_str().unwrap(), "--run-directory", "run"];
+    let error = failure(&fixture.asapbench(&arguments));
+    assert!(error.contains("covers (0, 5000]"), "{error}");
+    assert!(!fixture.0.join("run/workloads/w.json").exists());
+    workload["data"][0]["description"]["duration_ms"] = 6000.into();
+    std::fs::write(&path, workload.to_string()).unwrap();
+    succeeded(&fixture.asapbench(&arguments));
+    let run = fixture.0.join("run");
+    let facts = json(&run.join("prepared-data/w.metric-facts.json"));
+    assert_eq!(facts["metrics"][0]["samples"], 18);
+    let kept: Vec<String> = std::fs::read_dir(run.join("prepared-data"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("w-generated-"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    for arm in ["reference", "candidate"] {
+        assert!(run
+            .join(format!("results/fake/w__{arm}.cell.json"))
+            .is_file());
+    }
+}
+
+#[test]
 fn a_scheduled_or_paced_comparison_run_cannot_take_is_refused_before_anything_runs() {
     let fixture = Fixture::new("scheduled-refused");
     for (from, to, expected) in [

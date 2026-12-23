@@ -206,6 +206,7 @@ pub fn workload_chunks(
 pub struct PreparedDataLocation {
     pub root: Option<PathBuf>,
     pub block_samples: Option<usize>,
+    pub generated: Option<PathBuf>,
 }
 
 pub fn workload_sample_chunks(

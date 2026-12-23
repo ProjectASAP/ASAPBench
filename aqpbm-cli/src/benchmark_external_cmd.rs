@@ -741,6 +741,7 @@ pub fn periodic_queries_cmd(args: PeriodicQueriesArgs) -> Result<()> {
                 prepared: &PreparedDataLocation {
                     root: args.prepared_root.clone(),
                     block_samples: args.block_samples,
+                    generated: Some(args.run_directory.join("prepared-data")),
                 },
                 protocol: &protocol,
                 core: args.core.0,
@@ -802,6 +803,7 @@ pub fn periodic_report_cmd(args: PeriodicReportArgs) -> Result<()> {
     let prepared = PreparedDataLocation {
         root: args.prepared_root.clone(),
         block_samples: args.block_samples,
+        generated: None,
     };
     let report = report(
         &run_directory,

@@ -786,7 +786,7 @@ fn a_workload_or_settings_a_scheduled_run_would_not_use_are_refused() {
         |workload| workload.data_files.clear(),
         ScheduledRunSettings::default(),
     );
-    assert!(error.contains("no data_files"), "{error}");
+    assert!(error.contains("no data to write"), "{error}");
     let error = refused(
         |_| {},
         ScheduledRunSettings {

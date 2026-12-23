@@ -1,0 +1,14 @@
+name: victoriametrics-generated-replay
+measurement: periodic-queries
+workloads: [workloads/generated-replay/generated-replay.json]
+data_root: workloads/generated-replay
+repetition:
+  runs: 1
+  warmup_runs: 0
+speed: 10
+schedule:
+  written_through: send-time
+  senders: 8
+arms:
+  - system: systems/victoriametrics.yaml
+    arm: single-node

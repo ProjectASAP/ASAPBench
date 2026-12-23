@@ -18,7 +18,7 @@ use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestAnswer, RequestError,
     RequestExchange, RequestSender, TransferredBytes, WorkloadSpec,
 };
-use crate::harness::prepared_data::{PreparedSet, ReadAhead};
+use crate::harness::prepared_data::{check_scheduled_data, PreparedSet, ReadAhead};
 use crate::harness::protocol::{percentile, LoadProbe, ProcessCpuFiles, Protocol};
 use crate::harness::schedule::{
     read_schedule, ScheduledRequest, ScheduledRunSettings, WrittenThrough,
@@ -966,27 +966,16 @@ pub fn run_scheduled(
     }
     check_scheduled_settings(settings)?;
     let requests = read_schedule(files, data_root).map_err(setup)?;
-    let (Some(after_ms), Some(duration_ms)) = (workload.start_ms, workload.duration_ms) else {
-        return Err(setup(format!(
-            "workload {} needs start_ms and duration_ms: the span (start, start + duration] of data to write",
-            workload.name
-        )));
-    };
-    let through_ms = after_ms + duration_ms;
-    if workload.data_files.is_empty() {
-        return Err(setup(format!(
-            "workload {} has a schedule and no data_files: a scheduled run writes prepared data files, not generated data",
-            workload.name
-        )));
-    }
-    if !workload.data.is_empty() || !workload.metrics.is_empty() {
-        return Err(setup(format!(
-            "workload {} has a schedule, data_files and generated data (data or metrics): a scheduled run writes only the data files, so leave the generated data out",
-            workload.name
-        )));
-    }
-    let set = PreparedSet::open_prepared(&workload.data_files, data_root, prepared)
-        .map_err(|error| setup(format!("{error:#}")))?;
+    check_scheduled_data(workload).map_err(|error| setup(format!("{error:#}")))?;
+    let after_ms = workload.start_ms.unwrap_or_default();
+    let through_ms = after_ms + workload.duration_ms.unwrap_or_default();
+    let set = PreparedSet::open_scheduled(
+        workload,
+        data_root,
+        prepared,
+        &out_directory.join("prepared-data"),
+    )
+    .map_err(|error| setup(format!("{error:#}")))?;
     let data_first_ms = set.span_ms().map(|(first, _)| first.max(after_ms + 1));
     let cursor = set
         .cursor(after_ms, through_ms)
@@ -1885,6 +1874,36 @@ mod tests {
         text.lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_schedule_replays_generated_series() {
+        let root = scratch("generated");
+        let mut workload = workload(&root, &[1000, 2000, 3000], &[2000, 3000]);
+        workload.data_files.clear();
+        workload.data = vec![serde_json::from_value(serde_json::json!({
+            "metric": "m",
+            "description": {
+                "labels": [{"name": "host", "cardinality": 4}],
+                "series_num": 4,
+                "start_ms": 0,
+                "sample_interval_ms": 500,
+                "duration_ms": 3000,
+                "value_distribution": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 1.0, "seed": 0},
+                "counter": false,
+                "seed": 1
+            }
+        }))
+        .unwrap()];
+        let engine = Recorder::default();
+        let summary = run(&engine, &root, &workload, &ScheduledRunSettings::default()).unwrap();
+        let written: u64 = lines(&root.join("out/w__text.writes.jsonl.zst"))
+            .iter()
+            .map(|line| line["samples"].as_u64().unwrap())
+            .sum();
+        assert_eq!(written, 4 * 6);
+        assert_eq!(summary.data_first_ms, Some(500));
+        assert!(root.join("out/prepared-data").is_dir());
     }
 
     #[test]

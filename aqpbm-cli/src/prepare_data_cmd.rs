@@ -2,14 +2,19 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use aqpbm_core::harness::engine::WorkloadSpec;
-use aqpbm_core::harness::prepared_data::{prepared_root, PrepareOptions, PreparedSet};
+use aqpbm_core::harness::prepared_data::{
+    has_generated_series, prepared_root, PrepareOptions, PreparedSet,
+};
 use clap::Parser;
 use serde_json::json;
 
 #[derive(Parser, Debug)]
 #[command(next_line_help = true)]
 pub struct PrepareDataArgs {
-    #[arg(long, help = "The workload spec whose data_files to prepare")]
+    #[arg(
+        long,
+        help = "The workload spec whose data to prepare: its data_files, and with a schedule also the series it generates (data and metrics)"
+    )]
     pub workload: PathBuf,
     #[arg(
         long,
@@ -23,6 +28,11 @@ pub struct PrepareDataArgs {
         help = "Directory that holds prepared data, one subdirectory per data file; default $ASAPBENCH_PREPARED_ROOT, else <data-root>/.asapbench-prepared"
     )]
     pub prepared_root: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Directory that holds the generated series of a workload with a schedule, as time-ordered blocks; a run reads them from <run directory>/prepared-data. Needed when such a workload has data or metrics"
+    )]
+    pub generated_directory: Option<PathBuf>,
     #[arg(long, default_value_t = PrepareOptions::default().block_samples, help = "Samples per time-ordered block")]
     pub block_samples: usize,
     #[arg(
@@ -57,8 +67,12 @@ pub fn run(args: PrepareDataArgs) -> Result<()> {
         .with_context(|| format!("reading {}", args.workload.display()))?;
     let spec: WorkloadSpec = serde_json::from_str(&text)
         .with_context(|| format!("parsing {}", args.workload.display()))?;
-    if spec.data_files.is_empty() {
-        bail!("{} lists no data_files", args.workload.display());
+    let generates = spec.schedule.is_some() && has_generated_series(&spec);
+    if spec.data_files.is_empty() && !generates {
+        bail!(
+            "{} has nothing to prepare: it lists no data_files, and generated series are prepared only for a workload with a schedule",
+            args.workload.display()
+        );
     }
     let options = PrepareOptions {
         block_samples: args.block_samples,
@@ -69,7 +83,17 @@ pub fn run(args: PrepareDataArgs) -> Result<()> {
         .prepared_root
         .clone()
         .unwrap_or_else(|| prepared_root(&args.data_root));
-    let set = PreparedSet::prepare(&spec.data_files, &args.data_root, &root, &options)?;
+    let set = if generates {
+        let Some(generated) = &args.generated_directory else {
+            bail!(
+                "{} has a schedule and generates series: say where to keep them with --generated-directory",
+                args.workload.display()
+            );
+        };
+        PreparedSet::prepare_scheduled(&spec, &args.data_root, &root, generated, &options)?
+    } else {
+        PreparedSet::prepare(&spec.data_files, &args.data_root, &root, &options)?
+    };
     let window = args.facts_after_ms.zip(args.facts_through_ms);
     if let Some(path) = &args.facts_output {
         let facts = set.metric_facts(window)?;
@@ -81,8 +105,8 @@ pub fn run(args: PrepareDataArgs) -> Result<()> {
         .iter()
         .map(|file| {
             json!({
-                "path": file.data_file.path,
-                "region": file.data_file.region,
+                "path": file.path,
+                "region": file.region,
                 "prepared": file.directory,
                 "sha256": file.manifest.source.sha256,
                 "lines": file.manifest.lines,

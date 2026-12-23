@@ -10,6 +10,7 @@ use aqpbm_core::harness::cpu_and_memory_over_time::{
     write_over_time_csv, CpuAndMemoryOverTime, OverTimeRow,
 };
 use aqpbm_core::harness::engine::{QueryLanguage, SqlDialect, WorkloadSpec};
+use aqpbm_core::harness::prepared_data::{check_scheduled_data, has_generated_series};
 use aqpbm_core::harness::run_directory::RunDirectory;
 use aqpbm_core::harness::series_fidelity::SeriesMissingPoints;
 use clap::Parser;
@@ -1119,7 +1120,8 @@ fn prepare_and_describe(
             .join(format!("{}.json", workload.name))
             .display()
             .to_string();
-        if !workload.data_files.is_empty() {
+        let generates = workload.schedule.is_some() && has_generated_series(workload);
+        if !workload.data_files.is_empty() || generates {
             let directory = run.join("prepared-data");
             std::fs::create_dir_all(&directory)
                 .with_context(|| format!("creating {}", directory.display()))?;
@@ -1134,6 +1136,12 @@ fn prepare_and_describe(
                     "--facts-output".to_string(),
                     facts.display().to_string(),
                 ];
+                if generates {
+                    step.extend([
+                        "--generated-directory".to_string(),
+                        directory.display().to_string(),
+                    ]);
+                }
                 step.extend(data_root.iter().cloned());
                 append_command_line(run, &step_command_line(&step))?;
                 prepare_data_cmd::run(parse_step::<PrepareDataArgs>(&step)?)
@@ -2227,9 +2235,7 @@ fn check_periodic_workload(workload: &WorkloadSpec) -> Result<()> {
         bail!("the name must be letters, digits, '-', '_' and '.', not start with '.', and not contain '__'");
     }
     if workload.schedule.is_some() {
-        if workload.start_ms.is_none() || workload.duration_ms.is_none() {
-            bail!("a workload with a schedule needs start_ms and duration_ms: the span (start, start + duration] of data to write");
-        }
+        check_scheduled_data(workload)?;
     } else if workload.queries.is_empty() {
         bail!("no queries");
     }

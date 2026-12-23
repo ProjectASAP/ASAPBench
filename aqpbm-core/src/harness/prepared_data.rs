@@ -12,8 +12,8 @@ use aqpbm_datagen::JsonLinesReader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::harness::data::{PreparedDataLocation, Sample, SeriesLabels};
-use crate::harness::engine::{DataFile, DataFileFormat, SeriesRegions};
+use crate::harness::data::{metric_series, PreparedDataLocation, Sample, SeriesLabels};
+use crate::harness::engine::{DataFile, DataFileFormat, SeriesRegions, WorkloadSpec};
 use crate::settings::settings;
 
 pub const PREPARED_FORMAT_VERSION: u32 = 1;
@@ -457,15 +457,7 @@ fn build(
         current: None,
     };
     merge_runs(&runs, &mut blocks, logical)?;
-    let mut table = zstd::stream::write::Encoder::new(
-        BufWriter::new(File::create(directory.join(SERIES))?),
-        3,
-    )?;
-    for entry in &series {
-        serde_json::to_writer(&mut table, entry)?;
-        table.write_all(b"\n")?;
-    }
-    table.finish()?.flush()?;
+    write_series(directory, &series)?;
     let manifest = PreparedManifest {
         format_version: PREPARED_FORMAT_VERSION,
         source: SourceRecord {
@@ -484,23 +476,287 @@ fn build(
         last_ms: series.iter().map(|entry| entry.last_ms).max(),
         blocks: blocks.blocks,
     };
+    write_manifest(directory, &manifest)?;
+    Ok(manifest)
+}
+
+fn write_series(directory: &Path, series: &[PreparedSeries]) -> Result<()> {
+    let mut table = zstd::stream::write::Encoder::new(
+        BufWriter::new(File::create(directory.join(SERIES))?),
+        3,
+    )?;
+    for entry in series {
+        serde_json::to_writer(&mut table, entry)?;
+        table.write_all(b"\n")?;
+    }
+    table.finish()?.flush()?;
+    Ok(())
+}
+
+fn write_manifest(directory: &Path, manifest: &PreparedManifest) -> Result<()> {
     fs::write(
         directory.join(MANIFEST),
-        serde_json::to_string_pretty(&manifest)?,
+        serde_json::to_string_pretty(manifest)?,
     )?;
+    Ok(())
+}
+
+pub fn has_generated_series(workload: &WorkloadSpec) -> bool {
+    !workload.data.is_empty() || !workload.metrics.is_empty()
+}
+
+fn scheduled_span(workload: &WorkloadSpec) -> Result<(i64, i64)> {
+    let (Some(after_ms), Some(duration_ms)) = (workload.start_ms, workload.duration_ms) else {
+        bail!(
+            "workload {} needs start_ms and duration_ms: the span (start, start + duration] of data to write",
+            workload.name
+        );
+    };
+    let through_ms = after_ms.checked_add(duration_ms).with_context(|| {
+        format!(
+            "workload {}: start_ms + duration_ms is out of range",
+            workload.name
+        )
+    })?;
+    Ok((after_ms, through_ms))
+}
+
+pub fn check_scheduled_data(workload: &WorkloadSpec) -> Result<()> {
+    let (after_ms, through_ms) = scheduled_span(workload)?;
+    if workload.data_files.is_empty() && !has_generated_series(workload) {
+        bail!(
+            "workload {} has a schedule and no data to write: give it data_files, data or metrics",
+            workload.name
+        );
+    }
+    for record in &workload.data {
+        let description = &record.description;
+        let end_ms = i128::from(description.start_ms) + i128::from(description.duration_ms);
+        if end_ms < i128::from(through_ms) || description.start_ms >= through_ms {
+            bail!(
+                "workload {}: the description of metric {} covers ({}, {end_ms}], but the workload writes ({after_ms}, {through_ms}]: start it before the workload's end and give it a duration_ms that reaches that end",
+                workload.name,
+                record.metric,
+                description.start_ms
+            );
+        }
+    }
+    Ok(())
+}
+
+type GeneratedSamples = Box<dyn Iterator<Item = Result<(i64, usize, f64)>>>;
+
+fn generated_samples(
+    workload: &WorkloadSpec,
+    data_root: &Path,
+) -> Result<(Vec<SeriesLabels>, Vec<GeneratedSamples>)> {
+    let mut labels: Vec<SeriesLabels> = Vec::new();
+    let mut sources: Vec<GeneratedSamples> = Vec::new();
+    for record in &workload.data {
+        let metric = record.metric.clone();
+        let generated = record
+            .description
+            .generate()
+            .with_context(|| format!("generating metric {metric}"))?;
+        let first = labels.len();
+        labels.extend(generated.labels.iter().map(|pairs| {
+            let mut labels: SeriesLabels = pairs.iter().cloned().collect();
+            labels.insert("__name__".into(), metric.clone());
+            labels
+        }));
+        sources.push(Box::new(generated.into_samples().map(move |sample| {
+            let (series, ts, value) =
+                sample.with_context(|| format!("generating metric {metric}"))?;
+            Ok((ts, first + series, value))
+        })));
+    }
+    for series in metric_series(workload, data_root)? {
+        let index = labels.len();
+        labels.push(series.labels);
+        sources.push(Box::new(
+            series
+                .points
+                .into_iter()
+                .map(move |(ts, value)| Ok((ts, index, value))),
+        ));
+    }
+    Ok((labels, sources))
+}
+
+fn build_generated(
+    workload: &WorkloadSpec,
+    data_root: &Path,
+    source: SourceRecord,
+    directory: &Path,
+    block_samples: usize,
+) -> Result<PreparedManifest> {
+    let (after_ms, through_ms) = scheduled_span(workload)?;
+    let (labels, mut sources) = generated_samples(workload, data_root)?;
+    let mut blocks = BlockWriter {
+        directory: directory.join("blocks"),
+        block_samples: block_samples.max(1),
+        blocks: Vec::new(),
+        current: None,
+    };
+    let mut series: Vec<PreparedSeries> = Vec::new();
+    let mut ids: HashMap<&SeriesLabels, u32> = HashMap::new();
+    let mut id_of: Vec<Option<u32>> = vec![None; labels.len()];
+    let mut pending: Vec<Option<(usize, f64)>> = vec![None; sources.len()];
+    let mut heap = BinaryHeap::new();
+    let mut refill = |index: usize,
+                      heap: &mut BinaryHeap<Reverse<(i64, usize)>>,
+                      pending: &mut Vec<Option<(usize, f64)>>|
+     -> Result<()> {
+        for sample in sources[index].by_ref() {
+            let (ts, from, value) = sample?;
+            if ts <= after_ms {
+                continue;
+            }
+            if ts <= through_ms {
+                heap.push(Reverse((ts, index)));
+                pending[index] = Some((from, value));
+            }
+            break;
+        }
+        Ok(())
+    };
+    for index in 0..pending.len() {
+        refill(index, &mut heap, &mut pending)?;
+    }
+    let mut samples = 0u64;
+    let mut same_time = 0u64;
+    let mut previous_ms = i64::MIN;
+    while let Some(Reverse((ts, index))) = heap.pop() {
+        let (from, value) = pending[index]
+            .take()
+            .expect("a pending sample per heap entry");
+        if ts < previous_ms {
+            bail!(
+                "workload {}: the generated samples of {:?} are not in time order: {ts} ms after {previous_ms} ms",
+                workload.name,
+                labels[from]
+            );
+        }
+        previous_ms = ts;
+        let id = *id_of[from].get_or_insert_with(|| {
+            *ids.entry(&labels[from]).or_insert_with(|| {
+                series.push(PreparedSeries {
+                    labels: labels[from].clone(),
+                    samples: 0,
+                    first_ms: ts,
+                    last_ms: i64::MIN,
+                    min_value: value,
+                    max_value: value,
+                });
+                (series.len() - 1) as u32
+            })
+        });
+        let entry = &mut series[id as usize];
+        same_time += u64::from(entry.last_ms == ts);
+        entry.samples += 1;
+        entry.last_ms = ts;
+        entry.min_value = entry.min_value.min(value);
+        entry.max_value = entry.max_value.max(value);
+        samples += 1;
+        blocks.push(&Record { ts, id, value })?;
+        refill(index, &mut heap, &mut pending)?;
+    }
+    blocks.finish_current()?;
+    if samples == 0 {
+        bail!(
+            "workload {}: its generated series have no sample in ({after_ms}, {through_ms}]",
+            workload.name
+        );
+    }
+    if same_time > 0 {
+        eprintln!(
+            "workload {}: {same_time} of its {samples} generated samples have the series and time of another; all are written, as in periodic queries without a schedule",
+            workload.name
+        );
+    }
+    write_series(directory, &series)?;
+    let manifest = PreparedManifest {
+        format_version: PREPARED_FORMAT_VERSION,
+        source,
+        block_samples,
+        lines: 0,
+        series: series.len() as u64,
+        samples,
+        null_values: 0,
+        empty_labels: 0,
+        first_ms: series.iter().map(|entry| entry.first_ms).min(),
+        last_ms: series.iter().map(|entry| entry.last_ms).max(),
+        blocks: blocks.blocks,
+    };
+    write_manifest(directory, &manifest)?;
     Ok(manifest)
+}
+
+pub fn prepare_generated(
+    workload: &WorkloadSpec,
+    data_root: &Path,
+    generated_root: &Path,
+    options: &PrepareOptions,
+) -> Result<PreparedFile> {
+    check_scheduled_data(workload)?;
+    let description = serde_json::to_string(&(
+        PREPARED_FORMAT_VERSION,
+        options.block_samples,
+        workload.start_ms,
+        workload.duration_ms,
+        workload.seed,
+        &workload.data,
+        &workload.metrics,
+    ))?;
+    let source = SourceRecord {
+        path: format!("generated series of workload {}", workload.name),
+        bytes: 0,
+        modified_unix_ns: 0,
+        sha256: hex(&Sha256::digest(description.as_bytes())),
+    };
+    let key = format!("{}-generated-{}", workload.name, &source.sha256[..24]);
+    let target = generated_root.join(&key);
+    let imports_a_table = workload
+        .metrics
+        .iter()
+        .any(|metric| metric.import.is_some());
+    let kept = !imports_a_table
+        && read_manifest(&target).is_ok_and(|manifest| {
+            manifest.format_version == PREPARED_FORMAT_VERSION && manifest.source == source
+        });
+    if !kept {
+        let partial = generated_root.join(format!("{key}.partial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&partial);
+        fs::create_dir_all(partial.join("blocks"))
+            .with_context(|| format!("creating {}", partial.display()))?;
+        if let Err(error) = build_generated(
+            workload,
+            data_root,
+            source.clone(),
+            &partial,
+            options.block_samples,
+        ) {
+            let _ = fs::remove_dir_all(&partial);
+            return Err(error);
+        }
+        let _ = fs::remove_dir_all(&target);
+        fs::rename(&partial, &target)
+            .with_context(|| format!("moving {} to {}", partial.display(), target.display()))?;
+    }
+    PreparedFile::open(source.path, None, &target)
 }
 
 #[derive(Debug, Clone)]
 pub struct PreparedFile {
-    pub data_file: DataFile,
+    pub path: String,
+    pub region: Option<String>,
     pub directory: PathBuf,
     pub manifest: PreparedManifest,
     pub series: Vec<PreparedSeries>,
 }
 
 impl PreparedFile {
-    pub fn open(data_file: DataFile, directory: &Path) -> Result<PreparedFile> {
+    pub fn open(path: String, region: Option<String>, directory: &Path) -> Result<PreparedFile> {
         let manifest = read_manifest(directory)
             .with_context(|| format!("reading the manifest of {}", directory.display()))?;
         let table = zstd::stream::read::Decoder::new(File::open(directory.join(SERIES))?)?;
@@ -509,7 +765,8 @@ impl PreparedFile {
             .map(|line| Ok(serde_json::from_str(&line?)?))
             .collect::<Result<Vec<PreparedSeries>>>()?;
         Ok(PreparedFile {
-            data_file,
+            path,
+            region,
             directory: directory.to_path_buf(),
             manifest,
             series,
@@ -526,6 +783,22 @@ pub fn prepared_root(data_root: &Path) -> PathBuf {
     std::env::var_os("ASAPBENCH_PREPARED_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| data_root.join(".asapbench-prepared"))
+}
+
+impl PreparedDataLocation {
+    fn root_for(&self, data_root: &Path) -> PathBuf {
+        self.root
+            .clone()
+            .unwrap_or_else(|| prepared_root(data_root))
+    }
+
+    fn options(&self) -> PrepareOptions {
+        let mut options = PrepareOptions::default();
+        if let Some(block_samples) = self.block_samples {
+            options.block_samples = block_samples;
+        }
+        options
+    }
 }
 
 impl PreparedSet {
@@ -571,7 +844,11 @@ impl PreparedSet {
             .zip(results.into_inner().expect("results lock"))
         {
             let directory = outcome.expect("every file prepared")?;
-            files.push(PreparedFile::open(data_file.clone(), &directory)?);
+            files.push(PreparedFile::open(
+                data_file.path.clone(),
+                data_file.region.clone(),
+                &directory,
+            )?);
         }
         let set = PreparedSet { files };
         set.check_overlaps_across_files()?;
@@ -583,27 +860,64 @@ impl PreparedSet {
         data_root: &Path,
         location: &PreparedDataLocation,
     ) -> Result<PreparedSet> {
-        let root = location
-            .root
-            .clone()
-            .unwrap_or_else(|| prepared_root(data_root));
-        let mut options = PrepareOptions::default();
-        if let Some(block_samples) = location.block_samples {
-            options.block_samples = block_samples;
+        PreparedSet::prepare(
+            data_files,
+            data_root,
+            &location.root_for(data_root),
+            &location.options(),
+        )
+    }
+
+    pub fn prepare_scheduled(
+        workload: &WorkloadSpec,
+        data_root: &Path,
+        prepared_root: &Path,
+        generated_root: &Path,
+        options: &PrepareOptions,
+    ) -> Result<PreparedSet> {
+        check_scheduled_data(workload)?;
+        let mut set = if workload.data_files.is_empty() {
+            PreparedSet { files: Vec::new() }
+        } else {
+            PreparedSet::prepare(&workload.data_files, data_root, prepared_root, options)?
+        };
+        if has_generated_series(workload) {
+            set.files.push(prepare_generated(
+                workload,
+                data_root,
+                generated_root,
+                options,
+            )?);
+            set.check_overlaps_across_files()?;
         }
-        PreparedSet::prepare(data_files, data_root, &root, &options)
+        Ok(set)
+    }
+
+    pub fn open_scheduled(
+        workload: &WorkloadSpec,
+        data_root: &Path,
+        location: &PreparedDataLocation,
+        generated_root: &Path,
+    ) -> Result<PreparedSet> {
+        PreparedSet::prepare_scheduled(
+            workload,
+            data_root,
+            &location.root_for(data_root),
+            location.generated.as_deref().unwrap_or(generated_root),
+            &location.options(),
+        )
     }
 
     fn check_overlaps_across_files(&self) -> Result<()> {
         type Spans<'a> = Vec<(i64, i64, &'a str)>;
         let mut spans: HashMap<(Option<&str>, &SeriesLabels), Spans> = HashMap::new();
         for file in &self.files {
-            let region = file.data_file.region.as_deref();
+            let region = file.region.as_deref();
             for entry in &file.series {
                 spans.entry((region, &entry.labels)).or_default().push((
                     entry.first_ms,
                     entry.last_ms,
-                    file.data_file.path.as_str(),
+                    file.path.as_str(),
                 ));
             }
         }
@@ -647,17 +961,17 @@ impl PreparedSet {
     pub fn series_regions(&self) -> std::result::Result<SeriesRegions, String> {
         let mut regions: HashMap<&SeriesLabels, (Option<&str>, &str)> = HashMap::new();
         for file in &self.files {
-            let region = file.data_file.region.as_deref();
+            let region = file.region.as_deref();
             for entry in &file.series {
                 let (held, held_in) = *regions
                     .entry(&entry.labels)
-                    .or_insert((region, file.data_file.path.as_str()));
+                    .or_insert((region, file.path.as_str()));
                 if held != region {
                     return Err(format!(
                         "the series {:?} is in {held_in} (region {}) and in {} (region {}): each series is written to the insert entry point of one region",
                         entry.labels,
                         held.unwrap_or("none"),
-                        file.data_file.path,
+                        file.path,
                         region.unwrap_or("none")
                     ));
                 }
@@ -803,8 +1117,8 @@ impl PreparedSet {
                 .files
                 .iter()
                 .map(|file| FactsSource {
-                    path: file.data_file.path.clone(),
-                    region: file.data_file.region.clone(),
+                    path: file.path.clone(),
+                    region: file.region.clone(),
                     sha256: file.manifest.source.sha256.clone(),
                     samples: file.manifest.samples,
                     null_values: file.manifest.null_values,
@@ -1135,6 +1449,7 @@ mod tests {
         let location = PreparedDataLocation {
             root: Some(prepared.clone()),
             block_samples: Some(small_options().block_samples),
+            generated: None,
         };
         PreparedSet::open_prepared(&files, &root, &location).unwrap();
         assert_eq!(copies(), before);
@@ -1419,5 +1734,160 @@ mod tests {
             vec![2, 1]
         );
         assert_eq!(leading.metrics[0].samples_per_second, 2.0 * 1000.0 / 1001.0);
+    }
+
+    fn generated_workload() -> WorkloadSpec {
+        serde_json::from_value(serde_json::json!({
+            "name": "g",
+            "queries": [],
+            "start_ms": 10_000,
+            "duration_ms": 20_000,
+            "seed": 7,
+            "data": [{"metric": "load", "description": {
+                "labels": [{"name": "host", "cardinality": 5}],
+                "series_num": 5,
+                "start_ms": 0,
+                "sample_interval_ms": 1000,
+                "duration_ms": 40_000,
+                "value_distribution": {"kind": "uniform", "lower_bound": 0.0, "upper_bound": 9.0, "seed": 3},
+                "counter": false,
+                "seed": 1
+            }}],
+            "metrics": [{"name": "cpu", "sample_interval_ms": 700, "series": [
+                {"count": 3, "labels": {"pod": "p-{i}"},
+                 "baseline": {"kind": "normal", "mean": 1.0, "standard_deviation": 0.1, "seed": 2}}
+            ]}]
+        }))
+        .unwrap()
+    }
+
+    fn all_samples(set: &PreparedSet) -> Vec<(i64, SeriesLabels, f64)> {
+        set.cursor(i64::MIN, i64::MAX)
+            .unwrap()
+            .take_through(i64::MAX, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|sample| (sample.ts_ms, (*sample.labels).clone(), sample.value))
+            .collect()
+    }
+
+    #[test]
+    fn generated_series_are_prepared_in_time_order_with_the_values_other_modes_write() {
+        let root = scratch("generated");
+        let workload = generated_workload();
+        let generated = root.join("generated");
+        let open = || {
+            PreparedSet::prepare_scheduled(
+                &workload,
+                &root,
+                &root.join("prepared"),
+                &generated,
+                &small_options(),
+            )
+            .unwrap()
+        };
+        let set = open();
+        let read = all_samples(&set);
+        assert!(read.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        let mut expected: Vec<(i64, SeriesLabels, f64)> =
+            crate::harness::data::workload_series(&workload, &root, &Default::default())
+                .unwrap()
+                .into_iter()
+                .flat_map(|series| {
+                    let labels = series.labels;
+                    series
+                        .points
+                        .into_iter()
+                        .map(move |(ts, value)| (ts, labels.clone(), value))
+                })
+                .filter(|(ts, _, _)| *ts > 10_000 && *ts <= 30_000)
+                .collect();
+        let mut sorted = read.clone();
+        let order = |a: &(i64, SeriesLabels, f64), b: &(i64, SeriesLabels, f64)| {
+            (a.0, &a.1).cmp(&(b.0, &b.1))
+        };
+        sorted.sort_by(order);
+        expected.sort_by(order);
+        assert_eq!(sorted, expected);
+        assert_eq!(set.files[0].manifest.series, 8);
+        assert_eq!(set.span_ms().unwrap().1, 30_000);
+        let facts = set.metric_facts(None).unwrap();
+        assert_eq!(facts.metrics[1].name, "load");
+        assert_eq!(facts.metrics[1].samples, 100);
+
+        let marker = set.files[0].directory.join("marker");
+        fs::write(&marker, "").unwrap();
+        assert_eq!(all_samples(&open()), read);
+        assert!(marker.is_file());
+        assert!(!root.join("prepared").exists());
+    }
+
+    #[test]
+    fn generated_series_and_data_files_are_replayed_together_and_a_shared_series_is_refused() {
+        let root = scratch("generated-and-files");
+        let mut workload = generated_workload();
+        workload.data_files = vec![data_file("day.jsonl", None)];
+        let line = |labels: &str| {
+            format!(r#"{{"metric":{{{labels}}},"values":[1,2],"timestamps":[11000,12000]}}"#) + "\n"
+        };
+        let prepare = || {
+            PreparedSet::prepare_scheduled(
+                &workload,
+                &root,
+                &root.join("prepared"),
+                &root.join("generated"),
+                &small_options(),
+            )
+        };
+        fs::write(root.join("day.jsonl"), line(r#""__name__":"recorded""#)).unwrap();
+        let set = prepare().unwrap();
+        assert_eq!(set.files.len(), 2);
+        assert_eq!(
+            all_samples(&set)
+                .iter()
+                .filter(|(_, labels, _)| labels["__name__"] == "recorded")
+                .count(),
+            2
+        );
+        let labels = &set.files[1].series[0].labels;
+        let shared: Vec<String> = labels
+            .iter()
+            .map(|(name, value)| format!(r#""{name}":"{value}""#))
+            .collect();
+        fs::write(root.join("day.jsonl"), line(&shared.join(","))).unwrap();
+        let error = format!("{:#}", prepare().unwrap_err());
+        assert!(error.contains("over overlapping times"), "{error}");
+    }
+
+    #[test]
+    fn a_schedule_without_data_or_with_a_description_that_ends_early_is_refused() {
+        let mut workload = generated_workload();
+        assert!(check_scheduled_data(&workload).is_ok());
+        workload.data[0].description.duration_ms = 29_000;
+        let error = check_scheduled_data(&workload).unwrap_err().to_string();
+        assert!(error.contains("covers (0, 29000]"), "{error}");
+        workload.data.clear();
+        assert!(check_scheduled_data(&workload).is_ok());
+        workload.metrics.clear();
+        let error = check_scheduled_data(&workload).unwrap_err().to_string();
+        assert!(error.contains("no data to write"), "{error}");
+    }
+
+    #[test]
+    fn two_generated_samples_of_one_series_at_one_time_are_both_written() {
+        let root = scratch("generated-twice");
+        let mut workload = generated_workload();
+        workload.metrics.clear();
+        workload.data.push(workload.data[0].clone());
+        let set = PreparedSet::prepare_scheduled(
+            &workload,
+            &root,
+            &root.join("prepared"),
+            &root.join("generated"),
+            &small_options(),
+        )
+        .unwrap();
+        assert_eq!(set.files[0].manifest.series, 5);
+        assert_eq!(all_samples(&set).len(), 2 * 100);
     }
 }

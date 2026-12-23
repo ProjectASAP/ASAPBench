@@ -1,0 +1,15 @@
+version: 1
+name: generated-replay
+span: {start_ms: 1700000000000, duration_ms: 600000}
+queries:
+  - id: sum-by-zone
+    kind: instant
+    lookback_ms: 60000
+    texts: [{language: PromQl, text: "sum by (zone) (avg_over_time(write_load[1m]))"}]
+  - id: average-by-service
+    kind: range
+    lookback_ms: 60000
+    texts: [{language: PromQl, text: "avg by (service) (avg_over_time(write_load[1m]))"}]
+repetitive:
+  - {query: sum-by-zone, class: rule, period_ms: 15000}
+  - {query: average-by-service, class: dashboard, period_ms: 60000, range_span_ms: 300000, step_ms: 15000}
