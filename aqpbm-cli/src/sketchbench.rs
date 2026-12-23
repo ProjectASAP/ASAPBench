@@ -254,6 +254,12 @@ pub fn run_sketchbench(args: SketchbenchArgs) -> Result<()> {
                  repeat that value came from"
             );
         }
+        if args.per_group_output.is_some() {
+            bail!(
+                "--per-group-output cannot be combined with --repeat-experiment: every repeat \
+                 scores the same data and would write the same file again; to vary the data, use --trials"
+            );
+        }
         let records = repeat::run_repeats(args.repeat_experiment)?;
         let mut sink = ReportSink::open(args.output.as_deref())?;
         for r in &records {

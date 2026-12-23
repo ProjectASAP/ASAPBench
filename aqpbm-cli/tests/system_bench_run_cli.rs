@@ -236,6 +236,10 @@ fn a_sample_interval_records_cpu_and_memory_over_time_with_each_result_and_in_on
         "truth=",
         "--set",
         "cpu_and_memory_sample_interval_ms=5",
+        "--benchmark-setting",
+        "process_memory_sample_interval_ms=7",
+        "--benchmark-setting",
+        "additional_percentiles=0.9",
         "--run-directory",
         "sampled-run",
     ]);
@@ -245,6 +249,15 @@ fn a_sample_interval_records_cpu_and_memory_over_time_with_each_result_and_in_on
     let result = json(&run.join("results/duckdb/events__total-only.one-shot.json"));
     let over_time = &result["cpu_and_memory_over_time"];
     assert_eq!(over_time["interval_ms"], 5, "{result:#}\n{commands}");
+    let settings = &result["benchmark_settings"];
+    assert_eq!(settings["process_memory_sample_interval_ms"], 7);
+    assert_eq!(settings["idle_check_window_ms"], 100);
+    assert_eq!(settings["additional_percentiles"], serde_json::json!([0.9]));
+    let comparison_as_run = json(&run.join("comparison.json"));
+    assert_eq!(
+        comparison_as_run["benchmark_settings"]["process_memory_sample_interval_ms"],
+        "7"
+    );
     assert!(!over_time["source"].as_str().unwrap().is_empty());
     assert_eq!(
         over_time["summary"]["samples"].as_u64().unwrap() as usize,

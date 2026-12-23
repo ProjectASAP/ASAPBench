@@ -70,6 +70,8 @@ fn a_real_pilotdb_answers_over_a_large_table_and_cleans_up() {
         .unwrap();
     assert!(created.success());
     let mut engine = PilotDbEngine::new(PilotDbOnDuckDb {
+        settings: Vec::new(),
+        pilot_sample_rate_percent: 0.05,
         python: PathBuf::from(python),
         database: database.clone(),
         relative_error: 0.05,

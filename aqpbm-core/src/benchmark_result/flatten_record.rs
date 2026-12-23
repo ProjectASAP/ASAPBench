@@ -50,6 +50,7 @@ pub fn flatten_record(records: &[Record]) -> Result<MergedRecord, String> {
         mode: base.mode,
         runs: base.runs,
         source: base.source,
+        benchmark_settings: base.benchmark_settings.clone(),
         sketch_config: base.sketch_config.clone(),
         input_dataset: base.input_dataset.clone(),
         trial: None,

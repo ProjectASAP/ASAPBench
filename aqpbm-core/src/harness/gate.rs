@@ -1,12 +1,9 @@
 //! The gate: per (workload, setting) row, the selected arm passes when its
-//! engine cost is at most 1.05 times the exact arm's and its measured error is
+//! engine cost is at most `gate_max_cost_ratio` (1.05) times the exact arm's and its measured error is
 //! at most the target. Raw CPU is reported beside the engine cost and never
 //! decides.
 
 use serde::{Deserialize, Serialize};
-
-/// The selected arm may cost at most this many times the exact arm.
-pub const GATE_MAX_COST_RATIO: f64 = 1.05;
 
 /// One row of the gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,7 +155,7 @@ pub fn gate_verdict(
                         selected,
                         exact,
                     });
-                } else if selected > GATE_MAX_COST_RATIO * exact {
+                } else if selected > crate::settings::settings().gate_max_cost_ratio * exact {
                     failures.push(GateFailure::CostAboveExact {
                         workload,
                         setting,

@@ -149,7 +149,7 @@ class VideoTest(unittest.TestCase):
         hit = {g["labels"]["city"] for m in spec["metrics"] for g in m["series"] if g.get("phases")}
         self.assertEqual(hit, {"city-0", "city-1", "city-2", "city-3", "city-4", "city-5"})
         sessions = sum(60000 / g["sample_interval_ms"] for g in spec["metrics"][0]["series"])
-        self.assertAlmostEqual(sessions / video_spec.SESSIONS_PER_MINUTE, 1, delta=0.05)
+        self.assertAlmostEqual(sessions / video_spec.SETTINGS.sessions_per_minute, 1, delta=0.05)
 
     def test_mux_needs_viewers(self):
         flags = video_rules.mux({"rebuffer_ratio": [0.1, 0.1, 0.01], "startup_p95": [1.0, 1.0, 5.0],

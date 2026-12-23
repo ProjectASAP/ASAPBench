@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
+import argparse
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import asapquery_system
 
@@ -26,6 +28,26 @@ class PlannerInputTest(unittest.TestCase):
         self.assertEqual({(g["controller_options"]["accuracy_sla"], g["controller_options"]["latency_sla_ms"])
                           for g in config["query_groups"]}, {(0.9, 500)})
         self.assertEqual(config["metrics"], [{"metric": "m", "labels": ["a", "b"]}])
+
+
+    def test_the_planner_settings_reach_its_input_and_the_records(self):
+        parser = argparse.ArgumentParser()
+        asapquery_system.add_arguments(parser)
+        for given, interval, policy in (([], 60_000, "read_based"),
+                                        (["--asapquery-single-evaluation-interval-ms", "5000",
+                                          "--asapquery-aggregate-cleanup", "none"], 5000, "none")):
+            args = parser.parse_args(given)
+            configs = []
+            with tempfile.TemporaryDirectory() as root, \
+                    mock.patch.object(asapquery_system, "run_planner",
+                                      lambda args, config, out: configs.append(config) or (out, None)), \
+                    mock.patch.object(asapquery_system, "planned_query_texts", lambda out: ["m"]):
+                args.probe_parallel = 1
+                asapquery_system.plan(args, {"queries": [entry("q1", "m", [5])]}, {}, root)
+            self.assertEqual([(c["query_groups"][0]["repetition_delay_ms"], c["aggregate_cleanup"]["policy"])
+                              for c in configs], [(interval, policy)] * 2)
+            self.assertEqual(asapquery_system.settings_of(args)["asapquery_aggregate_cleanup"], policy)
+        self.assertEqual(asapquery_system.repeat_interval_ms([0, 10, 20], minimum=5), 10)
 
 
 class DestinationsTest(unittest.TestCase):

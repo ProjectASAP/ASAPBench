@@ -157,6 +157,23 @@ fn ssh_reads_the_same_values_as_the_directory_and_nothing_else() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn the_page_cache_of_a_remote_server_is_dropped_on_its_machine() {
+    let temp = TempDir::new("drop-caches");
+    let remote = CgroupSource::Remote {
+        ssh_program: fake_ssh(&temp.0),
+        host: "bench@192.0.2.1".into(),
+        cgroup_directory: temp.0.clone(),
+    };
+    let drop_caches = temp.0.join("drop_caches");
+    std::fs::write(&drop_caches, "0\n").unwrap();
+    remote.drop_page_cache(&drop_caches).unwrap();
+    assert_eq!(std::fs::read_to_string(&drop_caches).unwrap(), "3\n");
+    let arguments = std::fs::read_to_string(temp.0.join("ssh-arguments")).unwrap();
+    assert!(arguments.contains("--\nbench@192.0.2.1\n"), "{arguments}");
+}
+
 /// SSH's own failure (exit status 255) names the host and SSH's message.
 #[cfg(unix)]
 #[test]

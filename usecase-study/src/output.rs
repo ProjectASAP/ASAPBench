@@ -32,6 +32,8 @@ pub struct PlanevalOutput {
     pub harness_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineDescription>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_settings: Option<aqpbm_core::settings::SettingValues>,
     pub samples: usize,
     pub queries: Vec<PlanevalQuery>,
 }

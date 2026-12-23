@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -11,6 +12,7 @@ use crate::harness::one_shot::OneShotCpuAccounting;
 use crate::harness::protocol::{
     nearest_rank, ChildProcesses, CpuClock, ProcessCpuFiles, ProcessesCpuClock, SessionProcess,
 };
+use crate::settings::additional_percentiles;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +49,10 @@ pub struct CpuAndMemoryOverTimeSummary {
     pub p95_memory_bytes: Option<u64>,
     pub p99_memory_bytes: Option<u64>,
     pub peak_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cores_additional: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub memory_bytes_additional: BTreeMap<String, u64>,
 }
 
 pub fn summarize(samples: &[CpuAndMemorySample]) -> CpuAndMemoryOverTimeSummary {
@@ -74,6 +80,8 @@ pub fn summarize(samples: &[CpuAndMemorySample]) -> CpuAndMemoryOverTimeSummary 
         p95_memory_bytes: nearest_rank(&memory, 0.95),
         p99_memory_bytes: nearest_rank(&memory, 0.99),
         peak_memory_bytes: memory.last().copied(),
+        cores_additional: additional_percentiles(|fraction| nearest_rank(&cores, fraction)),
+        memory_bytes_additional: additional_percentiles(|fraction| nearest_rank(&memory, fraction)),
     }
 }
 

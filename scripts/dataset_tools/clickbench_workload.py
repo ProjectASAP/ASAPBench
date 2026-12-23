@@ -5,6 +5,19 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
+
+EXPERIMENT_PARAMETERS = {
+    "timescaledb_chunk_interval": Parameter("3 day", "TimescaleDB: time range of one chunk of the table"),
+    "timescaledb_work_mem": Parameter("1GB", "TimescaleDB: memory of one sort or hash of a query (work_mem)"),
+    "timescaledb_min_parallel_table_scan_size": Parameter(
+        "0", "TimescaleDB: table size from which a scan runs in parallel (min_parallel_table_scan_size)"),
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = "These defaults are this script's own values."
+
 QUERY_FILES = ("duckdb/queries.sql", "clickhouse/queries.sql", "timescaledb/queries.sql", "druid/queries.sql")
 CREATE_FILES = ("duckdb/create.sql", "clickhouse/create.sql", "timescaledb/create.sql")
 DESCRIPTION = """Write ClickBench's hits table and its 43 queries as the one-shot workload clickbench-hits,
@@ -97,16 +110,18 @@ def workload(clickbench, duckdb):
                     "CREATE EXTENSION IF NOT EXISTS timescaledb",
                     "CREATE EXTENSION IF NOT EXISTS timescaledb_toolkit",
                     timescaledb_create,
-                    "SELECT create_hypertable('hits', 'eventtime', chunk_time_interval => interval '3 day', "
+                    "SELECT create_hypertable('hits', 'eventtime', "
+                    f"chunk_time_interval => interval '{SETTINGS.timescaledb_chunk_interval}', "
                     "create_default_indexes => false)",
                     "ALTER TABLE hits SET (timescaledb.compress, timescaledb.compress_segmentby = '', "
                     "timescaledb.compress_orderby = 'counterid, userid, eventtime')",
                     "ALTER DATABASE :\"DBNAME\" SET timescaledb.enable_chunk_skipping TO ON",
-                    "ALTER DATABASE :\"DBNAME\" SET work_mem TO '1GB'",
-                    "ALTER DATABASE :\"DBNAME\" SET min_parallel_table_scan_size TO '0'",
+                    f"ALTER DATABASE :\"DBNAME\" SET work_mem TO '{SETTINGS.timescaledb_work_mem}'",
+                    "ALTER DATABASE :\"DBNAME\" SET min_parallel_table_scan_size "
+                    f"TO '{SETTINGS.timescaledb_min_parallel_table_scan_size}'",
                     "SET timescaledb.enable_chunk_skipping TO ON",
-                    "SET work_mem TO '1GB'",
-                    "SET min_parallel_table_scan_size TO '0'",
+                    f"SET work_mem TO '{SETTINGS.timescaledb_work_mem}'",
+                    f"SET min_parallel_table_scan_size TO '{SETTINGS.timescaledb_min_parallel_table_scan_size}'",
                     "SELECT enable_chunk_skipping('hits', 'counterid')",
                     "\\copy hits FROM PROGRAM '" + f'{duckdb} -c "{csv_rows}"'.replace("'", "''") + "' WITH (FORMAT csv)",
                     "SELECT count(compress_chunk(chunk, if_not_compressed => true)) FROM show_chunks('hits') chunk",
@@ -139,8 +154,14 @@ def main(argv=None):
                         help="the DuckDB command line psql runs to read hits.parquet when TimescaleDB loads the "
                              "table [duckdb, found on PATH]")
     parser.add_argument("--output", help="the workload file to write, for example workloads/clickbench-hits.json; "
-                                         "its directory is created if missing [standard output]")
+                                         "its directory is created if missing [standard output]; "
+                                         + named_parameters.WORKLOAD_HELP)
+    named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
     args = parser.parse_args(argv)
+    for name, value in args.parameter:
+        if "'" in value:
+            parser.error(f"--parameter {name}: a value holds no quotation mark")
+    named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
     for name in CREATE_FILES + QUERY_FILES:
         if not os.path.isfile(os.path.join(args.clickbench, name)):
             sys.exit(f"no {name} in {args.clickbench}")
@@ -153,6 +174,7 @@ def main(argv=None):
         os.makedirs(directory, exist_ok=True)
     with open(args.output, "w") as file:
         file.write(text)
+    named_parameters.write_used(named_parameters.path_beside_workload(args.output), __file__, vars(SETTINGS))
 
 
 if __name__ == "__main__":

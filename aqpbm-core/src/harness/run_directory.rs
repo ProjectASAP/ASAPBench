@@ -195,7 +195,9 @@ impl RunDirectory {
     pub fn append_status(&self, job: &str, record: &JobRecord) -> Result<(), RunDirectoryError> {
         let mut line = format!(
             "{job} core {} busy-before {:.2} busy-after {:.2} loadavg {} {}",
-            record.core,
+            record
+                .core
+                .map_or("none".to_string(), |core| core.to_string()),
             record.busy_before,
             record.busy_after,
             loadavg_text(record.loadavg[0]),

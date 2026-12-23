@@ -10,6 +10,7 @@ pub mod error;
 pub mod harness;
 pub mod measure;
 pub mod metrics;
+pub mod settings;
 
 // The generator is its own crate: independent product surface, no knowledge of
 // sketches, and no file format — it hands back in-memory columns.

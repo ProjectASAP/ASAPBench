@@ -2,6 +2,7 @@
 
 Usage: plot_saturation_curves.py out/saturation_curve.csv OUT_DIR  (needs matplotlib, pandas, numpy)
 """
+import argparse
 import os
 import sys
 
@@ -11,12 +12,37 @@ import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
 from sketch_names import current  # noqa: E402
 from study_saturation import n_saturation  # noqa: E402
 
-curve = pd.read_csv(sys.argv[1])
+EXPERIMENT_PARAMETERS = {
+    "frequency_config": Parameter("rows=3 cols=1024", "configuration shown of Count-Min, CountSketch "
+                                                      "and Count-Min with a heap"),
+    "hyperloglog_config": Parameter("lg_k=12", "configuration shown of HyperLogLog"),
+    "kll_config": Parameter("k=200", "configuration shown of KLL"),
+    "ddsketch_config": Parameter("alpha=0.01", "configuration shown of DDSketch"),
+    "top_k": Parameter(32, "k of the bound drawn for Count-Min with a heap"),
+    "plateau_tolerance": Parameter(0.10, "error difference, as a share of the plateau, that still "
+                                         "counts as on it"),
+    "plateau_tail": Parameter(3, "last sizes whose mean error is the plateau"),
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = "These defaults are the configurations the figures of docs/saturation_study.md show."
+
+parser = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("curve_csv")
+parser.add_argument("out_dir")
+named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
+args = parser.parse_args()
+named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
+
+curve = pd.read_csv(args.curve_csv)
 curve["sketch"] = curve.sketch.map(current)
-outdir = sys.argv[2]
+outdir = args.out_dir
 
 INK, INK2, MUTED, SURF, LINE, BAND = "#0b0b0b", "#52514e", "#898781", "#fcfcfb", "#2a78d6", "#cde2fb"
 SAT = "#eb6834"
@@ -28,22 +54,22 @@ plt.rcParams.update({
     "figure.facecolor": SURF, "axes.facecolor": SURF,
 })
 NAMES = {
-    "count-min-sketch-fastpath-vector2d": "CMS (rows=3 cols=1024) · error = are_top100",
-    "count-sketch-fastpath-vector2d": "CountSketch (rows=3 cols=1024) · error = are_top100",
-    "count-min-sketch-heap-topk-fastpath-vector2d": "CMS-heap top-k (rows=3 cols=1024) · precision@k (higher is better)",
-    "hyperloglog": "HLL (lg_k=12) · relative error",
-    "kll-percall": "KLL (k=200) · mean rank error",
-    "ddsketch": "DDSketch (alpha=0.01) · mean rank error",
+    "count-min-sketch-fastpath-vector2d": f"CMS ({SETTINGS.frequency_config}) · error = are_top100",
+    "count-sketch-fastpath-vector2d": f"CountSketch ({SETTINGS.frequency_config}) · error = are_top100",
+    "count-min-sketch-heap-topk-fastpath-vector2d": f"CMS-heap top-k ({SETTINGS.frequency_config}) · precision@k (higher is better)",
+    "hyperloglog": f"HLL ({SETTINGS.hyperloglog_config}) · relative error",
+    "kll-percall": f"KLL ({SETTINGS.kll_config}) · mean rank error",
+    "ddsketch": f"DDSketch ({SETTINGS.ddsketch_config}) · mean rank error",
 }
 # The config each figure shows (the bounds below are for these); the curve
 # may hold the whole config grid.
 CONFIG = {
-    "count-min-sketch-fastpath-vector2d": "rows=3 cols=1024",
-    "count-sketch-fastpath-vector2d": "rows=3 cols=1024",
-    "count-min-sketch-heap-topk-fastpath-vector2d": "rows=3 cols=1024",
-    "hyperloglog": "lg_k=12",
-    "kll-percall": "k=200",
-    "ddsketch": "alpha=0.01",
+    "count-min-sketch-fastpath-vector2d": SETTINGS.frequency_config,
+    "count-sketch-fastpath-vector2d": SETTINGS.frequency_config,
+    "count-min-sketch-heap-topk-fastpath-vector2d": SETTINGS.frequency_config,
+    "hyperloglog": SETTINGS.hyperloglog_config,
+    "kll-percall": SETTINGS.kll_config,
+    "ddsketch": SETTINGS.ddsketch_config,
 }
 KLAB = {1000: "1K", 100000: "100K", 10000000: "10M"}
 BOUND = "#52514e"
@@ -51,8 +77,20 @@ BOUND = "#52514e"
 import math  # noqa: E402
 import numpy as np  # noqa: E402
 
-W, M_HLL, K_KLL, ALPHA_DD, TOPK = 1024, 2 ** 12, 200, 0.01, 32
+
+
+def config_number(config, name):
+    return float(dict(part.split("=") for part in config.split())[name])
+
+
+W = config_number(SETTINGS.frequency_config, "cols")
+M_HLL = 2 ** int(config_number(SETTINGS.hyperloglog_config, "lg_k"))
+K_KLL = config_number(SETTINGS.kll_config, "k")
+ALPHA_DD = config_number(SETTINGS.ddsketch_config, "alpha")
+TOPK = SETTINGS.top_k
 EPS_CMS = math.e / W          # CMS: |est - f| <= eps * N, prob >= 1 - e^-3
+HLL_BOUND = 2 * 1.04 / math.sqrt(M_HLL)
+KLL_BOUND = 2.296 / K_KLL ** 0.9723
 EPS_CS = math.sqrt(3 / W)     # CountSketch: |est - f| <= eps * ||f||_2
 
 
@@ -63,7 +101,7 @@ def zipf_p(theta, k):
 
 def bound(sk, theta, k):
     """Theoretical error bound for one panel, in the metric's own units."""
-    if sk.startswith("cms-heap-topk"):
+    if sk.startswith("count-min-sketch-heap-topk"):
         p = zipf_p(theta, k)
         kk = min(TOPK, len(p) - 1)
         return float(np.sum(p[:kk] - p[kk] > EPS_CMS)) / kk
@@ -75,9 +113,9 @@ def bound(sk, theta, k):
         l2 = math.sqrt(float(np.sum(p ** 2)))
         return float(np.mean(EPS_CS * l2 / p[:100]))
     if sk == "hyperloglog":
-        return 2 * 1.04 / math.sqrt(M_HLL)
+        return HLL_BOUND
     if sk.startswith("kll"):
-        return 2.296 / K_KLL ** 0.9723
+        return KLL_BOUND
     if sk == "ddsketch":
         return ALPHA_DD * theta / 2   # theta is the Pareto alpha here
     return None
@@ -86,10 +124,10 @@ def bound(sk, theta, k):
 BOUND_TEXT = {
     "count-min-sketch-fastpath-vector2d": "bound: mean over top-100 of ε/p_i, ε=e/w (|f̂−f| ≤ εN)  →  N-independent; depends on θ, K",
     "count-sketch-fastpath-vector2d": "bound: mean over top-100 of ε‖p‖₂/p_i, ε=√(3/w) (|f̂−f| ≤ ε‖f‖₂)  →  N-independent; depends on θ, K",
-    "count-min-sketch-heap-topk-fastpath-vector2d": "lower bound on precision@32: share of top-32 keys with p_i − p_33 > e/w (ignores heap eviction)  →  N-independent",
-    "hyperloglog": "bound: 2σ = 2·1.04/√m, m=4096 (3.25%)  →  independent of N; depends only on distinct count (smaller error below 2.5m distinct)",
-    "kll-percall": "bound: normalized rank error ε ≈ 2.296/k^0.9723 = 1.33% (99% conf., single quantile)  →  N-independent; exact while N fits the sketch",
-    "ddsketch": "bound: mean rank error ≤ α_dd·a/2 (from value error α_dd=0.01 and Pareto density)  →  N-independent; depends on Pareto a",
+    "count-min-sketch-heap-topk-fastpath-vector2d": f"lower bound on precision@{TOPK}: share of top-{TOPK} keys with p_i − p_{TOPK + 1} > e/w (ignores heap eviction)  →  N-independent",
+    "hyperloglog": f"bound: 2σ = 2·1.04/√m, m={M_HLL} ({HLL_BOUND * 100:.3g}%)  →  independent of N; depends only on distinct count (smaller error below 2.5m distinct)",
+    "kll-percall": f"bound: normalized rank error ε ≈ 2.296/k^0.9723 = {KLL_BOUND * 100:.3g}% (99% conf., single quantile)  →  N-independent; exact while N fits the sketch",
+    "ddsketch": f"bound: mean rank error ≤ α_dd·a/2 (from value error α_dd={ALPHA_DD:g} and Pareto density)  →  N-independent; depends on Pareto a",
 }
 
 for sk, name in NAMES.items():
@@ -120,7 +158,7 @@ for sk, name in NAMES.items():
             off = b is not None and not logy and b > 5 * max(max(hi), 1e-12)
             if b is not None and not off:
                 ax.axhline(b, color=BOUND, lw=1.4, ls=":")
-            nsat = n_saturation(ns, err, 0.10, 3, se)
+            nsat = n_saturation(ns, err, SETTINGS.plateau_tolerance, SETTINGS.plateau_tail, se)
             if nsat is not None:
                 ax.axvline(nsat, color=SAT, lw=1.2, ls="--")
                 ax.plot([nsat], [err[ns.index(nsat)]], "o", ms=8, color=SAT, mec=SURF, mew=2)
@@ -140,10 +178,13 @@ for sk, name in NAMES.items():
     import textwrap
     note = (f"{BOUND_TEXT[sk]}   (dotted gray = theoretical bound). Each panel has its own "
             f"y-scale (log when all errors > 0); line = seed mean, band = ±2 SE, dashed = "
-            "N_saturation (within max(10% of plateau, 2 SE) of the last-3 mean)")
+            f"N_saturation (within max({SETTINGS.plateau_tolerance:.0%} of plateau, 2 SE) "
+            f"of the last-{SETTINGS.plateau_tail} mean)")
     fig.suptitle(name + "\n" + "\n".join(textwrap.wrap(note, 34 * nc)),
                  x=0.01, ha="left", color=INK, fontsize=11)
     path = f"{outdir}/error_vs_N__{sk}.png"
     fig.savefig(path, dpi=110)
     plt.close(fig)
     print(path)
+named_parameters.write_used(os.path.join(outdir, "plot_saturation_curves.parameters.json"), __file__,
+                            vars(SETTINGS))

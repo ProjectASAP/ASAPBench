@@ -44,6 +44,7 @@ pub struct ClickHouseServer {
     pub cgroup: CgroupSource,
     /// `max_threads` of every statement (1 for the main figures).
     pub max_threads: u32,
+    pub settings: Vec<(String, String)>,
 }
 
 /// A ClickHouse server; see the module docs.
@@ -153,6 +154,7 @@ impl EngineUnderTest for ClickHouseEngine {
             http: self.http.clone(),
             database,
             max_threads: self.server.max_threads,
+            settings: self.server.settings.clone(),
             sources: deployment
                 .sources
                 .iter()
@@ -295,6 +297,7 @@ struct ClickHouseArm {
     http: Http,
     database: String,
     max_threads: u32,
+    settings: Vec<(String, String)>,
     /// Each source table and the statement that inserts into it.
     sources: Vec<SourceInsert>,
     /// Per plan root: the workload query id, its SQL, and whether its
@@ -334,6 +337,11 @@ impl ClickHouseArm {
             ("database", self.database.as_str()),
             ("max_threads", threads.as_str()),
         ];
+        params.extend(
+            self.settings
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
         params.extend_from_slice(url_params);
         self.http.run(sql, &params, insert_rows)
     }
@@ -600,6 +608,12 @@ pub struct ClickHouseServerOptions {
     /// `max_threads` of every ClickHouse statement; 1 for the main figures.
     #[arg(long, default_value_t = 1)]
     pub clickhouse_max_threads: u32,
+    #[arg(
+        long = "clickhouse-setting",
+        value_parser = super::parse_setting,
+        help = "A ClickHouse setting for every statement, as name=value, for example use_query_condition_cache=0 (repeatable)"
+    )]
+    pub clickhouse_settings: Vec<(String, String)>,
 }
 
 pub fn periodic_queries(
@@ -616,5 +630,6 @@ pub fn periodic_queries(
         connection,
         cgroup,
         max_threads: options.clickhouse_max_threads,
+        settings: options.clickhouse_settings,
     })?))
 }

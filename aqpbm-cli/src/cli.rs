@@ -25,6 +25,14 @@ use crate::system_start;
     max_term_width = 96
 )]
 pub struct Cli {
+    #[arg(
+        long = "benchmark-setting",
+        global = true,
+        value_name = "NAME=VALUE",
+        value_parser = parse_benchmark_setting,
+        help = "One of the benchmark's own settings, for example connect_timeout_seconds=10 (repeatable); asapbench benchmark-settings lists them with their defaults, and results record the values used"
+    )]
+    pub benchmark_settings: Vec<(String, String)>,
     #[command(subcommand)]
     pub command: Cmd,
 }
@@ -42,6 +50,33 @@ pub enum Cmd {
         about = "System level: run a workload on one system, report the runs, and prepare workloads"
     )]
     SystemBench(SystemBenchCmd),
+    #[command(
+        about = "Print every setting of the benchmark itself, set by --benchmark-setting NAME=VALUE or benchmark_settings in a comparison file, with the value in effect and what it means"
+    )]
+    BenchmarkSettings,
+}
+
+fn parse_benchmark_setting(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("'{text}' is not NAME=VALUE"))?;
+    aqpbm_core::settings::Settings::default().set(name, value)?;
+    Ok((name.to_string(), value.to_string()))
+}
+
+pub fn print_benchmark_settings() {
+    use aqpbm_core::settings::{descriptions, settings, Area};
+    for (area, title) in [
+        (Area::Sketch, "sketch-bench"),
+        (Area::System, "system-bench"),
+    ] {
+        println!("{title}");
+        let values = settings().values(area);
+        for setting in descriptions().iter().filter(|setting| setting.area == area) {
+            println!("  {} = {}", setting.name, values[setting.name]);
+            println!("      {}", setting.meaning);
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -130,7 +165,7 @@ pub enum SystemBenchCmd {
     )]
     Stop(system_start::StopArgs),
     #[command(
-        about = "Report what the machine of a system the benchmark starts lacks (ss, control groups v2, Docker on the systemd cgroup driver, systemd-run --user, lingering) and the state of its state directory; starts nothing"
+        about = "Report what the machine of a system the benchmark starts lacks (ss, control groups v2, Docker with control groups v2, systemd-run --user, lingering) and the state of its state directory; starts nothing"
     )]
     Check(system_start::StopArgs),
 }

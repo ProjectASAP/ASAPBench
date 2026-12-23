@@ -9,6 +9,7 @@ use aqpbm_core::harness::one_shot::{
 use aqpbm_core::harness::protocol::SessionProcess;
 
 use super::kept_process::KeptProcess;
+use super::settings_object;
 
 pub const DIALECT: &str = "DuckDb";
 
@@ -18,6 +19,20 @@ pub struct DuckDbCommandLine {
     pub database: PathBuf,
     pub threads: Option<u32>,
     pub storage_version: Option<String>,
+    pub settings: Vec<(String, String)>,
+}
+
+impl DuckDbCommandLine {
+    fn set_statements(&self) -> Vec<String> {
+        let threads = self
+            .threads
+            .map(|threads| format!("SET threads = {threads}"));
+        let settings = self
+            .settings
+            .iter()
+            .map(|(name, value)| format!("SET {} = {}", quoted_name(name), quoted_text(value)));
+        threads.into_iter().chain(settings).collect()
+    }
 }
 
 pub struct DuckDbEngine {
@@ -94,8 +109,8 @@ impl DuckDbEngine {
             .arg(&self.command_line.database);
         let mut session = KeptProcess::start("DuckDB", &mut command)?;
         let mut setup = String::new();
-        if let Some(threads) = self.command_line.threads {
-            setup.push_str(&format!("SET threads = {threads};\n"));
+        for statement in self.command_line.set_statements() {
+            setup.push_str(&format!("{statement};\n"));
         }
         setup.push_str(".timer on\n");
         session.send(&setup)?;
@@ -147,8 +162,8 @@ impl DuckDbEngine {
         command
             .args(["-csv", "-nullvalue", "\\N"])
             .arg(&self.command_line.database);
-        if let Some(threads) = self.command_line.threads {
-            command.arg("-c").arg(format!("SET threads = {threads}"));
+        for statement in self.command_line.set_statements() {
+            command.arg("-c").arg(statement);
         }
         command.args(["-c", ".timer on"]);
         for statement in statements {
@@ -224,6 +239,7 @@ impl OneShotQueryEngine for DuckDbEngine {
             "database": self.command_line.database,
             "threads": self.command_line.threads,
             "storage_version": self.command_line.storage_version,
+            "settings": settings_object(&self.command_line.settings),
         })
     }
 
@@ -312,6 +328,12 @@ pub struct DuckDbDatabaseOptions {
         help = "DuckDB's threads setting, for example 16 (engines duckdb and pilotdb); omitted: DuckDB's default"
     )]
     pub duckdb_threads: Option<u32>,
+    #[arg(
+        long = "duckdb-setting",
+        value_parser = super::parse_setting,
+        help = "A DuckDB setting for every session, as name=value, for example memory_limit=32GB (repeatable; engines duckdb and pilotdb)"
+    )]
+    pub duckdb_settings: Vec<(String, String)>,
 }
 
 impl DuckDbDatabaseOptions {
@@ -329,6 +351,7 @@ pub fn one_shot_queries(matches: &clap::ArgMatches) -> anyhow::Result<Box<dyn On
         database: options.database.database("duckdb")?,
         threads: options.database.duckdb_threads,
         storage_version: options.duckdb_storage_version,
+        settings: options.database.duckdb_settings,
     })?))
 }
 

@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::settings::settings;
 use serde::{Deserialize, Serialize};
 
 /// The group files the harness reads: CPU, current and peak memory, memory
@@ -217,27 +218,30 @@ fn stat_field(file: &str, text: &str, field: &str) -> Result<u64, CgroupError> {
 /// `~/.ssh`, so no other local user can reach or pre-create it; `%C` (a
 /// hash of the hosts, port and remote user) keeps the path under the
 /// 104 bytes macOS allows for a socket.
-pub(crate) const SSH_OPTIONS: [&str; 12] = [
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ControlMaster=auto",
-    "-o",
-    "ControlPath=~/.ssh/aqpbm-%C",
-    "-o",
-    "ControlPersist=60",
-    "-o",
-    "ConnectTimeout=5",
-    "-o",
-    "ServerAliveInterval=5",
-];
+pub(crate) fn ssh_options() -> Vec<String> {
+    let settings = settings();
+    [
+        "BatchMode=yes".to_string(),
+        "ControlMaster=auto".to_string(),
+        "ControlPath=~/.ssh/aqpbm-%C".to_string(),
+        format!("ControlPersist={}", settings.ssh_control_persist_seconds),
+        format!("ConnectTimeout={}", settings.ssh_connect_timeout_seconds),
+        format!(
+            "ServerAliveInterval={}",
+            settings.ssh_server_alive_interval_seconds
+        ),
+    ]
+    .into_iter()
+    .flat_map(|option| ["-o".to_string(), option])
+    .collect()
+}
 
 /// The exit status of the remote command when the file does not exist.
 const MISSING_FILE_EXIT_STATUS: i32 = 3;
 
 /// The output of `<program> -- '<path>'` on `host` (`program` is `cat` for
 /// a file's text, `stat -c %i` for its inode number):
-/// `<ssh_program> <SSH_OPTIONS> -- <host> "test -e '<path>' || exit 3; exec <program> -- '<path>'"`.
+/// `<ssh_program> <ssh_options> -- <host> "test -e '<path>' || exit 3; exec <program> -- '<path>'"`.
 /// `--` keeps a host that starts with `-` from being read as an option.
 /// Exit status 255 is SSH's own failure (no connection, refused key); 3 is
 /// a missing file ([`CgroupError::NotFound`]), decided by the status, not by
@@ -251,7 +255,7 @@ fn ssh_read(
     let shown = format!("{host}:{}", path.display());
     let quoted = shell_quoted(&path.to_string_lossy());
     let output = Command::new(ssh_program)
-        .args(SSH_OPTIONS)
+        .args(ssh_options())
         .arg("--")
         .arg(host)
         .arg(format!(
@@ -339,13 +343,48 @@ fn replace_local_file(path: &Path, text: &str) -> Result<(), CgroupError> {
     })
 }
 
+impl CgroupSource {
+    pub fn drop_page_cache(&self, drop_caches: &Path) -> Result<(), CgroupError> {
+        let CgroupSource::Remote {
+            host, ssh_program, ..
+        } = self
+        else {
+            unreachable!("a remote control group");
+        };
+        let file = shell_quoted(&drop_caches.to_string_lossy());
+        let output = Command::new(ssh_program)
+            .args(ssh_options())
+            .arg("--")
+            .arg(host)
+            .arg(format!(
+                "sync; if [ -w {file} ]; then echo 3 > {file}; else echo 3 | sudo -n tee {file} > /dev/null; fi"
+            ))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| CgroupError::Remote {
+                host: host.clone(),
+                message: format!("cannot start {ssh_program}: {error}"),
+            })?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(CgroupError::Remote {
+            host: host.clone(),
+            message: format!(
+                "dropping the page cache needs root there: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        })
+    }
+}
+
 fn ssh_replace(ssh_program: &str, host: &str, path: &Path, text: &str) -> Result<(), CgroupError> {
     use std::io::Write;
     let quoted = shell_quoted(&path.to_string_lossy());
     let temporary = shell_quoted(&temporary_path(path).to_string_lossy());
     let length = text.len();
     let mut child = Command::new(ssh_program)
-        .args(SSH_OPTIONS)
+        .args(ssh_options())
         .arg("--")
         .arg(host)
         .arg(format!(

@@ -107,7 +107,7 @@ fn arm_result(workload: &str) -> ArmResult {
 
 fn job(core: usize, busy_before: f64, busy_after: f64, loadavg: [f64; 2]) -> JobRecord {
     JobRecord {
-        core,
+        core: Some(core),
         busy_before,
         busy_after,
         loadavg: loadavg.map(Some),

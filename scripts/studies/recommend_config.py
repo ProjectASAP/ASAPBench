@@ -50,8 +50,8 @@ estimate meets the target (error <= target; precision@k >= target). Smallest
 is by memory_bytes when every config of the family has it, else by the
 nominal size (rows*cols, k, 1/alpha). Cost columns: insert_ns_per_item =
 insert_cpu_secs / N_cost, where N_cost is the point's last curve N (the cost
-run's --size); merge_us_per_fold = merge_cpu_secs / (MERGE_SHARDS - 1)
-(folding MERGE_SHARDS shard sketches into one); query_phase_us = query_cpu_secs: the
+run's --size); merge_us_per_fold = merge_cpu_secs / (merge_shards - 1)
+(folding merge_shards shard sketches into one); query_phase_us = query_cpu_secs: the
 benchmark's whole query phase (every probe: keys seen, 101 quantiles, or a
 repeated estimate), not one query.
 They are empty until the cost phase has filled saturation.csv. rows=5 configs
@@ -68,7 +68,29 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from study_saturation import MERGE_SHARDS, load_curves, point_key  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+import study_saturation  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
+from study_saturation import load_curves, point_key  # noqa: E402
+
+EXPERIMENT_PARAMETERS = {
+    "target_are_top100": Parameter(
+        0.05, "largest mean relative error of the 100 most frequent keys, for Count-Min and "
+              "CountSketch"),
+    "target_precision_at_k": Parameter(0.95, "smallest share of the true top k in a top-k answer"),
+    "target_hll_rel_err": Parameter(0.02, "largest relative error of a distinct count"),
+    "target_rank_err": Parameter(0.01, "largest rank error of a KLL quantile"),
+    # DDSketch is evaluated by relative value error; skew_summary has no
+    # first-class target for it yet, so use the agreed 1% default.
+    "target_relative_value_err": Parameter(0.01, "largest relative error of a DDSketch quantile"),
+    "merge_shards": study_saturation.EXPERIMENT_PARAMETERS["merge_shards"]._replace(
+        meaning="sketches merged into one in the cost runs of --saturation; must be the "
+                "merge_shards study_saturation.py measured with"),
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = """The target_* defaults are those of ASAPQuery's dataset-analysis (fit_skew.py, DEFAULT_TARGETS); a
+target in --summary comes first. merge_shards is the value of the saturation study."""
 
 # family -> (sketch variant, target column, higher is better)
 FAMILIES = {
@@ -81,16 +103,11 @@ FAMILIES = {
 KIND_FAMILIES = {"keys": ["cms", "countsketch", "topk"], "values": ["kll", "dd"]}
 # Families whose merged error differs from one sketch over the union.
 MERGE_INEXACT = {"topk", "kll"}
-# Same defaults as ASAPQuery dataset-analysis fit_skew.py DEFAULT_TARGETS.
-DEFAULT_TARGETS = {
-    "target_are_top100": 0.05,
-    "target_precision_at_k": 0.95,
-    "target_hll_rel_err": 0.02,
-    "target_rank_err": 0.01,
-    # DDSketch is evaluated by relative value error; skew_summary has no
-    # first-class target for it yet, so use the agreed 1% default.
-    "target_relative_value_err": 0.01,
-}
+
+
+def default_targets():
+    return {name: value for name, value in vars(SETTINGS).items() if name.startswith("target_")}
+
 
 OUTPUT_COLUMNS = [
     "dataset", "query_id", "range", "family", "config", "est_error", "target",
@@ -137,7 +154,7 @@ def read_summary(path):
                  "min_N": num(r["min_N"]), "max_N": num(r["max_N"]),
                  "alpha_rank": num(r["worst_alpha_rank"]),
                  "alpha_memory": num(r["worst_alpha_memory"])}
-            for t, default in DEFAULT_TARGETS.items():
+            for t, default in default_targets().items():
                 q[t] = default if num(r.get(t)) is None else num(r.get(t))
         else:
             counter_weight = "value" if r["promql"].startswith("sum by") else "count"
@@ -148,7 +165,7 @@ def read_summary(path):
                  "theta": num(r["lower"]), "K": num(r["K_win_max"]),
                  "min_N": num(r["rows_win_min"]), "max_N": num(r["rows_win_max"]),
                  "alpha_rank": num(r["upper"]), "alpha_memory": num(r["lower"]),
-                 **DEFAULT_TARGETS}
+                 **default_targets()}
         q.update(dataset=r["dataset"], query_id=r["query_id"], kind=kind,
                  tail_class=r.get("tail_class", ""))
         needed = ["theta", "K"] if kind == "keys" else ["alpha_rank"]
@@ -239,7 +256,7 @@ def cost_of(sat, key, n_cost):
         return "" if x is None else x * scale * factor
 
     return (scaled("memory_bytes", 1.0), scaled("insert_cpu_secs", 1e9 / n_cost),
-            scaled("merge_cpu_secs", 1e6 / (MERGE_SHARDS - 1)),
+            scaled("merge_cpu_secs", 1e6 / (SETTINGS.merge_shards - 1)),
             scaled("query_cpu_secs", 1e6), flag)
 
 
@@ -346,7 +363,9 @@ def main(argv=None):
     parser.add_argument("--saturation-big", default="out_1e9/saturation.csv")
     parser.add_argument("--merge-curves", help="saturation_merge_curve.csv (optional)")
     parser.add_argument("--out", default="out/recommendations.csv")
+    named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
     args = parser.parse_args(argv)
+    named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
 
     curves = load_curves(args.curves)
     curves_big = load_curves(args.curves_big) if os.path.exists(args.curves_big) else {}
@@ -361,6 +380,7 @@ def main(argv=None):
         writer = csv.DictWriter(f, fieldnames=OUTPUT_COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
+    named_parameters.write_used(args.out + ".parameters.json", __file__, vars(SETTINGS))
     print(f"Done. {len(rows)} rows in {args.out}", file=sys.stderr)
     return 0
 

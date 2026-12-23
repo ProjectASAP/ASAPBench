@@ -17,6 +17,41 @@ from datetime import datetime
 
 import data_root
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
+
+CANARY_INCIDENTS = {
+    "slowdown_1": ("scale", 30, 60, 10, 1.08, "times the latency is multiplied"),
+    "slowdown_2": ("scale", 70, 110, 10, 1.25, "times the latency is multiplied"),
+    "long_tail": ("pareto", 160, 190, 0, 0.05, "share of the calls that get a latency from the long tail"),
+    "fixed_latency": ("fixed", 200, 230, 0, 0.087, "share of the calls that get the fixed latency"),
+}
+EXPERIMENT_PARAMETERS = {
+    "caida_2016_keep_every": Parameter(3, "5-caida: one packet kept of this many"),
+    "caida_2019_keep_every": Parameter(48, "5-caida-2019: the same"),
+    "mawi_2019_keep_every": Parameter(16, "5-mawi-2019: the same"),
+    "autoscaling_tasks": Parameter(200, "2: tasks taken from the trace"),
+    "autoscaling_seed": Parameter(7, "2: seed of their choice", 0),
+    "autoscaling_cores": Parameter(16, "2: cores of a machine; the trace holds shares of a machine"),
+    "autoscaling_memory_bytes": Parameter(64e9, "2: memory of a machine, bytes"),
+    "canary_files": Parameter(24, "4: files of the trace read, from the first"),
+    "canary_timeline_minutes": Parameter(250, "4: length the trace is stretched to when the incidents are placed"),
+    "canary_share": Parameter(0.05, "4: share of the calls that go to the canary"),
+    "canary_seed": Parameter(11, "4: seed of the incidents", 0),
+    "canary_tail_scale_seconds": Parameter(2.0, "4: smallest latency of the long tail"),
+    "canary_tail_pareto_shape": Parameter(3.0, "4: Pareto shape of the long tail"),
+    "canary_fixed_latency_seconds": Parameter(1.0, "4: the fixed latency"),
+    **{f"canary_{name}_{field}": Parameter(value, f"4, incident {name}: {meaning}", 0)
+       for name, (_, start, end, ramp, amount, amount_meaning) in CANARY_INCIDENTS.items()
+       for field, value, meaning in (
+           ("start_minute", start, "minute it starts"), ("end_minute", end, "minute it ends"),
+           ("ramp_minutes", ramp, "minutes it takes to grow to full size and to go away again"),
+           ("amount", amount, amount_meaning))},
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = "These defaults made the real data of the use cases (docs/phase2-use-cases)."
+
 CAIDA = "equinix-chicago.dirA.20160121-125911.UTC.anon.pcap.gz"
 TRACES = {
     "caida-2016": [CAIDA],
@@ -24,7 +59,6 @@ TRACES = {
                    for start in ("125910", *(f"130{minute}00" for minute in range(9)))],
     "mawi-2019": ["mawi-2019/201901161400.pcap.gz"],
 }
-KEEP_EVERY = {"caida-2019": 48, "mawi-2019": 16}
 RAW_IP, ETHERNET = 101, 1
 VLAN = (0x8100, 0x88A8)
 IPV4 = 0x0800
@@ -99,7 +133,9 @@ def syn_flood(root, out_root, trace="caida-2016"):
     print(f"{path}: {rows} SYN-only packets from {len(sources)} sources over {(last - first) / 1e9:.1f} s of {trace}")
 
 
-def autoscaling(root, out_root, containers=200, seed=7, cores=16, memory_bytes=64e9):
+def autoscaling(root, out_root):
+    containers, cores = SETTINGS.autoscaling_tasks, SETTINGS.autoscaling_cores
+    memory_bytes = SETTINGS.autoscaling_memory_bytes
     source = data_root.existing(
         os.path.join(root, "google-cluster-2011/task_usage/part-00262-of-00500.csv.gz"), root)
     records = {}
@@ -109,7 +145,7 @@ def autoscaling(root, out_root, containers=200, seed=7, cores=16, memory_bytes=6
     periods = {k: len({r[0] // 300_000_000 for r in v}) for k, v in records.items()}
     longest = max(periods.values())
     whole = sorted(k for k, n in periods.items() if n >= longest - 1)
-    chosen = random.Random(seed).sample(whole, containers)
+    chosen = random.Random(SETTINGS.autoscaling_seed).sample(whole, containers)
     paths = []
     for metric, column, scale in (("container_cpu", 1, cores), ("container_memory", 2, memory_bytes)):
         path, handle, out = writer(out_root, f"uc2/google_2011_{metric}.csv.gz")
@@ -123,14 +159,6 @@ def autoscaling(root, out_root, containers=200, seed=7, cores=16, memory_bytes=6
           f"at least {longest - 1} of {longest} five-minute periods each; cpu_rate x {cores} cores, memory x {memory_bytes:.0f} bytes")
 
 
-INCIDENTS = (
-    (30, 60, 10, ("scale", 1.08)),
-    (70, 110, 10, ("scale", 1.25)),
-    (160, 190, 0, ("pareto", 0.05)),
-    (200, 230, 0, ("fixed", 0.087)),
-)
-
-
 def intensity(minute, start, end, ramp):
     if minute < start or minute >= end:
         return 0.0
@@ -140,22 +168,25 @@ def intensity(minute, start, end, ramp):
 
 
 def canary_latency(minute, latency, rng):
-    for start, end, ramp, (kind, amount) in INCIDENTS:
+    for name, (kind, *_) in CANARY_INCIDENTS.items():
+        start, end, ramp, amount = (getattr(SETTINGS, f"canary_{name}_{field}")
+                                    for field in ("start_minute", "end_minute", "ramp_minutes", "amount"))
         w = intensity(minute, start, end, ramp)
         if w == 0:
             continue
         if kind == "scale":
             latency *= 1 + w * (amount - 1)
         elif kind == "pareto" and rng.random() < amount * w:
-            latency = 2.0 / (1 - rng.random()) ** (1 / 3)
+            latency = (SETTINGS.canary_tail_scale_seconds
+                       / (1 - rng.random()) ** (1 / SETTINGS.canary_tail_pareto_shape))
         elif kind == "fixed" and rng.random() < amount * w:
-            latency = 1.0
+            latency = SETTINGS.canary_fixed_latency_seconds
     return latency
 
 
-def canary(root, out_root, service="091794afdcf1abbaf62404337ff72a38df96c5d8af8bd0d1348b331e84ac89e5", files=24, timeline=250,
-           share=0.05, seed=11):
-    rng = random.Random(seed)
+def canary(root, out_root, service="091794afdcf1abbaf62404337ff72a38df96c5d8af8bd0d1348b331e84ac89e5"):
+    files, timeline, share = SETTINGS.canary_files, SETTINGS.canary_timeline_minutes, SETTINGS.canary_share
+    rng = random.Random(SETTINGS.canary_seed)
     calls = []
     for part in range(files):
         source = data_root.existing(
@@ -217,7 +248,8 @@ def top_clients(root, out_root):
     print(f"{path}: {rows} requests from {len(ids)} hosts over {(last - first) / 86400e9:.2f} days")
 
 
-def top_clients_packets(root, out_root, trace="caida-2016", keep_every=3):
+def top_clients_packets(root, out_root, trace="caida-2016"):
+    keep_every = getattr(SETTINGS, f"{trace.replace('-', '_')}_keep_every")
     name = "uc5/caida_src_ip.csv.gz" if trace == "caida-2016" else f"uc5/{trace.replace('-', '_')}_src_ip.csv.gz"
     path, handle, out = writer(out_root, name)
     out.writerow(["timestamp", "client_id"])
@@ -245,20 +277,26 @@ CASES = {
     "4": canary,
     "5": top_clients,
     "5-caida": top_clients_packets,
-    "5-caida-2019": functools.partial(top_clients_packets, trace="caida-2019", keep_every=KEEP_EVERY["caida-2019"]),
-    "5-mawi-2019": functools.partial(top_clients_packets, trace="mawi-2019", keep_every=KEEP_EVERY["mawi-2019"]),
+    "5-caida-2019": functools.partial(top_clients_packets, trace="caida-2019"),
+    "5-mawi-2019": functools.partial(top_clients_packets, trace="mawi-2019"),
 }
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Convert public traces into planeval import tables")
     parser.add_argument("use_case", nargs="+", choices=sorted(CASES))
     parser.add_argument("--data-root", default=data_root.default(),
                         help=f"where the downloaded traces are; default ${data_root.ENV}, else datasets/ in the current directory")
     parser.add_argument("--out-root", help="where converted/ is written; default --data-root")
-    args = parser.parse_args()
+    named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
+    parser.formatter_class = named_parameters.HelpFormatter
+    args = parser.parse_args(argv)
+    named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
+    out_root = args.out_root or args.data_root
     for case in args.use_case:
-        CASES[case](args.data_root, args.out_root or args.data_root)
+        CASES[case](args.data_root, out_root)
+        named_parameters.write_used(os.path.join(out_root, "converted", f"use-case-{case}.parameters.json"), __file__,
+                                    vars(SETTINGS))
 
 
 if __name__ == "__main__":

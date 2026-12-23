@@ -33,7 +33,9 @@ pub(crate) fn restart_and_wait(
                 "{engine} did not answer within {ready_timeout:?} of its restart"
             )));
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(aqpbm_core::settings::milliseconds(
+            aqpbm_core::settings::settings().ready_poll_interval_ms,
+        ));
     }
 }
 

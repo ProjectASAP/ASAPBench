@@ -33,6 +33,7 @@ use system_bench::engines_external::plan_file::PlanFile;
 
 fn server(max_threads: u32) -> ClickHouseServer {
     ClickHouseServer {
+        settings: Vec::new(),
         connection: ClickHouseConnection {
             url: std::env::var("AQPBM_CLICKHOUSE_URL").expect("AQPBM_CLICKHOUSE_URL"),
             statement_timeout: Duration::from_secs(600),
@@ -802,7 +803,7 @@ fn the_clickhouse_engine_matches_the_fake_engine() {
                 data_root: std::path::Path::new("."),
                 prepared: &aqpbm_core::harness::data::PreparedDataLocation::default(),
                 protocol: &protocol,
-                core: 0,
+                core: Some(0),
                 probe: probe.as_mut(),
                 clocks: &clocks,
                 args: vec![],

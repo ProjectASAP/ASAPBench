@@ -1,4 +1,36 @@
 #!/usr/bin/env bash
+# Verbs: install (clones the repository at the commit and builds it into the install directory),
+# up, restart, down. restart comes back empty, both the query engine and the raw store, for repeated
+# periodic runs.
+#
+# Settings, from the system file:
+#   ASAPBENCH_LISTEN_ADDRESS        placement.listen_address
+#   ASAPBENCH_PORT_QUERY, ASAPBENCH_PORT_INGEST, ASAPBENCH_PORT_RAW_STORE
+#                                   placement.ports.query, .ingest, .raw_store
+#   ASAPBENCH_VERSION_REPOSITORY, ASAPBENCH_VERSION_COMMIT   version.repository, version.commit
+#   ASAPBENCH_VERSION_BASE_IMAGE, ASAPBENCH_VERSION_RAW_STORE_IMAGE
+#                                   version.base_image, version.raw_store_image, pinned by digest
+#   ASAPBENCH_SETTING_PLANNER_OUTPUT   settings.planner_output: the directory asap-planner wrote
+#   ASAPBENCH_SETTING_DATA_INGESTION_INTERVAL_MS   settings.data_ingestion_interval_ms
+#   ASAPBENCH_SETTING_FORWARD_UNSUPPORTED_QUERIES  settings.forward_unsupported_queries, default true: the
+#                                   raw store answers the queries the query engine cannot
+#   ASAPBENCH_SETTING_FORWARD_TIMEOUT_SECONDS      settings.forward_timeout_seconds, of a forwarded query
+#                                   (left out: the query engine's default)
+#   ASAPBENCH_SETTING_RAW_STORE_FLAGS   settings.raw_store_flags: flags of the raw store separated by spaces;
+#                                   -retentionPeriod (default 100y) and -loggerLevel (default WARN) replace the
+#                                   recipe's, and those for an address or -storageDataPath are refused
+#   ASAPBENCH_CORES, ASAPBENCH_MEMORY_NODE   resources.cores, resources.memory_node, of both containers
+#   ASAPBENCH_SETTING_QUERY_ENGINE_CORES, ASAPBENCH_SETTING_RAW_STORE_CORES   settings.query_engine_cores,
+#                                   settings.raw_store_cores, default resources.cores; with resources.cores
+#                                   the two together must be those cores
+#   ASAPBENCH_SETTING_QUERY_ENGINE_MEMORY_NODE, ASAPBENCH_SETTING_RAW_STORE_MEMORY_NODE
+#                                   settings.query_engine_memory_node, settings.raw_store_memory_node, likewise
+#   ASAPBENCH_SETTING_QUERY_ENGINE_MEMORY_LIMIT, ASAPBENCH_SETTING_RAW_STORE_MEMORY_LIMIT
+#                                   settings.query_engine_memory_limit, settings.raw_store_memory_limit, such as
+#                                   8g (left out: none); swap is not allowed on top
+#   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, of each container, default 60
+#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
+#   ASAPBENCH_SERVER_FLAGS          flags: KEY=VALUE overrides of the query engine's configuration
 
 repository=${ASAPBENCH_VERSION_REPOSITORY:?version.repository}
 commit=${ASAPBENCH_VERSION_COMMIT:?version.commit}
@@ -11,6 +43,14 @@ store=asapbench-raw-store-$ASAPBENCH_SYSTEM_NAME
 data_dir=$ASAPBENCH_STATE_DIRECTORY
 binaries=(asap-planner query_engine_rust)
 planned_files=(inference_config.yaml streaming_config.yaml)
+ready_timeout=$(seconds_setting ready_timeout_seconds 60)
+stop_timeout=$(seconds_setting stop_timeout_seconds 10)
+engine_cores=${ASAPBENCH_SETTING_QUERY_ENGINE_CORES:-${ASAPBENCH_CORES:-}}
+store_cores=${ASAPBENCH_SETTING_RAW_STORE_CORES:-${ASAPBENCH_CORES:-}}
+engine_memory_node=${ASAPBENCH_SETTING_QUERY_ENGINE_MEMORY_NODE:-${ASAPBENCH_MEMORY_NODE:-}}
+store_memory_node=${ASAPBENCH_SETTING_RAW_STORE_MEMORY_NODE:-${ASAPBENCH_MEMORY_NODE:-}}
+engine_memory_limit=${ASAPBENCH_SETTING_QUERY_ENGINE_MEMORY_LIMIT:-}
+store_memory_limit=${ASAPBENCH_SETTING_RAW_STORE_MEMORY_LIMIT:-}
 
 sha256_of() {
   sha256sum "$1" | cut -d' ' -f1
@@ -41,32 +81,18 @@ pinned() {
   done
 }
 
-cgroup_of() {
-  echo "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$1").scope"
-}
-
-running_image_of() {
-  local container=$1 pinned_image=$2 image_id
-  image_id=$(docker inspect -f '{{.Image}}' "$container")
-  if docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image_id" | grep -q "@${pinned_image##*@}\$"; then
-    echo "$pinned_image"
-  else
-    docker image inspect -f '{{index .RepoDigests 0}}' "$image_id"
-  fi
-}
-
 published() {
   docker port "$1" "$2/tcp" | head -n 1
 }
 
-wait_answering() {
-  local url=$1 container=$2
-  for _ in $(seq 1 60); do
-    curl -sf -o /dev/null --max-time 5 "$url" && return 0
-    [ "$(docker inspect -f '{{.State.Running}}' "$container")" = true ] || break
-    sleep 1
-  done
-  curl -sf -o /dev/null --max-time 5 "$url" || { echo "$container did not start" >&2; docker logs "$container" >&2; exit 1; }
+store_answering() {
+  curl -sf -o /dev/null --max-time 5 "http://$(published "$store" 8428)/health"
+}
+
+engine_answering() {
+  local fail=-f
+  [ "$(saved_recipe_setting forward_unsupported_queries)" = true ] || fail=-s
+  curl -s "$fail" -o /dev/null --max-time 5 "http://$(published "$engine" 8088)/api/v1/query?query=1"
 }
 
 install() {
@@ -97,8 +123,23 @@ down() {
   docker network rm "$network" >/dev/null 2>&1 || true
 }
 
+restart() {
+  existing_state_directory
+  require_container_directory "$engine" /output "$data_dir/output"
+  require_container_directory "$store" /storage "$data_dir/raw-store"
+  docker stop -t "$stop_timeout" "$engine" >/dev/null
+  docker stop -t "$stop_timeout" "$store" >/dev/null
+  find "$data_dir/raw-store" "$data_dir/output" -mindepth 1 -delete
+  docker start "$store" >/dev/null
+  wait_until "$ready_timeout" "$store" store_answering
+  docker start "$engine" >/dev/null
+  wait_until "$ready_timeout" "$engine" engine_answering
+  write_deployment_record
+}
+
 up() {
-  refuse_setting ASAPBENCH_MEMORY_LIMIT
+  [ -z "${ASAPBENCH_MEMORY_LIMIT:-}" ] \
+    || { echo "refused: resources.memory_limit $ASAPBENCH_MEMORY_LIMIT: this system is two containers; give settings.query_engine_memory_limit and settings.raw_store_memory_limit" >&2; exit 1; }
   query_port=${ASAPBENCH_PORT_QUERY:?placement.ports.query}
   ingest_port=${ASAPBENCH_PORT_INGEST:?placement.ports.ingest}
   store_port=${ASAPBENCH_PORT_RAW_STORE:?placement.ports.raw_store}
@@ -119,6 +160,14 @@ up() {
   done
   raw_store_flags=()
   read -r -a raw_store_flags <<<"${ASAPBENCH_SETTING_RAW_STORE_FLAGS:-}"
+  refuse_flags settings.raw_store_flags "*Addr* storageDataPath" ${raw_store_flags[@]+"${raw_store_flags[@]}"}
+  with_default_flags -retentionPeriod=100y -loggerLevel=WARN -- ${raw_store_flags[@]+"${raw_store_flags[@]}"}
+  forward=$(true_or_false settings.forward_unsupported_queries "${ASAPBENCH_SETTING_FORWARD_UNSUPPORTED_QUERIES:-true}")
+  forward_timeout=""
+  [ -z "${ASAPBENCH_SETTING_FORWARD_TIMEOUT_SECONDS:-}" ] || forward_timeout=$(seconds_setting forward_timeout_seconds 30)
+  container_resource_arguments "$store_cores" "$store_memory_node" "$store_memory_limit"
+  store_resource_arguments=(${resource_arguments[@]+"${resource_arguments[@]}"})
+  container_resource_arguments "$engine_cores" "$engine_memory_node" "$engine_memory_limit"
   pinned
   built
 
@@ -133,43 +182,43 @@ up() {
     echo "output_dir: /output"
     echo "data_ingestion_interval_ms: $interval"
     echo "http_server: {port: 8088}"
-    echo "backend: {type: prometheus, server: \"http://$store:8428\", health_endpoint: /health, forward_unsupported_queries: true}"
+    echo "backend: {type: prometheus, server: \"http://$store:8428\", health_endpoint: /health, forward_unsupported_queries: $forward${forward_timeout:+, fallback_timeout_secs: $forward_timeout}}"
     echo "ingest: {type: http_remote_write, port: 9090}"
     echo "inference_config: /planned/inference_config.yaml"
     echo "streaming_config: /planned/streaming_config.yaml"
   } > "$data_dir/engine-config.yaml"
+  save_recipe_settings "forward_unsupported_queries=$forward" "forward_timeout_seconds=$forward_timeout" \
+    "raw_store_flags=${flags[*]}"
 
-  pin=()
-  [ -z "${ASAPBENCH_CORES:-}" ] || pin+=(--cpuset-cpus "$ASAPBENCH_CORES")
-  [ -z "${ASAPBENCH_MEMORY_NODE:-}" ] || pin+=(--cpuset-mems "$ASAPBENCH_MEMORY_NODE")
   docker network create "$network" >/dev/null
   docker run -d --name "$store" --network "$network" -p "$ASAPBENCH_LISTEN_ADDRESS:$store_port:8428" \
-    ${pin[@]+"${pin[@]}"} --user "$(id -u):$(id -g)" -v "$data_dir/raw-store:/storage" \
-    "$raw_store_image" -storageDataPath=/storage -retentionPeriod=100y -loggerLevel=WARN \
-    ${raw_store_flags[@]+"${raw_store_flags[@]}"} >/dev/null
-  wait_answering "http://$ASAPBENCH_LISTEN_ADDRESS:$store_port/health" "$store"
+    ${store_resource_arguments[@]+"${store_resource_arguments[@]}"} --user "$(id -u):$(id -g)" -v "$data_dir/raw-store:/storage" \
+    "$raw_store_image" -storageDataPath=/storage "${flags[@]}" >/dev/null
+  wait_until "$ready_timeout" "$store" store_answering
   docker run -d --name "$engine" --network "$network" \
     -p "$ASAPBENCH_LISTEN_ADDRESS:$query_port:8088" -p "$ASAPBENCH_LISTEN_ADDRESS:$ingest_port:9090" \
-    ${pin[@]+"${pin[@]}"} --user "$(id -u):$(id -g)" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$(id -u):$(id -g)" \
     -v "$build_dir/target/release/query_engine_rust:/usr/local/bin/query_engine_rust:ro" \
     -v "$data_dir/engine-config.yaml:/engine-config.yaml:ro" -v "$data_dir/planned:/planned:ro" \
     -v "$data_dir/output:/output" \
     "$image" /usr/local/bin/query_engine_rust --config-file /engine-config.yaml \
     ${server_flags[@]+"${server_flags[@]}"} >/dev/null
-  wait_answering "http://$ASAPBENCH_LISTEN_ADDRESS:$query_port/api/v1/query?query=1" "$engine"
+  wait_until "$ready_timeout" "$engine" engine_answering
   write_deployment_record
 }
 
 write_deployment_record() {
-  engine_group=$(cgroup_of "$engine")
-  store_group=$(cgroup_of "$store")
-  for group in "$engine_group" "$store_group"; do
-    [ -d "$group" ] || { echo "no cgroup at $group (is docker on the systemd cgroup driver?)" >&2; exit 1; }
-  done
+  engine_group=$(container_cgroup "$engine")
+  store_group=$(container_cgroup "$store")
+  require_memory_limit "$engine_group" "$engine_memory_limit"
+  require_memory_limit "$store_group" "$store_memory_limit"
   store_address=$(published "$store" 8428)
   reported=$(curl -sf "http://$store_address/metrics" | sed -n 's/^vm_app_version{version="\([^"]*\)".*/\1/p')
-  cores=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$engine")
-  mems=$(docker inspect -f '{{.HostConfig.CpusetMems}}' "$engine")
+  engine_cores=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$engine")
+  store_cores=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$store")
+  engine_memory_node=$(docker inspect -f '{{.HostConfig.CpusetMems}}' "$engine")
+  store_memory_node=$(docker inspect -f '{{.HostConfig.CpusetMems}}' "$store")
+  cores=$(union_of_cores "$engine_cores" "$store_cores")
   cat > "$ASAPBENCH_DEPLOYMENT_RECORD" <<RECORD
 {
   "reach": {
@@ -193,14 +242,19 @@ write_deployment_record() {
     "streaming_config_sha256": $(json_string "$(sha256_of "$data_dir/planned/streaming_config.yaml")"),
     "data_ingestion_interval_ms": $(json_string "$(sed -n 's/^data_ingestion_interval_ms: //p' "$data_dir/engine-config.yaml")"),
     "query_engine_arguments": $(json_string "${ASAPBENCH_SERVER_FLAGS:-}"),
-    "raw_store_arguments": $(json_string "${ASAPBENCH_SETTING_RAW_STORE_FLAGS:-}")
+    "raw_store_arguments": $(json_string "$(saved_recipe_setting raw_store_flags)")
   },
   "resources": {
     "cores": $(json_string "$cores"),
-    "memory_node": $(json_string "$mems"),
+    "memory_node": $(json_string "$(union_of_cores "$engine_memory_node" "$store_memory_node")"),
+    "query_engine_cores": $(json_string "$engine_cores"),
+    "query_engine_memory_node": $(json_string "$engine_memory_node"),
+    "query_engine_memory_limit": $(json_string "$(cgroup_memory_limit "$engine_group")"),
+    "raw_store_cores": $(json_string "$store_cores"),
+    "raw_store_memory_node": $(json_string "$store_memory_node"),
+    "raw_store_memory_limit": $(json_string "$(cgroup_memory_limit "$store_group")"),
     "thread_siblings": $(json_string "$(thread_siblings "$cores")"),
-    "cpu_model": $(json_string "$(lscpu | sed -n 's/^Model name: *//p')"),
-    "kernel": $(json_string "$(uname -r)")
+    $(machine_json_fields)
   },
   "state_directory": $(json_string "$data_dir")
 }

@@ -172,8 +172,8 @@ fn a_cluster_flag_the_recipe_does_not_take_is_refused_before_anything_starts() {
             "sets -storageNode itself",
         ),
         (
-            "storage -retentionPeriod=1d",
-            "sets -retentionPeriod itself",
+            "storage -storageDataPath=/x",
+            "sets -storageDataPath itself",
         ),
         ("select -clusternativeListenAddr=:8401", "names an address"),
         (

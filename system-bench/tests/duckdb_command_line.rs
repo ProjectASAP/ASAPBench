@@ -80,6 +80,7 @@ fn one_kept_read_only_csv_session_gets_threads_the_timer_and_each_query() {
         .unwrap();
     assert!(writer.wait().unwrap().success());
     let mut engine = DuckDbEngine::new(DuckDbCommandLine {
+        settings: Vec::new(),
         program: program.clone(),
         database: directory.0.join("hits.db"),
         threads: Some(16),
@@ -151,6 +152,7 @@ fn a_real_duckdb_loads_counts_and_answers() {
     let csv = directory.0.join("source.csv");
     std::fs::write(&csv, "k,v\n1,10\n1,20\n2,5\n").unwrap();
     let mut engine = DuckDbEngine::new(DuckDbCommandLine {
+        settings: Vec::new(),
         program: PathBuf::from(program),
         database: directory.0.join("t.db"),
         threads: Some(2),

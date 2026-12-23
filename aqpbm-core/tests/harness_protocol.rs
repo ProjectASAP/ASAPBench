@@ -129,7 +129,7 @@ fn pinning_runs_the_job_on_the_requested_core() {
     let record = Protocol::default()
         .run_job(0, &mut probe, &EngineClock::CallingThread(&clock), &mut job)
         .unwrap();
-    assert_eq!(record.core, 0);
+    assert_eq!(record.core, Some(0));
     assert_eq!(ran_on.get(), 0);
 }
 

@@ -7,12 +7,6 @@ use aqpbm_datagen::{DataGenError, GeneratedTable};
 
 use super::{distinct, GroundTruth};
 
-/// How many times to put the one question. A cheap estimator answers in ~1 ns,
-/// inside `Instant::now()`'s 20-50 ns noise floor, so one call would report
-/// only timer jitter. The count is this statistic's knowledge, not the
-/// runner's: it follows from how cheap the answer is.
-const QUERY_TIMING_REPEATS: usize = 4096;
-
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CardinalityGT {
     pub column: usize,
@@ -30,7 +24,7 @@ impl GroundTruth for CardinalityGT {
     }
 
     fn probes(&self, _truth: &f64) -> Vec<()> {
-        vec![(); QUERY_TIMING_REPEATS]
+        vec![(); crate::settings::settings().cardinality_query_repeats]
     }
 
     fn score(&self, truth: &f64, _probes: &[()], answers: &[f64]) -> BTreeMap<String, f64> {

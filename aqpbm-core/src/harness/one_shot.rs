@@ -13,8 +13,9 @@ use crate::harness::machine::MachineDescription;
 use crate::harness::protocol::{
     process_memory_sampler, processes_cpu_ns, reset_peak_resident_bytes, CgroupCpuClock,
     ChildProcesses, CpuClock, PeakMemorySampler, PeakMemorySource, ProtocolError, SessionProcess,
-    MEMORY_SAMPLE_INTERVAL, SAMPLES_PROCESS_MEMORY,
+    SAMPLES_PROCESS_MEMORY,
 };
+use crate::settings::{milliseconds, settings, Area, SettingValues};
 
 pub const LINUX_DROP_CACHES: &str = "/proc/sys/vm/drop_caches";
 
@@ -240,6 +241,8 @@ pub struct OneShotResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_settings: Option<SettingValues>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineDescription>,
     pub workload: String,
     pub configuration: String,
@@ -371,6 +374,18 @@ pub fn drop_page_cache(drop_caches: &Path) -> Result<(), OneShotError> {
     })
 }
 
+fn drop_page_cache_of(
+    accounting: Option<&OneShotCpuAccounting>,
+    drop_caches: &Path,
+) -> Result<(), OneShotError> {
+    match accounting {
+        Some(OneShotCpuAccounting::Cgroup(source @ CgroupSource::Remote { .. })) => source
+            .drop_page_cache(drop_caches)
+            .map_err(|source| OneShotError::Measurement(source.into())),
+        _ => drop_page_cache(drop_caches),
+    }
+}
+
 enum CpuAndMemory {
     Cgroup {
         source: CgroupSource,
@@ -414,7 +429,7 @@ impl CpuAndMemory {
     }
 
     fn source(&self) -> String {
-        let every = format!("every {} ms", MEMORY_SAMPLE_INTERVAL.as_millis());
+        let every = format!("every {} ms", settings().process_memory_sample_interval_ms);
         match self {
             CpuAndMemory::Cgroup {
                 source: CgroupSource::Local(directory),
@@ -453,7 +468,7 @@ impl CpuAndMemory {
                     CgroupSource::Local(_) => {
                         let source = source.clone();
                         Some(PeakMemorySampler::start(
-                            MEMORY_SAMPLE_INTERVAL,
+                            milliseconds(settings().process_memory_sample_interval_ms),
                             move || source.memory_current_bytes().ok(),
                         ))
                     }
@@ -710,7 +725,8 @@ pub fn run_one_shot_queries(
                     .restart()
                     .map_err(|error| format!("restarting for a cold run: {error}"))
                     .and_then(|()| {
-                        drop_page_cache(setup.drop_caches).map_err(|error| error.to_string())
+                        drop_page_cache_of(engine.cpu_accounting().as_ref(), setup.drop_caches)
+                            .map_err(|error| error.to_string())
                     })
             } else {
                 Ok(())
@@ -808,6 +824,7 @@ pub fn run_one_shot_queries(
     Ok(OneShotResult {
         engine: engine.description(),
         harness_version: None,
+        benchmark_settings: Some(settings().values(Area::System)),
         machine: None,
         workload: workload.name.clone(),
         configuration: setup.configuration.to_string(),

@@ -77,6 +77,17 @@ class ClickBenchWorkloadTest(unittest.TestCase):
             self.written()
         self.assertIn("no duckdb/create.sql", str(stopped.exception))
 
+    def test_timescaledb_settings_are_written(self):
+        self.assertIn("'1GB'", json.dumps(self.written()))
+        try:
+            text = json.dumps(self.written("--parameter", "timescaledb_work_mem=2GB"))
+        finally:
+            clickbench_workload.named_parameters.use(
+                clickbench_workload.SETTINGS, clickbench_workload.EXPERIMENT_PARAMETERS, {})
+        self.assertIn("SET work_mem TO '2GB'", text)
+        self.assertNotIn("1GB", text)
+        self.assertEqual(os.listdir(os.path.join(self.dir.name, "workloads")), ["clickbench-hits.json"])
+
 
 if __name__ == "__main__":
     unittest.main()

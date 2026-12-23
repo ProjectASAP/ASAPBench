@@ -33,6 +33,16 @@ def arm_flags(arm):
     return flags
 
 
+def add_benchmark_setting_argument(parser):
+    parser.add_argument("--benchmark-setting", action="append", default=[], metavar="NAME=VALUE",
+                        help="repeatable; one of asapbench's own settings, given to every asapbench command this script "
+                             "runs; asapbench benchmark-settings lists them")
+
+
+def benchmark_setting_flags(args):
+    return [word for setting in args.benchmark_setting for word in ("--benchmark-setting", setting)]
+
+
 def run_binary(asapbench, spec, out, flags, includes_bound_queries=None):
     """Run asapbench system-bench plan-in-process and return its output, with the process's peak resident memory
     and CPU time."""
@@ -89,10 +99,15 @@ def main(argv=None):
                         help="measured runs of each evaluation's query, odd; the median is kept")
     parser.add_argument("--warmup-runs", type=int, default=1,
                         help="runs of each evaluation's query before the measured ones")
+    add_benchmark_setting_argument(parser)
     parser.add_argument("--max-core-busy", type=float, default=0.10,
                         help="a core busier than this fraction before an evaluation refuses it")
+    cases.add_rule_parameter_argument(parser)
     args = parser.parse_args(argv)
-    case = USE_CASES[args.use_case]
+    try:
+        case = cases.with_rule_parameters(args.use_case, args.rule_parameter)
+    except ValueError as e:
+        parser.error(str(e))
     real = args.real is not None
     suffix = f"real-{args.real}" if args.real else "real"
     prefix = f"uc{args.use_case}-{suffix}" if real else f"uc{args.use_case}"
@@ -114,7 +129,7 @@ def main(argv=None):
                 data_root.existing(os.path.join(args.data_root, table["dataset"]), args.data_root)
     extra = case.get("planeval_flags", []) + (["--data-root", args.data_root] if real else [])
     extra += ["--runs", str(args.runs), "--warmup-runs", str(args.warmup_runs),
-              "--max-core-busy", str(args.max_core_busy)]
+              "--max-core-busy", str(args.max_core_busy), *benchmark_setting_flags(args)]
     if args.core is not None:
         extra += ["--core", str(args.core)]
     exact = run_binary(args.asapbench, spec, exact_out, extra)
@@ -139,7 +154,8 @@ def main(argv=None):
                        arm_spec != spec)
             record = apply_rules.save_record(args.runs_root, f"{prefix}-{name}", {
                 "answers_from": apply_rules.IN_PROCESS, "use_case": args.use_case, "prefix": prefix, "arm": arm,
-                "trial": trial, "policies": list(policies), "spec": os.path.abspath(spec),
+                "trial": trial, "policies": list(policies), "rule_parameters": case["parameters"],
+                "benchmark_settings": args.benchmark_setting or None, "spec": os.path.abspath(spec),
                 "exact": os.path.basename(exact_out), "approx": os.path.basename(approx_out)})
             apply_rules.apply_record(record, args.grafana_data)
 

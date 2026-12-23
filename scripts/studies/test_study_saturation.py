@@ -18,8 +18,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from study_saturation import (  # noqa: E402
-    HYDRA_COLUMNS, HYDRA_DATAGEN, HYDRA_SWEEPS, check_filters, checkpoints, covered_max,
-    filtered_configs, hydra_groupings,
+    HYDRA_DATAGEN, HYDRA_SWEEPS, check_filters, checkpoints, covered_max,
+    filtered_configs, hydra_columns, hydra_groupings,
     hydra_jobs, hydra_labels, hydra_spec, n_saturation, n_star, read_curve, read_per_group)
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "study_saturation.py")
@@ -761,7 +761,7 @@ class HydraPhaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"2 run(s) failed", result.stderr)
         self.assertEqual(len(calls), 12)
-        self.assertEqual(header, HYDRA_COLUMNS)
+        self.assertEqual(header, hydra_columns())
         self.assertEqual(len(rows), 10)
         row = {(r["variant"], r["group_columns"], r["merge_shards"]): r for r in rows}
         query = row[("hydra-hyperloglog", "region,service", "1")]
@@ -809,7 +809,7 @@ class HydraPhaseTest(unittest.TestCase):
             # Two rows cut off mid-write: one with every field there but an
             # empty groups_scored, and the last one with no line end.
             fields = lines[1].split(",")
-            fields[HYDRA_COLUMNS.index("groups_scored")] = ""
+            fields[hydra_columns().index("groups_scored")] = ""
             lines[1] = ",".join(fields)
             lines[-1] = lines[-1].rstrip("\r\n")
             with open(table, "w", newline="") as f:
@@ -828,7 +828,7 @@ class HydraPhaseTest(unittest.TestCase):
 class HydraWidthTest(unittest.TestCase):
     def test_univmon_stops_at_16384_and_the_others_reach_65536(self):
         specs = {}
-        for stem, _, _ in HYDRA_SWEEPS["eval"][0]:
+        for stem, _, _ in HYDRA_SWEEPS["eval"]:
             with open(os.path.join(HYDRA_DATAGEN, f"{stem}.yaml")) as f:
                 specs[stem] = f.read()
         widths = {}

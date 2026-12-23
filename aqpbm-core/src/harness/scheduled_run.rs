@@ -27,14 +27,7 @@ use crate::harness::server_machines::{
     HostAccess, InterfaceCounters, InterfaceReading, NetworkInterface, NetworkSampler,
     ServerCgroups, ServerComponent,
 };
-
-const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-
-pub const UNPACED_REQUESTS_AHEAD_PER_SENDER: usize = 256;
-
-const COMPRESSION_THREADS: u32 = 4;
-
-const EMPTY_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+use crate::settings::{additional_percentiles, milliseconds, settings, Area, SettingValues};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ScheduledRunError {
@@ -101,6 +94,8 @@ pub struct RequestTotals {
     pub wall_ms_p90: f64,
     pub wall_ms_p99: f64,
     pub wall_ms_max: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wall_ms_additional: BTreeMap<String, f64>,
     pub wall_ms_sum: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cpu_ms_sum: Option<f64>,
@@ -146,6 +141,8 @@ pub struct Stopped {
 #[serde(deny_unknown_fields)]
 pub struct ScheduledSummary {
     pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_settings: Option<SettingValues>,
     pub workload: String,
     pub arm: String,
     pub settings: ScheduledRunSettings,
@@ -305,9 +302,13 @@ type JsonLinesOut = zstd::stream::write::Encoder<'static, BufWriter<File>>;
 fn create_json_lines(path: &Path) -> Result<JsonLinesOut, ScheduledRunError> {
     let file = File::create(path)
         .map_err(|error| record_error(format!("creating {}: {error}", path.display())))?;
-    let mut out = zstd::stream::write::Encoder::new(BufWriter::with_capacity(1 << 20, file), 3)
+    let mut out = zstd::stream::write::Encoder::new(
+        BufWriter::with_capacity(settings().file_buffer_bytes, file),
+        settings().result_compression_level,
+    )
+    .map_err(record_error)?;
+    out.multithread(settings().result_compression_threads)
         .map_err(record_error)?;
-    out.multithread(COMPRESSION_THREADS).map_err(record_error)?;
     Ok(out)
 }
 
@@ -370,6 +371,9 @@ fn group_totals(groups: BTreeMap<(String, &'static str), Group>) -> Vec<RequestT
                 wall_ms_p90: percentile(&group.wall_ns, 0.9),
                 wall_ms_p99: percentile(&group.wall_ns, 0.99),
                 wall_ms_max: percentile(&group.wall_ns, 1.0),
+                wall_ms_additional: additional_percentiles(|fraction| {
+                    (!group.wall_ns.is_empty()).then(|| percentile(&group.wall_ns, fraction))
+                }),
                 wall_ms_sum: group.wall_ns.iter().sum::<u64>() as f64 / 1e6,
                 server_cpu_ms_sum: group.server_cpu_ns.map(|ns| ns as f64 / 1e6),
                 sent_bytes_sum: group.transferred.map(|bytes| bytes.sent_bytes),
@@ -610,7 +614,7 @@ impl DataWriter {
         }
         if self
             .last_acked_at
-            .is_some_and(|acked| acked.elapsed() < EMPTY_WRITE_INTERVAL)
+            .is_some_and(|acked| acked.elapsed() < milliseconds(settings().empty_write_interval_ms))
         {
             return Ok(());
         }
@@ -904,6 +908,13 @@ pub fn check_write_batching(settings: &ScheduledRunSettings) -> Result<(), Sched
             settings.write_batch_samples
         )));
     }
+    if settings.senders == 1
+        && (settings.write_batch_samples > 1 || settings.write_flush_interval_ms > 0)
+    {
+        return Err(setup(
+            "--write-batch-samples and --write-flush-interval-ms batch the writes of a run with more than one sender; with one sender the data each request needs is written right before it, so leave them out or give --senders 2 or more",
+        ));
+    }
     Ok(())
 }
 
@@ -938,11 +949,12 @@ pub fn run_scheduled(
     arm: &ArmSpec,
     settings: &ScheduledRunSettings,
     protocol: &Protocol,
-    core: usize,
+    core: impl Into<Option<usize>>,
     probe: &mut dyn LoadProbe,
     out_directory: &Path,
     base_name: &str,
 ) -> Result<ScheduledSummary, ScheduledRunError> {
+    let core = core.into();
     let files = workload
         .schedule
         .as_ref()
@@ -961,6 +973,18 @@ pub fn run_scheduled(
         )));
     };
     let through_ms = after_ms + duration_ms;
+    if workload.data_files.is_empty() {
+        return Err(setup(format!(
+            "workload {} has a schedule and no data_files: a scheduled run writes prepared data files, not generated data",
+            workload.name
+        )));
+    }
+    if !workload.data.is_empty() || !workload.metrics.is_empty() {
+        return Err(setup(format!(
+            "workload {} has a schedule, data_files and generated data (data or metrics): a scheduled run writes only the data files, so leave the generated data out",
+            workload.name
+        )));
+    }
     let set = PreparedSet::open_prepared(&workload.data_files, data_root, prepared)
         .map_err(|error| setup(format!("{error:#}")))?;
     let data_first_ms = set.span_ms().map(|(first, _)| first.max(after_ms + 1));
@@ -1108,7 +1132,7 @@ pub fn run_scheduled(
                     }
                     Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0
                 });
-                let busy = idle.check(probe, core)?;
+                let busy = idle.check(probe, core.unwrap_or(0))?;
                 let cpu_before = cgroup_cpu(cgroup.as_ref());
                 let asked = Instant::now();
                 let exchange = install.execute(&request.request);
@@ -1241,6 +1265,7 @@ pub fn run_scheduled(
     let data_behind_requests = several_senders.then_some(log.data_behind.len() as u64);
     let (data_behind_ms_p99, data_behind_ms_max) = sorted_stats(&mut log.data_behind);
     let summary = ScheduledSummary {
+        benchmark_settings: Some(crate::settings::settings().values(Area::System)),
         engine: engine.description().id,
         workload: workload.name.clone(),
         arm: arm.name.clone(),
@@ -1398,6 +1423,8 @@ fn concurrent(
     let (Some(first), Some(last)) = (requests.first(), requests.last()) else {
         return Ok(());
     };
+    let benchmark = crate::settings::settings();
+    let record_interval = milliseconds(benchmark.cpu_record_interval_ms);
     let written_through = settings.written_through;
     let final_target = target_of(written_through, last.send_ms);
     let pace = settings.speed.map(|speed| Pace {
@@ -1410,12 +1437,13 @@ fn concurrent(
     writer.last_acked_at = None;
     let acked_through_ms = Arc::clone(&writer.acked_through_ms);
     let stop = Arc::new(AtomicBool::new(false));
-    let (work_tx, work_rx) =
-        mpsc::sync_channel::<(usize, Option<(Instant, f64)>)>(settings.senders * 4);
+    let (work_tx, work_rx) = mpsc::sync_channel::<(usize, Option<(Instant, f64)>)>(
+        settings.senders * benchmark.queued_requests_per_sender,
+    );
     let work_rx = Arc::new(Mutex::new(work_rx));
     let (done_tx, done_rx) = mpsc::channel::<Finished>();
     let recorded = Arc::new(AtomicUsize::new(0));
-    let unpaced_ahead = settings.senders * UNPACED_REQUESTS_AHEAD_PER_SENDER;
+    let unpaced_ahead = settings.senders * benchmark.unpaced_requests_ahead_per_sender;
     std::thread::scope(|scope| -> Result<(), ScheduledRunError> {
         for _ in 0..settings.senders {
             let work_rx = Arc::clone(&work_rx);
@@ -1474,7 +1502,7 @@ fn concurrent(
                         if dispatcher_stop.load(Ordering::SeqCst) {
                             break 'requests;
                         }
-                        std::thread::sleep(Duration::from_millis(1));
+                        std::thread::sleep(milliseconds(benchmark.unpaced_poll_interval_ms));
                     }
                     if dispatcher_stop.load(Ordering::SeqCst)
                         || work_tx.send((position, None)).is_err()
@@ -1492,7 +1520,9 @@ fn concurrent(
                     if due_at <= now {
                         break;
                     }
-                    std::thread::sleep((due_at - now).min(STOP_CHECK_INTERVAL));
+                    std::thread::sleep(
+                        (due_at - now).min(milliseconds(benchmark.schedule_longest_sleep_ms)),
+                    );
                 }
                 let ready = queue_freed_at.map_or(due_at, |freed| freed.max(due_at));
                 let harness_late_ms = Instant::now()
@@ -1514,7 +1544,7 @@ fn concurrent(
                 let mut by_second = create_json_lines(by_second_path)?;
                 let collector_started = Instant::now();
                 let mut interval_started = collector_started;
-                let mut next_second = collector_started + Duration::from_secs(1);
+                let mut next_second = collector_started + record_interval;
                 let mut cpu_mark = cgroup_cpu(cgroup);
                 let mut threads_mark = threads.and_then(|threads| threads.read().ok());
                 let mut network_mark: Vec<Option<InterfaceCounters>> = network
@@ -1522,7 +1552,7 @@ fn concurrent(
                     .map(|sampler| sampler.read().into_iter().map(Result::ok).collect())
                     .unwrap_or_default();
                 loop {
-                    match done_rx.recv_timeout(Duration::from_millis(20)) {
+                    match done_rx.recv_timeout(milliseconds(benchmark.schedule_poll_interval_ms)) {
                         Ok(finished) => {
                             log.hold(finished);
                             log.record_held_in_order(requests, window_before)?;
@@ -1576,9 +1606,9 @@ fn concurrent(
                         cpu_mark = now_cpu;
                         threads_mark = now_threads;
                         interval_started = now;
-                        next_second += Duration::from_secs(1);
+                        next_second += record_interval;
                         if next_second <= now {
-                            next_second = now + Duration::from_secs(1);
+                            next_second = now + record_interval;
                         }
                     }
                 }
@@ -1611,7 +1641,7 @@ fn concurrent(
                 if target >= final_target && next_batch_at.is_none() {
                     return Ok(());
                 }
-                let mut wake = now + Duration::from_millis(20);
+                let mut wake = now + milliseconds(benchmark.schedule_poll_interval_ms);
                 if let Some(at) = next_batch_at {
                     wake = wake.min(at);
                 }

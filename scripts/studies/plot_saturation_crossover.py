@@ -3,6 +3,7 @@
 Usage: plot_saturation_crossover.py COST_DIR OUT.png  (needs matplotlib)
 COST_DIR holds exact_cost.jsonl and saturation_cost.jsonl from `--phase cost`.
 """
+import argparse
 import json
 import os
 import sys
@@ -11,9 +12,27 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import named_parameters  # noqa: E402
+from named_parameters import Parameter  # noqa: E402
 from sketch_names import current  # noqa: E402
 
-cost_dir, out = sys.argv[1], sys.argv[2]
+EXPERIMENT_PARAMETERS = {
+    "zipf_skew": Parameter(1.0, "Zipf skew of the data shown for keys"),
+    "pareto_shape": Parameter(1.5, "Pareto shape of the data shown for values"),
+    "first_items": Parameter(1e3, "items at the left end of the sketch lines"),
+}
+SETTINGS = named_parameters.settings(EXPERIMENT_PARAMETERS)
+ORIGIN = "These defaults are this script's own values."
+
+parser = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("cost_dir")
+parser.add_argument("out")
+named_parameters.add_experiment_argument(parser, EXPERIMENT_PARAMETERS, ORIGIN)
+args = parser.parse_args()
+named_parameters.use(SETTINGS, EXPERIMENT_PARAMETERS, args.parameter)
+cost_dir, out = args.cost_dir, args.out
 INK, INK2, MUTED, SURF = "#0b0b0b", "#52514e", "#898781", "#fcfcfb"
 EXACT = {1000: "#2a78d6", 100000: "#eb6834", 10000000: "#1baf7a", None: "#2a78d6"}
 SKETCH_GRAYS = ["#c3c2b7", "#898781", "#52514e", "#0b0b0b"]
@@ -64,12 +83,12 @@ for line in open(os.path.join(cost_dir, "saturation_cost.jsonl")):
     sketch[(current(r["sketch"]), cfg, dist)] = (n, r.get("memory_bytes"), cpu(r, "insert"), one_query(r))
 
 PANELS = [
-    ("CMS (frequency)", "count-min-sketch", "count-min-sketch-fastpath-vector2d", ("zipf", 1.0)),
-    ("CountSketch (frequency)", "count-min-sketch", "count-sketch-fastpath-vector2d", ("zipf", 1.0)),
-    ("HLL (cardinality)", "hyperloglog", "hyperloglog", ("zipf", 1.0)),
-    ("KLL (quantile)", "kll-cumulative-distribution", "kll-percall", ("pareto", 1.5)),
-    ("DDSketch (quantile)", "kll-cumulative-distribution", "ddsketch", ("pareto", 1.5)),
-    ("CMS-heap top-k", "count-min-sketch", "count-min-sketch-heap-topk-fastpath-vector2d", ("zipf", 1.0)),
+    ("CMS (frequency)", "count-min-sketch", "count-min-sketch-fastpath-vector2d", ("zipf", SETTINGS.zipf_skew)),
+    ("CountSketch (frequency)", "count-min-sketch", "count-sketch-fastpath-vector2d", ("zipf", SETTINGS.zipf_skew)),
+    ("HLL (cardinality)", "hyperloglog", "hyperloglog", ("zipf", SETTINGS.zipf_skew)),
+    ("KLL (quantile)", "kll-cumulative-distribution", "kll-percall", ("pareto", SETTINGS.pareto_shape)),
+    ("DDSketch (quantile)", "kll-cumulative-distribution", "ddsketch", ("pareto", SETTINGS.pareto_shape)),
+    ("CMS-heap top-k", "count-min-sketch", "count-min-sketch-heap-topk-fastpath-vector2d", ("zipf", SETTINGS.zipf_skew)),
 ]
 fig, axes = plt.subplots(2, len(PANELS), figsize=(4.6 * len(PANELS), 8.2), constrained_layout=True)
 for col, (title, exact_kind, sk, (kind, param)) in enumerate(PANELS):
@@ -89,7 +108,7 @@ for col, (title, exact_kind, sk, (kind, param)) in enumerate(PANELS):
         for i, c in enumerate(cfgs):
             ks = [d for (s, cc, d) in sketch if s == sk and cc == c and d[0] == kind and d[1] == param]
             n_final, mem, ins, qry = sketch[(sk, c, ks[-1])]
-            xs = [1e3, n_final]
+            xs = [SETTINGS.first_items, n_final]
             ys = [mem, mem] if row == 0 else [ins * x / n_final + qry for x in xs]
             ax.plot(xs, ys, "--", color=SKETCH_GRAYS[i % 4], lw=1.6, label=f"sketch {c}")
         ax.set_xscale("log")
@@ -104,4 +123,5 @@ fig.suptitle("Exact computation (polars, solid) vs sketch (dashed): the gap is t
              "N* = first N where exact ≥ 10× / 100× sketch. Serial on an idle machine.",
              x=0.01, ha="left", color=INK, fontsize=11)
 fig.savefig(out, dpi=110)
+named_parameters.write_used(out + ".parameters.json", __file__, vars(SETTINGS))
 print(out)

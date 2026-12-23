@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::harness::data::{PreparedDataLocation, Sample, SeriesLabels};
 use crate::harness::engine::{DataFile, DataFileFormat, SeriesRegions};
+use crate::settings::settings;
 
 pub const PREPARED_FORMAT_VERSION: u32 = 1;
 const RECORD_BYTES: usize = 20;
@@ -117,7 +118,7 @@ fn open_records(path: &Path) -> Result<RecordInput> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     Ok(RecordInput {
         input: BufReader::with_capacity(
-            1 << 20,
+            settings().file_buffer_bytes,
             zstd::stream::read::Decoder::new(file)
                 .with_context(|| format!("reading {}", path.display()))?,
         ),
@@ -176,8 +177,8 @@ type RecordOutput = zstd::stream::write::Encoder<'static, BufWriter<File>>;
 fn create_records(path: &Path) -> Result<RecordOutput> {
     let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
     Ok(zstd::stream::write::Encoder::new(
-        BufWriter::with_capacity(1 << 20, file),
-        1,
+        BufWriter::with_capacity(settings().file_buffer_bytes, file),
+        settings().prepared_data_compression_level,
     )?)
 }
 
@@ -395,6 +396,7 @@ fn build(
     let tap = Arc::clone(&hasher);
     let reader = JsonLinesReader::open_observed(
         source,
+        settings().data_file_read_buffer_bytes,
         Box::new(move |bytes| tap.lock().expect("hasher lock").update(bytes)),
     )?;
     let runs_directory = directory.join("runs");

@@ -206,6 +206,30 @@ fn per_group_out_without_accuracy_is_refused() {
     assert!(!csv.exists(), "no file is left behind");
 }
 
+#[test]
+fn per_group_out_with_repeats_is_refused() {
+    let csv = std::env::temp_dir().join(format!("asapbench-repeats-{}.csv", std::process::id()));
+    let out = Command::new(env!("CARGO_BIN_EXE_asapbench"))
+        .args(["sketch-bench", "run", "--variant", "hydra-count-min-sketch"])
+        .args(["--library", "asap_sketchlib", "--repeat-experiment", "2"])
+        .args(["--per-group-output", csv.to_str().expect("utf-8 path")])
+        .args([
+            "--generated-table",
+            spec("i64").to_str().expect("utf-8 path"),
+        ])
+        .args(["--dtype", "i64"])
+        .args(["--operations", "query", "--metrics", "accuracy"])
+        .output()
+        .expect("asapbench runs");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--per-group-output cannot be combined"),
+        "{err}"
+    );
+    assert!(!csv.exists());
+}
+
 /// The sum rows count each value by itself, an integer weight: an `f64`
 /// value column is refused by name, at both libraries.
 #[test]

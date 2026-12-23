@@ -229,6 +229,9 @@ async fn run(args: PlanInProcessArgs) -> Result<()> {
         planner_rev: env!("ASAP_PLANNER_REV").to_string(),
         harness_version: Some(crate::HARNESS_VERSION.to_string()),
         machine,
+        benchmark_settings: Some(
+            aqpbm_core::settings::settings().values(aqpbm_core::settings::Area::System),
+        ),
         samples,
         queries,
     };

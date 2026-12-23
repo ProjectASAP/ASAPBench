@@ -301,6 +301,7 @@ def write_arm(data, case, prefix, arm, exact, approx, trial=1, policy=bounds.PLA
         "measurement": {"exact": measurement_of(exact), "approx": measurement_of(approx)},
         "dashboard": case["dashboard"],
         "signals": {q["id"]: case.get("signals", case["signal"])(q["id"]) for q in exact["queries"]},
+        "rule_parameters": case["parameters"],
     }
     if "rules" in case:
         details["rules"] = {name: rule["description"] for name, rule in case["rules"].items()}
@@ -422,16 +423,28 @@ def save_record(run_directory, name, record):
     return path
 
 
-def apply_record(path, grafana_data):
+def rule_details(case, arm_name, suffix):
+    out = {"rule_parameters": case["parameters"]}
+    if "rules" in case:
+        out["rules"] = {name: rule["description"] for name, rule in case["rules"].items()}
+    if arm_name is not None:
+        out["arm_name"] = arm_name + suffix
+    return out
+
+
+def apply_record(path, grafana_data, changed=()):
     run_directory = os.path.dirname(os.path.dirname(os.path.abspath(path)))
     record = read_json(path)
-    case = USE_CASES[record["use_case"]]
+    use_case = record["use_case"]
+    case = cases.with_rule_parameters(use_case, {**record.get("rule_parameters", {}), **dict(changed)})
+    suffix = cases.rule_parameter_suffix(use_case, case)
     exact = read_json(os.path.join(run_directory, record["exact"]))
     approx = read_json(os.path.join(run_directory, record["approx"]))
     spec = read_json(record["spec"])
     if record["answers_from"] == IN_PROCESS:
         prefix, arm, trial = record["prefix"], record["arm"], record["trial"]
         max_error = max_error_of(arm)
+        arm += suffix
         widen = bounds.Widen(approx, max_error) if max_error is not None else None
         for policy in record["policies"]:
             if policy != bounds.PLAIN and not (widen and widen.bounded_queries()):
@@ -441,8 +454,9 @@ def apply_record(path, grafana_data):
             write_arm(grafana_data, case, prefix, arm, exact, approx, trial, policy,
                       widen if policy != bounds.PLAIN else None, spec)
         return
-    write_systems_arm(grafana_data, case, record["run_id"], exact, approx, record["unsupported"], record["details"],
-                      spec, record["candidate"])
+    write_systems_arm(grafana_data, case, record["run_id"] + suffix, exact, approx, record["unsupported"],
+                      {**record["details"], **rule_details(case, record["details"].get("arm_name"), suffix)}, spec,
+                      record["candidate"])
     runs = os.path.join(grafana_data, "runs")
     leaderboard_catalog.write_sidecar(runs, *leaderboard_catalog.use_case_catalog(
         os.path.join(runs, "index.json"), leaderboard_catalog.load_texts()))
@@ -460,13 +474,19 @@ def main(argv=None):
                              "run_use_case_on_systems.py")
     parser.add_argument("--grafana-data", required=True,
                         help="the directory the rows go to, as runs/<run id>/ and runs/index.json")
+    cases.add_rule_parameter_argument(parser)
     args = parser.parse_args(argv)
+    changed, found = dict(args.rule_parameter), []
     for directory in args.run_directory:
         records = sorted(glob.glob(os.path.join(glob.escape(directory), RECORDS, "*.json")))
         if not records:
             parser.error(f"{directory} has no {RECORDS}/*.json: no run saved answers there")
-        for path in records:
-            apply_record(path, args.grafana_data)
+        found += [(path, cases.load()[read_json(path)["use_case"]].PARAMETERS) for path in records]
+    unused = set(changed) - {name for _, parameters in found for name in parameters}
+    if unused:
+        parser.error(f"--rule-parameter {', '.join(sorted(unused))}: no saved record is of a use case with it")
+    for path, parameters in found:
+        apply_record(path, args.grafana_data, {name: v for name, v in changed.items() if name in parameters})
 
 
 if __name__ == "__main__":

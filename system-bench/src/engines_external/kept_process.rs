@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use aqpbm_core::harness::engine::EngineError;
-
-const KEPT_STDERR_BYTES: usize = 64 * 1024;
+use aqpbm_core::settings::settings;
 
 pub struct KeptProcess {
     name: String,
@@ -53,8 +52,8 @@ impl KeptProcess {
                     }
                     let mut kept = stderr.lock().unwrap_or_else(PoisonError::into_inner);
                     kept.extend_from_slice(&buffer[..read]);
-                    if kept.len() > KEPT_STDERR_BYTES {
-                        let excess = kept.len() - KEPT_STDERR_BYTES;
+                    if kept.len() > settings().kept_error_output_bytes {
+                        let excess = kept.len() - settings().kept_error_output_bytes;
                         kept.drain(..excess);
                     }
                 }
@@ -116,7 +115,12 @@ impl KeptProcess {
                 loop {
                     match self.child.try_wait() {
                         Ok(Some(status)) => break Some(status),
-                        Ok(None) if waited.elapsed() < std::time::Duration::from_secs(5) => {
+                        Ok(None)
+                            if waited.elapsed()
+                                < std::time::Duration::from_secs(
+                                    settings().session_stop_timeout_seconds,
+                                ) =>
+                        {
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
                         _ => {

@@ -9,9 +9,7 @@ use super::{group_errors, group_labels, owned, write_groups, GroupKey};
 use crate::accuracy::quantile::rank_err;
 use crate::accuracy::{curve, f64_values, GroundTruth, GroupError};
 
-/// Number of quantiles probed per group — the same grid the ungrouped
-/// comparator uses, named once in [`super::quantile`].
-use crate::accuracy::quantile::GRID_POINTS as GROUP_GRID_POINTS;
+use crate::settings::settings;
 
 /// Ground truth for a grouped quantile sketch: the ordered statistic inside one
 /// subpopulation, in rank-error units. The most expensive comparator here —
@@ -75,14 +73,15 @@ impl GroundTruth for SubpopRankErrorGT {
     }
 
     fn probes(&self, truth: &SubpopRankTruth) -> Vec<(GroupKey, f64)> {
-        let mut out = Vec::with_capacity(truth.probed.len() * GROUP_GRID_POINTS);
+        let grid = settings().quantile_grid();
+        let mut out = Vec::with_capacity(truth.probed.len() * grid.len());
         for group in &truth.probed {
             match truth.per_group.get(group) {
                 Some(sorted) if !sorted.is_empty() => {}
                 _ => continue,
             }
-            for i in 0..GROUP_GRID_POINTS {
-                out.push((group.clone(), i as f64 / 100.0));
+            for &phi in &grid {
+                out.push((group.clone(), phi));
             }
         }
         out
@@ -106,7 +105,7 @@ impl GroundTruth for SubpopRankErrorGT {
             },
         );
         metrics.insert("max_rank_err".into(), max_err);
-        metrics.insert("grid_points".into(), GROUP_GRID_POINTS as f64);
+        metrics.insert("grid_points".into(), settings().quantile_grid_points as f64);
         metrics.insert("items".into(), truth.items as f64);
         metrics.insert("probes".into(), scored_groups as f64);
         metrics.insert("subpopulations".into(), truth.per_group.len() as f64);
@@ -144,8 +143,8 @@ fn rank_errors(
 
     // The probe set is one contiguous grid per group, in order.
     for (chunk_p, chunk_a) in probes
-        .chunks(GROUP_GRID_POINTS)
-        .zip(answers.chunks(GROUP_GRID_POINTS))
+        .chunks(settings().quantile_grid_points)
+        .zip(answers.chunks(settings().quantile_grid_points))
     {
         let Some((group, _)) = chunk_p.first() else {
             continue;
@@ -164,7 +163,7 @@ fn rank_errors(
         groups.push((
             group.clone(),
             sorted.len() as u64,
-            Some(group_sum / GROUP_GRID_POINTS as f64),
+            Some(group_sum / settings().quantile_grid_points as f64),
         ));
     }
     (group_errors(groups.into_iter()), max_err)

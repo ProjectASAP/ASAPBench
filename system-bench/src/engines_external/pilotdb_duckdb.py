@@ -52,17 +52,18 @@ def read_text(path):
         return file.read()
 
 
-def use_threads(threads):
+def use_config(config):
     from pilotdb.db_driver import duckdb_utils
 
-    if threads:
+    if config:
         duckdb_utils.connect_to_db = lambda path: duckdb.connect(
-            database=path, read_only=False, config={"threads": threads}
+            database=path, read_only=False, config=config
         )
     return duckdb_utils
 
 
-def answer_with(database, columns, rows, sql, relative_error, failure_probability):
+def answer_with(database, columns, rows, sql, relative_error, failure_probability,
+                pilot_sample_rate_percent):
     from pilotdb.execute import execute_aqp
     from pilotdb.query import Query
 
@@ -91,7 +92,7 @@ def answer_with(database, columns, rows, sql, relative_error, failure_probabilit
     if answered_exactly:
         sample_rate_percent = 100.0
     elif "pilot sampling is large enough" in log:
-        sample_rate_percent = 0.05
+        sample_rate_percent = pilot_sample_rate_percent
     else:
         sample_rate_percent = recorded_rate
     return {
@@ -105,11 +106,11 @@ def answer_with(database, columns, rows, sql, relative_error, failure_probabilit
     }
 
 
-def serve(database, relative_error, failure_probability, threads, scratch_root):
+def serve(database, relative_error, failure_probability, config, pilot_sample_rate_percent, scratch_root):
     import pilotdb.execute
     import pilotdb.query
 
-    duckdb_utils = use_threads(threads)
+    duckdb_utils = use_config(config)
     held = duckdb_utils.connect_to_db(database)
     columns, rows = table_metadata(held)
     root = logging.getLogger()
@@ -123,7 +124,7 @@ def serve(database, relative_error, failure_probability, threads, scratch_root):
         os.chdir(scratch)
         try:
             found = answer_with(database, columns, rows, json.loads(line)["sql"], relative_error,
-                                failure_probability)
+                                failure_probability, pilot_sample_rate_percent)
             reply = "asapbench-answer " + json.dumps(found, default=str)
         except Exception:
             reply = "asapbench-error " + json.dumps(traceback.format_exc()[-4000:])
@@ -137,8 +138,8 @@ def serve(database, relative_error, failure_probability, threads, scratch_root):
 def main():
     mode, database = sys.argv[1], sys.argv[2]
     if mode == "serve":
-        threads = int(sys.argv[5]) if sys.argv[5] else None
-        serve(database, float(sys.argv[3]), float(sys.argv[4]), threads, sys.argv[6])
+        serve(database, float(sys.argv[3]), float(sys.argv[4]), json.loads(sys.argv[5]), float(sys.argv[6]),
+              sys.argv[7])
         return
     if mode == "table-rows":
         with duckdb.connect(database, read_only=True) as connection:

@@ -23,7 +23,7 @@
 //! `clickhouse.with-substitutes`, engine `asap` over both, report with truth
 //! `asap/exact`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use crate::harness::arm_run::{run_arm, ArmSchedule};
 use crate::harness::cpu_and_memory_over_time::{
     write_over_time_csv, CpuAndMemoryOverTime, CpuAndMemorySampler, OverTimeRow, SampledSource,
 };
+use crate::harness::cpu_frequency::{governors, LINUX_CPU_ROOT};
 use crate::harness::data::{workload_sample_chunks, PreparedDataLocation, SeriesLabels};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineDescription, EngineUnderTest, WorkloadSpec,
@@ -51,6 +52,7 @@ use crate::harness::series_fidelity::{
     SeriesFidelity, SeriesFidelityTally, SeriesMissingPoints, SeriesValue,
     SERIES_FIDELITY_CSV_HEADER,
 };
+use crate::settings::{settings, Area, SettingValues};
 
 /// `plans/<variant>/variant.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,10 +128,14 @@ pub struct EngineRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_settings: Option<SettingValues>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<MachineDescription>,
     pub cpu_accounting: CpuAccounting,
     pub protocol: Protocol,
-    pub core: usize,
+    pub core: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cpu_frequency_governors: BTreeSet<String>,
     /// The command line.
     pub args: Vec<String>,
 }
@@ -262,7 +268,7 @@ pub struct EngineRunSetup<'a> {
     pub data_root: &'a Path,
     pub prepared: &'a PreparedDataLocation,
     pub protocol: &'a Protocol,
-    pub core: usize,
+    pub core: Option<usize>,
     pub probe: &'a mut dyn LoadProbe,
     pub clocks: &'a MeasurementClocks<'a>,
     pub args: Vec<String>,
@@ -332,10 +338,12 @@ pub fn run_engine(
         &EngineRunRecord {
             engine: engine.description(),
             harness_version: Some(setup.harness_version.clone()),
+            benchmark_settings: Some(settings().values(Area::System)),
             machine: setup.machine.clone(),
             cpu_accounting: engine.cpu_accounting(),
             protocol: setup.protocol.clone(),
             core: setup.core,
+            cpu_frequency_governors: governors(Path::new(LINUX_CPU_ROOT)).unwrap_or_default(),
             args: setup.args.clone(),
         },
     )?;

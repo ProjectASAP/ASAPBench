@@ -9,13 +9,10 @@ use aqpbm_core::harness::data::SampleChunk;
 use aqpbm_core::harness::engine::{
     Answers, EngineError, QueryLanguage, SeriesLabels, StepReport, TransferredBytes, WorkloadSpec,
 };
+use aqpbm_core::settings::settings;
 
 use super::query::ask_with_parameters;
-use super::remote_write::{send_until_accepted, PointerMap, RemoteWriteEncoder, BUSY_RETRY_LIMIT};
-
-pub const BATCH_SAMPLES: usize = 10_000;
-
-pub const REPLAY_REQUEST_SPAN_MS: i64 = 1000;
+use super::remote_write::{busy_retry_limit, send_until_accepted, PointerMap, RemoteWriteEncoder};
 
 #[derive(Debug, Clone)]
 pub struct Replay {
@@ -195,7 +192,7 @@ pub fn write_samples(
             }
             let (stop, first_error, transferred) = (&stop, &first_error, &transferred);
             scope.spawn(move || {
-                for batch in part.chunks(BATCH_SAMPLES) {
+                for batch in part.chunks(settings().write_request_samples) {
                     if stop.load(Ordering::SeqCst) {
                         return;
                     }
@@ -204,7 +201,7 @@ pub fn write_samples(
                         base,
                         &encoder.encode(batch),
                         stop,
-                        BUSY_RETRY_LIMIT,
+                        busy_retry_limit(),
                     ) {
                         Ok(bytes) => transferred.lock().expect("transferred lock").add(bytes),
                         Err(error) => {
@@ -245,8 +242,8 @@ pub fn replay_batches(
         let first = rest.first()?;
         let count = rest
             .iter()
-            .take(BATCH_SAMPLES)
-            .take_while(|sample| sample.ts_ms - first.ts_ms < REPLAY_REQUEST_SPAN_MS)
+            .take(settings().write_request_samples)
+            .take_while(|sample| sample.ts_ms - first.ts_ms < settings().replay_request_span_ms)
             .count();
         let (batch, after) = rest.split_at(count);
         rest = after;
@@ -266,23 +263,11 @@ pub fn write_chunk(
         let samples: Vec<&aqpbm_core::harness::data::Sample> = samples.iter().collect();
         return write_samples(agent, base, writers, &samples);
     };
-    let encoder = &mut writers.encoders[0];
-    let never_stopped = AtomicBool::new(false);
     let mut transferred = TransferredBytes::default();
-    let mut send = |batch: &[aqpbm_core::harness::data::Sample]| {
-        send_until_accepted(
-            agent,
-            base,
-            &encoder.encode(batch),
-            &never_stopped,
-            BUSY_RETRY_LIMIT,
-        )
-        .map(|bytes| transferred.add(bytes))
-        .map_err(|error| EngineError(format!("{error:#}")))
-    };
     for batch in replay_batches(&samples) {
         replay.wait_until(batch[batch.len() - 1].ts_ms);
-        send(batch)?;
+        let batch: Vec<&aqpbm_core::harness::data::Sample> = batch.iter().collect();
+        transferred.add(write_samples(agent, base, writers, &batch)?);
     }
     Ok(transferred)
 }
@@ -473,7 +458,7 @@ mod tests {
         assert!(bodies.lock().unwrap().len() > 1);
         let sent = bodies.lock().unwrap().len();
         let stopped = AtomicBool::new(true);
-        let error = send_until_accepted(&agent, &url, b"x", &stopped, BUSY_RETRY_LIMIT)
+        let error = send_until_accepted(&agent, &url, b"x", &stopped, busy_retry_limit())
             .unwrap_err()
             .to_string();
         assert!(error.contains("stopped"), "{error}");
@@ -512,6 +497,13 @@ mod tests {
 
     #[test]
     fn several_connections_write_every_sample_once_and_each_series_in_time_order() {
+        for replay in [None, Some(Replay::new(1e6, 0))] {
+            check_several_connections(replay);
+        }
+    }
+
+    fn check_several_connections(mut replay: Option<Replay>) {
+        let requests_at_least = if replay.is_some() { 26 } else { 4 };
         let series: Vec<Arc<SeriesLabels>> = (0..20)
             .map(|n| {
                 Arc::new(SeriesLabels::from([(
@@ -534,7 +526,8 @@ mod tests {
             end_ms: 25_000,
             samples,
         };
-        let transferred = write_chunk(&agent, &url, &mut encoders, &chunk, None).unwrap();
+        let transferred =
+            write_chunk(&agent, &url, &mut encoders, &chunk, replay.as_mut()).unwrap();
         let bodies = bodies.lock().unwrap();
         assert_eq!(
             transferred,
@@ -543,7 +536,7 @@ mod tests {
                 received_bytes: 0
             }
         );
-        assert!(bodies.len() >= 4, "{}", bodies.len());
+        assert!(bodies.len() >= requests_at_least, "{}", bodies.len());
         let mut times_of_series: BTreeMap<String, Vec<i64>> = BTreeMap::new();
         for body in bodies.iter() {
             for (name, ts, _) in written_points(std::slice::from_ref(body)) {

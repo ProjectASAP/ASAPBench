@@ -8,10 +8,6 @@ use aqpbm_datagen::{DataGenError, GeneratedTable};
 use super::{group_errors, write_groups, GroupKey, SubpopRankErrorGT, SubpopRankTruth};
 use crate::accuracy::{GroundTruth, GroupError};
 
-/// Thresholds probed per group: the group's own values at `phi` = 0.01..=0.99,
-/// so every threshold sits inside the group's range whatever its scale.
-const CDF_GRID_POINTS: usize = 99;
-
 /// Ground truth for a grouped CDF sketch: `F_q(x)`, the share of group `q`'s
 /// values at or below `x`, scored as `|F̂_q(x) − F_q(x)|`.
 pub struct SubpopCdfErrorGT {
@@ -43,13 +39,13 @@ impl GroundTruth for SubpopCdfErrorGT {
     /// The value at index `floor(phi * n)`, the index the exact quantile
     /// baseline answers `phi` with.
     fn probes(&self, truth: &SubpopRankTruth) -> Vec<(GroupKey, f64)> {
-        let mut out = Vec::with_capacity(truth.probed.len() * CDF_GRID_POINTS);
+        let grid = crate::settings::settings().cumulative_distribution_grid();
+        let mut out = Vec::with_capacity(truth.probed.len() * grid.len());
         for group in &truth.probed {
             let Some(sorted) = truth.per_group.get(group).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            for i in 1..=CDF_GRID_POINTS {
-                let phi = i as f64 / 100.0;
+            for &phi in &grid {
                 let idx = ((phi * sorted.len() as f64).floor() as usize).min(sorted.len() - 1);
                 out.push((group.clone(), sorted[idx]));
             }
@@ -75,7 +71,10 @@ impl GroundTruth for SubpopCdfErrorGT {
             },
         );
         metrics.insert("max_cdf_err".into(), max_err);
-        metrics.insert("grid_points".into(), CDF_GRID_POINTS as f64);
+        metrics.insert(
+            "grid_points".into(),
+            crate::settings::settings().cumulative_distribution_grid_points as f64,
+        );
         metrics.insert("items".into(), truth.items as f64);
         metrics.insert("probes".into(), scored_groups as f64);
         metrics.insert("subpopulations".into(), truth.per_group.len() as f64);
@@ -113,8 +112,8 @@ fn cdf_errors(
     let mut groups = Vec::new();
     // The probe set is one contiguous grid per group, in order.
     for (chunk_p, chunk_a) in probes
-        .chunks(CDF_GRID_POINTS)
-        .zip(answers.chunks(CDF_GRID_POINTS))
+        .chunks(crate::settings::settings().cumulative_distribution_grid_points)
+        .zip(answers.chunks(crate::settings::settings().cumulative_distribution_grid_points))
     {
         let Some((group, _)) = chunk_p.first() else {
             continue;
@@ -131,7 +130,9 @@ fn cdf_errors(
         groups.push((
             group.clone(),
             sorted.len() as u64,
-            Some(group_sum / CDF_GRID_POINTS as f64),
+            Some(
+                group_sum / crate::settings::settings().cumulative_distribution_grid_points as f64,
+            ),
         ));
     }
     (group_errors(groups.into_iter()), max_err)
@@ -158,7 +159,10 @@ mod tests {
         let table = records();
         let mut truth = gt.truth(&table).expect("the table has the named columns");
         let probes = gt.probes(&truth);
-        assert_eq!(probes.len(), 2 * CDF_GRID_POINTS);
+        assert_eq!(
+            probes.len(),
+            2 * crate::settings::settings().cumulative_distribution_grid_points
+        );
         let a = vec![Some("a".to_string())];
         let sorted = truth.per_group[&a].clone();
         assert_eq!(cdf_at(&sorted, 10.0), 2.0 / 3.0);

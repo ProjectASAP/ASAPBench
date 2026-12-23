@@ -137,13 +137,14 @@ def rule_set(changed=None):
 RULES = rule_set()
 
 
-def scaled(threshold=1.0, count=1.0):
+def scaled(threshold=1.0, count=1.0, base=None):
+    base = base or PARAMETERS
     out = {}
     for name, passing in NOT_FAILING.items():
-        out[name] = PARAMETERS[name] if threshold == 1 else round(
-            passing + (PARAMETERS[name] - passing) * threshold, 12)
+        out[name] = base[name] if threshold == 1 else round(
+            passing + (base[name] - passing) * threshold, 12)
     for name in FAILURE_COUNTS:
-        out[name] = PARAMETERS[name] if count == 1 else max(1, math.floor(PARAMETERS[name] * count + 0.5))
+        out[name] = base[name] if count == 1 else max(1, math.floor(base[name] * count + 0.5))
     return out
 
 

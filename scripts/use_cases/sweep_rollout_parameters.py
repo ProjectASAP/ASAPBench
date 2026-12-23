@@ -5,11 +5,11 @@ import csv
 import json
 import os
 import sys
-from functools import partial
 
 import apply_rules
 import bounds
 import cases
+import named_parameters
 import rollout
 from approx_rows import read_index
 from cases import uc4_canary_release as uc4
@@ -23,13 +23,6 @@ COUNTS = (0.5, 1.0, 2.0)
 
 def parameter_suffix(threshold, count):
     return "" if threshold == 1 and count == 1 else f"-threshold{threshold:g}x-count{count:g}x"
-
-
-def swept_case(case, changed):
-    rules = rollout.rule_set(changed)
-    tolerance = changed.get("tolerance", rollout.TOLERANCE)
-    return {**case, "derive": partial(case["derive"], rules=rules, tolerance=tolerance),
-            "stage2": partial(case["stage2"], rules=rules)}
 
 
 def raw_path(raw_out, arm, trial):
@@ -51,14 +44,15 @@ def sweep(data, case, exact, approx, arm, trial, policies, groups, spec):
                   file=sys.stderr)
             continue
         for threshold, count in groups:
-            changed = rollout.scaled(threshold, count)
-            label = arm + parameter_suffix(threshold, count)
+            changed = {**case["parameters"], **rollout.scaled(threshold, count, case["parameters"])}
+            label = arm + cases.rule_parameter_suffix(USE_CASE, case) + parameter_suffix(threshold, count)
             extra = None if threshold == 1 and count == 1 else {
-                "rule_parameters": changed, "rule_multipliers": {"threshold": threshold, "count": count}}
-            apply_rules.write_arm(data, swept_case(case, changed), PREFIX, label, exact, approx, trial, policy,
+                "rule_multipliers": {"threshold": threshold, "count": count}}
+            apply_rules.write_arm(data, uc4.case(changed), PREFIX, label, exact, approx, trial, policy,
                                  widen if policy != bounds.PLAIN else None, spec, extra)
             written.append({"run_id": apply_rules.run_name(PREFIX, label, trial, policy), "arm": arm,
-                            "trial": trial, "policy": policy, "threshold": threshold, "count": count})
+                            "trial": trial, "policy": policy, "threshold": threshold, "count": count,
+                            "rule_parameters": changed})
     return written
 
 
@@ -67,7 +61,8 @@ def agreement_table(data, written):
     table = []
     for w in written:
         for signal, found in sorted(fidelity.get(w["run_id"], {}).items()):
-            table.append({**w, "rule": signal, "agreement": found["agreement"]})
+            table.append({**{k: v for k, v in w.items() if k != "rule_parameters"}, "rule": signal,
+                          "agreement": found["agreement"]})
     return table
 
 
@@ -88,7 +83,8 @@ def grid_text(table, thresholds, counts):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=f"Score use case {USE_CASE}'s approximate arms again for each set of rule parameters: every "
-                    "rule's check thresholds and failure counts scaled by a multiplier, on the planeval outputs "
+                    "rule's check thresholds and failure counts scaled by a multiplier from their --rule-parameter values, "
+                    "on the planeval outputs "
                     f"run_use_case.py {USE_CASE} wrote, so every set scores the same answers"
     )
     parser.add_argument("--runs-root", default=os.path.join(REPO, "target", "planeval"),
@@ -103,16 +99,18 @@ def main(argv=None):
     parser.add_argument("--threshold", type=float, action="append",
                         help="repeatable; multiplier on each threshold's distance from where a check surely "
                              f"passes: tolerance 1 + {rollout.TOLERANCE - 1:g} x, success rate 1 - "
-                             f"{1 - rollout.FLAGGER_MIN_SUCCESS_RATE:g} x, p99 limit {rollout.MAX_P99:g} s x; "
+                             f"{1 - rollout.FLAGGER_MIN_SUCCESS_RATE:g} x, p99 limit {rollout.MAX_P99:g} s x "
+                             "at the default rule parameters; "
                              f"default {', '.join(f'{t:g}' for t in THRESHOLDS)}")
     parser.add_argument("--count", type=float, action="append",
                         help="repeatable; multiplier on the failed checks each rule rolls back after (CloudWatch's "
                              "M and the N it counts them in), rounded half up and at least 1; default "
                              f"{', '.join(f'{c:g}' for c in COUNTS)}")
+    cases.add_rule_parameter_argument(parser, USE_CASE)
     args = parser.parse_args(argv)
     if any(t <= 0 for t in args.threshold or []) or any(c <= 0 for c in args.count or []):
         parser.error("multipliers must be positive")
-    case = apply_rules.USE_CASES[USE_CASE]
+    case = cases.with_rule_parameters(USE_CASE, args.rule_parameter)
     exact_path = os.path.join(args.runs_root, f"{PREFIX}-exact.json")
     if not os.path.exists(exact_path):
         parser.error(f"no {exact_path}: run run_use_case.py {USE_CASE} first")
@@ -142,6 +140,10 @@ def main(argv=None):
                                                "agreement"])
         writer.writeheader()
         writer.writerows(table)
+    used = os.path.join(args.grafana_data, f"{PREFIX}-rollout-parameters.json")
+    named_parameters.write_used(used, "sweep_rollout_parameters.py", {
+        "rule_parameters": case["parameters"], "threshold_multipliers": thresholds, "count_multipliers": counts,
+        "rule_parameters_of_runs": {w["run_id"]: w["rule_parameters"] for w in written}})
     print(f"decision agreement of approx with exact ({out}):")
     print(grid_text(table, thresholds, counts))
 

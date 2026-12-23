@@ -60,7 +60,8 @@ def by_entity(query_rows, query, key, widen=None):
     return values, labels
 
 
-def derive(query_rows, signal, cpu_query, memory_query, key, rule, policy=PLAIN, widen=None):
+def derive(query_rows, signal, cpu_query, memory_query, key, rule, policy=PLAIN, widen=None,
+           match_window=MATCH_WINDOW):
     if any(r["kind"] != "query_result" for r in query_rows):
         raise ValueError("derive reads query_result rows only")
     run_ids = {r["run_id"] for r in query_rows}
@@ -101,7 +102,7 @@ def derive(query_rows, signal, cpu_query, memory_query, key, rule, policy=PLAIN,
             pairs[(e, a)] += 1
 
         exact, approx = acted["exact"], acted["approx"]
-        matched, missed, false = match_actions(exact, approx)
+        matched, missed, false = match_actions(exact, approx, match_window)
         cells = []
         for i, j in matched.items():
             totals[exact[i]]["true_positive"] += 1

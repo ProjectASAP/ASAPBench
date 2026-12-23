@@ -9,15 +9,11 @@ use std::collections::BTreeMap;
 use aqpbm_datagen::{DataGenError, GeneratedTable};
 
 use super::{f64_values, GroundTruth};
-
-/// How many points the quantile grid has: `0.00, 0.01, … 1.00`. Shared with the
-/// grouped rank-error comparator, so a grouped rank error and an ungrouped one
-/// are read on the same ruler.
-pub(crate) const GRID_POINTS: usize = 101;
+use crate::settings::settings;
 
 fn probe_fractions(asked: &[f64]) -> Vec<f64> {
     if asked.is_empty() {
-        (0..GRID_POINTS).map(|i| i as f64 / 100.0).collect()
+        settings().quantile_grid()
     } else {
         asked.to_vec()
     }
@@ -112,7 +108,7 @@ impl GroundTruth for RelativeValueErrorGT {
         if truth.is_empty() {
             return Vec::new();
         }
-        (0..GRID_POINTS).map(|i| i as f64 / 100.0).collect()
+        settings().quantile_grid()
     }
 
     fn score(&self, truth: &Vec<f64>, probes: &[f64], answers: &[f64]) -> BTreeMap<String, f64> {
@@ -329,7 +325,7 @@ mod tests {
     fn no_fractions_asks_the_grid_and_names_no_probe() {
         let gt = RankErrorGT::default();
         let truth = vec![1.0, 2.0];
-        assert_eq!(gt.probes(&truth).len(), GRID_POINTS);
+        assert_eq!(gt.probes(&truth).len(), settings().quantile_grid_points);
         let scores = gt.score(&truth, &[0.5], &[1.0]);
         assert!(!scores.keys().any(|k| k.starts_with("rank_err_q")));
     }
