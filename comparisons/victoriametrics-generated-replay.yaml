@@ -8,6 +8,7 @@ repetition:
 speed: 10
 schedule:
   written_through: send-time
+  written_through_lag_ms: 500
   senders: 8
 arms:
   - system: systems/victoriametrics.yaml
