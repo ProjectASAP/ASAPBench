@@ -85,3 +85,79 @@ fn a_tolerant_derivation_reports_how_many_requests_changed() {
     assert!(report["differing_requests"].as_u64().unwrap() > 0);
     assert_eq!(report["repetitive_queries"], 2);
 }
+
+fn describe(
+    workload: &std::path::Path,
+    root: &std::path::Path,
+    limit: &str,
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_asapbench"))
+        .args(["--benchmark-setting", limit])
+        .args(["system-bench", "describe-schedule", "--workload"])
+        .arg(workload)
+        .arg("--data-root")
+        .arg(root)
+        .arg("--output")
+        .arg(std::env::temp_dir().join(format!("described-{}.json", std::process::id())))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_workload_without_queries_can_be_described() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../workloads/cpu-usage");
+    let described = describe(
+        &root.join("cpu-usage.json"),
+        &root,
+        "max_schedule_requests=100",
+    );
+    assert!(
+        described.status.success(),
+        "{}",
+        String::from_utf8_lossy(&described.stderr)
+    );
+}
+
+#[test]
+fn the_request_limit_counts_single_requests_and_those_of_a_file() {
+    let root = scratch("limit");
+    std::fs::write(
+        root.join("w.json"),
+        r#"{"name":"w","schedule":{"query_schedule":"s.yaml"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("more.jsonl"),
+        "{\"query\":\"up\",\"offset_ms\":0}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("s.yaml"),
+        r#"version: 1
+name: s
+span: {start_ms: 0, duration_ms: 20}
+queries:
+  - {id: up, kind: instant, texts: [{language: PromQl, text: up}]}
+repetitive:
+  - {query: up, period_ms: 10}
+non_repetitive:
+  - {query: up, offset_ms: 5}
+  - {from_file: more.jsonl}
+"#,
+    )
+    .unwrap();
+    let with = |limit| describe(&root.join("w.json"), &root, limit);
+    assert!(with("max_schedule_requests=4").status.success());
+    for (limit, place) in [
+        ("max_schedule_requests=3", "more.jsonl"),
+        ("max_schedule_requests=2", "non_repetitive[0]"),
+    ] {
+        let refused = with(limit);
+        let error = String::from_utf8_lossy(&refused.stderr).to_string();
+        assert!(!refused.status.success(), "{limit}");
+        assert!(
+            error.contains("expands the schedule to more than") && error.contains(place),
+            "{error}"
+        );
+    }
+}

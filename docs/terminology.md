@@ -209,8 +209,8 @@ Terms of the harness (`aqpbm_core::harness`) and of `asapbench system-bench`.
 - `engine` (engine under test): what the harness measures: ASAPPlanner's executor, a fake, or an external server such as ClickHouse or VictoriaMetrics.
 - `arm`: one way the engine is asked to run a workload, such as `exact`, `planned` or `noraw`, and whether it keeps raw samples.
 - `install`: one installation of an arm on the engine; the harness installs an arm once per run.
-- `configuration`: for one-shot queries, the name a run's results are written under, as `<engine>/<configuration>`, such as `duckdb/exact` or `pilotdb/relative-error-0.05-failure-probability-0.05`.
-- `comparison file`: `<run-directory>/comparison.json`, listing the configurations to run, the truth and the baselines.
+- `configuration` (`--arm`): for one-shot queries, the arm name a run's results are written under, as `<system>/<arm>`, such as `duckdb/exact` or `pilotdb/relative-error-0.05-failure-probability-0.05`.
+- `comparison file`: a YAML file (examples in `comparisons/`) passed to `asapbench system-bench run` listing the measurement, workloads, arms, truth and baselines; resolved into `<run-directory>/comparison.json`.
 
 ### Run directory
 
@@ -224,7 +224,7 @@ Terms of the harness (`aqpbm_core::harness`) and of `asapbench system-bench`.
 - `idle check`: a core busier than `max_core_busy_fraction` (default 10%) before a job refuses the job; a core that turns busy during it marks the job.
 - `CPU accounting`: where the engine's CPU time is read: the calling thread (in-process engines), the server processes, or the server's cgroup.
 - `engine time` and `harness time`: the time the engine reports for itself, and the wall time the harness measures around the call.
-- `first run` and `hot runs`: the first run of a one-shot query, and the runs after it; with `COLD_FIRST_RUN=1` the first run follows an engine restart and a dropped page cache.
+- `first run` and `hot runs`: the first run of a one-shot query, and the runs after it; with `--cold-first-run` (or `repetition.cold_first_run: true`) the first run follows an engine restart and a dropped page cache.
 - `truth` and `baseline`: in a one-shot report, the configuration answers are compared with, and the configurations speedups are computed over.
 - `write throughput`: acknowledged samples per second while concurrent writers load an engine (`system-bench write-throughput`).
 

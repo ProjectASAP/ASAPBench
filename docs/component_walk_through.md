@@ -90,13 +90,12 @@ aqpbm-core --->|"time series generation"| aqpbm-datagen
 planeval ---> usecase-study
 
 cli --->|"system-bench"| system-bench
+system-bench --->|"plan-in-process (--features planeval)"| planeval
 system-bench --->|"harness: timing, CPU, memory"| aqpbm-core
 
 spacer~~~cli
 
 end
-
-commandline_input --->|"benchmark setup"| planeval
 
 planeval ---->|"result"| output
 system-bench ---->|"result: run directory"| output

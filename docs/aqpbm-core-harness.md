@@ -33,9 +33,11 @@ engine arm; core's `benchmark_result` records stay per sketch.
 | `gate`, `sweep` | The gate verdict (selected arm against exact) and sweep arithmetic (regret, ranking agreement). |
 | `fake`, `conformance` | A deterministic fake engine on a fake clock, and the checks every engine adapter must pass. |
 | `benchmark_external` | Engine runs over one run directory (`asapbench system-bench periodic-queries`), and the report that joins them. |
-| `one_shot`, `one_shot_report` | One-shot queries: the `OneShotQueryEngine` trait, `run_one_shot_queries`, and the report that compares each configuration with the truth and the baselines. |
-| `write_throughput` | `run_write_throughput`: concurrent sample writers against one engine, and the acknowledged samples per second. |
-| `cgroup`, `cpu_frequency` | CPU and memory of a server in its own cgroup v2 group, on this host or over SSH; holding a CPU frequency governor during a run. |
+| `one_shot`, `one_shot_report`, `query_arrival_rates` | One-shot queries: the `OneShotQueryEngine` trait, `run_one_shot_queries`, open-loop queries at arrival rates, and the report that compares each arm with the truth and the baselines. |
+| `write_throughput` | `run_write_throughput` and `run_write_throughput_of_files`: concurrent sample writers (generated or recorded data files) against one engine, acknowledged samples per second, and optional write-to-visible delay probing. |
+| `schedule`, `schedule_yaml`, `prepared_data`, `scheduled_run`, `scheduled_compare` | Open-loop request schedules (JSONL or YAML), time-ordered prepared data, scheduled replay, and request-by-request comparison. |
+| `series_fidelity` | Series-level fidelity metrics used by `periodic-report` and `compare-scheduled`. |
+| `cgroup`, `cpu_frequency`, `cpu_and_memory_over_time`, `cpu_by_thread_name`, `server_machines` | CPU and memory of a server in its own cgroup v2 group (local or over SSH), periodic CPU and memory sampling, per-thread-name CPU splitting, and holding a CPU frequency governor during a run. |
 
 ## The measurement protocol
 
@@ -65,19 +67,19 @@ The engine's CPU is read where its `cpu_accounting()` says
   children; otherwise the sum of `/proc/<pid>/task/*/schedstat` (ns on CPU of
   the live threads). A pid that is missing or a zombie fails the job. The
   median is over process CPU.
-- `Cgroup(CgroupSource)` (ClickHouse; VictoriaMetrics and ASAPQuery-backend
+- `Cgroup(CgroupSource)` (ClickHouse; VictoriaMetrics, ASAPQuery and ASAPQuery-backend
   when given a cgroup): a server in its own cgroup v2 group, read on this
   host or over SSH on the server host. CPU is the group's `cpu.stat`
   `usage_usec`. A reading whose `nr_throttled` grew since the baseline fails
   the job, because a CPU quota stopped the server. The median is over
   process CPU.
-- `NotMeasured` (VictoriaMetrics and ASAPQuery-backend without a cgroup):
+- `NotMeasured` (VictoriaMetrics, ASAPQuery and ASAPQuery-backend without a cgroup):
   wall clock only; CPU reads 0.
 
 `run_arm` holds `warmup_runs + measured_runs` installs at once (6× one arm's
 memory by default), so that each step is one job whose k-th call goes to
 install k and every measured ingest is a first ingest. An engine whose
-`holds_one_install_at_a_time()` is true (the VictoriaMetrics and
+`holds_one_install_at_a_time()` is true (the VictoriaMetrics, ASAPQuery and
 ASAPQuery-backend servers) instead runs the arm once per run, one install at a time. Each call's answers
 are moved out of the timed call and freed after the job; the answers of the
 last run are recorded.
@@ -105,15 +107,16 @@ pub trait EngineUnderTest {
 }
 
 impl Protocol {
-    pub fn run_job(&self, core: usize, probe: &mut dyn LoadProbe, clock: &EngineClock,
+    pub fn run_job(&self, core: impl Into<Option<usize>>, probe: &mut dyn LoadProbe, clock: &EngineClock,
         job: &mut dyn FnMut() -> Result<StepReport, EngineError>) -> Result<JobRecord, ProtocolError>;
 }
 
-pub fn run_arm(engine: &dyn EngineUnderTest, workload: &WorkloadSpec, data_root: &Path, arm: &ArmSpec,
-    schedule: &ArmSchedule, protocol: &Protocol, core: usize, probe: &mut dyn LoadProbe,
+pub fn run_arm(engine: &dyn EngineUnderTest, workload: &WorkloadSpec, data_root: &Path,
+    prepared: &PreparedDataLocation, arm: &ArmSpec, schedule: &ArmSchedule, protocol: &Protocol,
+    core: impl Into<Option<usize>>, probe: &mut dyn LoadProbe,
     clocks: &MeasurementClocks) -> Result<ArmResult, ArmRunError>;
 
-pub fn measure_sizes(protocol: &Protocol, core: usize, probe: &mut dyn LoadProbe,
+pub fn measure_sizes(protocol: &Protocol, core: impl Into<Option<usize>>, probe: &mut dyn LoadProbe,
     clock: &EngineClock, sizes: &[u64], run: &mut dyn FnMut(u64) -> Result<u64, EngineError>)
     -> Result<Vec<FitPoint>, ProtocolError>;
 
@@ -125,12 +128,12 @@ A run directory is
 `<root>/runs/<machine key>/<UTC>-<subcommand>-<label>/` with `run.json`,
 `workloads/`, `data/<metric>.datagen.json`, `plans/`,
 `results/<engine>/<workload>__<arm>.json` (one-shot queries:
-`<workload>__<configuration>.one-shot.json`) and `status.log`; an existing directory or result file is never overwritten.
+`<workload>__<arm>.one-shot.json`) and `status.log`; an existing directory or result file is never overwritten.
 `asapbench system-bench periodic-queries` also writes
-`results/<engine>/<workload>__<variant>.cell.json` per cell and
+`results/<engine>/<workload>__<arm>.cell.json` per cell and
 `results/<engine>/engine-run-<UTC>.json` per run; write throughput appends to
 `results/<engine>/write-throughput.jsonl`.
 The reports write their files at the root of the run directory, replacing
-earlier ones: `summary.csv`, `summary.md`, `accuracy.csv` and `scores.csv`
-(`report`), and `one-shot-summary.csv`, `one-shot-summary.md` and
-`one-shot-tables.csv` (`one-shot-report`).
+earlier ones: `summary.csv`, `summary.md`, `accuracy.csv`, `scores.csv` and `fidelity.csv`
+(`periodic-report`), and `one-shot-summary.csv`, `one-shot-summary.md` and
+`one-shot-tables.csv` (`one-shot-report`), plus `cpu-and-memory-over-time.csv` when sampled.

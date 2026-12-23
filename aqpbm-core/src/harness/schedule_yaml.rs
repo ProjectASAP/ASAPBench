@@ -6,7 +6,8 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::harness::schedule::{
-    check_query, json_lines, kind_of, RequestKind, ScheduleEntry, ScheduleReadError, ScheduledQuery,
+    check_query, check_range, json_lines, kind_of, RequestKind, ScheduleEntry, ScheduleReadError,
+    ScheduledQuery,
 };
 use crate::settings::settings;
 
@@ -212,6 +213,7 @@ fn entry_at(
                     query.id
                 ));
             }
+            check_range(query, kind, start_ms, end_ms)?;
             entry.start_ms = Some(start_ms);
             entry.end_ms = Some(end_ms);
         }
@@ -348,11 +350,21 @@ impl QuerySchedule {
         }
         let repetitive_requests = keyed.len();
         let mut order = 0usize;
+        let limit = settings().max_schedule_requests;
+        let check_limit = |requests: usize| {
+            if requests >= limit {
+                return Err(format!(
+                    "expands the schedule to more than {limit} requests"
+                ));
+            }
+            Ok(())
+        };
         for (position, item) in self.non_repetitive.iter().enumerate() {
             match item {
                 NonRepetitiveItem::Request(request) => {
-                    let entry =
-                        non_repetitive_entry(&queries, request, base_ms).map_err(|message| {
+                    let entry = check_limit(keyed.len())
+                        .and_then(|()| non_repetitive_entry(&queries, request, base_ms))
+                        .map_err(|message| {
                             failed(format!("non_repetitive[{position}]: {message}"))
                         })?;
                     keyed.push(((entry.send_ms, 1, order), entry));
@@ -362,6 +374,7 @@ impl QuerySchedule {
                     json_lines(
                         &root.join(&file.from_file),
                         |_, request: NonRepetitiveRequest| {
+                            check_limit(keyed.len())?;
                             let entry = non_repetitive_entry(&queries, &request, base_ms)?;
                             keyed.push(((entry.send_ms, 1, order), entry));
                             order += 1;
@@ -933,6 +946,18 @@ non_repetitive:
             "non_repetitive:\n  - {query: up, offset_ms: 0, send_ms: 3}\n"
         )
         .contains("send_ms"));
+        assert!(error(
+            "backwards",
+            "non_repetitive:\n  - {query: names, offset_ms: 0, start_ms: 20, end_ms: 10}\n"
+        )
+        .contains(
+            "non_repetitive[0]: a labels request of query names starts at 20, after its end 10"
+        ));
+        assert!(error(
+            "negative-span",
+            "span: {start_ms: 0, duration_ms: 1}\nrepetitive:\n  - {query: names, period_ms: 10, range_span_ms: -5}\n"
+        )
+        .contains("repetitive[0]: a labels request of query names starts at 5, after its end 0"));
         let twice = expand_yaml(
             "twice",
             "  - {id: up, kind: instant, texts: [{language: PromQl, text: up}]}\n",

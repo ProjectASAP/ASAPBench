@@ -269,4 +269,4 @@
 
 ## Reproduce
 
-`scripts/use_cases/run_use_case.py <use case>` runs one use case: the exact plan, then every arm, with rows written to `target/grafana-data`; add the `--real` option of the Data column for real data, and `--policy plain` for answers read without error intervals, as here. Use cases: 1 DDoS detection, 2 resource scaling, 3 video experience, 4 canary release, 5 rate limiting. `usecase-study/reproduce-dashboards.sh` builds `planeval`, runs every use case on its synthetic workload and serves the dashboards.
+`scripts/use_cases/run_use_case.py <use case>` runs one use case: the exact plan, then every arm, with rows written to `target/grafana-data`; add the `--real` option of the Data column for real data, and `--policy plain` for answers read without error intervals, as here. Use cases: 1 DDoS detection, 2 resource scaling, 3 video experience, 4 canary release, 5 rate limiting. `usecase-study/reproduce-dashboards.sh` builds `asapbench` with `--features planeval`, runs every use case on its synthetic workload and serves the dashboards.

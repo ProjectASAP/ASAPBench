@@ -27,11 +27,12 @@ If user want to know what sketches are supported, user can do:
 asapbench sketch-bench list
 ```
 
-Besides `sketch-bench run`, the binary has three more subcommands:
+Besides `sketch-bench run` (and `sketch-bench list`), the binary has these subcommands:
 
+- `sketch-bench atomic-costs`: reduce a `--flat` JSONL stream to ASAPQuery's atomic-cost table
+- `sketch-bench flatten`: fold raw JSONL from several invocations of the same cell into `--flat`-shaped rows
 - `system-bench`: the system level, run through `system-bench` (see [system-bench](./system-bench.md))
-- `atomic-costs`: reduce a `--flat` JSONL stream to ASAPQuery's atomic-cost table
-- `flatten`: fold raw JSONL from several invocations of the same cell into `--flat`-shaped rows
+- `benchmark-settings`: print the benchmark's own settings and defaults, overridden with `--benchmark-setting NAME=VALUE`
 
 ### Repetition
 
