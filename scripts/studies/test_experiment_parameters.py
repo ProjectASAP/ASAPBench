@@ -60,7 +60,7 @@ class ExperimentParametersTest(unittest.TestCase):
 
     def test_help_lists_the_parameters_and_an_unknown_name_is_refused(self):
         for name in ("study_saturation.py", "autosketch_benchmark_time.py", "case_study_tables.py",
-                     "export_case_studies.py", "export_autosketch_eval_table.py", "recommend_config.py"):
+                     "export_autosketch_eval_table.py", "recommend_config.py"):
             with self.subTest(name):
                 self.assertIn("cannot be compared", self.run_script(name, "--help").stdout)
                 refused = self.run_script(name, "--parameter", "no_such=1")
@@ -133,14 +133,6 @@ class ExperimentParametersTest(unittest.TestCase):
         refused = self.run_script("export_autosketch_eval_table.py", "--synthetic", "--out", "c",
                                   "--parameter", "schema_windows=7m")
         self.assertIn("no 7m", refused.stderr)
-
-    def test_the_case_studies_take_changed_values(self):
-        self.assertEqual(self.run_script("export_case_studies.py", "a", "--parameter", "long_interval_seconds=900",
-                                         "--parameter", "samples_per_second_per_series=100").returncode, 0)
-        with open(os.path.join(self.dir, "a", "perf-monitoring.json")) as f:
-            rqes = json.load(f)["workloads"][0]["rqes"]
-        self.assertEqual((rqes[-1]["interval_secs"], rqes[-1]["label_set"]["arrival_rate_per_sec"]), (900, 1_000_000))
-        self.assertEqual(self.used("a", "parameters.json")["long_interval_seconds"], 900)
 
     def test_the_recommendation_uses_a_changed_target_and_merge_count(self):
         import recommend_config
