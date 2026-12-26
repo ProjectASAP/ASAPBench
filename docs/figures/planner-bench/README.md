@@ -7,13 +7,26 @@ time, per-stage peak RSS, memo and candidate counts and the MILP's size.
 
 The scripts that generate the workloads, run the jobs on a set of nodes and
 analyze the results live with the planner, in ASAPQuery's
-[`tools/planner/planner-bench/`](https://github.com/ProjectASAP/ASAPQuery/tree/main/tools/planner/planner-bench);
-its README says how to run them. `analyze.py` writes each run's `analysis/`
-folder and `compare_pruning.py` writes `pruning.csv` and `pruning.md`.
+`tools/planner/planner-bench/`; its README says how to run them. Until
+ProjectASAP/ASAPQuery#983 and the PRs below it reach `main`, that folder and
+README are on the
+[`migrate/tools-cleanup`](https://github.com/ProjectASAP/ASAPQuery/tree/migrate/tools-cleanup/tools/planner/planner-bench)
+branch.
+
+`analyze.py` writes a run's `analysis/` folder and `compare_pruning.py`
+writes `pruning.csv` and `pruning.md`. The pruning run's
+`analysis/pruning_on/` and `analysis/pruning_off/` were each made by
+running `analyze.py` over that setting's node files only (nodes 0–3 ran
+with pruning on, nodes 4–7 with it off); `analyze.py --pruning on|off` now
+does that split itself.
 
 ## Source
 
-These files are copied unchanged from the planner repository:
+These files are copied from the planner repository, unchanged except for
+one thing: each result row's `workload` field (and the `workload` column of
+the `results.csv` files) held the absolute path of the workload file on the
+machine that ran the job; only that path prefix was removed, leaving the
+workload's file name (`<job id>.json`, the job's `id`).
 
 - added by ProjectASAP/ASAPPlanner#1431, commit
   [`ce23b6f1`](https://github.com/ProjectASAP/ASAPPlanner/commit/ce23b6f17d15d4980d3a90817acb0752a10c729e)
