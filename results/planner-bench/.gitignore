@@ -1,0 +1,2 @@
+# The repository ignores *.csv; these runs' CSV tables are results to keep.
+!*.csv
