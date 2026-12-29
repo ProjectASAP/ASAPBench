@@ -127,8 +127,9 @@ up() {
   cp "$plan" "$data_dir/plan.json"
   save_recipe_settings "no_forward=$no_forward" "prometheus_url=$prometheus_url" "raw_store_url=$raw_store_url"
 
+  user=$(container_user)
   docker run -d --name "$container" --network host \
-    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$(id -u):$(id -g)" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$user" \
     -v "$binary:/usr/local/bin/$server:ro" -v "$data_dir/plan.json:/plan.json:ro" \
     -v "$data_dir/views:/views" \
     "$image" "/usr/local/bin/$server" --plan /plan.json "${forward[@]}" \
