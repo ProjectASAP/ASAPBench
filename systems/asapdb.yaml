@@ -1,6 +1,6 @@
-adapter: asapdb
+adapter: asapquery-backend
 started_by: benchmark
-recipe: systems/recipes/asapdb.sh
+recipe: systems/recipes/asapquery-backend.sh
 version:
   repository: https://github.com/ProjectASAP/AsapDB
   commit: 6a8009fa4c740d37c686dde70020a1fb42171cdb
@@ -13,3 +13,7 @@ placement:
 flags: ["--stream-start-ms={data_start_ms}"]
 settings:
   plan_file: "{plan_file}"
+  system_name: AsapDB
+  planner_command: asapdb-cli plan
+  server_program: asapdb-server
+  merge_plans_script: eval/harness/merge_plans.py

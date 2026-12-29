@@ -7,9 +7,7 @@ use aqpbm_core::harness::one_shot::OneShotQueryEngine;
 use aqpbm_core::harness::protocol::Protocol;
 use clap::{ArgAction, ArgMatches, Args, Command, FromArgMatches};
 
-use crate::engines_external::asapquery_backend_server::{
-    self, AsapDbOptions, AsapqueryBackendOptions,
-};
+use crate::engines_external::asapquery_backend_server::{self, AsapqueryBackendOptions};
 use crate::engines_external::asapquery_precompute_engine_server::{
     self, AsapqueryPrecomputeEngineOptions,
 };
@@ -93,15 +91,6 @@ pub const SYSTEMS: &[System] = &[
             options: VictoriaMetricsWriteThroughputOptions::augment_args,
             build: victoriametrics_server::write_throughput,
         }),
-        one_shot_queries: None,
-    },
-    System {
-        name: "asapdb",
-        periodic_queries: Some(PeriodicQueries {
-            options: AsapDbOptions::augment_args,
-            build: asapquery_backend_server::asapdb_periodic_queries,
-        }),
-        write_throughput: None,
         one_shot_queries: None,
     },
     System {

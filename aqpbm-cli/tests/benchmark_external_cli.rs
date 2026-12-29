@@ -255,30 +255,23 @@ fn the_victoriametrics_engine_needs_its_server() {
 }
 
 #[test]
-fn the_asapquery_backend_and_asapdb_engines_need_their_server_and_one_run() {
-    needs_its_server_and_one_run("asapquery-backend");
-    needs_its_server_and_one_run("asapdb");
-}
-
-fn needs_its_server_and_one_run(system: &str) {
-    let run = fixture(&format!("one-run-{system}"));
-    let url = format!("--{system}-url");
-    let restart_command = format!("--{system}-restart-command");
+fn the_asapquery_backend_engine_needs_its_server_and_one_run() {
+    let run = fixture("x5");
     let base = [
         "system-bench",
         "periodic-queries",
         "--run-directory",
         run.to_str().unwrap(),
         "--system",
-        system,
+        "asapquery-backend",
     ];
     let out = asapbench(&base);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(&url), "{stderr}");
+    assert!(stderr.contains("--asapquery-backend-url"), "{stderr}");
     let mut with_server = base.to_vec();
     with_server.extend([
-        url.as_str(),
+        "--asapquery-backend-url",
         "http://127.0.0.1:1",
         "--server-cgroup-directory",
         "/sys/fs/cgroup/system.slice/docker-1.scope",
@@ -287,7 +280,7 @@ fn needs_its_server_and_one_run(system: &str) {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--warmup-runs 0 --runs 1"), "{stderr}");
-    with_server.extend([restart_command.as_str(), "true"]);
+    with_server.extend(["--asapquery-backend-restart-command", "true"]);
     let out = asapbench(&with_server);
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);

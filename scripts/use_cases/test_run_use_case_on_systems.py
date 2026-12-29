@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -130,17 +131,32 @@ class SystemFilesTest(unittest.TestCase):
             self.assertEqual(run_use_case_on_systems.installed_backend(argparse.Namespace()),
                              "/install/install/asapquery-backend/target/release")
 
-    def test_asapdb_is_planned_and_served_from_its_own_system_file(self):
-        files = run_use_case_on_systems.SYSTEM_FILES
-        args = argparse.Namespace(reference=files["victoriametrics"], candidate=files["asapdb"], arm=None)
+    def test_two_systems_of_one_adapter_differ_only_in_their_system_files(self):
+        old = run_use_case_on_systems.SYSTEM_FILES["asapquery-backend"]
+        new = os.path.join(os.path.dirname(old), "asapdb.yaml")
+        args = argparse.Namespace(reference=old, candidate=new, backend_dir="/b")
         args.system_files = run_use_case_on_systems.system_files(argparse.ArgumentParser(), args)
-        with mock.patch.object(run_use_case_on_systems, "installed_backend", lambda args, key: f"/install/{key}"):
-            run_use_case_on_systems.install_backends(args)
-        self.assertEqual(args.backend_dirs, {"asapdb": "/install/asapdb"})
-        self.assertEqual(run_use_case_on_systems.plan_command(args, "asapdb"), ["/install/asapdb/asapdb-cli", "plan"])
-        self.assertEqual(run_use_case_on_systems.display_name(args, "asapdb"), "AsapDB")
-        self.assertEqual(run_use_case_on_systems.candidate_arms(args, run_use_case.USE_CASES["2"]),
-                         backend_arms(run_use_case.USE_CASES["2"]))
+        self.assertEqual(args.system_files, {"asapquery-backend": old, "asapdb": new})
+        self.assertEqual([run_use_case_on_systems.display_name(args, key) for key in args.system_files],
+                         ["ASAPQuery-backend", "AsapDB"])
+        self.assertEqual([run_use_case_on_systems.plan_command(args, key) for key in args.system_files],
+                         [["/b/control_plane"], ["/b/asapdb-cli", "plan"]])
+        self.assertEqual([run_use_case_on_systems.system_file_setting(path, "merge_plans_script")
+                          for path in args.system_files.values()],
+                         ["bench/demo/harness/merge_plans.py", "eval/harness/merge_plans.py"])
+        with tempfile.TemporaryDirectory() as root:
+            newer = os.path.join(root, "asapdb-newer.yaml")
+            shutil.copy(new, newer)
+            args = argparse.Namespace(reference=new, candidate=newer)
+            args.system_files = run_use_case_on_systems.system_files(argparse.ArgumentParser(), args)
+        self.assertEqual([run_use_case_on_systems.display_name(args, key) for key in args.system_files],
+                         ["AsapDB (asapdb)", "AsapDB (asapdb-newer)"])
+
+    def test_a_setting_the_system_file_lacks_is_named(self):
+        with self.assertRaises(SystemExit) as raised:
+            run_use_case_on_systems.system_file_setting(run_use_case_on_systems.SYSTEM_FILES["victoriametrics"],
+                                                        "planner_command")
+        self.assertIn("settings.planner_command is missing", str(raised.exception))
 
     def test_reference_and_candidate_are_system_files_of_two_systems_this_script_runs(self):
         parser = argparse.ArgumentParser()
@@ -534,7 +550,7 @@ class BenchmarkExternalTest(unittest.TestCase):
                 mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
             asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
                 argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800,
-                                      failure_probability=0.01),
+                                      failure_probability=0.01, system_files=run_use_case_on_systems.SYSTEM_FILES),
                 "asapquery-backend", "spec.json",
                 spec, "noraw", root, None)
         self.assertEqual(started, ["noraw", "noraw-query-q1", "noraw-query-q2", "noraw-query-q3"])
@@ -771,7 +787,7 @@ class EvaluationIntervalsTest(unittest.TestCase):
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", ran_in(started)), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
             args = argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800,
-                                      failure_probability=0.01)
+                                      failure_probability=0.01, system_files=run_use_case_on_systems.SYSTEM_FILES)
             asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
                 args, "asapquery-backend", "spec.json", spec, "noraw", root, None)
         self.assertEqual(started, ["noraw-every-10000ms", "noraw-every-60000ms"])
@@ -961,12 +977,16 @@ class SettingsTest(unittest.TestCase):
         args = argparse.Namespace(candidate="asapquery-backend", failure_probability=0.2)
         self.assertEqual(run_use_case_on_systems.arm_details(args, "noraw-eps0.05")["failure_probability"], 0.2)
 
-    def test_runs_of_asapdb_or_against_another_reference_have_names_of_their_own(self):
+    def test_runs_of_other_systems_have_names_of_their_own(self):
         for reference, candidate, name in (
                 ("victoriametrics", "asapquery-backend", "systems-bulk"),
                 ("asapquery", "asapquery-backend", "systems-bulk-against-asapquery"),
-                ("victoriametrics", "asapdb", "systems-bulk-of-asapdb")):
-            args = argparse.Namespace(reference=reference, candidate=candidate)
+                ("asapquery-backend", "victoriametrics", "systems-bulk"),
+                ("asapdb", "asapquery-backend", "systems-bulk-against-asapdb"),
+                ("victoriametrics", "asapdb", "systems-bulk-of-asapdb"),
+                ("asapquery-backend", "asapdb", "systems-bulk-of-asapdb-against-asapquery-backend")):
+            args = argparse.Namespace(reference=reference, candidate=candidate,
+                                      adapters={"asapdb": "asapquery-backend"})
             self.assertEqual(run_use_case_on_systems.systems_name(args, "bulk"), name)
 
 

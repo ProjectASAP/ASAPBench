@@ -20,7 +20,6 @@ REPO = in_process.REPO
 VARIANT = "query-text"
 REGULAR_SHARE = 0.9
 REGULAR_TOLERANCE_MS = 1000
-NO_DISTRIBUTED_MODE = "has no distributed mode"
 REFERENCE_SETTINGS = ("written_through", "written_through_lag_ms", "speed", "senders", "idle_check_interval_ms",
                       "filter", "victoriametrics_flags", "request_timeout_seconds", "harness_late_limit_ms",
                       "flush_each_write", "write_batch_samples", "write_flush_interval_ms", "write_connections",
@@ -254,7 +253,8 @@ def plan_with_fallback(args, arm, workload, ids, workdir):
     if len(parts) > 1 and args.plan_parts == "merged":
         merged = os.path.join(workdir, f"{arm}-merged-plan.json")
         script = os.path.join(systems.backend_source(args.backend_dir),
-                              systems.facts_of(args, args.candidate).merge_plans_script)
+                              systems.system_file_setting(args.system_files[args.candidate],
+                                                          "merge_plans_script"))
         run([sys.executable, script, merged, *[path for path, _ in parts]])
         attempts.append({"merged_parts": len(parts), "queries": sum(len(members) for _, members in parts)})
         parts = [(merged, [q for _, members in parts for q in members])]
@@ -419,16 +419,15 @@ def start_and_run(args, engine, start, workload, path, env, kept_as, scope=None)
 
 
 def no_distributed_mode(args):
-    return f"{systems.display_name(args, args.candidate)} {NO_DISTRIBUTED_MODE}"
+    return f"{systems.display_name(args, args.candidate)} has no distributed mode"
 
 
 def not_run_on_cluster(args):
-    why = no_distributed_mode(args)
     return {"planning": {"planned": False, "instances": 0, "attempts": [], "planned_queries": 0,
-                         "why": why},
+                         "why": no_distributed_mode(args)},
             "descriptions": None, "not_planned": 0,
             "candidate": {"system": systems.display_name(args, args.candidate),
-                          "summary": {"NotRun": {"reason": why}}, "parts": None}}
+                          "summary": {"NotRun": {"reason": no_distributed_mode(args)}}, "parts": None}}
 
 
 def run_scope(args, spec, scope, env):
@@ -612,14 +611,12 @@ def main(argv=None):
                              "its query text, a VictoriaMetrics or ASAPQuery one, started with "
                              "asapbench system-bench start and stopped after each run; with a cluster's (such as "
                              "systems/victoriametrics-cluster.yaml) each schedule's requests go to the select entry "
-                             f"point that lists its name, and as {systems.PER_ARM_NAMES} has "
-                             "no distributed mode its arms "
+                             "point that lists its name, and as ASAPQuery-backend has no distributed mode its arms "
                              "are recorded as not run; default systems/victoriametrics.yaml")
     parser.add_argument("--candidate", metavar="SYSTEM_FILE", default=systems.SYSTEM_FILES["asapquery-backend"],
                         help="the system file of the system compared with the reference: a VictoriaMetrics or "
-                             "ASAPQuery one, which answers every request and runs once, or "
-                             f"{systems.PER_ARM_NAMES}, which "
-                             "each arm is planned for (with the "
+                             "ASAPQuery one, which answers every request and runs once, or ASAPQuery-backend or "
+                             "AsapDB, which each arm is planned for (with the "
                              "planner asapbench system-bench install builds from it) and started with; "
                              "default systems/asapquery-backend.yaml")
     parser.add_argument("--arm", action="append", help="repeatable backend arm, such as noraw-eps0.01; default "
@@ -682,7 +679,7 @@ def main(argv=None):
                              "for a single-node server or 'select -search.maxQueryDuration=5m' for a cluster's "
                              "components; default the system file's own")
     parser.add_argument("--backend-flag", action="append", default=[],
-                        help="repeatable; one more argument of the candidate's server after the system file's flags")
+                        help="repeatable; one more data_plane argument after the system file's flags")
     parser.add_argument("--request-timeout-seconds", type=int,
                         help="how long one HTTP request to either system may take: a write, a mark that data is "
                              "written through a time, or a query; default the benchmark's own, 600")
@@ -696,7 +693,7 @@ def main(argv=None):
     parser.add_argument("--plan-parts", choices=["separate-instances", "merged"], default="separate-instances",
                         help="when the queries plan only in parts: run each part on a backend instance of its own, "
                              "or merge the parts with the installed backend's "
-                             "merge_plans.py into one plan that one instance runs, so the data is written "
+                             "settings.merge_plans_script into one plan that one instance runs, so the data is written "
                              "once; default separate-instances")
     parser.add_argument("--reuse-victoriametrics-run", action="store_true",
                         help="use the VictoriaMetrics run already in a schedule's run folder, such as one copied "
@@ -712,10 +709,10 @@ def main(argv=None):
     systems.add_benchmark_setting_argument(parser)
     asapquery_system.add_arguments(parser)
     parser.add_argument("--asapquery-only", action="store_true",
-                        help="run no arm of the candidate, only VictoriaMetrics and ASAPQuery")
+                        help="run no ASAPQuery-backend arm, only VictoriaMetrics and ASAPQuery")
     parser.add_argument("--failure-probability", type=float, default=0.01,
                         help="the probability that an answer misses its arm's error target, which "
-                             f"the planner of {systems.PER_ARM_NAMES} plans for; default 0.01")
+                             "ASAPQuery-backend's control_plane plans for; default 0.01")
     parser.add_argument("--regular-share", type=float, default=REGULAR_SHARE,
                         help="with --describe derived: a query is described as repeating at a fixed interval when at "
                              "least this share of the gaps between its evaluations is close to their median; "
@@ -735,15 +732,15 @@ def main(argv=None):
         parser.error("--asapquery-only needs --asapquery")
     args.system_files = systems.system_files(parser, args)
     adapters = [systems.adapter_of(args, key) for key in (args.reference, args.candidate)]
-    if systems.planned_per_arm(args, args.reference):
-        parser.error(f"--reference: {systems.display_name(args, args.reference)} answers only the queries "
-                     "its planner plans, on one "
+    if adapters[0] == "asapquery-backend":
+        parser.error(f"--reference: {systems.display_name(args, args.reference)} answers only the queries its "
+                     "planner plans, on one "
                      "instance per plan, and the comparison needs one reference run that answers every request; give "
                      f"a {systems.VICTORIAMETRICS} or {asapquery_system.NAME} system file")
-    args.query_text_candidate = not (systems.planned_per_arm(args, args.candidate)
-                                     or args.victoriametrics_only or args.asapquery_only)
+    args.query_text_candidate = adapters[1] != "asapquery-backend" and not (args.victoriametrics_only
+                                                                            or args.asapquery_only)
     if args.query_text_candidate and args.arm:
-        parser.error(f"--arm says how {systems.PER_ARM_NAMES} is planned; the --candidate is not one")
+        parser.error(f"--arm says how {systems.BACKEND} is planned; the --candidate is not one")
     args.arm = ([] if args.victoriametrics_only or args.asapquery_only or args.query_text_candidate
                 else args.arm or ["noraw-eps0.01"])
     if adapters.count("victoriametrics") == 2 and args.victoriametrics_flag:

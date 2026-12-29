@@ -13,3 +13,7 @@ placement:
 flags: ["--stream-start-ms={data_start_ms}"]
 settings:
   plan_file: "{plan_file}"
+  system_name: ASAPQuery-backend
+  planner_command: control_plane
+  server_program: data_plane
+  merge_plans_script: bench/demo/harness/merge_plans.py
