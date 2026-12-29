@@ -20,7 +20,7 @@ Not every system supports every measurement:
 | `druid` | | yes | |
 | `pilotdb` (over DuckDB) | | yes | |
 | `victoriametrics` | yes | | yes |
-| `asapquery-backend` | yes | | |
+| `asapquery-backend` (also AsapDB, `systems/asapdb.yaml`) | yes | | |
 | `asapquery` | yes | | |
 | `asapquery-precompute-engine` | | | yes |
 | `fake` (for tests) | yes | | |

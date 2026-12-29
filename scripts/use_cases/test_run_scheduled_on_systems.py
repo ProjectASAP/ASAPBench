@@ -338,6 +338,7 @@ class SavedVictoriaMetricsRunTest(unittest.TestCase):
 class PartsTest(unittest.TestCase):
     def test_parts_are_merged_into_one_plan_by_the_installed_backends_merge_script_when_asked(self):
         args = argparse.Namespace(probe_parallel=1, probe_timeout=1, part_size=1, plan_parts="merged",
+                                  candidate="asapquery-backend", system_files=scheduled.systems.SYSTEM_FILES,
                                   backend_dir="/install/target/release")
 
         def plan(args, arm, workload, workdir, name=None, timeout=None):
@@ -363,7 +364,7 @@ class ScheduledArgumentsTest(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
             scheduled.main(["--spec", "s.json", "--data-root", "d", "--reference", files["asapquery-backend"],
                             "--candidate", files["victoriametrics"]])
-        self.assertIn("answers only the queries its control_plane plans", stderr.getvalue())
+        self.assertIn("answers only the queries its planner plans", stderr.getvalue())
 
     def test_periodic_queries_is_given_the_system_file(self):
         ran = []

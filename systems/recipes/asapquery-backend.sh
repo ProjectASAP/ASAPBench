@@ -10,6 +10,8 @@
 #   ASAPBENCH_VERSION_BASE_IMAGE    version.base_image: the image the data plane runs in, pinned by
 #                                   digest; its glibc must be at least the build host's
 #   ASAPBENCH_SETTING_PLAN_FILE     settings.plan_file: the plan the data plane runs
+#   ASAPBENCH_SETTING_PLANNER_COMMAND   settings.planner_command: the planner program, with its subcommand if any
+#   ASAPBENCH_SETTING_SERVER_PROGRAM    settings.server_program: the data plane program
 #   ASAPBENCH_CORES, ASAPBENCH_MEMORY_NODE   resources.cores, resources.memory_node
 #   ASAPBENCH_MEMORY_LIMIT          resources.memory_limit, such as 8g (left out: none); swap is not allowed on top
 #   ASAPBENCH_SETTING_NO_FORWARD    settings.no_forward, default true: the data plane answers every query
@@ -30,6 +32,9 @@ image=${ASAPBENCH_VERSION_BASE_IMAGE:?version.base_image}
 build_dir=$ASAPBENCH_INSTALL_DIRECTORY
 container=asapbench-$ASAPBENCH_SYSTEM_NAME
 data_dir=$ASAPBENCH_STATE_DIRECTORY
+planner_command=${ASAPBENCH_SETTING_PLANNER_COMMAND:?settings.planner_command}
+planner=${planner_command%% *}
+server=${ASAPBENCH_SETTING_SERVER_PROGRAM:?settings.server_program}
 ready_timeout=$(seconds_setting ready_timeout_seconds 60)
 stop_timeout=$(seconds_setting stop_timeout_seconds 10)
 
@@ -40,7 +45,7 @@ built() {
     || { echo "$source is not at $commit; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
   [ -f "$build_dir/build.txt" ] && [ "$(sed -n 's/^commit //p' "$build_dir/build.txt")" = "$commit" ] \
     || { echo "$build_dir has no finished build of $commit; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
-  for binary in control_plane data_plane; do
+  for binary in "$planner" "$server"; do
     [ -x "$build_dir/target/release/$binary" ] || { echo "no $binary in $build_dir; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
     [ "$(sha256sum "$build_dir/target/release/$binary" | cut -d' ' -f1)" = "$(sed -n "s/^${binary}_sha256 //p" "$build_dir/build.txt")" ] \
       || { echo "$build_dir/target/release/$binary is not the $binary $build_dir/build.txt records; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
@@ -66,10 +71,10 @@ install() {
     [ -z "$(git -C "$source" status --porcelain)" ] || { echo "refused: $source has local changes" >&2; exit 1; }
     rm -f "$build_dir/build.txt"
     (cd "$source" && cargo build --release --locked --target-dir "$build_dir/target" \
-      -p control_plane -p data_plane)
+      -p "$planner" -p "$server")
     { echo "commit $commit"
       echo "rustc $(cd "$source" && rustc --version)"
-      for binary in control_plane data_plane; do
+      for binary in "$planner" "$server"; do
         echo "${binary}_sha256 $(sha256sum "$build_dir/target/release/$binary" | cut -d' ' -f1)"
       done; } > "$build_dir/build.txt"
   fi
@@ -113,7 +118,7 @@ up() {
   fi
   container_resource_arguments "${ASAPBENCH_CORES:-}" "${ASAPBENCH_MEMORY_NODE:-}" "${ASAPBENCH_MEMORY_LIMIT:-}"
   built
-  binary=$build_dir/target/release/data_plane
+  binary=$build_dir/target/release/$server
 
   require_own_state_directory
   docker rm -f "$container" >/dev/null 2>&1 || true
@@ -124,9 +129,9 @@ up() {
 
   docker run -d --name "$container" --network host \
     ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$(id -u):$(id -g)" \
-    -v "$binary:/usr/local/bin/data_plane:ro" -v "$data_dir/plan.json:/plan.json:ro" \
+    -v "$binary:/usr/local/bin/$server:ro" -v "$data_dir/plan.json:/plan.json:ro" \
     -v "$data_dir/views:/views" \
-    "$image" /usr/local/bin/data_plane --plan /plan.json "${forward[@]}" \
+    "$image" "/usr/local/bin/$server" --plan /plan.json "${forward[@]}" \
     --listen "$ASAPBENCH_LISTEN_ADDRESS:$http_port" --view-dir /views ${server_flags[@]+"${server_flags[@]}"} >/dev/null
   wait_until "$ready_timeout" "$container" answering "$ASAPBENCH_LISTEN_ADDRESS:$http_port"
   write_deployment_record
@@ -144,7 +149,7 @@ write_deployment_record() {
     "repository": $(json_string "$(git -C "$build_dir/source" remote get-url origin)"),
     "commit": $(json_string "$(sed -n 's/^commit //p' "$build_dir/build.txt")"),
     "base_image": $(json_string "$(running_image_of "$container" "$image")"),
-    "data_plane_sha256": $(json_string "$(sha256sum "$build_dir/target/release/data_plane" | cut -d' ' -f1)"),
+    "data_plane_sha256": $(json_string "$(sha256sum "$build_dir/target/release/$server" | cut -d' ' -f1)"),
     "plan_sha256": $(json_string "$(sha256sum "$data_dir/plan.json" | cut -d' ' -f1)"),
     "data_plane_arguments": $(json_string "${ASAPBENCH_SERVER_FLAGS:-}")
   },

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -129,6 +130,33 @@ class SystemFilesTest(unittest.TestCase):
                                lambda args, verb, name: f"/install/{verb}/{name}"):
             self.assertEqual(run_use_case_on_systems.installed_backend(argparse.Namespace()),
                              "/install/install/asapquery-backend/target/release")
+
+    def test_two_systems_of_one_adapter_differ_only_in_their_system_files(self):
+        old = run_use_case_on_systems.SYSTEM_FILES["asapquery-backend"]
+        new = os.path.join(os.path.dirname(old), "asapdb.yaml")
+        args = argparse.Namespace(reference=old, candidate=new, backend_dir="/b")
+        args.system_files = run_use_case_on_systems.system_files(argparse.ArgumentParser(), args)
+        self.assertEqual(args.system_files, {"asapquery-backend": old, "asapdb": new})
+        self.assertEqual([run_use_case_on_systems.display_name(args, key) for key in args.system_files],
+                         ["ASAPQuery-backend", "AsapDB"])
+        self.assertEqual([run_use_case_on_systems.plan_command(args, key) for key in args.system_files],
+                         [["/b/control_plane"], ["/b/asapdb-cli", "plan"]])
+        self.assertEqual([run_use_case_on_systems.system_file_setting(path, "merge_plans_script")
+                          for path in args.system_files.values()],
+                         ["bench/demo/harness/merge_plans.py", "eval/harness/merge_plans.py"])
+        with tempfile.TemporaryDirectory() as root:
+            newer = os.path.join(root, "asapdb-newer.yaml")
+            shutil.copy(new, newer)
+            args = argparse.Namespace(reference=new, candidate=newer)
+            args.system_files = run_use_case_on_systems.system_files(argparse.ArgumentParser(), args)
+        self.assertEqual([run_use_case_on_systems.display_name(args, key) for key in args.system_files],
+                         ["AsapDB (asapdb)", "AsapDB (asapdb-newer)"])
+
+    def test_a_setting_the_system_file_lacks_is_named(self):
+        with self.assertRaises(SystemExit) as raised:
+            run_use_case_on_systems.system_file_setting(run_use_case_on_systems.SYSTEM_FILES["victoriametrics"],
+                                                        "planner_command")
+        self.assertIn("settings.planner_command is missing", str(raised.exception))
 
     def test_reference_and_candidate_are_system_files_of_two_systems_this_script_runs(self):
         parser = argparse.ArgumentParser()
@@ -321,7 +349,7 @@ class PlanGroupsTest(unittest.TestCase):
     def groups(self, spec, unplannable=(), conflicts=(), too_slow=None, asked=None):
         with mock.patch.object(run_use_case_on_systems, "control_plane",
                                planner(set(unplannable), [set(c) for c in conflicts], too_slow, asked)):
-            groups, unsupported = plan_groups("cp", spec, "noraw", "/tmp", timeout=60)
+            groups, unsupported = plan_groups(["cp"], spec, "noraw", "/tmp", timeout=60)
         return [[q["id"] for q in members] for _, _, members in groups], unsupported
 
     def test_one_group_when_everything_plans_together(self):
@@ -522,7 +550,7 @@ class BenchmarkExternalTest(unittest.TestCase):
                 mock.patch.object(run_use_case_on_systems, "cell_of", cell_of_):
             asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
                 argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800,
-                                      failure_probability=0.01),
+                                      failure_probability=0.01, system_files=run_use_case_on_systems.SYSTEM_FILES),
                 "asapquery-backend", "spec.json",
                 spec, "noraw", root, None)
         self.assertEqual(started, ["noraw", "noraw-query-q1", "noraw-query-q2", "noraw-query-q3"])
@@ -579,11 +607,11 @@ class BenchmarkExternalTest(unittest.TestCase):
 
 
 class BackendBuildTest(unittest.TestCase):
-    def build(self, root, commit):
+    def build(self, root, commit, names=("control_plane", "data_plane")):
         binaries = os.path.join(root, "target", "release")
         os.makedirs(binaries)
         record = f"commit {commit}\nrustc rustc 1.100.0\n"
-        for binary in ("control_plane", "data_plane"):
+        for binary in names:
             with open(os.path.join(binaries, binary), "wb") as f:
                 f.write(f"{binary} of {commit}".encode())
             record += f"{binary}_sha256 {hashlib.sha256(f'{binary} of {commit}'.encode()).hexdigest()}\n"
@@ -597,6 +625,8 @@ class BackendBuildTest(unittest.TestCase):
             binaries = self.build(os.path.join(root, "pinned"), commit)
             self.assertEqual(backend_commit(binaries), commit)
             self.assertEqual(backend_rev(binaries), (commit[:8], None))
+            asapdb = self.build(os.path.join(root, "asapdb"), commit, ("asapdb-cli", "asapdb-server"))
+            self.assertEqual(backend_commit(asapdb), commit)
 
     def test_binaries_other_than_the_ones_build_txt_records_have_no_known_commit(self):
         commit = "8263b22b6880f03f7c14fc08a182c27b7f617f34"
@@ -757,7 +787,7 @@ class EvaluationIntervalsTest(unittest.TestCase):
                 mock.patch.object(run_use_case_on_systems, "benchmark_external", ran_in(started)), \
                 mock.patch.object(run_use_case_on_systems, "cell_of", harness_cell):
             args = argparse.Namespace(backend_dir=root, speed=None, keep_data=True, joint_plan_timeout=1800,
-                                      failure_probability=0.01)
+                                      failure_probability=0.01, system_files=run_use_case_on_systems.SYSTEM_FILES)
             asked, summary, _, unsupported = run_use_case_on_systems.run_planned(
                 args, "asapquery-backend", "spec.json", spec, "noraw", root, None)
         self.assertEqual(started, ["noraw-every-10000ms", "noraw-every-60000ms"])
@@ -939,7 +969,7 @@ class SettingsTest(unittest.TestCase):
     def test_the_failure_probability_reaches_the_planner_workload_and_the_records(self):
         spec = {**SPEC, "queries": [QUERY]}
         with tempfile.TemporaryDirectory() as root:
-            plan_groups("false", spec, "noraw-eps0.05", root,
+            plan_groups(["false"], spec, "noraw-eps0.05", root,
                         failure_probability=0.2)
             with open(os.path.join(root, "noraw-eps0.05-workload.json")) as f:
                 query, = json.load(f)["query_workload"]["repeating_queries"]
@@ -947,10 +977,17 @@ class SettingsTest(unittest.TestCase):
         args = argparse.Namespace(candidate="asapquery-backend", failure_probability=0.2)
         self.assertEqual(run_use_case_on_systems.arm_details(args, "noraw-eps0.05")["failure_probability"], 0.2)
 
-    def test_runs_against_another_reference_have_names_of_their_own(self):
-        for reference, name in (("victoriametrics", "systems-bulk"), ("asapquery", "systems-bulk-against-asapquery")):
-            self.assertEqual(run_use_case_on_systems.systems_name(argparse.Namespace(reference=reference), "bulk"),
-                             name)
+    def test_runs_of_other_systems_have_names_of_their_own(self):
+        for reference, candidate, name in (
+                ("victoriametrics", "asapquery-backend", "systems-bulk"),
+                ("asapquery", "asapquery-backend", "systems-bulk-against-asapquery"),
+                ("asapquery-backend", "victoriametrics", "systems-bulk"),
+                ("asapdb", "asapquery-backend", "systems-bulk-against-asapdb"),
+                ("victoriametrics", "asapdb", "systems-bulk-of-asapdb"),
+                ("asapquery-backend", "asapdb", "systems-bulk-of-asapdb-against-asapquery-backend")):
+            args = argparse.Namespace(reference=reference, candidate=candidate,
+                                      adapters={"asapdb": "asapquery-backend"})
+            self.assertEqual(run_use_case_on_systems.systems_name(args, "bulk"), name)
 
 
 class SavedAnswersTest(unittest.TestCase):

@@ -47,7 +47,6 @@ SYSTEM_FILES = {adapter: os.path.join(REPO, "systems", f"{adapter}.yaml") for ad
 NOT_MEASURED = "not measured"
 SPEC_ARM = "noraw"
 REFERENCE_ARM = "noraw"
-BACKEND_BINARIES = ("control_plane", "data_plane")
 
 
 def adapter_of(args, key):
@@ -61,11 +60,16 @@ def facts_of(args, key):
 
 def display_name(args, key):
     name = facts_of(args, key).name
-    return name if adapter_of(args, key) == key else f"{name} ({key})"
+    return getattr(args, "names", {}).get(key) or (name if adapter_of(args, key) == key else f"{name} ({key})")
 
 
 def uses_control_plane(args, key):
     return facts_of(args, key).planner == CONTROL_PLANE
+
+
+def plan_command(args, key):
+    program, *subcommand = system_file_setting(args.system_files[key], "planner_command").split()
+    return [os.path.join(backend_directory(args, key), program), *subcommand]
 
 
 def system_file_records(args):
@@ -157,6 +161,15 @@ def system_file_adapter(path):
     with open(path) as f:
         found = re.search(r"^adapter:[ \t]*[\"']?([A-Za-z0-9_-]+)[\"']?[ \t]*$", f.read(), re.M)
     return found.group(1) if found else None
+
+
+def system_file_setting(path, setting):
+    with open(path) as f:
+        found = re.search(rf"^settings:[ \t]*\n(?:[ \t#].*\n)*?[ \t]+{setting}:[ \t]*[\"']?([^\"'#\n]*[^\"'#\s])",
+                          f.read(), re.M)
+    if not found:
+        sys.exit(f"{path}: settings.{setting} is missing; see systems/asapquery-backend.yaml")
+    return found.group(1)
 
 
 def recipe_output(lines):
@@ -595,7 +608,7 @@ def describe_backend_plan(plan, promql):
     return f"{'; '.join(names) or 'exact'} ({views} materialized views)"
 
 
-def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout=None, failure_probability=0.01):
+def control_plane(command, spec, queries, arm, workdir, name, calls=None, timeout=None, failure_probability=0.01):
     max_error = in_process.max_error_of(arm)
     path = os.path.join(workdir, f"{name}-workload.json")
     with open(path, "w") as f:
@@ -604,7 +617,7 @@ def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout
     with open(capabilities, "w") as f:
         json.dump({"raw_data_retained": raw_retained(arm)}, f)
     out = os.path.join(workdir, f"{name}-plan.json")
-    cmd = [binary, "--workload", path, "--deployment-capabilities", capabilities, "--out", out]
+    cmd = [*command, "--workload", path, "--deployment-capabilities", capabilities, "--out", out]
     if "ignore" in arm.split("-"):
         cmd.append("--ignore-accuracy-guarantees")
     log = os.path.join(workdir, f"{name}-control-plane.log")
@@ -636,21 +649,21 @@ def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout
         return out, json.load(f)
 
 
-def plan_groups(binary, spec, arm, workdir, calls=None, timeout=None, failure_probability=0.01):
+def plan_groups(command, spec, arm, workdir, calls=None, timeout=None, failure_probability=0.01):
     asked = {"calls": calls, "failure_probability": failure_probability}
-    planned, plan = control_plane(binary, spec, spec["queries"], arm, workdir, arm, timeout=timeout, **asked)
+    planned, plan = control_plane(command, spec, spec["queries"], arm, workdir, arm, timeout=timeout, **asked)
     if planned:
         return [(planned, plan, list(spec["queries"]))], {}
     groups, unsupported = [], {}
     for q in spec["queries"]:
-        path, result = control_plane(binary, spec, [q], arm, workdir, f"{arm}-{q['id']}", **asked)
+        path, result = control_plane(command, spec, [q], arm, workdir, f"{arm}-{q['id']}", **asked)
         if path:
             groups.append((path, result, [q]))
         else:
             unsupported[q["id"]] = result
     if 1 < len(groups) < len(spec["queries"]):
         supported = [q for _, _, members in groups for q in members]
-        planned, plan = control_plane(binary, spec, supported, arm, workdir, f"{arm}-supported", timeout=timeout,
+        planned, plan = control_plane(command, spec, supported, arm, workdir, f"{arm}-supported", timeout=timeout,
                                       **asked)
         if planned:
             print(f"{arm}: {len(supported)} of {len(spec['queries'])} queries plan; they plan together, one "
@@ -689,15 +702,12 @@ def recorded_build(backend_dir):
     with open(record) as f:
         text = f.read()
     found = re.search(r"^commit ([0-9a-f]{40})$", text, re.M)
-    if not found:
+    recorded = re.findall(r"^(\S+)_sha256 ([0-9a-f]{64})$", text, re.M)
+    if not found or not recorded:
         return None, []
-    unrecorded = []
-    for binary in BACKEND_BINARIES:
-        recorded = re.search(rf"^{binary}_sha256 ([0-9a-f]{{64}})$", text, re.M)
-        path = os.path.join(backend_dir, binary)
-        if not recorded or not os.path.isfile(path) or file_sha256(path) != recorded.group(1):
-            unrecorded.append(binary)
-    return found.group(1), unrecorded
+    paths = {binary: os.path.join(backend_dir, binary) for binary, _ in recorded}
+    return found.group(1), [binary for binary, sha256 in recorded
+                            if not os.path.isfile(paths[binary]) or file_sha256(paths[binary]) != sha256]
 
 
 def backend_commit(backend_dir):
@@ -932,7 +942,7 @@ def planner_summary(calls):
 
 def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     calls = []
-    groups, unsupported = plan_groups(os.path.join(backend_directory(args, system), "control_plane"), spec, arm,
+    groups, unsupported = plan_groups(plan_command(args, system), spec, arm,
                                       workdir, calls=calls, timeout=args.joint_plan_timeout,
                                       failure_probability=args.failure_probability)
     planner = planner_summary(calls)
@@ -1049,9 +1059,12 @@ def run_reference(args, spec_path, spec, workdir, truth_path):
 
 
 def systems_name(args, mode):
-    """The part of a run's name that says how and, for a reference no earlier run used, against what it ran."""
-    named = args.reference in ("victoriametrics", "asapquery-backend")
-    return f"systems-{mode}" if named else f"systems-{mode}-against-{args.reference}"
+    """The part of a run's name that says how and, for systems no earlier run used, what ran against what."""
+    named = args.candidate == "asapquery-backend" or not uses_control_plane(args, args.candidate)
+    of = "" if named else f"-of-{args.candidate}"
+    unnamed = ("victoriametrics",) if of else ("victoriametrics", "asapquery-backend")
+    against = "" if args.reference in unnamed else f"-against-{args.reference}"
+    return f"systems-{mode}{of}{against}"
 
 
 def settings_of(args):
@@ -1132,7 +1145,9 @@ def run_spec_trial(args, spec_path, spec, name, workdir):
 
 def system_files(parser, args):
     """The system file of each role by the key that names it in this run: its adapter, or its file's name when both
-    files are of one adapter. args.reference and args.candidate become those keys."""
+    files are of one adapter or it is planned by a control plane, as AsapDB and ASAPQuery-backend share an adapter.
+    args.reference and args.candidate become those keys, and args.names has the settings.system_name of a file that
+    gives one."""
     found = {}
     for role in ("reference", "candidate"):
         path = os.path.abspath(getattr(args, role))
@@ -1147,13 +1162,17 @@ def system_files(parser, args):
     (reference, first), (candidate, second) = found["reference"], found["candidate"]
     if os.path.realpath(reference) == os.path.realpath(candidate):
         parser.error("--reference and --candidate name the same system")
-    keys = [first, second]
-    if first == second:
-        keys = [os.path.splitext(os.path.basename(path))[0] for path in (reference, candidate)]
-        if keys[0] == keys[1]:
-            parser.error(f"--reference and --candidate are both {first} files named {keys[0]}: name the files "
-                         "differently, as the results are named after them")
+    planned = [path for path, adapter in found.values() if SYSTEMS[adapter].planner == CONTROL_PLANE]
+    keys = [os.path.splitext(os.path.basename(path))[0] if path in planned or first == second else adapter
+            for path, adapter in found.values()]
+    if keys[0] == keys[1]:
+        parser.error(f"--reference and --candidate are both {first} files named {keys[0]}: name the files "
+                     "differently, as the results are named after them")
     args.reference, args.candidate = keys
+    names = {key: system_file_setting(path, "system_name") for key, (path, _) in zip(keys, found.values())
+             if path in planned}
+    args.names = {key: name if list(names.values()).count(name) == 1 else f"{name} ({key})"
+                  for key, name in names.items()}
     args.adapters = dict(zip(keys, (first, second)))
     return dict(zip(keys, (reference, candidate)))
 
@@ -1185,8 +1204,8 @@ def main(argv=None):
                              "as --reference; two files of one system, such as two versions of it or a single "
                              "server and a cluster, are told apart by their file names; VictoriaMetrics answers "
                              f"from the query text, {asapquery_system.NAME} from what its asap-planner writes and "
-                             f"forwards the rest to its raw store, and a {BACKEND} is planned per arm with the "
-                             "control_plane asapbench system-bench install "
+                             f"forwards the rest to its raw store, and {BACKEND} or AsapDB is planned per arm with the "
+                             "planner asapbench system-bench install "
                              "builds from its file; default systems/asapquery-backend.yaml")
     parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
                         help="the asapbench binary, built with --features planeval; default $ASAPBENCH, else "
