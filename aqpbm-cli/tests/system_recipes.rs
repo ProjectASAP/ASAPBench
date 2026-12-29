@@ -65,12 +65,17 @@ fn every_shipped_system_file_reads_and_its_recipe_parses_with_the_helpers() {
         );
         recipes += 1;
     }
-    assert_eq!(recipes, 9);
+    assert_eq!(recipes, 10);
 }
 
 #[test]
 fn the_backend_starts_with_the_plan_file_it_is_given_and_without_one_the_setting_is_left_out() {
-    let path = repository().join("systems/asapquery-backend.yaml");
+    starts_with_its_plan_file("systems/asapquery-backend.yaml");
+    starts_with_its_plan_file("systems/asapdb.yaml");
+}
+
+fn starts_with_its_plan_file(system_file: &str) {
+    let path = repository().join(system_file);
     let mut system = StartedSystem::read(&path).unwrap();
     assert!(system.takes_plan_file());
     let setting = |system: &StartedSystem| {
@@ -93,7 +98,12 @@ fn the_backend_starts_with_the_plan_file_it_is_given_and_without_one_the_setting
 
 #[test]
 fn the_backend_starts_with_the_data_start_it_is_given_and_without_one_the_flag_is_left_out() {
-    let path = repository().join("systems/asapquery-backend.yaml");
+    starts_with_its_data_start("systems/asapquery-backend.yaml");
+    starts_with_its_data_start("systems/asapdb.yaml");
+}
+
+fn starts_with_its_data_start(system_file: &str) {
+    let path = repository().join(system_file);
     let mut system = StartedSystem::read(&path).unwrap();
     assert!(system.file.takes_data_start());
     let flags = |system: &StartedSystem| {

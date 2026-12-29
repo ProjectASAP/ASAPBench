@@ -23,6 +23,10 @@
       "name": "VictoriaMetrics",
       "description": "VictoriaMetrics single node: stores every raw sample and answers each query at query time."
     },
+    "AsapDB": {
+      "name": "AsapDB",
+      "description": "AsapDB's planner plans the queries; its server keeps what the plan needs (summaries, materialized views, raw samples when allowed) and answers from it."
+    },
     "ASAPQuery-backend": {
       "name": "ASAPQuery-backend",
       "description": "ASAPQuery's control plane plans the queries with ASAPPlanner; its data plane keeps what the plan needs (summaries, materialized views, raw samples when allowed) and answers from it."

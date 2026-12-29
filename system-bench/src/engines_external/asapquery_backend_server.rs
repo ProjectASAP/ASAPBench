@@ -19,6 +19,22 @@ use crate::prometheus_api::query_text_arm::{
 use aqpbm_core::harness::protocol::Protocol;
 use aqpbm_core::settings::settings;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataPlaneSystem {
+    pub adapter: &'static str,
+    pub name: &'static str,
+}
+
+pub const ASAPQUERY_BACKEND: DataPlaneSystem = DataPlaneSystem {
+    adapter: "asapquery-backend",
+    name: "ASAPQuery-backend",
+};
+
+pub const ASAPDB: DataPlaneSystem = DataPlaneSystem {
+    adapter: "asapdb",
+    name: "AsapDB",
+};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AsapqueryBackendServer {
     pub url: String,
@@ -30,6 +46,7 @@ pub struct AsapqueryBackendServer {
 
 pub struct AsapqueryBackendEngine {
     pub version: String,
+    system: DataPlaneSystem,
     server: AsapqueryBackendServer,
     connection: AsapqueryBackendConnection,
     installed_once: AtomicBool,
@@ -114,10 +131,11 @@ impl AsapqueryBackendConnection {
 
 impl AsapqueryBackendEngine {
     pub fn new(server: AsapqueryBackendServer) -> Result<AsapqueryBackendEngine, EngineError> {
-        AsapqueryBackendEngine::with_request_senders(server, 1)
+        AsapqueryBackendEngine::with_request_senders(ASAPQUERY_BACKEND, server, 1)
     }
 
     pub fn with_request_senders(
+        system: DataPlaneSystem,
         server: AsapqueryBackendServer,
         request_senders: usize,
     ) -> Result<AsapqueryBackendEngine, EngineError> {
@@ -127,9 +145,10 @@ impl AsapqueryBackendEngine {
             server.write_connections + request_senders,
         );
         connection.status().map_err(|error| {
-            EngineError(format!("ASAPQuery-backend at {}: {error:#}", server.url))
+            EngineError(format!("{} at {}: {error:#}", system.name, server.url))
         })?;
         Ok(AsapqueryBackendEngine {
+            system,
             server,
             connection,
             installed_once: AtomicBool::new(false),
@@ -143,7 +162,7 @@ impl AsapqueryBackendEngine {
 impl EngineUnderTest for AsapqueryBackendEngine {
     fn description(&self) -> EngineDescription {
         EngineDescription {
-            id: "asapquery-backend".into(),
+            id: self.system.adapter.into(),
             version: self.version.clone(),
             version_dirty: false,
             build_profile: "server".into(),
@@ -171,24 +190,24 @@ impl EngineUnderTest for AsapqueryBackendEngine {
         arm: &ArmSpec,
     ) -> Result<Box<dyn InstalledArm>, EngineError> {
         if arm.engine_options.get("plan_file").is_some() {
-            return Err(EngineError(
-                "ASAPQuery-backend runs the plan it was started with; this adapter installs no \
-                 plan file, so give it a variant with plans: false"
-                    .into(),
-            ));
+            return Err(EngineError(format!(
+                "{} runs the plan it was started with; this adapter installs no plan file, so \
+                 give it a variant with plans: false",
+                self.system.name
+            )));
         }
         let queries = queries_to_ask(workload, &[QueryLanguage::PromQl])?;
         if self.installed_once.swap(true, Ordering::SeqCst) {
             let Some(command) = self.restart_command.as_deref() else {
-                return Err(EngineError(
-                    "ASAPQuery-backend keeps every sample written to it: restart the server before \
-                     the next arm, and run this engine with --warmup-runs 0 --runs 1, or give \
-                     --asapquery-backend-restart-command"
-                        .into(),
-                ));
+                return Err(EngineError(format!(
+                    "{} keeps every sample written to it: restart the server before the next arm, \
+                     and run this engine with --warmup-runs 0 --runs 1, or give \
+                     --{}-restart-command",
+                    self.system.name, self.system.adapter
+                )));
             };
             restart_and_wait(
-                "ASAPQuery-backend",
+                self.system.name,
                 Some(command),
                 Duration::from_secs(settings().restart_ready_timeout_seconds),
                 || self.connection.status().is_ok(),
@@ -280,17 +299,7 @@ impl InstalledArm for AsapqueryBackendArm {
 }
 
 #[derive(clap::Args, Debug, Clone)]
-pub struct AsapqueryBackendOptions {
-    #[arg(
-        long,
-        default_value = "unreported",
-        help = "The server's version, recorded in the result as given, for example a git commit; a system file with started_by: benchmark gives it from its deployment record"
-    )]
-    pub asapquery_backend_version: String,
-    /// The ASAPQuery-backend server's HTTP interface, e.g.
-    /// `http://10.0.0.1:8080` (engine `asapquery-backend`).
-    #[arg(long)]
-    pub asapquery_backend_url: Option<String>,
+pub struct DataPlaneRunOptions {
     #[arg(
         long,
         help = "Replay the data of a workload without a schedule at this many times its own rate: a sample is written no earlier than its time after the data start divided by this, counted from the first write (arms without a plan file); a workload with a schedule is paced by its schedule at the same speed instead; omitted writes as fast as the server accepts"
@@ -301,14 +310,9 @@ pub struct AsapqueryBackendOptions {
     #[arg(
         long,
         value_name = "GROUP=PREFIX[,PREFIX...]",
-        help = "Split the server's CPU by thread name (repeatable; off when not given): the threads of the processes in the server's control group are read from /proc on the server host (over SSH with --server-ssh-host) at the points where the arm's whole-arm server CPU is read (a scheduled run: its start, its end and, with several senders, every second); each thread's CPU (utime plus stime of /proc/<pid>/task/<tid>/stat) goes to the first group with a prefix of its name, and group other gets the rest of the processes' CPU (utime plus stime of /proc/<pid>/stat: unnamed threads and threads that exited), so the groups sum to the processes' CPU; for ASAPQuery-backend's data plane, for example ingest=ingest, precompute=precompute, query=query-, persist=persist-, view-cache=view-cache; written to the arm's result and to server-cpu-by-thread-name.csv of the report; needs --server-cgroup-directory"
+        help = "Split the server's CPU by thread name (repeatable; off when not given): the threads of the processes in the server's control group are read from /proc on the server host (over SSH with --server-ssh-host) at the points where the arm's whole-arm server CPU is read (a scheduled run: its start, its end and, with several senders, every second); each thread's CPU (utime plus stime of /proc/<pid>/task/<tid>/stat) goes to the first group with a prefix of its name, and group other gets the rest of the processes' CPU (utime plus stime of /proc/<pid>/stat: unnamed threads and threads that exited), so the groups sum to the processes' CPU; for the data plane of ASAPQuery-backend and AsapDB, for example ingest=ingest, precompute=precompute, query=query-, persist=persist-, view-cache=view-cache; written to the arm's result and to server-cpu-by-thread-name.csv of the report; needs --server-cgroup-directory"
     )]
     pub server_cpu_by_thread_name: Vec<String>,
-    #[arg(
-        long,
-        help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `asapbench system-bench restart systems/asapquery-backend.yaml` (a system file with started_by: benchmark gives it from its deployment record; a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s (the benchmark setting restart_ready_timeout_seconds) for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
-    )]
-    pub asapquery_backend_restart_command: Option<String>,
     #[arg(
         long,
         default_value_t = 600,
@@ -323,13 +327,93 @@ pub struct AsapqueryBackendOptions {
     pub write_connections: usize,
 }
 
+#[derive(clap::Args, Debug, Clone)]
+pub struct AsapqueryBackendOptions {
+    #[arg(
+        long,
+        default_value = "unreported",
+        help = "The server's version, recorded in the result as given, for example a git commit; a system file with started_by: benchmark gives it from its deployment record"
+    )]
+    pub asapquery_backend_version: String,
+    /// The ASAPQuery-backend server's HTTP interface, e.g.
+    /// `http://10.0.0.1:8080` (engine `asapquery-backend`).
+    #[arg(long)]
+    pub asapquery_backend_url: Option<String>,
+    #[arg(
+        long,
+        help = "A shell command that restarts the ASAPQuery-backend server with its saved views deleted, e.g. `asapbench system-bench restart systems/asapquery-backend.yaml` (a system file with started_by: benchmark gives it from its deployment record; a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s (the benchmark setting restart_ready_timeout_seconds) for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapquery-backend`)"
+    )]
+    pub asapquery_backend_restart_command: Option<String>,
+    #[command(flatten)]
+    pub run: DataPlaneRunOptions,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct AsapDbOptions {
+    #[arg(
+        long,
+        default_value = "unreported",
+        help = "The server's version, recorded in the result as given, for example a git commit; a system file with started_by: benchmark gives it from its deployment record"
+    )]
+    pub asapdb_version: String,
+    #[arg(
+        long,
+        help = "The AsapDB server's HTTP interface, for example http://10.0.0.1:8088"
+    )]
+    pub asapdb_url: Option<String>,
+    #[arg(
+        long,
+        help = "A shell command that restarts the AsapDB server with its saved views deleted, e.g. `asapbench system-bench restart systems/asapdb.yaml` (a system file with started_by: benchmark gives it from its deployment record; a plain `docker restart` keeps the views the server saved in its view directory, and the server loads them again), run before every install after the first and followed by a wait of up to 120 s (the benchmark setting restart_ready_timeout_seconds) for the server to answer: each run of an arm then starts on an empty server, so an arm can run with warm-up and more than one measured run (engine `asapdb`)"
+    )]
+    pub asapdb_restart_command: Option<String>,
+    #[command(flatten)]
+    pub run: DataPlaneRunOptions,
+}
+
 pub fn periodic_queries(
     matches: &clap::ArgMatches,
     protocol: &Protocol,
 ) -> anyhow::Result<Box<dyn EngineUnderTest>> {
     let options = <AsapqueryBackendOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
-    let Some(url) = options.asapquery_backend_url else {
-        anyhow::bail!("engine asapquery-backend needs --asapquery-backend-url");
+    data_plane_engine(
+        ASAPQUERY_BACKEND,
+        options.asapquery_backend_url,
+        options.asapquery_backend_version,
+        options.asapquery_backend_restart_command,
+        options.run,
+        matches,
+        protocol,
+    )
+}
+
+pub fn asapdb_periodic_queries(
+    matches: &clap::ArgMatches,
+    protocol: &Protocol,
+) -> anyhow::Result<Box<dyn EngineUnderTest>> {
+    let options = <AsapDbOptions as clap::FromArgMatches>::from_arg_matches(matches)?;
+    data_plane_engine(
+        ASAPDB,
+        options.asapdb_url,
+        options.asapdb_version,
+        options.asapdb_restart_command,
+        options.run,
+        matches,
+        protocol,
+    )
+}
+
+fn data_plane_engine(
+    system: DataPlaneSystem,
+    url: Option<String>,
+    version: String,
+    restart_command: Option<String>,
+    options: DataPlaneRunOptions,
+    matches: &clap::ArgMatches,
+    protocol: &Protocol,
+) -> anyhow::Result<Box<dyn EngineUnderTest>> {
+    let adapter = system.adapter;
+    let Some(url) = url else {
+        anyhow::bail!("engine {adapter} needs --{adapter}-url");
     };
     let cgroup = options.cgroup.source();
     let cpu_by_thread_name = ThreadGroup::parse_all(&options.server_cpu_by_thread_name)
@@ -339,11 +423,9 @@ pub fn periodic_queries(
             "--server-cpu-by-thread-name reads the processes of the server's control group: give --server-cgroup-directory (a system file with started_by: benchmark gives it from its deployment record)"
         );
     }
-    if protocol.warmup_runs + protocol.measured_runs != 1
-        && options.asapquery_backend_restart_command.is_none()
-    {
+    if protocol.warmup_runs + protocol.measured_runs != 1 && restart_command.is_none() {
         anyhow::bail!(
-            "engine asapquery-backend runs one arm per server start: pass --warmup-runs 0 --runs 1, or give --asapquery-backend-restart-command"
+            "engine {adapter} runs one arm per server start: pass --warmup-runs 0 --runs 1, or give --{adapter}-restart-command"
         );
     }
     check_speed(options.speed)?;
@@ -351,6 +433,7 @@ pub fn periodic_queries(
         anyhow::bail!("--write-connections must be at least 1");
     }
     let mut engine = AsapqueryBackendEngine::with_request_senders(
+        system,
         AsapqueryBackendServer {
             url,
             cgroup,
@@ -360,8 +443,8 @@ pub fn periodic_queries(
         },
         request_senders(matches),
     )?;
-    engine.restart_command = options.asapquery_backend_restart_command;
+    engine.restart_command = restart_command;
     engine.cpu_by_thread_name = cpu_by_thread_name;
-    engine.version = options.asapquery_backend_version;
+    engine.version = version;
     Ok(Box::new(engine))
 }

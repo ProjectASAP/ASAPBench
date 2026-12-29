@@ -337,8 +337,14 @@ class SavedVictoriaMetricsRunTest(unittest.TestCase):
 
 class PartsTest(unittest.TestCase):
     def test_parts_are_merged_into_one_plan_by_the_installed_backends_merge_script_when_asked(self):
+        for candidate, script in (("asapquery-backend", "/install/bench/demo/harness/merge_plans.py"),
+                                  ("asapdb", "/install/eval/harness/merge_plans.py")):
+            with self.subTest(candidate):
+                self.check_merged(candidate, script)
+
+    def check_merged(self, candidate, script):
         args = argparse.Namespace(probe_parallel=1, probe_timeout=1, part_size=1, plan_parts="merged",
-                                  backend_dir="/install/target/release")
+                                  candidate=candidate, backend_dir="/install/target/release")
 
         def plan(args, arm, workload, workdir, name=None, timeout=None):
             planned = name is not None and ("-q" in name or "-part" in name)
@@ -351,8 +357,8 @@ class PartsTest(unittest.TestCase):
             merged_plan = os.path.join(d, "arm-merged-plan.json")
         self.assertEqual(parts, [(merged_plan, ["q1", "q2"])])
         self.assertEqual(unsupported, {})
-        self.assertEqual(merged.call_args.args[0][1:], ["/install/bench/demo/harness/merge_plans.py", merged_plan,
-                                                         "arm-part001.json", "arm-part002.json"])
+        self.assertEqual(merged.call_args.args[0][1:], [script, merged_plan, "arm-part001.json",
+                                                         "arm-part002.json"])
         self.assertEqual(attempts[-1], {"merged_parts": 2, "queries": 2})
 
 
@@ -363,7 +369,22 @@ class ScheduledArgumentsTest(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
             scheduled.main(["--spec", "s.json", "--data-root", "d", "--reference", files["asapquery-backend"],
                             "--candidate", files["victoriametrics"]])
-        self.assertIn("answers only the queries its control_plane plans", stderr.getvalue())
+        self.assertIn("answers only the queries its planner plans", stderr.getvalue())
+
+    def test_the_plan_command_is_the_candidates_own(self):
+        for candidate, command in (("asapquery-backend", ["/b/control_plane"]), ("asapdb", ["/b/asapdb-cli", "plan"])):
+            ran = []
+
+            def run(cmd, **_):
+                ran.append(cmd)
+                scheduled.write_json(cmd[cmd.index("--out") + 1], {})
+
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(scheduled.subprocess, "run", run):
+                args = argparse.Namespace(**{**vars(arguments(directory)), "candidate": candidate,
+                                             "joint_plan_timeout": 1})
+                _, planning = scheduled.plan(args, "noraw-eps0.01", {}, directory)
+            self.assertTrue(planning["planned"])
+            self.assertEqual(ran[0][:ran[0].index("--workload")], command)
 
     def test_periodic_queries_is_given_the_system_file(self):
         ran = []

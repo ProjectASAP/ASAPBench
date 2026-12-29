@@ -1,0 +1,15 @@
+adapter: asapdb
+started_by: benchmark
+recipe: systems/recipes/asapdb.sh
+version:
+  repository: https://github.com/ProjectASAP/AsapDB
+  commit: 6a8009fa4c740d37c686dde70020a1fb42171cdb
+  base_image: ubuntu@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+placement:
+  machine: local
+  listen_address: 127.0.0.1
+  ports:
+    http: 18089
+flags: ["--stream-start-ms={data_start_ms}"]
+settings:
+  plan_file: "{plan_file}"

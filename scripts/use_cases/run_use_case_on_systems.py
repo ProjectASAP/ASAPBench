@@ -30,7 +30,9 @@ from run_use_case import add_benchmark_setting_argument, benchmark_setting_flags
 REPO = in_process.REPO
 VICTORIAMETRICS = "VictoriaMetrics"
 BACKEND = "ASAPQuery-backend"
-CONTROL_PLANE, ASAP_PLANNER = "control_plane", "asap-planner"
+ASAPDB = "AsapDB"
+PER_ARM_NAMES = f"{ASAPDB} or {BACKEND}"
+ASAP_PLANNER = "asap-planner"
 
 
 class SystemFacts(NamedTuple):
@@ -38,16 +40,20 @@ class SystemFacts(NamedTuple):
     data_directory: str
     language: str = "PromQl"
     planner: Optional[str] = None
+    plan_command: tuple = ()
+    merge_plans_script: Optional[str] = None
 
 
 SYSTEMS = {"victoriametrics": SystemFacts(VICTORIAMETRICS, "storage", language="MetricsQl"),
-           "asapquery-backend": SystemFacts(BACKEND, "views", planner=CONTROL_PLANE),
+           "asapquery-backend": SystemFacts(BACKEND, "views", plan_command=("control_plane",),
+                                          merge_plans_script="bench/demo/harness/merge_plans.py"),
+           "asapdb": SystemFacts(ASAPDB, "views", plan_command=("asapdb-cli", "plan"),
+                                 merge_plans_script="eval/harness/merge_plans.py"),
            "asapquery": SystemFacts(asapquery_system.NAME, "raw-store", planner=ASAP_PLANNER)}
 SYSTEM_FILES = {adapter: os.path.join(REPO, "systems", f"{adapter}.yaml") for adapter in SYSTEMS}
 NOT_MEASURED = "not measured"
 SPEC_ARM = "noraw"
 REFERENCE_ARM = "noraw"
-BACKEND_BINARIES = ("control_plane", "data_plane")
 
 
 def adapter_of(args, key):
@@ -64,8 +70,13 @@ def display_name(args, key):
     return name if adapter_of(args, key) == key else f"{name} ({key})"
 
 
-def uses_control_plane(args, key):
-    return facts_of(args, key).planner == CONTROL_PLANE
+def planned_per_arm(args, key):
+    return bool(facts_of(args, key).plan_command)
+
+
+def plan_command(args, key):
+    program, *subcommand = facts_of(args, key).plan_command
+    return [os.path.join(backend_directory(args, key), program), *subcommand]
 
 
 def system_file_records(args):
@@ -211,7 +222,7 @@ def backend_directory(args, key):
 
 def install_backends(args):
     args.backend_dirs = {key: installed_backend(args, key) for key in args.system_files
-                         if uses_control_plane(args, key)}
+                         if planned_per_arm(args, key)}
     args.backend_dir = next((args.backend_dirs[key] for key in (args.candidate, args.reference)
                              if key in args.backend_dirs), None)
 
@@ -595,7 +606,7 @@ def describe_backend_plan(plan, promql):
     return f"{'; '.join(names) or 'exact'} ({views} materialized views)"
 
 
-def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout=None, failure_probability=0.01):
+def control_plane(command, spec, queries, arm, workdir, name, calls=None, timeout=None, failure_probability=0.01):
     max_error = in_process.max_error_of(arm)
     path = os.path.join(workdir, f"{name}-workload.json")
     with open(path, "w") as f:
@@ -604,7 +615,7 @@ def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout
     with open(capabilities, "w") as f:
         json.dump({"raw_data_retained": raw_retained(arm)}, f)
     out = os.path.join(workdir, f"{name}-plan.json")
-    cmd = [binary, "--workload", path, "--deployment-capabilities", capabilities, "--out", out]
+    cmd = [*command, "--workload", path, "--deployment-capabilities", capabilities, "--out", out]
     if "ignore" in arm.split("-"):
         cmd.append("--ignore-accuracy-guarantees")
     log = os.path.join(workdir, f"{name}-control-plane.log")
@@ -636,21 +647,21 @@ def control_plane(binary, spec, queries, arm, workdir, name, calls=None, timeout
         return out, json.load(f)
 
 
-def plan_groups(binary, spec, arm, workdir, calls=None, timeout=None, failure_probability=0.01):
+def plan_groups(command, spec, arm, workdir, calls=None, timeout=None, failure_probability=0.01):
     asked = {"calls": calls, "failure_probability": failure_probability}
-    planned, plan = control_plane(binary, spec, spec["queries"], arm, workdir, arm, timeout=timeout, **asked)
+    planned, plan = control_plane(command, spec, spec["queries"], arm, workdir, arm, timeout=timeout, **asked)
     if planned:
         return [(planned, plan, list(spec["queries"]))], {}
     groups, unsupported = [], {}
     for q in spec["queries"]:
-        path, result = control_plane(binary, spec, [q], arm, workdir, f"{arm}-{q['id']}", **asked)
+        path, result = control_plane(command, spec, [q], arm, workdir, f"{arm}-{q['id']}", **asked)
         if path:
             groups.append((path, result, [q]))
         else:
             unsupported[q["id"]] = result
     if 1 < len(groups) < len(spec["queries"]):
         supported = [q for _, _, members in groups for q in members]
-        planned, plan = control_plane(binary, spec, supported, arm, workdir, f"{arm}-supported", timeout=timeout,
+        planned, plan = control_plane(command, spec, supported, arm, workdir, f"{arm}-supported", timeout=timeout,
                                       **asked)
         if planned:
             print(f"{arm}: {len(supported)} of {len(spec['queries'])} queries plan; they plan together, one "
@@ -689,15 +700,12 @@ def recorded_build(backend_dir):
     with open(record) as f:
         text = f.read()
     found = re.search(r"^commit ([0-9a-f]{40})$", text, re.M)
-    if not found:
+    recorded = re.findall(r"^(\S+)_sha256 ([0-9a-f]{64})$", text, re.M)
+    if not found or not recorded:
         return None, []
-    unrecorded = []
-    for binary in BACKEND_BINARIES:
-        recorded = re.search(rf"^{binary}_sha256 ([0-9a-f]{{64}})$", text, re.M)
-        path = os.path.join(backend_dir, binary)
-        if not recorded or not os.path.isfile(path) or file_sha256(path) != recorded.group(1):
-            unrecorded.append(binary)
-    return found.group(1), unrecorded
+    paths = {binary: os.path.join(backend_dir, binary) for binary, _ in recorded}
+    return found.group(1), [binary for binary, sha256 in recorded
+                            if not os.path.isfile(paths[binary]) or file_sha256(paths[binary]) != sha256]
 
 
 def backend_commit(backend_dir):
@@ -932,8 +940,8 @@ def planner_summary(calls):
 
 def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
     calls = []
-    groups, unsupported = plan_groups(os.path.join(backend_directory(args, system), "control_plane"), spec, arm,
-                                      workdir, calls=calls, timeout=args.joint_plan_timeout,
+    groups, unsupported = plan_groups(plan_command(args, system), spec, arm, workdir, calls=calls,
+                                      timeout=args.joint_plan_timeout,
                                       failure_probability=args.failure_probability)
     planner = planner_summary(calls)
     ran, installed = [], []
@@ -961,7 +969,7 @@ def run_planned(args, system, spec_path, spec, arm, workdir, exact_path):
 
 
 def run_system(args, system, spec_path, spec, arm, workdir, exact_path):
-    if uses_control_plane(args, system):
+    if planned_per_arm(args, system):
         return run_planned(args, system, spec_path, spec, arm, workdir, exact_path)
     asked, summary = run_unplanned(args, system, spec_path, spec, workdir, exact_path)
     unsupported = {q["id"]: q["unsupported"] for q in asked["queries"] if "unsupported" in q}
@@ -1014,7 +1022,7 @@ def query_report(spec, reference, approx, unsupported, plans, names):
 
 
 def candidate_arms(args, case=None):
-    if not uses_control_plane(args, args.candidate):
+    if not planned_per_arm(args, args.candidate):
         return [args.candidate]
     if case is None:
         return args.arm or [SPEC_ARM]
@@ -1022,7 +1030,7 @@ def candidate_arms(args, case=None):
 
 
 def arm_details(args, arm):
-    if not uses_control_plane(args, args.candidate):
+    if not planned_per_arm(args, args.candidate):
         return {"max_error": None, "failure_probability": None, "raw_data_retained": True,
                 "ignore_guarantees": False}
     return {"max_error": in_process.max_error_of(arm), "failure_probability": args.failure_probability,
@@ -1035,7 +1043,7 @@ def write_mode(args):
 
 
 def run_reference(args, spec_path, spec, workdir, truth_path):
-    if uses_control_plane(args, args.reference) and uses_control_plane(args, args.candidate):
+    if planned_per_arm(args, args.reference) and planned_per_arm(args, args.candidate):
         workdir = os.path.join(workdir, "reference")
         os.makedirs(workdir, exist_ok=True)
     asked, summary, plans, unsupported = run_system(args, args.reference, spec_path, spec, REFERENCE_ARM, workdir,
@@ -1049,9 +1057,10 @@ def run_reference(args, spec_path, spec, workdir, truth_path):
 
 
 def systems_name(args, mode):
-    """The part of a run's name that says how and, for a reference no earlier run used, against what it ran."""
-    named = args.reference in ("victoriametrics", "asapquery-backend")
-    return f"systems-{mode}" if named else f"systems-{mode}-against-{args.reference}"
+    """The part of a run's name that says how it ran and, for systems no earlier run used, which they are."""
+    of = f"-of-{args.candidate}" if args.candidate == "asapdb" else ""
+    against = "" if args.reference in ("victoriametrics", "asapquery-backend") else f"-against-{args.reference}"
+    return f"systems-{mode}{of}{against}"
 
 
 def settings_of(args):
@@ -1178,15 +1187,16 @@ def main(argv=None):
     parser.add_argument("--reference", metavar="SYSTEM_FILE", default=SYSTEM_FILES["victoriametrics"],
                         help="the system file of the system whose answers are the exact arm: a VictoriaMetrics "
                              "(such as systems/victoriametrics-cluster.yaml, whose select entry point that lists no "
-                             f"scopes answers the queries), {asapquery_system.NAME} or {BACKEND} one; started with asapbench system-bench "
+                             f"scopes answers the queries), {asapquery_system.NAME}, {PER_ARM_NAMES} one; started "
+                             "with asapbench system-bench "
                              "start and stopped after each run; default systems/victoriametrics.yaml")
     parser.add_argument("--candidate", metavar="SYSTEM_FILE", default=SYSTEM_FILES["asapquery-backend"],
                         help="the system file of the system whose answers are the approx arm, of the same systems "
                              "as --reference; two files of one system, such as two versions of it or a single "
                              "server and a cluster, are told apart by their file names; VictoriaMetrics answers "
                              f"from the query text, {asapquery_system.NAME} from what its asap-planner writes and "
-                             f"forwards the rest to its raw store, and a {BACKEND} is planned per arm with the "
-                             "control_plane asapbench system-bench install "
+                             f"forwards the rest to its raw store, and {PER_ARM_NAMES} is planned per arm with the "
+                             "planner asapbench system-bench install "
                              "builds from its file; default systems/asapquery-backend.yaml")
     parser.add_argument("--asapbench", default=os.environ.get("ASAPBENCH", "asapbench"),
                         help="the asapbench binary, built with --features planeval; default $ASAPBENCH, else "
@@ -1208,18 +1218,19 @@ def main(argv=None):
     parser.add_argument("--data-root", default=data_root.default(),
                         help=f"default ${data_root.ENV}, else datasets/ in the current directory")
     parser.add_argument("--keep-data", action="store_true",
-                        help=f"move {VICTORIAMETRICS}'s data directory and {BACKEND}'s view directory out of the "
+                        help=f"move {VICTORIAMETRICS}'s data directory and the view directory of "
+                             f"{PER_ARM_NAMES} out of the "
                              "system's state directory into the run's directory after each run, as <name>-data and "
                              "<name>-views; default deletes them")
     parser.add_argument("--joint-plan-timeout", type=float, default=1800, metavar="SECONDS",
-                        help=f"how long {BACKEND}'s control_plane may take to plan several queries together; past "
+                        help=f"how long the planner of {PER_ARM_NAMES} may take to plan several queries together; past "
                              "it the queries plan alone, one instance each [1800]")
     parser.add_argument("--trials", type=int, default=1,
                         help="runs of both systems; each starts both systems afresh and writes the data again, "
                              "and runs after the first are named -trialN, as run_use_case.py names them")
     parser.add_argument("--failure-probability", type=float, default=0.01,
-                        help=f"the probability that an answer misses its arm's error target, which {BACKEND}'s "
-                             "control_plane plans for; default 0.01")
+                        help="the probability that an answer misses its arm's error target, which the "
+                             f"planner of {PER_ARM_NAMES} plans for; default 0.01")
     parser.add_argument("--query-check-timeout-seconds", type=float, default=60,
                         help="how long a system that answers query text may take to accept or refuse one query, asked "
                              "before the data is written; default 60")
@@ -1250,7 +1261,7 @@ def main(argv=None):
     except ValueError as e:
         parser.error(str(e))
     arms = candidate_arms(args, case)
-    if uses_control_plane(args, args.candidate):
+    if planned_per_arm(args, args.candidate):
         for arm in arms:
             if arm not in case["arms"]:
                 parser.error(f"arm {arm} is not one of {case['arms']}")

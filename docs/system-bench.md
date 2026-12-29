@@ -20,6 +20,7 @@ Not every system supports every measurement:
 | `druid` | | yes | |
 | `pilotdb` (over DuckDB) | | yes | |
 | `victoriametrics` | yes | | yes |
+| `asapdb` | yes | | |
 | `asapquery-backend` | yes | | |
 | `asapquery` | yes | | |
 | `asapquery-precompute-engine` | | | yes |
@@ -69,7 +70,7 @@ Each entry declares which measurements the system supports, the command line opt
 Adapters are under [engines_external](../system-bench/src/engines_external/), one per system.
 An adapter talks to the system: it loads data, sends queries and reads answers.
 An adapter never times anything; the harness does.
-The VictoriaMetrics, ASAPQuery, ASAPQuery-backend and ASAPQuery precompute engine adapters share a Prometheus Remote Write client and query client in [prometheus_api](../system-bench/src/prometheus_api/).
+The VictoriaMetrics, AsapDB, ASAPQuery, ASAPQuery-backend and ASAPQuery precompute engine adapters share a Prometheus Remote Write client and query client in [prometheus_api](../system-bench/src/prometheus_api/).
 
 Servers are started by `asapbench system-bench start systems/<system>.yaml` (or automatically by `system-bench run`), except the ASAPQuery precompute engine and a system file with `started_by: someone-else`, such as `systems/postgresql.yaml`: start those yourself.
 `asapbench system-bench write-throughput` takes the precompute engine's URL and process id.

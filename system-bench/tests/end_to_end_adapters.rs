@@ -14,7 +14,7 @@ use clap::Args;
 use prost::Message;
 use serde_json::json;
 use system_bench::engines_external::asapquery_backend_server::{
-    self, AsapqueryBackendEngine, AsapqueryBackendOptions, AsapqueryBackendServer,
+    self, AsapDbOptions, AsapqueryBackendEngine, AsapqueryBackendOptions, AsapqueryBackendServer,
 };
 use system_bench::engines_external::asapquery_precompute_engine_server::{
     AsapqueryPrecomputeEngine, AsapqueryPrecomputeEngineServer,
@@ -633,6 +633,27 @@ fn repeated_runs_install_one_after_another_and_a_plan_file_runs_once() {
         asapquery_backend_server::periodic_queries(&with_restart, &Protocol::default()).unwrap();
     assert!(engine.holds_one_install_at_a_time());
     assert!(engine.cpu_by_thread_name().is_empty());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(!restarted.exists());
+    drop(engine.install(&workload(), &query_text_arm()).unwrap());
+    assert!(restarted.exists());
+    let _ = std::fs::remove_file(&restarted);
+
+    let asapdb = periodic_options::<AsapDbOptions>(&[
+        "--asapdb-url",
+        &url,
+        "--asapdb-version",
+        "commit=c",
+        "--asapdb-restart-command",
+        &restart_command,
+    ]);
+    let engine =
+        asapquery_backend_server::asapdb_periodic_queries(&asapdb, &Protocol::default()).unwrap();
+    let described = engine.description();
+    assert_eq!(
+        (described.id.as_str(), described.version.as_str()),
+        ("asapdb", "commit=c")
+    );
     drop(engine.install(&workload(), &query_text_arm()).unwrap());
     assert!(!restarted.exists());
     drop(engine.install(&workload(), &query_text_arm()).unwrap());
