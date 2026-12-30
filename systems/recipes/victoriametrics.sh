@@ -77,8 +77,9 @@ up() {
   echo "[]" > "$data_dir/config/stream-aggregation.yaml"
   save_recipe_settings ""
 
+  user=$(container_user)
   docker run -d --name "$container" --network host \
-    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$(id -u):$(id -g)" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$user" \
     -v "$data_dir/storage:/storage" -v "$data_dir/config:/config:ro" \
     "$image" \
     -httpListenAddr="$ASAPBENCH_LISTEN_ADDRESS:$http_port" -storageDataPath=/storage \

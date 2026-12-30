@@ -114,6 +114,15 @@ container_resource_arguments() {
   [ -z "$bytes" ] || resource_arguments+=(--memory "$bytes" --memory-swap "$bytes")
 }
 
+container_user() {
+  local options
+  options=$(docker info --format '{{.SecurityOptions}}') || return 1
+  case $options in
+    *name=rootless*) echo 0:0 ;;
+    *) echo "$(id -u):$(id -g)" ;;
+  esac
+}
+
 container_cgroup() {
   local id group
   [ -f /sys/fs/cgroup/cgroup.controllers ] \

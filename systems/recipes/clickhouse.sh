@@ -115,8 +115,9 @@ up() {
   fi
   with_default_flags --logger.level=warning --display_name="$container" ${table_files[@]+"${table_files[@]}"} \
     -- ${server_flags[@]+"${server_flags[@]}"}
+  user=$(container_user)
   docker run -d --name "$container" --network host \
-    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$(id -u):$(id -g)" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$user" \
     -v "$binary:/usr/bin/clickhouse:ro" -v "$data_dir/db:/var/lib/clickhouse" \
     ${mounts[@]+"${mounts[@]}"} -w /var/lib/clickhouse \
     "$base_image" /usr/bin/clickhouse server -- --path=/var/lib/clickhouse/ \

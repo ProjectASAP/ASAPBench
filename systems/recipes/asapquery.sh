@@ -191,13 +191,14 @@ up() {
     "raw_store_flags=${flags[*]}"
 
   docker network create "$network" >/dev/null
+  user=$(container_user)
   docker run -d --name "$store" --network "$network" -p "$ASAPBENCH_LISTEN_ADDRESS:$store_port:8428" \
-    ${store_resource_arguments[@]+"${store_resource_arguments[@]}"} --user "$(id -u):$(id -g)" -v "$data_dir/raw-store:/storage" \
+    ${store_resource_arguments[@]+"${store_resource_arguments[@]}"} --user "$user" -v "$data_dir/raw-store:/storage" \
     "$raw_store_image" -storageDataPath=/storage "${flags[@]}" >/dev/null
   wait_until "$ready_timeout" "$store" store_answering
   docker run -d --name "$engine" --network "$network" \
     -p "$ASAPBENCH_LISTEN_ADDRESS:$query_port:8088" -p "$ASAPBENCH_LISTEN_ADDRESS:$ingest_port:9090" \
-    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$(id -u):$(id -g)" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$user" \
     -v "$build_dir/target/release/query_engine_rust:/usr/local/bin/query_engine_rust:ro" \
     -v "$data_dir/engine-config.yaml:/engine-config.yaml:ro" -v "$data_dir/planned:/planned:ro" \
     -v "$data_dir/output:/output" \
