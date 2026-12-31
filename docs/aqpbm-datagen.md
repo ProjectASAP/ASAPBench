@@ -232,6 +232,11 @@ iterator of `Result<(series_index, timestamp_ms, value)>`.
   instead from weighted sampling without replacement over every set (key
   `u^(1/w)`, `w` the product of the set's Zipf weights), which gives the same
   distribution in one pass and always succeeds.
+- **Values by time:** `values_by_time()` gives a series' value at a timestamp
+  without the draws before it, for a generator that runs without end. Sample
+  `k` of series `i` is one draw from its own stream; a counter adds `k * b` to
+  it, `b` the distribution's upper bound, so it never decreases. These are not
+  the values of `samples()`.
 - **Counter overflow:** a counter whose running sum passes 2^53, where an `f64`
   stops counting by ones, yields one `Err` naming the series and timestamp,
   and the iterator ends there. A plain series never fails.
@@ -240,9 +245,43 @@ With default features the crate depends only on serde, rand, rand_distr,
 rand_xoshiro and thiserror, so another workspace can use it as a git
 dependency without the benchmark. The `files` feature adds serde_json and
 serde_norway for `TableDescription::from_path`; `import` adds polars, csv,
-chrono, flate2 and anyhow for external datasets; `schema` adds schemars, so
+chrono, flate2 and anyhow for external datasets; `remote-write` adds prost, snap and ureq to send series to a server;
+`schema` adds schemars, so
 `aqpbm-core` can export a JSON schema of its report records, whose
 `workload` field holds a description.
+
+## Sample data for an AsapDB workload
+
+`send-workload-data` sends endless data for the metrics of an AsapDB workload
+file to a Prometheus Remote Write URL (AsapDB, Prometheus or VictoriaMetrics):
+
+```sh
+docker build -f aqpbm-datagen/Dockerfile -t send-workload-data .
+docker run --rm -v ./workload.json:/workload.json:ro send-workload-data \
+  --workload /workload.json --url http://asapdb:8088/api/v1/write
+```
+
+It reads `data_workload.sources` (`src/workload_metrics.rs`) and sends each
+metric there with the declared type, `series_count`, labels and
+`sample_interval`, in real time, until SIGTERM.
+
+- **Same file, same samples.** Timestamps are multiples of the sample interval,
+  and a value depends only on the metric, the series and the time. Two senders
+  can feed AsapDB and the system it is compared with, and a counter goes on
+  after a restart. Samples that a server does not accept in time are left out
+  for that server.
+- **Not declared:** a metric without `sample_interval` gets one sample per
+  second, one without `metric_type` is a gauge, and a gauge without
+  `column_magnitudes` lies between 1 and 100. When `series_count` is larger
+  than the declared labels allow, the series get an `instance` label.
+- **Histograms** get their `_bucket`, `_sum` and `_count` series. The declared
+  number of `le` values counts `+Inf`; the default is 12.
+- **Labels** have the values `job_0`, `job_1`, and so on, so a query for one
+  certain value finds no data.
+- **Refused:** SQL workloads, native histograms, Prometheus summaries, a label
+  in two entries of `distinct_values_per_label_set`, and `le` in one.
+- **When the server does not answer, or answers 429 or 503,** it says so once
+  on standard error and tries again. Any other refusal ends it with code 1.
 
 ## Bursts
 

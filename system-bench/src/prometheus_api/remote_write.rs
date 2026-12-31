@@ -9,80 +9,9 @@ use aqpbm_core::harness::engine::{EngineError, SampleWriter, TransferredBytes};
 use aqpbm_core::settings::{milliseconds, settings};
 use prost::Message;
 
-#[derive(Clone, PartialEq, Message)]
-pub struct WriteRequest {
-    #[prost(message, repeated, tag = "1")]
-    pub timeseries: Vec<TimeSeries>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct TimeSeries {
-    #[prost(message, repeated, tag = "1")]
-    pub labels: Vec<Label>,
-    #[prost(message, repeated, tag = "2")]
-    pub samples: Vec<Sample>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct Label {
-    #[prost(string, tag = "1")]
-    pub name: String,
-    #[prost(string, tag = "2")]
-    pub value: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct Sample {
-    #[prost(double, tag = "1")]
-    pub value: f64,
-    #[prost(int64, tag = "2")]
-    pub timestamp: i64,
-}
-
-pub fn encode(request: &WriteRequest) -> Vec<u8> {
-    snap::raw::Encoder::new()
-        .compress_vec(&request.encode_to_vec())
-        .expect("snappy compresses any buffer")
-}
-
-pub enum Sent {
-    Accepted,
-    Busy,
-}
-
-pub fn write_url(base: &str) -> String {
-    format!("{base}/api/v1/write")
-}
-
-pub fn send(agent: &ureq::Agent, base: &str, body: &[u8]) -> Result<(Sent, u64)> {
-    send_counted(agent, &write_url(base), body)
-}
-
-pub fn send_to(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<Sent> {
-    send_counted(agent, url, body).map(|(sent, _)| sent)
-}
-
-fn body_bytes(response: ureq::Response) -> u64 {
-    std::io::copy(&mut response.into_reader(), &mut std::io::sink()).unwrap_or(0)
-}
-
-pub fn send_counted(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<(Sent, u64)> {
-    let response = agent
-        .post(url)
-        .set("Content-Encoding", "snappy")
-        .set("Content-Type", "application/x-protobuf")
-        .set("X-Prometheus-Remote-Write-Version", "0.1.0")
-        .send_bytes(body);
-    match response {
-        Ok(response) => Ok((Sent::Accepted, body_bytes(response))),
-        Err(ureq::Error::Status(429 | 503, response)) => Ok((Sent::Busy, body_bytes(response))),
-        Err(ureq::Error::Status(code, response)) => {
-            let text = response.into_string().unwrap_or_default();
-            bail!("{url} answered {code}: {text}");
-        }
-        Err(error) => Err(error).with_context(|| format!("writing to {url}")),
-    }
-}
+pub use aqpbm_datagen::remote_write::{
+    encode, send, send_counted, send_to, write_url, Label, Sample, Sent, TimeSeries, WriteRequest,
+};
 
 pub fn busy_retry_limit() -> Duration {
     Duration::from_secs(settings().busy_retry_limit_seconds)
