@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use aqpbm_core::harness::data::{Sample as HarnessSample, SeriesLabels};
 use aqpbm_core::harness::engine::{EngineError, SampleWriter, TransferredBytes};
 use aqpbm_core::settings::{milliseconds, settings};
