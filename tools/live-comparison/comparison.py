@@ -3,12 +3,13 @@
 measured on GET /metrics, for the comparison dashboard.
 
 Each query is sent at its own interval, to both systems at the same moment and for the same
-evaluation time, DELAY_S behind now so that both have the samples. An answer is compared only when
-both systems returned one and AsapDB's came from its plan (not from the database behind it).
+evaluation time, DELAY_S behind now so that both have the samples. Latencies count only when both
+systems answered, so both are over the same queries. Answers are compared when, besides, AsapDB's
+came from its plan and not from the database behind it.
 
   comparison_requests_total{system,query,outcome}  answered, empty, refused (HTTP 4xx), failed
   comparison_answered_by_total{query,by}           AsapDB's answers: "plan" or "database"
-  comparison_latency_seconds{system,query}         histogram of the answered requests
+  comparison_latency_seconds{system,query}         histogram, when both answered
   comparison_relative_error{query,over}            |AsapDB - compared| / |compared|, latest answer:
                                                    "max" and "mean" over its values
   comparison_unmatched_series{query}               series in only one of the two latest answers
@@ -19,7 +20,7 @@ both systems returned one and AsapDB's came from its plan (not from the database
 
 Settings (environment): ASAPDB_URL, COMPARED_NAME, COMPARED_URL, and PROJECT, the Compose project
 whose services are `asapdb`, `compared` and, optionally, `database`: the one behind AsapDB, whose
-cost counts on AsapDB's side. The workload is /workload.json.
+cost counts on AsapDB's side. DELAY_S is 20 by default. The workload is /workload.json.
 """
 import bisect
 import http.client
@@ -42,7 +43,9 @@ ASAPDB, COMPARED = "AsapDB", NAMES.get(os.environ["COMPARED_NAME"], os.environ["
 URLS = {ASAPDB: os.environ["ASAPDB_URL"], COMPARED: os.environ["COMPARED_URL"]}
 # Compose service -> the system its cost belongs to
 SERVICES = {"asapdb": ASAPDB, "database": ASAPDB, "compared": COMPARED}
-DELAY_S, TIMEOUT_S, MAX_SERIES = 6, 60, 20
+# AsapDB answers for a time once its allowed lateness (15 s by default) has passed.
+DELAY_S = float(os.environ.get("DELAY_S", "20"))
+TIMEOUT_S, MAX_SERIES = 60, 20
 BUCKETS = [round(0.0005 * 1.4 ** i, 6) for i in range(35)]  # 0.5 ms to 46 s
 # The data files' sizes among each system's own metrics; a system reports only its own.
 DISK_METRICS = {
@@ -144,18 +147,18 @@ def run_query(name, query, interval, phase, span):
             thread.start()
         for thread in threads:
             thread.join()
+        both_answered = all(result[0] == "answered" for result in results.values())
         with lock:
             for system, (outcome, seconds, _, by_plan) in results.items():
                 requests[system, name, outcome] += 1
-                if outcome != "answered":
-                    continue
-                if system == ASAPDB:
-                    answered_by[name, "plan" if by_plan else "database"] += 1
-                counts = latencies[system, name]
-                counts[0][bisect.bisect_left(BUCKETS, seconds)] += 1
-                counts[1] += seconds
+                if both_answered:
+                    counts = latencies[system, name]
+                    counts[0][bisect.bisect_left(BUCKETS, seconds)] += 1
+                    counts[1] += seconds
             ours, theirs = results[ASAPDB], results[COMPARED]
-            if ours[0] == theirs[0] == "answered" and ours[3]:
+            if ours[0] == "answered":
+                answered_by[name, "plan" if ours[3] else "database"] += 1
+            if both_answered and ours[3]:
                 gauges[name] = compare(name, ours[2], theirs[2])
             else:
                 gauges.pop(name, None)
