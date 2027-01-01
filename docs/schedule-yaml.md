@@ -502,7 +502,8 @@ The run's summary has, per repeating query, how many answers arrived before that
 
 Compare systems only when they wait equally long for late samples; `scheduled-summary.md` shows each system's server flags.
 The same goes for caches of answers, above all with several users, who ask the same queries: `systems/victoriametrics.yaml` turns VictoriaMetrics' off (`-search.disableCache=true`; the adapter also sends `nocache=1`), and `systems/asapdb.yaml` leaves AsapDB's on (`query.result_cache_max_bytes`, 256 MiB).
-A request can still be sent before a slow write has finished. `answered_before_data_written` counts the answers that may lack those samples. They are left out of the errors against the truth; `reference_before_data_written` and `candidate_before_data_written` next to those errors say how many.
+A request can still be sent before a slow write has finished. `answered_before_data_written` counts the answers to requests sent while a due sample of their window was not written yet.
+In a comparison, a request whose truth is such an answer is left out of the errors: `compared` says how many requests are behind them, and `reference_before_data_written` how many are left out. An early answer of the candidate is compared like any other, because what it lacks is its error; `candidate_before_data_written` counts these.
 
 With `send-time`, data is written only as far as the last request needs. Samples after that are not written, and the run's summary counts them in `samples_not_written`.
 
