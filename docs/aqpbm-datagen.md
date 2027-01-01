@@ -330,7 +330,11 @@ other data (`src/data_description.rs`). Every part of the file is optional:
 
 - **`values`** is a `DataDistribution` (see above): `zipf`, `uniform`, `normal`,
   `pareto` or `log_normal`. A gauge's values are its draws. A counter grows by one
-  draw per sample, rounded to a whole number. Not for histograms.
+  draw per sample, rounded to a whole number. Not for histograms. A gauge declared
+  `non_positive` in `column_signs` gets the values with a minus sign: describe them
+  without one. The increases of a counter are 65,536 draws that all its series share,
+  each series in another order. So rarer values are mostly missing, and every series
+  grows by the same total over 131,072 samples.
 - **`series_skewness`** makes some series larger than others, for top-k queries:
   of `n` series, the values of number `i` are multiplied by
   `(n / i)^series_skewness`, rounded.

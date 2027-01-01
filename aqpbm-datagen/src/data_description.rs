@@ -43,7 +43,9 @@ pub struct DataDescription {
 #[serde(deny_unknown_fields)]
 pub struct MetricDescription {
     /// A gauge's values, or how much a counter grows per sample, in whole
-    /// numbers. Not for histograms.
+    /// numbers. Not for histograms. A gauge that the workload declares
+    /// `non_positive` gets these values with a minus sign, so describe them
+    /// without one.
     #[serde(default)]
     pub values: Option<DataDistribution>,
     /// Makes some series larger than others: of `n` series, the values of
