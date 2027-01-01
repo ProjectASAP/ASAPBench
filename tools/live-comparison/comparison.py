@@ -12,12 +12,15 @@ system still works on it, the request is skipped. So every request that was due 
                                                    refused (HTTP 4xx), failed (also: no whole
                                                    answer within 60 s), forwarded (in time, but
                                                    by the database behind AsapDB, not by AsapDB)
-  comparison_latency_seconds{system,query}         histogram, of the answered and the late ones
+  comparison_latency_seconds{system,query}         histogram, of the answered ones and the late
+                                                   ones, except late ones by the database behind
+                                                   AsapDB
 
   comparison_answer{system,query,series}           the newest value of at most 20 series, of the
                                                    latest answer; none after a failed request
 
-Answers are compared when both systems answered for the same time; the latest such pair:
+Answers are compared when both systems answered for the same time, or only AsapDB's was empty; the
+latest such pair:
 
   comparison_compared_total{query}                 how many pairs were compared
   comparison_relative_error{query,over}            |AsapDB - compared| / |compared|: "max" and
@@ -27,6 +30,7 @@ Answers are compared when both systems answered for the same time; the latest su
   comparison_unmatched_series{query}               series in only one of the two answers
   comparison_unmatched_points{query}               points in only one of them, of the series in both
 
+  comparison_query_info{query,text}                1, for the text of each query
   comparison_workload_info{text}                   the data and the queries of the workload, and
                                                    where AsapDB says its answers come from, in
                                                    Markdown, for the page
@@ -47,6 +51,7 @@ import json
 import math
 import multiprocessing
 import os
+import queue
 import socket
 import sys
 import threading
@@ -268,7 +273,9 @@ def record(system, name, at, interval, skipped, reply):
     for earlier in [time_ for time_, one in times.items() if time_ < at and system not in one]:
         del times[earlier]
     answers = times.setdefault(at, {})
-    answers[system] = answer if answered else None
+    # An empty answer of AsapDB lacks every series that the other system returned.
+    empty = {} if outcome == "empty" and system == ASAPDB else None
+    answers[system] = answer if answered else empty
     complete = len(answers) == 2
     comparable = complete and None not in answers.values()
     lines = compare(name, answers[ASAPDB], answers[COMPARED]) if comparable else []
@@ -351,6 +358,18 @@ def metrics(names, description="", expected=None):
         return "\n".join(lines + disk) + "\n"
 
 
+def next_reply(replies, senders):
+    """Waits for a reply. Ends the program when a sender has died, whose numbers would stand still;
+    Docker then starts it again."""
+    while True:
+        if not all(sender.is_alive() for sender in senders):
+            sys.exit("a process that sends the queries has ended")
+        try:
+            return replies.get(timeout=1)
+        except queue.Empty:
+            pass
+
+
 def start_at_zero(name):
     """Every counter of a query from 0, so that Prometheus sees the first event as an increase."""
     compared[name], unpaired[name] = 0, {}
@@ -367,9 +386,10 @@ def main():
         start_at_zero(name)
     sources = json.load(open(WORKLOAD)).get("data_workload", {}).get("sources", {})
     replies = multiprocessing.Queue()
-    for system in URLS:
-        multiprocessing.Process(target=send_all, args=(system, named_queries, replies),
-                                daemon=True).start()
+    senders = [multiprocessing.Process(target=send_all, args=(system, named_queries, replies),
+                                       daemon=True) for system in URLS]
+    for sender in senders:
+        sender.start()
     threading.Thread(target=watch, daemon=True).start()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -387,7 +407,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("", 9100), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     while True:
-        record(*replies.get())
+        record(*next_reply(replies, senders))
 
 
 if __name__ == "__main__":

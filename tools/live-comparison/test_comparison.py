@@ -143,6 +143,27 @@ class Comparison(unittest.TestCase):
                                   '{system="Prometheus",query="Q1",series="job=a"}': 1})
         self.assertEqual(len(metric(self.record("AsapDB", 3), "comparison_answer")), 1)
 
+    def test_an_empty_answer_of_asapdb_lacks_every_series_of_the_other_system(self):
+        comparison.start_at_zero("Q1")
+        self.record("AsapDB", 1, vector())
+        lines = self.record("Prometheus", 1, vector(("a", "1"), ("b", "2")))
+        errors = metric(lines, "comparison_relative_error")
+        self.assertEqual(errors, {'{query="Q1",over="max"}': 1, '{query="Q1",over="mean"}': 1})
+        self.assertEqual(metric(lines, "comparison_answer").keys(),
+                         {f'{{system="Prometheus",query="Q1",series="job={job}"}}' for job in "ab"})
+        self.record("AsapDB", 2, vector(("a", "1")))
+        lines = self.record("Prometheus", 2, vector())  # nothing to compare with
+        self.assertEqual(metric(lines, "comparison_relative_error"), {})
+
+    def test_the_program_ends_when_a_sender_has_died(self):
+        replies, alive = queue.Queue(), mock.Mock(is_alive=lambda: True)
+        replies.put("reply")
+        self.assertEqual(comparison.next_reply(replies, [alive, alive]), "reply")
+        replies.put("reply of the other sender")
+        with self.assertRaises(SystemExit) as end:
+            comparison.next_reply(replies, [alive, mock.Mock(is_alive=lambda: False)])
+        self.assertNotIn(end.exception.code, (0, None))
+
     def test_an_answer_of_the_database_behind_asapdb_can_be_late_too(self):
         comparison.start_at_zero("Q1")
         self.record("AsapDB", 1, vector(("a", "1")), outcome="forwarded")
