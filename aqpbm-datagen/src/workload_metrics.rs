@@ -10,6 +10,7 @@
 //! file send the same samples, and a counter goes on after a restart.
 
 use std::collections::{BTreeMap, HashSet};
+use std::f64::consts::TAU;
 
 use serde::Deserialize;
 
@@ -43,7 +44,7 @@ const DEFAULT_BUCKET_BOUNDS: [f64; 11] = [
 ];
 
 /// How long a gauge takes to rise and fall once.
-const GAUGE_WAVE_MS: u64 = 600_000;
+const GAUGE_WAVE_MS: i64 = 600_000;
 
 /// The label added when the declared labels allow too few series; with a number
 /// (`instance_2`) when it is declared itself.
@@ -457,15 +458,14 @@ impl Labels {
         sets
     }
 
-    /// The labels of the label set `set`, a value index per group, each with
-    /// the index of its value.
-    fn value_indexes(&self, set: &[u64]) -> Vec<(&str, u64)> {
-        let mut labels = Vec::new();
-        for (group, &combination) in self.groups.iter().zip(set) {
-            let values = dependent_values(combination, group);
-            labels.extend(group.iter().map(|(label, _)| label.as_str()).zip(values));
-        }
-        labels
+    /// The labels of the label set `set`, a value index per group. Each has the
+    /// index of its value, 5 for `job_5`.
+    fn value_indexes<'a>(&'a self, set: &'a [u64]) -> impl Iterator<Item = (&'a str, u64)> {
+        let groups = self.groups.iter().zip(set);
+        groups.flat_map(|(group, &combination)| {
+            let labels = group.iter().map(|(label, _)| label.as_str());
+            labels.zip(dependent_values(combination, group))
+        })
     }
 }
 
@@ -491,27 +491,44 @@ fn dependent_values(combination: u64, group: &[(String, u64)]) -> Vec<u64> {
     values
 }
 
-/// Where in its range a gauge is at `timestamp_ms`, from 0 to 1. Three quarters
-/// are the mean over its labels, where every value of a label has its own level
-/// with a slow wave around it, so that groups by any label differ. One quarter is
-/// `noise`, from 0 to 1. Without labels there is only the noise.
-fn gauge_position(seed: u64, labels: &[(&str, u64)], timestamp_ms: i64, noise: f64) -> f64 {
-    if labels.is_empty() {
-        return noise;
+/// Where in its range, from 0 to 1, the labels of a gauge's series put it. Every
+/// value of a label has its own level with a slow wave around it, so that groups
+/// by any label differ; a series is at the mean of its labels' values.
+struct GaugeLevel {
+    mean: f64,
+    /// The waves all have the same length, so their sum is one wave.
+    sine: f64,
+    cosine: f64,
+}
+
+impl GaugeLevel {
+    /// `None` without labels.
+    fn of(seed: u64, labels: Vec<(&str, u64)>) -> Option<Self> {
+        if labels.is_empty() {
+            return None;
+        }
+        let fraction = |hash: u64| hash as f64 / u64::MAX as f64;
+        let (mut mean, mut sine, mut cosine) = (0.0, 0.0, 0.0);
+        let share = 1.0 / labels.len() as f64;
+        for (label, value) in labels {
+            let label_seed = name_seed(seed, label);
+            // Steps of the golden ratio keep the levels of a label's values apart,
+            // however many there are; hashes could put two next to each other.
+            let steps = value as f64 * 0.618_033_988_749_895;
+            let level = (fraction(label_seed) + steps).fract();
+            let phase = TAU * fraction(splitmix64(label_seed ^ value));
+            mean += share * (0.75 * level + 0.125);
+            sine += share * 0.125 * phase.cos();
+            cosine += share * 0.125 * phase.sin();
+        }
+        Some(Self { mean, sine, cosine })
     }
-    let fraction = |hash: u64| hash as f64 / u64::MAX as f64;
-    let wave = timestamp_ms.rem_euclid(GAUGE_WAVE_MS as i64) as f64 / GAUGE_WAVE_MS as f64;
-    let of_label = |&(label, value): &(&str, u64)| {
-        let label_seed = name_seed(seed, label);
-        // Steps of the golden ratio keep the levels of a label's values apart,
-        // however many there are; hashes could put two next to each other.
-        let steps = value as f64 * 0.618_033_988_749_895;
-        let level = (fraction(label_seed) + steps).fract();
-        let phase = fraction(splitmix64(label_seed ^ value));
-        0.75 * level + 0.125 * (1.0 + (std::f64::consts::TAU * (wave + phase)).sin())
-    };
-    let mean = labels.iter().map(of_label).sum::<f64>() / labels.len() as f64;
-    0.75 * mean + 0.25 * noise
+
+    fn at(&self, timestamp_ms: i64) -> f64 {
+        let wave = timestamp_ms.rem_euclid(GAUGE_WAVE_MS) as f64 / GAUGE_WAVE_MS as f64;
+        let (sine, cosine) = (TAU * wave).sin_cos();
+        self.mean + self.sine * sine + self.cosine * cosine
+    }
 }
 
 /// The value at `position`, 0 to 1, of the range from `lowest` to `highest`: on a
@@ -560,7 +577,8 @@ pub struct WorkloadMetric {
     label_sets: Vec<Vec<u64>>,
     /// Gauges: noise from 0 to 1. Else the events so far.
     values: ValuesByTime,
-    seed: u64,
+    /// Gauges: of each label set.
+    gauge_levels: Vec<Option<GaugeLevel>>,
     kind: Kind,
     /// Histograms: the share of the events that is counted, so that the
     /// values stay in the declared range. 1 when none is declared.
@@ -604,13 +622,21 @@ impl WorkloadMetric {
             // same label sets, so queries can join them.
             seed: 0,
         };
+        let label_sets = labels.covering(description.label_sets()?);
+        let gauge_levels = match &kind {
+            Kind::Gauge { .. } => label_sets
+                .iter()
+                .map(|set| GaugeLevel::of(seed, labels.value_indexes(set).collect()))
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(Self {
             name: name.to_owned(),
             sample_interval_ms,
-            label_sets: labels.covering(description.label_sets()?),
+            label_sets,
             values: description.values_by_time()?,
             labels: labels.clone(),
-            seed,
+            gauge_levels,
             kind,
             share_of_events: 1.0,
             most_events: COUNTER_LIFETIME_MS / sample_interval_ms as f64
@@ -638,8 +664,7 @@ impl WorkloadMetric {
     pub fn series(&self, index: usize, timestamp_ms: i64) -> Vec<(Vec<(String, String)>, f64)> {
         let value_indexes = self.labels.value_indexes(&self.label_sets[index]);
         let mut labels: Vec<(String, String)> = value_indexes
-            .iter()
-            .map(|(label, value)| (label.to_string(), format!("{label}_{value}")))
+            .map(|(label, value)| (label.to_owned(), format!("{label}_{value}")))
             .collect();
         labels.push(("__name__".to_owned(), self.name.clone()));
         let value = self.values.value(index as u64, timestamp_ms);
@@ -649,7 +674,10 @@ impl WorkloadMetric {
         let mean_duration_s = SHORTEST_MEAN_DURATION_S * (index as u64 * 3 % 10 + 1) as f64;
         let value = match &self.kind {
             Kind::Gauge { sign, range } => {
-                let position = gauge_position(self.seed, &value_indexes, timestamp_ms, value);
+                let position = match &self.gauge_levels[index] {
+                    Some(level) => 0.75 * level.at(timestamp_ms) + 0.25 * value,
+                    None => value,
+                };
                 value_in_range(*range, position) * sign
             }
             Kind::Counter { range: None } => events,
