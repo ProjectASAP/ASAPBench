@@ -2,7 +2,6 @@
 //! Remote Write URL, in real time, until SIGTERM or SIGINT.
 
 use std::collections::VecDeque;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -64,12 +63,11 @@ fn main() -> Result<()> {
     exit_on_stop_signals();
     let args = Args::parse();
     if let Some(file) = &args.backfill_done_file {
-        match std::fs::remove_file(file) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                return Err(error).with_context(|| format!("removing {}", file.display()))
-            }
-            _ => {}
-        }
+        // Created too, so that a path that cannot be written fails now and not
+        // after the backfill.
+        std::fs::write(file, "")
+            .and_then(|()| std::fs::remove_file(file))
+            .with_context(|| format!("creating and removing {}", file.display()))?;
     }
     let text = std::fs::read_to_string(&args.workload)
         .with_context(|| format!("reading {}", args.workload.display()))?;

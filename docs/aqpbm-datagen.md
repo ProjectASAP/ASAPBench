@@ -312,7 +312,10 @@ backfill done in 2.3 s: 1324000 samples up to Unix time 1798803122 s, 0 of them 
   samples.
 - **In the order of time,** over all metrics, one request at a time. AsapDB may drop a
   sample that is older than the newest one of any metric.
-- **Two senders need no common start time.** They begin that many seconds before their
+- **Only one sender may backfill an AsapDB.** AsapDB drops samples that are older than
+  the newest one it has from any sender, and answers as if it had taken them. A second
+  sender with other series would lose most of its backfill and still report 0 refused.
+- **Two senders for two servers need no common start time.** They begin that many seconds before their
   own start, so the one that starts later also begins later. At the times that both
   send, the values are the same, those of counters too. So once both have finished,
   both servers have the same samples for every window that is not longer than the
@@ -320,7 +323,8 @@ backfill done in 2.3 s: 1324000 samples up to Unix time 1798803122 s, 0 of them 
   window in which its data begins, and counts its samples as `dropped_late`.
 - **To wait for the end of it,** give `--backfill-done-file /tmp/backfill-done`. The
   sender creates this empty file when the server has answered the whole backfill, at
-  once without one, and removes a file left from an earlier run when it starts. In
+  once without one, and removes a file left from an earlier run when it starts. It ends
+  at once when it cannot write there. In
   Docker Compose, another service can then wait with `condition: service_healthy`:
 
   ```yaml
@@ -332,11 +336,23 @@ backfill done in 2.3 s: 1324000 samples up to Unix time 1798803122 s, 0 of them 
 - **A server that does not answer, or answers 429 or 5xx,** gets the same request again
   until it takes it. The sender reports a server that has refused everything for 5
   seconds, and every 10 seconds how far the backfill is behind.
-- **A server that answers 400** will never take the request. Prometheus does so for
-  samples older than those it has, as after a restart of the sender. These samples are
-  left out, the last line says how many, and the sender goes on. So a restart fills the
-  time in which the sender did not run. VictoriaMetrics keeps the samples that it gets a
-  second time.
+- **A server that answers 400** will never take all of the request. These samples count
+  as refused in the last line, and the sender goes on. The sender knows only what the
+  server answers, not what it drops without saying so.
+
+**After a restart of the sender,** the backfill should fill the time in which it did not
+run. What it does depends on the server:
+
+- **Prometheus** answers 400 for the samples that it has, and takes the missing ones.
+  This needs an unchanged workload file: a new series that shares a request with series
+  that Prometheus has loses its backfill.
+- **AsapDB** without allowed lateness drops samples of windows that it has finished, and
+  answers as if it had taken them. So answers over the time of the restart can miss
+  samples: after a pause of 3 seconds, `count_over_time` over 1 minute gave 58 instead
+  of 60.
+- **VictoriaMetrics** stores the samples that it gets a second time. This doubles
+  `count_over_time` and `sum_over_time`, but not rates, averages and quantiles. Start
+  it with `-dedup.minScrapeInterval=1ms` to avoid that.
 
 ## Bursts
 
