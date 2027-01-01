@@ -101,7 +101,7 @@ asapbench system-bench install systems/asapdb.yaml
 asapbench system-bench run comparisons/asapdb-victoriametrics-dashboard.yaml
 ```
 
-What to expect: per system, each request's answer and latency and the server's CPU and memory (`results/victoriametrics/`, and for AsapDB `results/asapquery-backend/`, the name of its adapter), and AsapDB's answers compared with VictoriaMetrics' (`scheduled-comparisons/`). `dashboard` has 4 queries over windows of up to 5 minutes, `many-panel-dashboard` 11 over windows of up to 1 hour. Both write 2,000 samples per second for 2,000 series and run 10 times faster than real time.
+What to expect: per system, each request's answer and latency and the server's CPU and memory (`results/victoriametrics/`, and for AsapDB `results/asapquery-backend/`, the name of its adapter), and every answer compared with the truth (`scheduled-comparisons/`). The truth is a third run, VictoriaMetrics with PromQL's `rate` and `increase` (`victoriametrics/promql-rates`), which AsapDB follows: VictoriaMetrics' own do not extrapolate to the edges of the window. `dashboard` has 4 queries over windows of up to 5 minutes, `many-panel-dashboard` 11 over windows of up to 1 hour. Both write 2,000 samples per second for 2,000 series and run 10 times faster than real time.
 
 Both systems wait equally long for late samples here: 0 s, because the generated data arrives in order.
 
