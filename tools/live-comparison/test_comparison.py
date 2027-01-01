@@ -30,19 +30,21 @@ def series(job, value):
 
 
 URL = serve({"up": (200, "plan", [series("a", "1.1"), series("b", "2")]),
-             "gone": (422, "refused", []), "none": (200, "forwarded", [])})
+             "gone": (422, "refused", []), "none": (200, "plan", []),
+             "other": (200, "forwarded", [series("a", "1")])})
 os.environ |= {"ASAPDB_URL": URL, "COMPARED_URL": URL, "COMPARED_NAME": "Prometheus", "PROJECT": "p"}
 import comparison  # noqa: E402  (reads its settings when imported)
 
 
 class Comparison(unittest.TestCase):
     def test_a_request_is_classified_by_its_answer(self):
-        outcome, seconds, answer, by_plan = comparison.ask("AsapDB", "up", 0, None)
-        self.assertEqual((outcome, answer, by_plan),
-                         ("answered", {"job=a": {0.0: 1.1}, "job=b": {0.0: 2.0}}, True))
+        outcome, seconds, answer = comparison.ask("AsapDB", "up", 0, None)
+        self.assertEqual((outcome, answer),
+                         ("answered", {"job=a": {0.0: 1.1}, "job=b": {0.0: 2.0}}))
         self.assertGreater(seconds, 0)
         self.assertEqual(comparison.ask("AsapDB", "gone", 0, None)[0], "refused")
         self.assertEqual(comparison.ask("AsapDB", "none", 0, None)[0], "empty")
+        self.assertEqual(comparison.ask("AsapDB", "other", 0, None)[0], "forwarded")
 
     def test_errors_are_relative_to_the_compared_system(self):
         lines = comparison.compare("Q1", {"job=a": {0: 1.1}, "job=b": {0: 2.0}},
@@ -52,10 +54,6 @@ class Comparison(unittest.TestCase):
         self.assertAlmostEqual(errors["max"], 0.1)
         self.assertAlmostEqual(errors["mean"], 0.05)
         self.assertIn('comparison_unmatched_series{query="Q1"} 1', lines)
-
-    def test_metrics_are_read_from_the_published_port(self):
-        ports = [{"PrivatePort": 8428}, {"PrivatePort": 9090, "PublicPort": 9091}]
-        self.assertEqual(comparison.published_port(ports), 9090)
 
     def test_a_wrong_answer_to_zero_has_no_bound(self):
         self.assertEqual(comparison.relative_error(0.0, 0.0), 0)

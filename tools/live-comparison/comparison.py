@@ -3,12 +3,12 @@
 measured on GET /metrics, for the comparison dashboard.
 
 Each query is sent at its own interval, to both systems at the same moment and for the same
-evaluation time, DELAY_S behind now so that both have the samples. Latencies count only when both
-systems answered, so both are over the same queries. Answers are compared when, besides, AsapDB's
-came from its plan and not from the database behind it.
+evaluation time, DELAY_S behind now so that both have the samples. An answer that AsapDB forwarded
+from the database behind it is not AsapDB's. Latencies count, and answers are compared, only when
+both systems answered, so both are over the same queries.
 
-  comparison_requests_total{system,query,outcome}  answered, empty, refused (HTTP 4xx), failed
-  comparison_answered_by_total{query,by}           AsapDB's answers: "plan" or "database"
+  comparison_requests_total{system,query,outcome}  answered, empty, refused (HTTP 4xx), failed,
+                                                   forwarded (answered by the database behind AsapDB)
   comparison_latency_seconds{system,query}         histogram, when both answered
   comparison_relative_error{query,over}            |AsapDB - compared| / |compared|, latest answer:
                                                    "max" and "mean" over its values
@@ -16,7 +16,7 @@ came from its plan and not from the database behind it.
   comparison_answer{system,query,series}           the latest answer, at most 20 series
   comparison_cpu_seconds_total{system,service}, comparison_memory_bytes{system,service}
                                                    of the containers, from Docker
-  comparison_disk_bytes{system,service}            the data files, as each system reports them
+  comparison_disk_bytes{system,service}            of the containers' volumes, from Docker
 
 Settings (environment): ASAPDB_URL, COMPARED_NAME, COMPARED_URL, and PROJECT, the Compose project
 whose services are `asapdb`, `compared` and, optionally, `database`: the one behind AsapDB, whose
@@ -28,7 +28,6 @@ import http.server
 import json
 import math
 import os
-import re
 import socket
 import sys
 import threading
@@ -47,14 +46,9 @@ SERVICES = {"asapdb": ASAPDB, "database": ASAPDB, "compared": COMPARED}
 DELAY_S = float(os.environ.get("DELAY_S", "20"))
 TIMEOUT_S, MAX_SERIES = 60, 20
 BUCKETS = [round(0.0005 * 1.4 ** i, 6) for i in range(35)]  # 0.5 ms to 46 s
-# The data files' sizes among each system's own metrics; a system reports only its own.
-DISK_METRICS = {
-    "asap_view_file_bytes", "vm_data_size_bytes", "prometheus_tsdb_storage_blocks_bytes",
-    "prometheus_tsdb_wal_storage_size_bytes", "prometheus_tsdb_head_chunks_storage_size_bytes",
-}
 
 lock = threading.Lock()
-requests, answered_by = defaultdict(int), defaultdict(int)
+requests = defaultdict(int)
 latencies = defaultdict(lambda: [[0] * (len(BUCKETS) + 1), 0.0])  # counts per bucket, sum
 gauges = {}  # query -> its lines of the latest comparison
 costs = []
@@ -79,7 +73,7 @@ def queries():
 
 
 def ask(system, query, at, span):
-    """One request: (outcome, seconds, {series: {time: value}}, answered by the plan)."""
+    """One request: (outcome, seconds, {series: {time: value}})."""
     path, params = "query", {"query": query, "time": at}
     if span:
         path = "query_range"
@@ -90,11 +84,11 @@ def ask(system, query, at, span):
     try:
         with urllib.request.urlopen(url, timeout=TIMEOUT_S) as response:
             body = response.read()
-            by_plan = response.headers.get("x-asap-execution") == "plan"
+            forwarded = response.headers.get("x-asap-execution") == "forwarded"
     except urllib.error.HTTPError as error:
-        return ("refused" if error.code < 500 else "failed"), None, {}, False
+        return ("refused" if error.code < 500 else "failed"), None, {}
     except OSError:
-        return "failed", None, {}, False
+        return "failed", None, {}
     seconds = time.perf_counter() - started
     data = json.loads(body)["data"]
     if data["resultType"] == "scalar":
@@ -104,7 +98,8 @@ def ask(system, query, at, span):
         labels = ", ".join(f"{k}={v}" for k, v in sorted(series["metric"].items()) if v)
         points = series.get("values") or [series["value"]]
         answer[labels or "(no labels)"] = {float(t): float(v) for t, v in points}
-    return ("answered" if answer else "empty"), seconds, answer, by_plan
+    outcome = "forwarded" if forwarded else "answered" if answer else "empty"
+    return outcome, seconds, answer
 
 
 def relative_error(ours, theirs):
@@ -149,17 +144,14 @@ def run_query(name, query, interval, phase, span):
             thread.join()
         both_answered = all(result[0] == "answered" for result in results.values())
         with lock:
-            for system, (outcome, seconds, _, by_plan) in results.items():
+            for system, (outcome, seconds, _) in results.items():
                 requests[system, name, outcome] += 1
                 if both_answered:
                     counts = latencies[system, name]
                     counts[0][bisect.bisect_left(BUCKETS, seconds)] += 1
                     counts[1] += seconds
-            ours, theirs = results[ASAPDB], results[COMPARED]
-            if ours[0] == "answered":
-                answered_by[name, "plan" if ours[3] else "database"] += 1
-            if both_answered and ours[3]:
-                gauges[name] = compare(name, ours[2], theirs[2])
+            if both_answered:
+                gauges[name] = compare(name, results[ASAPDB][2], results[COMPARED][2])
             else:
                 gauges.pop(name, None)
 
@@ -181,13 +173,8 @@ def docker(path):
     return json.loads(body)
 
 
-def published_port(ports):
-    """The container's own port that Compose publishes; its image may expose others."""
-    return next(port["PrivatePort"] for port in ports if "PublicPort" in port)
-
-
-def service_costs(service, system):
-    """The lines of one service's CPU time, memory and data files; none when it does not run."""
+def service_costs(service, system, volume_bytes):
+    """The lines of one service's CPU time, memory and volumes; none when it does not run."""
     labels = f'{{system="{system}",service="{service}"}}'
     filters = json.dumps({"label": [f"com.docker.compose.project={os.environ['PROJECT']}",
                                     f"com.docker.compose.service={service}"]})
@@ -201,13 +188,9 @@ def service_costs(service, system):
         cpu_s = stats["cpu_stats"]["cpu_usage"]["total_usage"] / 1e9
         lines += [f"comparison_cpu_seconds_total{labels} {cpu_s}",
                   f"comparison_memory_bytes{labels} {memory['usage'] - cache}"]
-        port = published_port(container["Ports"])
-        with urllib.request.urlopen(f"http://{service}:{port}/metrics", timeout=5) as response:
-            text = response.read().decode()
-        sizes = [float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
-                 if re.split(r"[{ ]", line, maxsplit=1)[0] in DISK_METRICS]
-        if sizes:
-            lines.append(f"comparison_disk_bytes{labels} {sum(sizes)}")
+        disk = sum(volume_bytes[mount["Name"]] for mount in container["Mounts"]
+                   if mount["Type"] == "volume")
+        lines.append(f"comparison_disk_bytes{labels} {disk}")
     return lines
 
 
@@ -215,11 +198,13 @@ def watch_costs():
     global costs
     while True:
         lines = []
-        for service, system in SERVICES.items():
-            try:
-                lines += service_costs(service, system)
-            except (OSError, LookupError, StopIteration, http.client.HTTPException) as error:
-                print(f"no cost of {service}: {error!r}", file=sys.stderr)
+        try:
+            volumes = docker("/system/df?type=volume")["Volumes"]
+            volume_bytes = {volume["Name"]: volume["UsageData"]["Size"] for volume in volumes}
+            for service, system in SERVICES.items():
+                lines += service_costs(service, system, volume_bytes)
+        except (OSError, LookupError, http.client.HTTPException) as error:
+            print(f"costs not read: {error!r}", file=sys.stderr)
         costs = lines
         time.sleep(5)
 
@@ -238,8 +223,6 @@ def metrics(names):
                  for name, text in names]
         lines += [f'comparison_requests_total{{system="{s}",query="{q}",outcome="{o}"}} {n}'
                   for (s, q, o), n in requests.items()]
-        lines += [f'comparison_answered_by_total{{query="{q}",by="{by}"}} {n}'
-                  for (q, by), n in answered_by.items()]
         for (system, query), (counts, total) in latencies.items():
             labels, seen = f'system="{system}",query="{query}"', 0
             for bound, count in zip([*map(str, BUCKETS), "+Inf"], counts):
