@@ -239,6 +239,9 @@ pub struct ScheduledSummary {
     /// One SVG per server component, in a run with flame graphs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flame_graph_files: Vec<String>,
+    /// The components without one, and why: the run's numbers stand without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flame_graph_errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_and_memory_over_time: Option<CpuAndMemoryOverTime>,
 }
@@ -1287,9 +1290,16 @@ pub fn run_scheduled(
         }
         Ok(())
     })();
-    let flame_graph_files = profiler
-        .map_or(Ok(Vec::new()), CpuProfiler::finish)
-        .map_err(setup)?;
+    let (mut flame_graph_files, mut flame_graph_errors) = (Vec::new(), Vec::new());
+    for graph in profiler.map(CpuProfiler::finish).unwrap_or_default() {
+        match graph {
+            Ok(file) => flame_graph_files.push(file),
+            Err(error) => {
+                eprintln!("no flame graph of {error}");
+                flame_graph_errors.push(error);
+            }
+        }
+    }
     let stopped = ran.as_ref().err().map(|error| Stopped {
         written_through_ms: writer.written_through_ms,
         error: error.to_string(),
@@ -1430,6 +1440,7 @@ pub fn run_scheduled(
         writes_file,
         server_cpu_by_second_file,
         flame_graph_files,
+        flame_graph_errors,
         cpu_and_memory_over_time,
     };
     let path = out_directory.join(format!("{base_name}.scheduled.json"));
