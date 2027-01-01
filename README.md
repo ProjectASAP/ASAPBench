@@ -103,7 +103,14 @@ asapbench system-bench run comparisons/asapdb-victoriametrics-dashboard.yaml
 
 What to expect: per system, each request's answer and latency and the server's CPU and memory (`results/victoriametrics/`, and for AsapDB `results/asapquery-backend/`, the name of its adapter), and AsapDB's answers compared with VictoriaMetrics' (`scheduled-comparisons/`). `dashboard` has 4 queries over windows of up to 5 minutes, `many-panel-dashboard` 11 over windows of up to 1 hour. Both write 2,000 samples per second for 2,000 series and run 10 times faster than real time.
 
-Neither system waits for late samples here. After each write, the benchmark makes the samples visible: it flushes VictoriaMetrics (`/internal/force_flush`) and tells AsapDB that the data is complete up to that time (`POST /api/v1/precompute/watermark`). Ordinary senders do not do that: without the signal, AsapDB waits 15 s for late samples by default, so it would refuse these queries, which end 6 s before they are sent. The latencies and refusals of this comparison are therefore those of complete data, not of a live deployment with default settings.
+Both systems wait equally long for late samples here: 0 s, because the generated data arrives in order.
+
+| System | Setting, in its file under `systems/` | Here | Its default |
+|---|---|---|---|
+| VictoriaMetrics | `-search.latencyOffset`: hides the newest samples | 0 s | 30 s |
+| AsapDB | `ingest.allowed_lateness_ms`: waits before it computes a window | 0 s | 15 s |
+
+AsapDB gets no signal that the data is complete, as it would not from ordinary senders. VictoriaMetrics is flushed after each write (`/internal/force_flush`), or its newest samples could be missing from the answers. For data that arrives late, raise both settings by the same amount, and `query_data_age_ms` in the schedule with them.
 
 For another load, change these together:
 

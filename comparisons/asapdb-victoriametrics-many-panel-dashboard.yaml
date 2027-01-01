@@ -9,6 +9,9 @@ speed: 10
 schedule:
   written_through: send-time
   senders: 8
+  # The data before the first request is written at once. Not longer: AsapDB takes a second without samples for the end
+  # of the data so far, and would refuse the next ones as late.
+  pause_after_first_write_ms: 1000
 arms:
   - system: systems/victoriametrics.yaml
     arm: single-node

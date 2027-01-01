@@ -100,21 +100,23 @@ fn the_backend_starts_with_the_data_start_it_is_given_and_without_one_the_flag_i
             .find(|(name, _)| name == "ASAPBENCH_SERVER_FLAGS")
             .map(|(_, value)| value)
     };
-    for (file, flag) in [
+    for (file, other_flags, all_flags) in [
         (
             "systems/asapquery-backend.yaml",
+            "",
             "--stream-start-ms=1767225600000",
         ),
         (
             "systems/asapdb.yaml",
-            "--set=ingest.first_sample_timestamp_ms=1767225600000",
+            "--set=ingest.allowed_lateness_ms=0",
+            "--set=ingest.first_sample_timestamp_ms=1767225600000\n--set=ingest.allowed_lateness_ms=0",
         ),
     ] {
         let mut system = StartedSystem::read(&repository().join(file)).unwrap();
         assert!(system.file.takes_data_start(), "{file}");
-        assert_eq!(flags(&system).as_deref(), Some(""), "{file}");
+        assert_eq!(flags(&system).as_deref(), Some(other_flags), "{file}");
         system.data_start_ms = Some(1_767_225_600_000);
-        assert_eq!(flags(&system).as_deref(), Some(flag), "{file}");
+        assert_eq!(flags(&system).as_deref(), Some(all_flags), "{file}");
     }
     let victoriametrics =
         StartedSystem::read(&repository().join("systems/victoriametrics.yaml")).unwrap();
