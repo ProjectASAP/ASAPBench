@@ -316,7 +316,9 @@ backfill done in 2.3 s: 1324000 samples up to Unix time 1798803122 s, 0 of them 
 - **No gap and no duplicate.** The samples that become due during the backfill are part
   of it, and real time goes on with the next ones. The default, 0, sends no past
   samples.
-- **In the order of time,** over all metrics, one request at a time. AsapDB may drop a
+- **In the order of time,** over all metrics. Up to four requests are sent at the same
+  time, and all samples of one time are answered before the next ones are sent. AsapDB
+  may drop a
   sample that is older than the newest one of any metric.
 - **Only one sender may backfill an AsapDB.** AsapDB drops samples that are older than
   the newest one it has from any sender, and answers as if it had taken them. A second
