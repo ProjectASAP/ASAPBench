@@ -93,9 +93,6 @@ fn the_backend_starts_with_the_plan_file_it_is_given_and_without_one_the_setting
 
 #[test]
 fn the_backend_starts_with_the_data_start_it_is_given_and_without_one_the_flag_is_left_out() {
-    let path = repository().join("systems/asapquery-backend.yaml");
-    let mut system = StartedSystem::read(&path).unwrap();
-    assert!(system.file.takes_data_start());
     let flags = |system: &StartedSystem| {
         system
             .environment()
@@ -103,12 +100,24 @@ fn the_backend_starts_with_the_data_start_it_is_given_and_without_one_the_flag_i
             .find(|(name, _)| name == "ASAPBENCH_SERVER_FLAGS")
             .map(|(_, value)| value)
     };
-    assert_eq!(flags(&system).as_deref(), Some(""));
-    system.data_start_ms = Some(1_767_225_600_000);
-    assert_eq!(
-        flags(&system).as_deref(),
-        Some("--stream-start-ms=1767225600000")
-    );
+    for (file, other_flags, all_flags) in [
+        (
+            "systems/asapquery-backend.yaml",
+            "",
+            "--stream-start-ms=1767225600000",
+        ),
+        (
+            "systems/asapdb.yaml",
+            "--set=ingest.allowed_lateness_ms=0",
+            "--set=ingest.first_sample_timestamp_ms=1767225600000\n--set=ingest.allowed_lateness_ms=0",
+        ),
+    ] {
+        let mut system = StartedSystem::read(&repository().join(file)).unwrap();
+        assert!(system.file.takes_data_start(), "{file}");
+        assert_eq!(flags(&system).as_deref(), Some(other_flags), "{file}");
+        system.data_start_ms = Some(1_767_225_600_000);
+        assert_eq!(flags(&system).as_deref(), Some(all_flags), "{file}");
+    }
     let victoriametrics =
         StartedSystem::read(&repository().join("systems/victoriametrics.yaml")).unwrap();
     assert!(!victoriametrics.file.takes_data_start());
@@ -261,5 +270,213 @@ fn a_clickhouse_state_directory_the_benchmark_did_not_make_is_never_wiped() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(state.join("keep").exists());
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Runs the backend recipe's `up` with a `docker` that only records the arguments of `docker run` and then fails.
+/// Returns those arguments (none when the recipe refused before) and what the recipe wrote to stderr.
+fn backend_run_arguments(
+    directory: &Path,
+    server_program: &str,
+    settings: &[(&'static str, &str)],
+) -> (Option<Vec<String>>, String) {
+    let _ = std::fs::remove_dir_all(directory);
+    let (source, release, programs) = (
+        directory.join("install/source"),
+        directory.join("install/target/release"),
+        directory.join("bin"),
+    );
+    for new in [&source, &release, &programs] {
+        std::fs::create_dir_all(new).unwrap();
+    }
+    let bash = |script: &str| {
+        let output = Command::new("bash")
+            .args(["-euc", script])
+            .current_dir(directory)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    let server = server_program.split(' ').next().unwrap();
+    let commit = bash(&format!(
+        "git init -q install/source
+        git -C install/source -c user.name=a -c user.email=a@b commit -q --allow-empty -m a
+        commit=$(git -C install/source rev-parse HEAD)
+        echo \"commit $commit\" > install/build.txt
+        for program in planner {server}; do
+          echo \"$program\" > install/target/release/$program
+          chmod +x install/target/release/$program
+          echo \"${{program}}_sha256 $(sha256sum install/target/release/$program | cut -d' ' -f1)\" >> install/build.txt
+        done
+        echo '{{}}' > w.plan.json
+        printf '%s\\n' '#!/bin/sh' '[ \"$1\" = run ] || exit 0' 'printf \"%s\\n\" \"$@\" > {0}/run.txt' 'exit 1' > bin/docker
+        chmod +x bin/docker
+        echo $commit",
+        directory.display()
+    ));
+    let path = format!(
+        "{}:{}",
+        programs.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let state = directory.join("state");
+    let mut environment: Vec<(&str, String)> = vec![
+        ("PATH", path),
+        ("ASAPBENCH_SYSTEM_NAME", "backend".into()),
+        ("ASAPBENCH_LISTEN_ADDRESS", "127.0.0.1".into()),
+        ("ASAPBENCH_PORT_HTTP", "18089".into()),
+        ("ASAPBENCH_STATE_DIRECTORY", state.display().to_string()),
+        (
+            "ASAPBENCH_STATE_DIRECTORY_MARKER",
+            ".asapbench-state-directory".into(),
+        ),
+        (
+            "ASAPBENCH_DEPLOYMENT_RECORD",
+            state.join("deployment.json").display().to_string(),
+        ),
+        (
+            "ASAPBENCH_INSTALL_DIRECTORY",
+            directory.join("install").display().to_string(),
+        ),
+        ("ASAPBENCH_VERSION_REPOSITORY", "unused".into()),
+        ("ASAPBENCH_VERSION_COMMIT", commit),
+        ("ASAPBENCH_VERSION_BASE_IMAGE", "image@sha256:1".into()),
+        (
+            "ASAPBENCH_SETTING_PLAN_FILE",
+            directory.join("w.plan.json").display().to_string(),
+        ),
+        ("ASAPBENCH_SETTING_PLANNER_COMMAND", "planner plan".into()),
+        ("ASAPBENCH_SETTING_SERVER_PROGRAM", server_program.into()),
+    ];
+    environment.extend(
+        settings
+            .iter()
+            .map(|(name, value)| (*name, value.to_string())),
+    );
+    let output = run_verb("asapquery-backend.sh", "up", &environment);
+    assert!(!output.status.success());
+    let arguments = std::fs::read_to_string(directory.join("run.txt"))
+        .ok()
+        .map(|text| text.lines().map(str::to_string).collect());
+    (
+        arguments,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+const NO_FORWARD: &str = "ASAPBENCH_SETTING_NO_FORWARD";
+const PROMETHEUS_URL: &str = "ASAPBENCH_SETTING_PROMETHEUS_URL";
+const RAW_STORE_URL: &str = "ASAPBENCH_SETTING_RAW_STORE_URL";
+const SERVER_FLAGS: &str = "ASAPBENCH_SERVER_FLAGS";
+
+#[test]
+fn both_forms_of_the_backends_server_get_where_queries_are_forwarded_to() {
+    let directory = scratch("backend-arguments");
+    let address = ["--plan", "/plan.json", "--listen", "127.0.0.1:18089"];
+    let none: &[(&'static str, &str)] = &[];
+    let prometheus: &[_] = &[(NO_FORWARD, "false"), (PROMETHEUS_URL, "http://p")];
+    let raw_store: &[_] = &[(NO_FORWARD, "false"), (RAW_STORE_URL, "http://r")];
+    let existing = |kind: &str, url: &str, through: &str| {
+        format!("existing_database={{type: {kind}, url: \"{url}\", ingest_through: {through}}}")
+    };
+    let to_prometheus = existing("prometheus", "http://p", "existing_database");
+    let to_raw_store = existing("victoriametrics", "http://r", "asapdb");
+    for (program, settings, expected) in [
+        (
+            "data_plane",
+            none,
+            vec!["--view-dir", "/views", "--no-forward"],
+        ),
+        (
+            "data_plane",
+            prometheus,
+            vec!["--view-dir", "/views", "--prometheus-url", "http://p"],
+        ),
+        (
+            "data_plane",
+            raw_store,
+            vec!["--view-dir", "/views", "--raw-store-url", "http://r"],
+        ),
+        ("asapdb serve", none, vec!["serve", "--data-dir", "/views"]),
+        (
+            "asapdb serve",
+            prometheus,
+            vec!["serve", "--data-dir", "/views", "--set", &to_prometheus],
+        ),
+        (
+            "asapdb serve",
+            raw_store,
+            vec!["serve", "--data-dir", "/views", "--set", &to_raw_store],
+        ),
+    ] {
+        let (arguments, stderr) = backend_run_arguments(&directory, program, settings);
+        let arguments = arguments.unwrap_or_else(|| panic!("{program} {settings:?}: {stderr}"));
+        let server = format!("/usr/local/bin/{}", program.split(' ').next().unwrap());
+        let image = arguments
+            .iter()
+            .position(|argument| argument == "image@sha256:1")
+            .unwrap();
+        assert_eq!(arguments[image + 1], server);
+        assert_eq!(
+            arguments[image + 2..],
+            [expected, address.to_vec()].concat(),
+            "{program} {settings:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn the_backend_refuses_settings_that_do_not_say_where_queries_go_or_that_contradict_its_record() {
+    let directory = scratch("backend-refusals");
+    let one_url = "needs one of settings.prometheus_url and settings.raw_store_url";
+    for program in ["data_plane", "asapdb serve"] {
+        for (settings, expected) in [
+            (vec![(NO_FORWARD, "false")], one_url),
+            (
+                vec![
+                    (NO_FORWARD, "false"),
+                    (PROMETHEUS_URL, "http://p"),
+                    (RAW_STORE_URL, "http://r"),
+                ],
+                one_url,
+            ),
+            (
+                vec![(PROMETHEUS_URL, "http://p")],
+                "need settings.no_forward",
+            ),
+            (vec![(SERVER_FLAGS, "--listen=0.0.0.0:1")], "--listen"),
+        ] {
+            let (arguments, stderr) = backend_run_arguments(&directory, program, &settings);
+            assert_eq!(arguments, None, "{program} {settings:?}");
+            assert!(
+                stderr.contains(expected),
+                "{program} {settings:?}: {stderr}"
+            );
+        }
+    }
+    for flags in [
+        "--config=/c.yaml",
+        "--config\n/c.yaml",
+        "--set=existing_database={type: prometheus, url: http://p}",
+        "--set\nexisting_database.url=http://p",
+        "--set=listen.http=0.0.0.0:1",
+        "--set=storage.data_dir=/x",
+        "--set=storage={data_dir: /x}",
+    ] {
+        let (arguments, stderr) =
+            backend_run_arguments(&directory, "asapdb serve", &[(SERVER_FLAGS, flags)]);
+        assert_eq!(arguments, None, "{flags}");
+        assert!(stderr.contains("sets what the recipe sets"), "{stderr}");
+    }
+    let flags = "--set=ingest.first_sample_timestamp_ms=5\n--set\nthreads.ingest=8";
+    let (arguments, stderr) =
+        backend_run_arguments(&directory, "asapdb serve", &[(SERVER_FLAGS, flags)]);
+    let arguments = arguments.unwrap_or_else(|| panic!("{stderr}"));
+    assert_eq!(
+        arguments[arguments.len() - 3..],
+        flags.lines().collect::<Vec<_>>()
+    );
     let _ = std::fs::remove_dir_all(&directory);
 }

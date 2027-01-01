@@ -227,6 +227,12 @@ pub struct PeriodicQueriesArgs {
     )]
     pub write_flush_interval_ms: u64,
     #[arg(
+        long,
+        default_value_t = ScheduledRunSettings::default().pause_after_first_write_ms,
+        help = "A workload with a schedule: wait this many ms after writing the data due before the first request, which is much at once, so that a system can finish taking it in; the same for every system"
+    )]
+    pub pause_after_first_write_ms: u64,
+    #[arg(
         long = "network-interface",
         help = "A workload with a schedule: a network interface of this host, such as eth1, whose received and sent bytes are read from /proc/net/dev at the run's start and end, and every second with more than one sender (repeatable); omitted reads none"
     )]
@@ -909,6 +915,7 @@ pub fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSett
         flush_each_write: args.flush_each_write,
         write_batch_samples: args.write_batch_samples,
         write_flush_interval_ms: args.write_flush_interval_ms,
+        pause_after_first_write_ms: args.pause_after_first_write_ms,
         network_interfaces: args.network_interfaces.clone(),
         cpu_and_memory_sample_interval_ms: args.cpu_and_memory_sample_interval_ms,
     };

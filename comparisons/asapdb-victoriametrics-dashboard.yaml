@@ -1,0 +1,26 @@
+name: asapdb-victoriametrics-dashboard
+measurement: periodic-queries
+workloads: [workloads/dashboard/dashboard.json]
+data_root: workloads/dashboard
+repetition:
+  runs: 1
+  warmup_runs: 0
+speed: 10
+schedule:
+  written_through: send-time
+  senders: 8
+  # The data before the first request is written at once, and AsapDB computes its first windows after it has acknowledged
+  # that write. Without a pause it refuses the first requests.
+  pause_after_first_write_ms: 1000
+arms:
+  - system: systems/victoriametrics.yaml
+    arm: single-node
+  - system: systems/asapdb.yaml
+    arm: raw-samples-not-kept
+    plan:
+      source: command
+      command: ["{install_directory}/target/release/asapdb", plan,
+                --workload, "{workload_directory}/{workload}.planner.json",
+                --deployment-capabilities, workloads/raw-samples-not-kept.json,
+                --out, "{plan_file}"]
+truth: victoriametrics/single-node

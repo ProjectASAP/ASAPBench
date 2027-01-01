@@ -31,6 +31,10 @@ pub struct ScheduledRunSettings {
     pub write_batch_samples: usize,
     #[serde(default)]
     pub write_flush_interval_ms: u64,
+    /// Time between the write of all data due before the first request and
+    /// that request.
+    #[serde(default)]
+    pub pause_after_first_write_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_interfaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,6 +65,7 @@ impl Default for ScheduledRunSettings {
             flush_each_write: default_flush_each_write(),
             write_batch_samples: default_write_batch_samples(),
             write_flush_interval_ms: 0,
+            pause_after_first_write_ms: 0,
             network_interfaces: Vec::new(),
             cpu_and_memory_sample_interval_ms: None,
         }

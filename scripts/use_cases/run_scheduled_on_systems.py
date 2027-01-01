@@ -17,6 +17,7 @@ import run_use_case_on_systems as systems
 import scheduled_records
 
 REPO = in_process.REPO
+MERGE_PLANS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "merge_plans.py")
 VARIANT = "query-text"
 REGULAR_SHARE = 0.9
 REGULAR_TOLERANCE_MS = 1000
@@ -252,9 +253,10 @@ def plan_with_fallback(args, arm, workload, ids, workdir):
             unsupported.update({q: f"its part did not plan: {planning['why']}" for q, _ in members})
     if len(parts) > 1 and args.plan_parts == "merged":
         merged = os.path.join(workdir, f"{arm}-merged-plan.json")
-        script = os.path.join(systems.backend_source(args.backend_dir),
-                              systems.system_file_setting(args.system_files[args.candidate],
-                                                          "merge_plans_script"))
+        own_script = systems.system_file_setting(args.system_files[args.candidate], "merge_plans_script",
+                                                 optional=True)
+        script = (os.path.join(systems.backend_source(args.backend_dir), own_script) if own_script
+                  else MERGE_PLANS)
         run([sys.executable, script, merged, *[path for path, _ in parts]])
         attempts.append({"merged_parts": len(parts), "queries": sum(len(members) for _, members in parts)})
         parts = [(merged, [q for _, members in parts for q in members])]
@@ -692,9 +694,9 @@ def main(argv=None):
                              "none")
     parser.add_argument("--plan-parts", choices=["separate-instances", "merged"], default="separate-instances",
                         help="when the queries plan only in parts: run each part on a backend instance of its own, "
-                             "or merge the parts with the installed backend's "
-                             "settings.merge_plans_script into one plan that one instance runs, so the data is written "
-                             "once; default separate-instances")
+                             "or merge the parts into one plan that one instance runs, so the data is written "
+                             "once, with merge_plans.py or, for a system file with settings.merge_plans_script, "
+                             "that script of the installed system; default separate-instances")
     parser.add_argument("--reuse-victoriametrics-run", action="store_true",
                         help="use the VictoriaMetrics run already in a schedule's run folder, such as one copied "
                              "from a run on another host, instead of running VictoriaMetrics again; refused when the "

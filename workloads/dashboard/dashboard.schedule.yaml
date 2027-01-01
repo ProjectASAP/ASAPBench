@@ -1,0 +1,32 @@
+version: 1
+name: dashboard
+span: {start_ms: 1700002800000, duration_ms: 900000}
+queries:
+  - id: latency-p99-per-series
+    kind: instant
+    lookback_ms: 300000
+    texts:
+      - {language: PromQl, text: "quantile_over_time(0.99, request_latency_seconds[5m])"}
+  - id: busiest-jobs
+    kind: instant
+    lookback_ms: 300000
+    texts:
+      - {language: PromQl, text: "topk(10, sum by (region, service, job) (rate(requests_total[5m])))"}
+  - id: latency-max-per-series
+    kind: instant
+    lookback_ms: 150000
+    texts:
+      - {language: PromQl, text: "max_over_time(request_latency_seconds[150s])"}
+  - id: requests-per-service
+    kind: instant
+    lookback_ms: 300000
+    texts:
+      - {language: PromQl, text: "sum by (region, service) (increase(requests_total[5m]))"}
+# Queries end 6 s before they are sent: with several senders a request does not wait for the writes due at the same
+# time, and a system that keeps no raw samples refuses a window that is not complete yet. It is complete once a
+# newer sample has arrived: systems/asapdb.yaml sets its wait for late samples to 0.
+repetitive:
+  - {query: latency-p99-per-series, class: dashboard, period_ms: 10000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 300000}
+  - {query: busiest-jobs, class: dashboard, period_ms: 15000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 300000}
+  - {query: latency-max-per-series, class: dashboard, period_ms: 10000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 300000}
+  - {query: requests-per-service, class: dashboard, period_ms: 15000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 300000}

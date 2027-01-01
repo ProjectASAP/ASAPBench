@@ -336,10 +336,12 @@ class SavedVictoriaMetricsRunTest(unittest.TestCase):
 
 
 class PartsTest(unittest.TestCase):
-    def test_parts_are_merged_into_one_plan_by_the_installed_backends_merge_script_when_asked(self):
+    def merge_command(self, candidate):
+        """The arguments the merge script is run with, for a workload whose two queries plan one part each."""
+        files = {"asapquery-backend": scheduled.systems.SYSTEM_FILES["asapquery-backend"],
+                 "asapdb": os.path.join(scheduled.REPO, "systems", "asapdb.yaml")}
         args = argparse.Namespace(probe_parallel=1, probe_timeout=1, part_size=1, plan_parts="merged",
-                                  candidate="asapquery-backend", system_files=scheduled.systems.SYSTEM_FILES,
-                                  backend_dir="/install/target/release")
+                                  candidate=candidate, system_files=files, backend_dir="/install/target/release")
 
         def plan(args, arm, workload, workdir, name=None, timeout=None):
             planned = name is not None and ("-q" in name or "-part" in name)
@@ -352,9 +354,18 @@ class PartsTest(unittest.TestCase):
             merged_plan = os.path.join(d, "arm-merged-plan.json")
         self.assertEqual(parts, [(merged_plan, ["q1", "q2"])])
         self.assertEqual(unsupported, {})
-        self.assertEqual(merged.call_args.args[0][1:], ["/install/bench/demo/harness/merge_plans.py", merged_plan,
-                                                         "arm-part001.json", "arm-part002.json"])
         self.assertEqual(attempts[-1], {"merged_parts": 2, "queries": 2})
+        command = merged.call_args.args[0]
+        self.assertEqual(command[2:], [merged_plan, "arm-part001.json", "arm-part002.json"])
+        return command
+
+    def test_parts_are_merged_into_one_plan_by_the_script_of_a_system_that_has_its_own(self):
+        self.assertEqual(self.merge_command("asapquery-backend")[1], "/install/bench/demo/harness/merge_plans.py")
+
+    def test_parts_of_other_systems_are_merged_by_this_repositorys_script(self):
+        script = self.merge_command("asapdb")[1]
+        self.assertEqual(script, os.path.join(scheduled.REPO, "scripts", "use_cases", "merge_plans.py"))
+        self.assertTrue(os.path.isfile(script))
 
 
 class ScheduledArgumentsTest(unittest.TestCase):

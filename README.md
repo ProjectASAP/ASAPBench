@@ -91,6 +91,32 @@ Before the run:
 - **Skip an engine**: pass `--only <system>/<arm>,...` to run only those arms, or leave `--only` out to run every arm in `comparisons/clickbench-one-shot.yaml`.
 - **All options**: `asapbench system-bench run --help`. The same command runs any other comparison file under `comparisons/`.
 
+### System benchmark: a dashboard on VictoriaMetrics and AsapDB
+
+Compares: the same samples and the same dashboard queries on both systems, one after the other. AsapDB plans the queries first and keeps no raw samples.
+
+```sh
+asapbench system-bench install systems/victoriametrics.yaml
+asapbench system-bench install systems/asapdb.yaml
+asapbench system-bench run comparisons/asapdb-victoriametrics-dashboard.yaml
+```
+
+What to expect: per system, each request's answer and latency and the server's CPU and memory (`results/victoriametrics/`, and for AsapDB `results/asapquery-backend/`, the name of its adapter), and AsapDB's answers compared with VictoriaMetrics' (`scheduled-comparisons/`). `dashboard` has 4 queries over windows of up to 5 minutes, `many-panel-dashboard` 11 over windows of up to 1 hour. Both write 2,000 samples per second for 2,000 series and run 10 times faster than real time.
+
+Both systems wait equally long for late samples here: 0 s, because the generated data arrives in order.
+
+| System | Setting, in its file under `systems/` | Here | Its default |
+|---|---|---|---|
+| VictoriaMetrics | `-search.latencyOffset`: hides the newest samples | 0 s | 30 s |
+| AsapDB | `ingest.allowed_lateness_ms`: waits before it computes a window | 0 s | 15 s |
+
+AsapDB gets no signal that the data is complete, as it would not from ordinary senders. VictoriaMetrics is flushed after each write (`/internal/force_flush`), or its newest samples could be missing from the answers. For data that arrives late, raise both settings by the same amount, and `query_data_age_ms` in the schedule with them.
+
+For another load, change these together:
+
+- more series: `series_num` and the label cardinalities in the workload (`dashboard.json`), and `series_count`, `distinct_values_per_label` and `rows_per_second` in `dashboard.planner.json`
+- a longer run: `span.duration_ms` in `dashboard.schedule.yaml`, which the requests and the writes follow, and both kinds of `duration_ms` in the workload, so that there is data for it. Raising only those in the workload changes nothing
+
 ### System benchmark: a use case on VictoriaMetrics and ASAPQuery-backend
 
 The use-case study has five use cases. In each one, an application makes decisions from query answers. The five are: 1 DDoS detection, 2 resource scaling, 3 video experience, 4 canary release, 5 rate limiting ([pages](./docs/phase2-use-cases/)). This example runs use case 5, rate limiting, on VictoriaMetrics and ASAPQuery-backend, and compares their answers and the decisions taken from them. To run another use case, change `5` to its number.

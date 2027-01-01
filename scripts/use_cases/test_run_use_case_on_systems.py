@@ -140,10 +140,10 @@ class SystemFilesTest(unittest.TestCase):
         self.assertEqual([run_use_case_on_systems.display_name(args, key) for key in args.system_files],
                          ["ASAPQuery-backend", "AsapDB"])
         self.assertEqual([run_use_case_on_systems.plan_command(args, key) for key in args.system_files],
-                         [["/b/control_plane"], ["/b/asapdb-cli", "plan"]])
-        self.assertEqual([run_use_case_on_systems.system_file_setting(path, "merge_plans_script")
+                         [["/b/control_plane"], ["/b/asapdb", "plan"]])
+        self.assertEqual([run_use_case_on_systems.system_file_setting(path, "merge_plans_script", optional=True)
                           for path in args.system_files.values()],
-                         ["bench/demo/harness/merge_plans.py", "eval/harness/merge_plans.py"])
+                         ["bench/demo/harness/merge_plans.py", None])
         with tempfile.TemporaryDirectory() as root:
             newer = os.path.join(root, "asapdb-newer.yaml")
             shutil.copy(new, newer)
@@ -625,7 +625,7 @@ class BackendBuildTest(unittest.TestCase):
             binaries = self.build(os.path.join(root, "pinned"), commit)
             self.assertEqual(backend_commit(binaries), commit)
             self.assertEqual(backend_rev(binaries), (commit[:8], None))
-            asapdb = self.build(os.path.join(root, "asapdb"), commit, ("asapdb-cli", "asapdb-server"))
+            asapdb = self.build(os.path.join(root, "asapdb"), commit, ("asapdb",))
             self.assertEqual(backend_commit(asapdb), commit)
 
     def test_binaries_other_than_the_ones_build_txt_records_have_no_known_commit(self):

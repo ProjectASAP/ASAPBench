@@ -1,0 +1,74 @@
+version: 1
+name: many-panel-dashboard
+span: {start_ms: 1700002800000, duration_ms: 4200000}
+queries:
+  - id: rate-by-job
+    kind: instant
+    lookback_ms: 300000
+    texts:
+      - {language: PromQl, text: "sum by (job) (rate(requests_total[5m]))"}
+  - id: requests-by-region
+    kind: instant
+    lookback_ms: 3600000
+    texts:
+      - {language: PromQl, text: "sum by (region) (increase(requests_total[1h]))"}
+  - id: latency-average-by-job
+    kind: instant
+    lookback_ms: 300000
+    texts:
+      - {language: PromQl, text: "avg by (job) (avg_over_time(request_latency_seconds[5m]))"}
+  - id: latency-max-by-job
+    kind: instant
+    lookback_ms: 900000
+    texts:
+      - {language: PromQl, text: "max by (job) (max_over_time(request_latency_seconds[15m]))"}
+  - id: busiest-jobs
+    kind: instant
+    lookback_ms: 300000
+    texts:
+      - {language: PromQl, text: "topk(5, sum by (job) (rate(requests_total[5m])))"}
+  - id: latency-p99-by-job
+    kind: instant
+    lookback_ms: 900000
+    texts:
+      - {language: PromQl, text: "avg by (job) (quantile_over_time(0.99, request_latency_seconds[15m]))"}
+  - id: latency-average-by-service
+    kind: instant
+    lookback_ms: 1800000
+    texts:
+      - {language: PromQl, text: "avg by (region, service) (avg_over_time(request_latency_seconds[30m]))"}
+  - id: rate-by-service
+    kind: instant
+    lookback_ms: 3600000
+    texts:
+      - {language: PromQl, text: "sum by (service) (rate(requests_total[1h]))"}
+  - id: latency-max-by-region
+    kind: instant
+    lookback_ms: 3600000
+    texts:
+      - {language: PromQl, text: "max by (region) (max_over_time(request_latency_seconds[1h]))"}
+  - id: busiest-service-jobs
+    kind: instant
+    lookback_ms: 900000
+    texts:
+      - {language: PromQl, text: "topk(10, sum by (service, job) (increase(requests_total[15m])))"}
+  - id: latency-median-by-region
+    kind: instant
+    lookback_ms: 3600000
+    texts:
+      - {language: PromQl, text: "avg by (region) (quantile_over_time(0.5, request_latency_seconds[1h]))"}
+# Queries end 6 s before they are sent: with several senders a request does not wait for the writes due at the same
+# time, and a system that keeps no raw samples refuses a window that is not complete yet. It is complete once a
+# newer sample has arrived: systems/asapdb.yaml sets its wait for late samples to 0.
+repetitive:
+  - {query: rate-by-job, class: dashboard, period_ms: 10000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: requests-by-region, class: dashboard, period_ms: 30000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: latency-average-by-job, class: dashboard, period_ms: 10000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: latency-max-by-job, class: dashboard, period_ms: 15000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: busiest-jobs, class: dashboard, period_ms: 15000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: latency-p99-by-job, class: dashboard, period_ms: 20000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: latency-average-by-service, class: dashboard, period_ms: 30000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: rate-by-service, class: dashboard, period_ms: 30000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: latency-max-by-region, class: dashboard, period_ms: 30000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: busiest-service-jobs, class: dashboard, period_ms: 20000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
+  - {query: latency-median-by-region, class: dashboard, period_ms: 30000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}

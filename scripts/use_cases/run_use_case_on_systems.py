@@ -163,10 +163,12 @@ def system_file_adapter(path):
     return found.group(1) if found else None
 
 
-def system_file_setting(path, setting):
+def system_file_setting(path, setting, optional=False):
     with open(path) as f:
         found = re.search(rf"^settings:[ \t]*\n(?:[ \t#].*\n)*?[ \t]+{setting}:[ \t]*[\"']?([^\"'#\n]*[^\"'#\s])",
                           f.read(), re.M)
+    if not found and optional:
+        return None
     if not found:
         sys.exit(f"{path}: settings.{setting} is missing; see systems/asapquery-backend.yaml")
     return found.group(1)

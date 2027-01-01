@@ -11,7 +11,8 @@
 #                                   digest; its glibc must be at least the build host's
 #   ASAPBENCH_SETTING_PLAN_FILE     settings.plan_file: the plan the data plane runs
 #   ASAPBENCH_SETTING_PLANNER_COMMAND   settings.planner_command: the planner program, with its subcommand if any
-#   ASAPBENCH_SETTING_SERVER_PROGRAM    settings.server_program: the data plane program
+#   ASAPBENCH_SETTING_SERVER_PROGRAM    settings.server_program: the data plane program, with its subcommand if any:
+#                                   with one (asapdb serve), the server is configured through --set and --data-dir
 #   ASAPBENCH_CORES, ASAPBENCH_MEMORY_NODE   resources.cores, resources.memory_node
 #   ASAPBENCH_MEMORY_LIMIT          resources.memory_limit, such as 8g (left out: none); swap is not allowed on top
 #   ASAPBENCH_SETTING_NO_FORWARD    settings.no_forward, default true: the data plane answers every query
@@ -21,7 +22,7 @@
 #                                   sample written to the data plane
 #   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, default 60
 #   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
-#   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments
+#   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments, but not those that set what the recipe sets
 #
 # restart comes back empty, for repeated periodic runs; it does not empty the server queries are
 # forwarded to.
@@ -34,7 +35,10 @@ container=asapbench-$ASAPBENCH_SYSTEM_NAME
 data_dir=$ASAPBENCH_STATE_DIRECTORY
 planner_command=${ASAPBENCH_SETTING_PLANNER_COMMAND:?settings.planner_command}
 planner=${planner_command%% *}
-server=${ASAPBENCH_SETTING_SERVER_PROGRAM:?settings.server_program}
+server_command=${ASAPBENCH_SETTING_SERVER_PROGRAM:?settings.server_program}
+server=${server_command%% *}
+programs=("$planner")
+[ "$server" = "$planner" ] || programs+=("$server")
 ready_timeout=$(seconds_setting ready_timeout_seconds 60)
 stop_timeout=$(seconds_setting stop_timeout_seconds 10)
 
@@ -45,7 +49,7 @@ built() {
     || { echo "$source is not at $commit; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
   [ -f "$build_dir/build.txt" ] && [ "$(sed -n 's/^commit //p' "$build_dir/build.txt")" = "$commit" ] \
     || { echo "$build_dir has no finished build of $commit; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
-  for binary in "$planner" "$server"; do
+  for binary in "${programs[@]}"; do
     [ -x "$build_dir/target/release/$binary" ] || { echo "no $binary in $build_dir; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
     [ "$(sha256sum "$build_dir/target/release/$binary" | cut -d' ' -f1)" = "$(sed -n "s/^${binary}_sha256 //p" "$build_dir/build.txt")" ] \
       || { echo "$build_dir/target/release/$binary is not the $binary $build_dir/build.txt records; run: asapbench system-bench install $ASAPBENCH_SYSTEM_FILE" >&2; return 1; }
@@ -71,10 +75,10 @@ install() {
     [ -z "$(git -C "$source" status --porcelain)" ] || { echo "refused: $source has local changes" >&2; exit 1; }
     rm -f "$build_dir/build.txt"
     (cd "$source" && cargo build --release --locked --target-dir "$build_dir/target" \
-      -p "$planner" -p "$server")
+      "${programs[@]/#/-p}")
     { echo "commit $commit"
       echo "rustc $(cd "$source" && rustc --version)"
-      for binary in "$planner" "$server"; do
+      for binary in "${programs[@]}"; do
         echo "${binary}_sha256 $(sha256sum "$build_dir/target/release/$binary" | cut -d' ' -f1)"
       done; } > "$build_dir/build.txt"
   fi
@@ -84,6 +88,49 @@ install() {
 
 down() {
   docker rm -f "$container" >/dev/null 2>&1 || true
+}
+
+# The server's arguments, into server_arguments: where queries that the plan does not answer go, and where the
+# views are kept.
+set_server_arguments() {
+  local prometheus_url=$1 raw_store_url=$2
+  if [ "$server_command" != "$server" ]; then
+    # shellcheck disable=SC2206
+    server_arguments=(${server_command#* } --data-dir /views)
+    [ -z "$prometheus_url" ] || server_arguments+=(--set "existing_database={type: prometheus, url: $(json_string "$prometheus_url"), ingest_through: existing_database}")
+    [ -z "$raw_store_url" ] || server_arguments+=(--set "existing_database={type: victoriametrics, url: $(json_string "$raw_store_url"), ingest_through: asapdb}")
+  elif [ -n "$prometheus_url" ]; then
+    server_arguments=(--view-dir /views --prometheus-url "$prometheus_url")
+  elif [ -n "$raw_store_url" ]; then
+    server_arguments=(--view-dir /views --raw-store-url "$raw_store_url")
+  else
+    server_arguments=(--view-dir /views --no-forward)
+  fi
+}
+
+# A server with subcommands also takes its settings from --config and --set: refuse there what the recipe sets, and so
+# what the deployment record says.
+refuse_server_settings() {
+  local flag setting key next_is_setting=false
+  for flag in "$@"; do
+    if [ "$next_is_setting" = true ]; then
+      setting=$flag next_is_setting=false
+    elif [ "$flag" = --set ]; then
+      next_is_setting=true
+      continue
+    elif [[ "$flag" == --set=* ]]; then
+      setting=${flag#--set=}
+    else
+      refuse_flags flags config "$flag" || return 1
+      continue
+    fi
+    key=${setting%%=*}
+    case ${key//[[:space:]]/} in
+      existing_database | existing_database.* | listen | listen.* | storage | storage.data_dir | storage.data_dir.*)
+        refuse "flags: --set $setting sets what the recipe sets"
+        return 1 ;;
+    esac
+  done
 }
 
 restart() {
@@ -100,22 +147,20 @@ up() {
   http_port=${ASAPBENCH_PORT_HTTP:?placement.ports.http}
   plan=$(realpath "${ASAPBENCH_SETTING_PLAN_FILE:?settings.plan_file: the plan the data plane runs}")
   [[ "$image" == *@sha256:* ]] || { echo "refused: version.base_image must be pinned by digest" >&2; exit 1; }
-  refuse_flags flags "plan listen view-dir no-forward prometheus-url raw-store-url" ${server_flags[@]+"${server_flags[@]}"}
+  refuse_flags flags "plan listen view-dir data-dir workload no-forward prometheus-url raw-store-url" ${server_flags[@]+"${server_flags[@]}"}
+  [ "$server_command" = "$server" ] || refuse_server_settings ${server_flags[@]+"${server_flags[@]}"}
   no_forward=$(true_or_false settings.no_forward "${ASAPBENCH_SETTING_NO_FORWARD:-true}")
   prometheus_url=${ASAPBENCH_SETTING_PROMETHEUS_URL:-}
   raw_store_url=${ASAPBENCH_SETTING_RAW_STORE_URL:-}
   if [ "$no_forward" = true ]; then
     [ -z "$prometheus_url$raw_store_url" ] \
       || { echo "refused: settings.prometheus_url and settings.raw_store_url need settings.no_forward: \"false\"" >&2; exit 1; }
-    forward=(--no-forward)
-  elif [ -n "$prometheus_url" ] && [ -z "$raw_store_url" ]; then
-    forward=(--prometheus-url "$prometheus_url")
-  elif [ -n "$raw_store_url" ] && [ -z "$prometheus_url" ]; then
-    forward=(--raw-store-url "$raw_store_url")
-  else
+  elif { [ -z "$prometheus_url" ] && [ -z "$raw_store_url" ]; } \
+    || { [ -n "$prometheus_url" ] && [ -n "$raw_store_url" ]; }; then
     echo "refused: settings.no_forward: \"false\" needs one of settings.prometheus_url and settings.raw_store_url, where queries are forwarded to" >&2
     exit 1
   fi
+  set_server_arguments "$prometheus_url" "$raw_store_url"
   container_resource_arguments "${ASAPBENCH_CORES:-}" "${ASAPBENCH_MEMORY_NODE:-}" "${ASAPBENCH_MEMORY_LIMIT:-}"
   built
   binary=$build_dir/target/release/$server
@@ -132,8 +177,8 @@ up() {
     ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$user" \
     -v "$binary:/usr/local/bin/$server:ro" -v "$data_dir/plan.json:/plan.json:ro" \
     -v "$data_dir/views:/views" \
-    "$image" "/usr/local/bin/$server" --plan /plan.json "${forward[@]}" \
-    --listen "$ASAPBENCH_LISTEN_ADDRESS:$http_port" --view-dir /views ${server_flags[@]+"${server_flags[@]}"} >/dev/null
+    "$image" "/usr/local/bin/$server" "${server_arguments[@]}" --plan /plan.json \
+    --listen "$ASAPBENCH_LISTEN_ADDRESS:$http_port" ${server_flags[@]+"${server_flags[@]}"} >/dev/null
   wait_until "$ready_timeout" "$container" answering "$ASAPBENCH_LISTEN_ADDRESS:$http_port"
   write_deployment_record
 }
@@ -147,7 +192,7 @@ write_deployment_record() {
   "reach": {"url": $(json_string "http://$address")},
   "cpu_and_memory": {"cgroup": {"directory": $(json_string "$group")}},
   "version": {
-    "repository": $(json_string "$(git -C "$build_dir/source" remote get-url origin)"),
+    "repository": $(json_string "$(git -C "$build_dir/source" config --get remote.origin.url)"),
     "commit": $(json_string "$(sed -n 's/^commit //p' "$build_dir/build.txt")"),
     "base_image": $(json_string "$(running_image_of "$container" "$image")"),
     "data_plane_sha256": $(json_string "$(sha256sum "$build_dir/target/release/$server" | cut -d' ' -f1)"),
