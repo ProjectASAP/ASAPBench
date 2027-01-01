@@ -269,7 +269,8 @@ metric there with the declared type, `series_count`, labels and
   and a value depends only on the metric, the series and the time. Two senders
   can feed AsapDB and the system it is compared with, and a counter goes on
   after a restart. Samples that a server does not accept in time are left out
-  for that server.
+  for that server. On processors of different kinds, the last digit of a gauge
+  value can differ.
 - **Not declared:** a metric without `sample_interval` gets one sample per
   second, one without `metric_type` is a gauge, and a gauge without
   `column_magnitudes` lies between 1 and 100. When `series_count` is larger
@@ -277,7 +278,7 @@ metric there with the declared type, `series_count`, labels and
   `instance_2` when the workload declares `instance` itself.
 - **Gauges differ between groups,** so that the lines of a graph by any one label do
   too. Each value of each label has its own level, which rises and falls a little
-  within 10 minutes. A series lies at the mean of its labels' levels, with noise of a
+  within 30 minutes. A series lies at the mean of its labels' levels, with noise of a
   quarter of the range. High values are rare, as for latencies: the range is used on a
   log scale, or evenly when it starts at 0. Without labels there is only the noise.
 - **Label values:** every value of every label is used when there are as many

@@ -43,8 +43,9 @@ const DEFAULT_BUCKET_BOUNDS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
-/// How long a gauge takes to rise and fall once.
-const GAUGE_WAVE_MS: i64 = 600_000;
+/// How long a gauge takes to rise and fall once. Longer than the windows of usual
+/// queries: a window of a whole wave has the same values wherever it starts.
+const GAUGE_WAVE_MS: i64 = 1_800_000;
 
 /// The label added when the declared labels allow too few series; with a number
 /// (`instance_2`) when it is declared itself.
@@ -903,7 +904,7 @@ mod tests {
                     highest / lowest
                 };
                 let over_time: Vec<_> = (0..10)
-                    .map(|minute| p99_by_group(NOW_MS + minute * 60_000))
+                    .map(|step| p99_by_group(NOW_MS + step * GAUGE_WAVE_MS / 10))
                     .collect();
                 for groups in &over_time {
                     let ratio = largest_ratio(groups);
