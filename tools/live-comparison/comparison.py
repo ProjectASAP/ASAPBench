@@ -22,7 +22,8 @@ Answers are compared when both systems answered for the same time; the latest su
   comparison_unmatched_points{query}               points in only one of them, of the series in both
   comparison_answer{system,query,series}           the newest value of at most 20 series
 
-  comparison_workload_info{text}                   the data and the queries of the workload, in
+  comparison_workload_info{text}                   the data and the queries of the workload, and
+                                                   where AsapDB says its answers come from, in
                                                    Markdown, for the page
   comparison_disk_bytes{system,folder}             what the files below /disk/FOLDER take on disk
 
@@ -67,6 +68,7 @@ latencies = {}  # (system, query) -> [counts per bucket, sum]
 gauges = {}  # query -> its lines of the latest comparison
 unpaired = {}  # query -> {time: {system: answer, or None without one}}, for one system so far
 disk = []  # the lines of the disk use
+plan = {}  # query text -> where AsapDB says its answer comes from
 
 
 def queries():
@@ -90,8 +92,8 @@ def queries():
         yield entry["query"], interval, phase, entry.get("range_evaluation")
 
 
-def describe(sources, named_queries):
-    """The data and the queries of a workload, in Markdown."""
+def describe(sources, named_queries, plan):
+    """The data and the queries of a workload, and AsapDB's plan for them, in Markdown."""
     def every(seconds):
         return f"every {seconds:g} s"
 
@@ -109,7 +111,15 @@ def describe(sources, named_queries):
     lines = [text if same else f"{text}  # {every(interval)}"
              for _, (text, interval, *_) in named_queries]
     heading = f"**Queries,** each {every(*intervals)}:" if same else "**Queries:**"
-    return f"**Data:** {data}.\n\n{heading}\n\n```promql\n" + "\n".join(lines) + "\n```"
+    answers_from = [plan.get(text) for _, (text, *_) in named_queries]
+    if len(set(answers_from)) > 1:  # each below its query
+        shown = "\n\n".join(f"`{line}`" + (f"  \nAsapDB: {source}" if source else "")
+                            for line, source in zip(lines, answers_from))
+    else:
+        shown = "```promql\n" + "\n".join(lines) + "\n```"
+        if answers_from and answers_from[0]:
+            shown += f"\n\n**AsapDB's plan:** {answers_from[0]}."
+    return f"**Data:** {data}.\n\n{heading}\n\n{shown}"
 
 
 def ask(system, query, at, span):
@@ -243,13 +253,24 @@ def disk_bytes(folder):
     return total
 
 
-def watch_disk():
-    """Measures the disk use every 10 s."""
-    global disk
+def read_plan():
+    """Where AsapDB says each answer comes from; {} when it does not say so."""
+    with urllib.request.urlopen(f"{URLS[ASAPDB]}/api/v1/status/asap", timeout=10) as response:
+        status = json.load(response)
+    return dict(zip(status["queries"], status.get("query_sources", [])))
+
+
+def watch():
+    """Measures the disk use and reads AsapDB's plan, every 10 s."""
+    global disk, plan
     while True:
         disk = [f'comparison_disk_bytes{{system="{system}",folder="{folder}"}} '
                 f"{disk_bytes(f'{DISK}/{folder}')}"
                 for folder, system in FOLDERS.items() if os.path.isdir(f"{DISK}/{folder}")]
+        try:
+            plan = read_plan()
+        except BAD_ANSWER:  # AsapDB restarts: keep the last one
+            pass
         time.sleep(10)
 
 
@@ -296,16 +317,15 @@ def main():
     for name, _ in names:
         start_at_zero(name)
     sources = json.load(open(WORKLOAD)).get("data_workload", {}).get("sources", {})
-    description = describe(sources, named_queries)
     replies = multiprocessing.Queue()
     for system in URLS:
         multiprocessing.Process(target=send_all, args=(system, named_queries, replies),
                                 daemon=True).start()
-    threading.Thread(target=watch_disk, daemon=True).start()
+    threading.Thread(target=watch, daemon=True).start()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            body = metrics(names, description).encode()
+            body = metrics(names, describe(sources, named_queries, plan)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()

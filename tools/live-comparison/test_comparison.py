@@ -1,5 +1,6 @@
 """comparison.py against small HTTP servers standing in for the systems."""
 import http.server
+import io
 import json
 import math
 import os
@@ -144,15 +145,28 @@ class Comparison(unittest.TestCase):
                                    {"job=a": {0: 1.0, 30: 1.0, 45: 1.0}})
         self.assertEqual(metric(lines, "comparison_unmatched_points"), {'{query="Q1"}': 3})
 
-    def test_the_description_follows_the_workload(self):
+    def test_the_description_follows_the_workload_and_the_plan(self):
         source = {"series_count": 10000, "sample_interval": 1000}
-        one = ("Q1", ("max(a[5m])", 1.0, 0, None))
-        self.assertEqual(comparison.describe({"a": source}, [one]),
-                         "**Data:** 10,000 series of `a`, one sample every 1 s; 10,000 samples per "
-                         "second.\n\n**Queries,** each every 1 s:\n\n```promql\nmax(a[5m])\n```")
-        text = comparison.describe({"a": source, "b": {}}, [one, ("Q2", ("b", 0.5, 0, None))])
+        one, two = ("Q1", ("max(a[5m])", 1.0, 0, None)), ("Q2", ("b", 0.5, 0, None))
+        text = ("**Data:** 10,000 series of `a`, one sample every 1 s; 10,000 samples per second."
+                "\n\n**Queries,** each every 1 s:\n\n```promql\nmax(a[5m])\n```")
+        self.assertEqual(comparison.describe({"a": source}, [one], {}), text)
+        self.assertEqual(comparison.describe({"a": source}, [one], {"max(a[5m])": "view 1"}),
+                         text + "\n\n**AsapDB's plan:** view 1.")
+        text = comparison.describe({"a": source, "b": {}}, [one, two], {})
         self.assertIn("one sample every 1 s; `b`; 10,000 samples", text)
         self.assertIn("**Queries:**\n\n```promql\nmax(a[5m])  # every 1 s\nb  # every 0.5 s\n", text)
+        text = comparison.describe({"a": source}, [one, two], {"max(a[5m])": "view 1", "b": "raw"})
+        self.assertIn("`max(a[5m])  # every 1 s`  \nAsapDB: view 1\n\n"
+                      "`b  # every 0.5 s`  \nAsapDB: raw", text)
+
+    def test_the_plan_is_what_the_server_reports(self):
+        reported = {"queries": ["a", "b"], "query_sources": ["x", "y"]}
+        # The second server does not report it.
+        for status, plan in (reported, {"a": "x", "b": "y"}), ({"queries": ["a"]}, {}):
+            reply = io.BytesIO(json.dumps(status).encode())
+            with mock.patch("urllib.request.urlopen", return_value=reply):
+                self.assertEqual(comparison.read_plan(), plan)
 
     def test_disk_use_counts_blocks_of_nested_files(self):
         with tempfile.TemporaryDirectory() as folder:
