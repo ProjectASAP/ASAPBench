@@ -432,7 +432,7 @@ fn the_first_request_waits_for_the_pause_after_the_first_write() {
         let (_, _, ran) = run_with(&format!("paused-{senders}"), settings, None);
         let summary = ran.unwrap();
         assert!(started.elapsed() >= std::time::Duration::from_millis(300));
-        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.not_sent, 0);
     }
 }
 
