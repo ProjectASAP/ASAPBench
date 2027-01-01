@@ -271,6 +271,64 @@ fn parallel_requests_have_one_sample_time() {
     }
 }
 
+/// A status that will not change ends the sender, also while the other parallel
+/// requests are refused only for the moment: nothing is sent again.
+#[test]
+fn a_permanent_error_ends_all_parallel_requests() {
+    for options in [&["--backfill-seconds", "20"][..], &[]] {
+        let (listener, url) = listen();
+        let sources = r#"{"up": {"series_count": 8000, "sample_interval": 3000}}"#;
+        let sender = send_sources(&url, sources, options);
+        let requests: Vec<_> = (0..4).map(|_| receive(&listener)).collect();
+        for (number, (stream, _)) in requests.into_iter().enumerate() {
+            let busy = "503 Service Unavailable";
+            reply(
+                stream,
+                if number == 0 {
+                    "401 Unauthorized"
+                } else {
+                    busy
+                },
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let again = listener.accept().map(|_| ());
+        assert_eq!(again.unwrap_err().kind(), ErrorKind::WouldBlock);
+        let (code, stderr) = sender.end();
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains("answered 401"), "{stderr}");
+    }
+}
+
+/// A server that refuses everything gets a pause: in real time after all eight
+/// requests, a tenth of the interval; in a backfill after the four parallel ones,
+/// 100 ms.
+#[test]
+fn a_server_that_refuses_everything_gets_a_pause() {
+    for (options, requests, pause_ms) in [
+        (&[][..], 8, 500),
+        (&["--backfill-seconds", "20"][..], 4, 100),
+    ] {
+        let (listener, url) = listen();
+        let sources = r#"{"up": {"series_count": 16000, "sample_interval": 5000}}"#;
+        let sender = send_sources(&url, sources, options);
+        for _ in 0..3 {
+            for _ in 0..requests {
+                answer(&listener, "503 Service Unavailable");
+            }
+            let refused = Instant::now();
+            let (stream, _) = receive(&listener);
+            let paused = refused.elapsed();
+            assert!(paused >= Duration::from_millis(pause_ms - 20), "{paused:?}");
+            reply(stream, "503 Service Unavailable");
+            for _ in 1..requests {
+                answer(&listener, "503 Service Unavailable");
+            }
+        }
+        sender.stop();
+    }
+}
+
 /// Two senders send the same values for the same times, whenever they start and
 /// however far back they begin.
 #[test]
