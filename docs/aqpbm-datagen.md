@@ -287,6 +287,9 @@ metric there with the declared type, `series_count`, labels and
 - **Refused:** SQL workloads, native histograms, Prometheus summaries, a label
   in two entries of `distinct_values_per_label_set`, `le` in one, and more
   combinations there than the labels' own counts allow.
+- **More series than one process can send in time:** start several, each with its
+  part of the series. `--shard 1/4` to `--shard 4/4` together send exactly what
+  one without `--shard` sends.
 - **When the server does not answer, or answers 429 or 5xx,** it says so once
   on standard error, goes on with the other series, and tries again until the next
   samples are due. Any other refusal, and a redirect, ends it with code 1.

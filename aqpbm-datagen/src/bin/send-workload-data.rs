@@ -28,6 +28,32 @@ struct Args {
     /// without a path.
     #[arg(long, default_value = "http://localhost:8088/api/v1/write")]
     url: String,
+    /// Send one part of the series only: `2/4` is the second of four parts.
+    /// Four of these, `1/4` to `4/4`, together send exactly what one without
+    /// this option sends, for more series than one can send in time.
+    #[arg(long, default_value = "1/1", value_parser = parse_shard)]
+    shard: Shard,
+}
+
+/// Which label sets this process sends: a histogram's buckets stay together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shard {
+    /// From 0.
+    index: usize,
+    count: usize,
+}
+
+fn parse_shard(text: &str) -> Result<Shard, String> {
+    let numbers = text.split_once('/').and_then(|(number, count)| {
+        Some((number.parse::<usize>().ok()?, count.parse::<usize>().ok()?))
+    });
+    match numbers {
+        Some((number, count)) if (1..=count).contains(&number) => Ok(Shard {
+            index: number - 1,
+            count,
+        }),
+        _ => Err("must be NUMBER/COUNT with NUMBER from 1 to COUNT, such as 2/4".to_owned()),
+    }
 }
 
 const SERIES_PER_REQUEST: usize = 2_000;
@@ -56,14 +82,17 @@ fn main() -> Result<()> {
     }));
     let (ended, end) = mpsc::channel();
     for metric in metrics {
+        let sets: Vec<usize> = (args.shard.index..metric.label_set_count())
+            .step_by(args.shard.count)
+            .collect();
         eprintln!(
             "sending {}: {} series, one sample every {} ms",
             metric.name,
-            metric.label_set_count() * metric.series_per_label_set(),
+            sets.len() * metric.series_per_label_set(),
             metric.sample_interval_ms
         );
         let ended = ended.clone();
-        std::thread::spawn(move || ended.send(send_without_end(&metric, target)));
+        std::thread::spawn(move || ended.send(send_without_end(&metric, &sets, target)));
     }
     // A thread ends only when the server refuses the data for good.
     end.recv().expect("this function holds a sender")
@@ -105,15 +134,15 @@ fn now_ms() -> u64 {
     now.expect("the clock is past 1970").as_millis() as u64
 }
 
-/// Sends `metric`'s samples at each multiple of its interval, when that time
-/// comes. Samples not accepted before the next ones are due are left out.
-fn send_without_end(metric: &WorkloadMetric, target: &Target) -> Result<()> {
+/// Sends the samples of `metric`'s label sets `sets` at each multiple of its
+/// interval, when that time comes. Samples not accepted before the next ones
+/// are due are left out.
+fn send_without_end(metric: &WorkloadMetric, sets: &[usize], target: &Target) -> Result<()> {
     let interval_ms = metric.sample_interval_ms;
     let interval = Duration::from_millis(interval_ms);
     let pause = (interval / 10).min(LONGEST_RETRY_PAUSE);
     let timeout = interval.clamp(SHORTEST_TIMEOUT, LONGEST_TIMEOUT);
     let sets_per_request = (SERIES_PER_REQUEST / metric.series_per_label_set()).max(1);
-    let sets: Vec<usize> = (0..metric.label_set_count()).collect();
     let mut requests: VecDeque<&[usize]> = sets.chunks(sets_per_request).collect();
     let mut leaving_out = false;
     let mut timestamp = (now_ms() / interval_ms + 1) * interval_ms;
