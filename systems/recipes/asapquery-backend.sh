@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verbs: install (clones the repository at the commit and builds it into the install directory),
-# up, restart, down.
+# up, restart, storage, down.
 #
 # Settings, from the system file:
 #   ASAPBENCH_LISTEN_ADDRESS        placement.listen_address
@@ -23,6 +23,8 @@
 #   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, default 60
 #   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart and storage, default 10
 #   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments
+#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
+#   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments, but not those that set what the recipe sets
 #
 # restart comes back empty, for repeated periodic runs; it does not empty the server queries are
 # forwarded to.
@@ -108,6 +110,31 @@ set_server_arguments() {
   fi
 }
 
+# A server with subcommands also takes its settings from --config and --set: refuse there what the recipe sets, and so
+# what the deployment record says.
+refuse_server_settings() {
+  local flag setting key next_is_setting=false
+  for flag in "$@"; do
+    if [ "$next_is_setting" = true ]; then
+      setting=$flag next_is_setting=false
+    elif [ "$flag" = --set ]; then
+      next_is_setting=true
+      continue
+    elif [[ "$flag" == --set=* ]]; then
+      setting=${flag#--set=}
+    else
+      refuse_flags flags config "$flag" || return 1
+      continue
+    fi
+    key=${setting%%=*}
+    case ${key//[[:space:]]/} in
+      existing_database | existing_database.* | listen | listen.* | storage | storage.data_dir | storage.data_dir.*)
+        refuse "flags: --set $setting sets what the recipe sets"
+        return 1 ;;
+    esac
+  done
+}
+
 restart() {
   existing_state_directory
   require_container_directory "$container" /views "$data_dir/views"
@@ -127,13 +154,15 @@ up() {
   plan=$(realpath "${ASAPBENCH_SETTING_PLAN_FILE:?settings.plan_file: the plan the data plane runs}")
   [[ "$image" == *@sha256:* ]] || { echo "refused: version.base_image must be pinned by digest" >&2; exit 1; }
   refuse_flags flags "plan listen view-dir data-dir workload no-forward prometheus-url raw-store-url" ${server_flags[@]+"${server_flags[@]}"}
+  [ "$server_command" = "$server" ] || refuse_server_settings ${server_flags[@]+"${server_flags[@]}"}
   no_forward=$(true_or_false settings.no_forward "${ASAPBENCH_SETTING_NO_FORWARD:-true}")
   prometheus_url=${ASAPBENCH_SETTING_PROMETHEUS_URL:-}
   raw_store_url=${ASAPBENCH_SETTING_RAW_STORE_URL:-}
   if [ "$no_forward" = true ]; then
     [ -z "$prometheus_url$raw_store_url" ] \
       || { echo "refused: settings.prometheus_url and settings.raw_store_url need settings.no_forward: \"false\"" >&2; exit 1; }
-  elif [ -z "$prometheus_url" ] && [ -z "$raw_store_url" ] || [ -n "$prometheus_url" ] && [ -n "$raw_store_url" ]; then
+  elif { [ -z "$prometheus_url" ] && [ -z "$raw_store_url" ]; } \
+    || { [ -n "$prometheus_url" ] && [ -n "$raw_store_url" ]; }; then
     echo "refused: settings.no_forward: \"false\" needs one of settings.prometheus_url and settings.raw_store_url, where queries are forwarded to" >&2
     exit 1
   fi

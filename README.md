@@ -101,7 +101,14 @@ asapbench system-bench install systems/asapdb.yaml
 asapbench system-bench run comparisons/asapdb-victoriametrics-dashboard.yaml
 ```
 
-What to expect: per system, each request's answer and latency and the server's CPU and memory (`results/`), and AsapDB's answers compared with VictoriaMetrics' (`scheduled-comparisons/`). `dashboard` has 4 queries over windows of up to 5 minutes, `many-panel-dashboard` 11 over windows of up to 1 hour. Both write 2,000 samples per second for 2,000 series and run 10 times faster than real time; for a larger load, raise `series_num`, the label cardinalities and `duration_ms` in the workload, and the same facts in its `.planner.json`.
+What to expect: per system, each request's answer and latency and the server's CPU and memory (`results/victoriametrics/`, and for AsapDB `results/asapquery-backend/`, the name of its adapter), and AsapDB's answers compared with VictoriaMetrics' (`scheduled-comparisons/`). `dashboard` has 4 queries over windows of up to 5 minutes, `many-panel-dashboard` 11 over windows of up to 1 hour. Both write 2,000 samples per second for 2,000 series and run 10 times faster than real time.
+
+Neither system waits for late samples here. After each write, the benchmark makes the samples visible: it flushes VictoriaMetrics (`/internal/force_flush`) and tells AsapDB that the data is complete up to that time (`POST /api/v1/precompute/watermark`). Ordinary senders do not do that: without the signal, AsapDB waits 15 s for late samples by default, so it would refuse these queries, which end 6 s before they are sent. The latencies and refusals of this comparison are therefore those of complete data, not of a live deployment with default settings.
+
+For another load, change these together:
+
+- more series: `series_num` and the label cardinalities in the workload (`dashboard.json`), and `series_count`, `distinct_values_per_label` and `rows_per_second` in `dashboard.planner.json`
+- a longer run: `span.duration_ms` in `dashboard.schedule.yaml`, which the requests and the writes follow, and both kinds of `duration_ms` in the workload, so that there is data for it. Raising only those in the workload changes nothing
 
 ### System benchmark: a use case on VictoriaMetrics and ASAPQuery-backend
 

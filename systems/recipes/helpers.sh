@@ -211,6 +211,7 @@ stop_keeping_data() {
 disk_of() {
   local device
   device=$(findmnt -no MAJ:MIN -T "$1") || return 1
+  device=${device//[[:space:]]/}
   [ -e "/sys/dev/block/$device" ] || return 0
   if [ -f "/sys/dev/block/$device/partition" ]; then
     cat "/sys/dev/block/$device/../dev"
