@@ -1,10 +1,11 @@
 //! `send-workload-data`, run as a process against a small HTTP server.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aqpbm_datagen::remote_write::WriteRequest;
 use prost::Message;
@@ -17,17 +18,24 @@ struct Sender {
 
 /// Sends `series` series of one metric, a sample each per `interval_ms`.
 fn send(url: &str, series: u64, interval_ms: u64) -> Sender {
+    let sources =
+        format!(r#"{{"up": {{"series_count": {series}, "sample_interval": {interval_ms}}}}}"#);
+    send_sources(url, &sources, &[])
+}
+
+/// Sends the metrics `sources` of a workload, with more command line options.
+fn send_sources(url: &str, sources: &str, options: &[&str]) -> Sender {
     static NUMBER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file = format!("workload-{}-{number}.json", std::process::id());
     let workload = std::env::temp_dir().join(file);
     let text = format!(
-        r#"{{"query_workload": {{"language": "promql"}}, "data_workload": {{"sources":
-            {{"up": {{"series_count": {series}, "sample_interval": {interval_ms}}}}}}}}}"#
+        r#"{{"query_workload": {{"language": "promql"}}, "data_workload": {{"sources": {sources}}}}}"#
     );
     std::fs::write(&workload, text).unwrap();
     let process = Command::new(env!("CARGO_BIN_EXE_send-workload-data"))
         .args(["--workload", workload.to_str().unwrap(), "--url", url])
+        .args(options)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -50,15 +58,39 @@ impl Sender {
     }
 }
 
+fn now_ms() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap().as_millis() as i64
+}
+
 fn listen() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     (listener, url)
 }
 
+/// The next connection, which must come within 30 seconds.
+fn accept(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let begun = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(begun.elapsed() < Duration::from_secs(30), "no request");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 /// The next request at `listener`, one connection each; not yet answered.
 fn receive(listener: &TcpListener) -> (TcpStream, WriteRequest) {
-    let mut stream = BufReader::new(listener.accept().unwrap().0);
+    let mut stream = BufReader::new(accept(listener));
     let (mut line, mut length) = (String::new(), 0);
     stream.read_line(&mut line).unwrap();
     assert!(line.starts_with("POST /api/v1/write "), "{line}");
@@ -78,10 +110,14 @@ fn receive(listener: &TcpListener) -> (TcpStream, WriteRequest) {
 
 /// Answers the next request at `listener` with `status`; what it held.
 fn answer(listener: &TcpListener, status: &str) -> WriteRequest {
-    let (mut stream, request) = receive(listener);
+    let (stream, request) = receive(listener);
+    reply(stream, status);
+    request
+}
+
+fn reply(mut stream: TcpStream, status: &str) {
     let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     stream.write_all(head.as_bytes()).unwrap();
-    request
 }
 
 /// A server that is not ready gets the same samples again, for any status of
@@ -144,6 +180,156 @@ fn gets_every_series(series_count: usize, interval_ms: u64, accepted: fn(u32) ->
     }
 }
 
+/// A backfill sends every past sample once and in the order of time, over all
+/// metrics, also those that become due while it runs, and real time goes on
+/// from there. The server here is slow and refuses one request in three.
+#[test]
+fn a_backfill_has_no_gap_and_no_duplicate() {
+    let (listener, url) = listen();
+    let sources = r#"{"fast": {"series_count": 3, "sample_interval": 1000},
+        "slow": {"series_count": 2, "sample_interval": 2000}}"#;
+    let started_ms = now_ms();
+    let sender = send_sources(&url, sources, &["--backfill-seconds", "10"]);
+    let mut times: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+    let mut newest = 0;
+    for number in 0.. {
+        std::thread::sleep(Duration::from_millis(100));
+        if number % 3 == 1 {
+            answer(&listener, "503 Service Unavailable");
+            continue;
+        }
+        let request = answer(&listener, "204 No Content");
+        let time = request.timeseries[0].samples[0].timestamp;
+        if time <= started_ms {
+            assert!(time >= newest, "{time} after {newest}");
+        }
+        newest = newest.max(time);
+        for series in request.timeseries {
+            let label = |name: &str| {
+                let found = series.labels.iter().find(|label| label.name == name);
+                found.map_or(String::new(), |label| label.value.clone())
+            };
+            let series_times = times
+                .entry((label("__name__"), label("instance")))
+                .or_default();
+            series_times.push(series.samples[0].timestamp);
+        }
+        // Until real time has gone on for a while.
+        if newest >= started_ms + 6000 {
+            break;
+        }
+    }
+    let (_, stderr) = sender.stop();
+    assert_eq!(times.len(), 5);
+    for ((metric, _), times) in times {
+        let interval = if metric == "fast" { 1000 } else { 2000 };
+        assert!(
+            times.windows(2).all(|pair| pair[1] - pair[0] == interval),
+            "{times:?}"
+        );
+        let first = times[0] - (started_ms - 10_000);
+        // The sender reads the clock a little later than this test.
+        assert!((0..interval + 1000).contains(&first), "{first}");
+    }
+    assert_eq!(stderr.matches("backfill done").count(), 1, "{stderr}");
+    assert!(stderr.contains(" 0 of them refused"), "{stderr}");
+}
+
+/// Two senders send the same values for the same times, whenever they start and
+/// however far back they begin.
+#[test]
+fn backfills_of_two_senders_agree() {
+    let sources = r#"{"c": {"metric_type": "counter", "series_count": 3},
+        "g": {"series_count": 3}}"#;
+    let mut samples = Vec::new();
+    for seconds in ["10", "15"] {
+        let (listener, url) = listen();
+        let sender = send_sources(&url, sources, &["--backfill-seconds", seconds]);
+        let mut of_sender = BTreeMap::new();
+        // Two metrics at 12 times or more.
+        for _ in 0..24 {
+            for series in answer(&listener, "204 No Content").timeseries {
+                let sample = &series.samples[0];
+                let key = (sample.timestamp, format!("{:?}", series.labels));
+                assert_eq!(of_sender.insert(key, sample.value.to_bits()), None);
+            }
+        }
+        sender.stop();
+        samples.push(of_sender);
+    }
+    let shared = samples[0]
+        .iter()
+        .filter(|(key, _)| samples[1].contains_key(key));
+    let shared: Vec<_> = shared.collect();
+    assert!(shared.len() >= 6 * 5, "{}", shared.len());
+    for (key, value) in shared {
+        assert_eq!(samples[1][key], *value, "{key:?}");
+    }
+}
+
+/// The file that says that the backfill is done is there only then, also when an
+/// earlier run left one. Without a backfill it is there at once. A path that
+/// cannot be written fails before anything is sent.
+#[test]
+fn a_file_tells_that_the_backfill_is_done() {
+    let file = std::env::temp_dir().join(format!("backfill-done-{}", std::process::id()));
+    std::fs::write(&file, "").unwrap();
+    let sources = r#"{"up": {"series_count": 3}}"#;
+    let (listener, url) = listen();
+    let done_file = ["--backfill-done-file", file.to_str().unwrap()];
+    let options = ["--backfill-seconds", "5"];
+    let sender = send_sources(&url, sources, &[options, done_file].concat());
+    for _ in 0..5 {
+        let (stream, _) = receive(&listener);
+        assert!(!file.exists());
+        reply(stream, "204 No Content");
+    }
+    // In real time.
+    answer(&listener, "204 No Content");
+    answer(&listener, "204 No Content");
+    assert!(file.exists());
+    sender.stop();
+
+    std::fs::remove_file(&file).unwrap();
+    let sender = send_sources(&url, sources, &done_file);
+    answer(&listener, "204 No Content");
+    assert!(file.exists());
+    sender.stop();
+    std::fs::remove_file(&file).unwrap();
+
+    let unwritable = ["--backfill-done-file", "/no/such/directory/done"];
+    let (code, stderr) = send_sources(&url, sources, &unwritable).end();
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("/no/such/directory/done"), "{stderr}");
+}
+
+/// Past samples that the server will never take, as when it has newer ones, are
+/// counted and reported, and the sender goes on. In real time they end it.
+#[test]
+fn a_backfill_reports_refused_samples_and_goes_on() {
+    let (listener, url) = listen();
+    let sender = send_sources(
+        &url,
+        r#"{"up": {"series_count": 3}}"#,
+        &["--backfill-seconds", "5"],
+    );
+    for _ in 0..2 {
+        answer(&listener, "400 Bad Request");
+    }
+    for _ in 0..5 {
+        answer(&listener, "204 No Content");
+    }
+    answer(&listener, "400 Bad Request");
+    let (code, stderr) = sender.end();
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        stderr.matches("samples are left out").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains(" 6 of them refused"), "{stderr}");
+}
+
 /// Nothing listens when the sender starts: it goes on, and sends once a server
 /// is there.
 #[test]
@@ -152,7 +338,7 @@ fn it_waits_for_a_server_that_is_down() {
     let address = listener.local_addr().unwrap();
     drop(listener);
     let sender = send(&url, 3, 1000);
-    std::thread::sleep(std::time::Duration::from_millis(7000));
+    std::thread::sleep(Duration::from_millis(7000));
     let listener = TcpListener::bind(address).unwrap();
     for _ in 0..8 {
         assert_eq!(answer(&listener, "204 No Content").timeseries.len(), 3);
