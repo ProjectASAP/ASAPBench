@@ -57,8 +57,9 @@ queries:
     lookback_ms: 3600000
     texts:
       - {language: PromQl, text: "avg by (region) (quantile_over_time(0.5, request_latency_seconds[1h]))"}
-# Queries end 6 s before they are sent: a system that keeps no raw samples cannot answer a window whose last
-# samples are still being written.
+# Queries end 6 s before they are sent: with several senders a request does not wait for the writes due at the same
+# time, and a system that keeps no raw samples refuses a window that is not complete yet. It is complete once its
+# samples are written and the benchmark has said so, which it does after each write.
 repetitive:
   - {query: rate-by-job, class: dashboard, period_ms: 10000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
   - {query: requests-by-region, class: dashboard, period_ms: 30000, phase_ms: 6000, query_data_age_ms: 6000, active_after_ms: 3600000}
