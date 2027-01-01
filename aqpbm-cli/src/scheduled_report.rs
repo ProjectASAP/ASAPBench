@@ -129,7 +129,7 @@ fn runs_table(arms: &[ArmResult]) -> Table {
         .collect();
     Table {
         title: "Runs",
-        note: "An answer before its data was written may lack the newest samples; in the truth system, that makes the other systems look wrong. CPU is of the whole run. Memory is the server's at the end, page cache included. The server flags are those of the system file; they say how long a system waits for late samples, or hides the newest ones, when that is not its default.",
+        note: "An answer before its data was written may lack the newest samples, so it is left out of the errors against the truth. CPU is of the whole run. Memory is the server's at the end, page cache included. The server flags are those of the system file; they say how long a system waits for late samples, or hides the newest ones, and whether it keeps the answers of earlier queries.",
         columns: &[
             "workload",
             "system",

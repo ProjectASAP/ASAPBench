@@ -108,8 +108,8 @@ fn the_backend_starts_with_the_data_start_it_is_given_and_without_one_the_flag_i
         ),
         (
             "systems/asapdb.yaml",
-            "--set=ingest.allowed_lateness_ms=0",
-            "--set=ingest.first_sample_timestamp_ms=1767225600000\n--set=ingest.allowed_lateness_ms=0",
+            "--set=ingest.allowed_lateness_ms=0\n--set=query.result_cache_max_bytes=268435456",
+            "--set=ingest.first_sample_timestamp_ms=1767225600000\n--set=ingest.allowed_lateness_ms=0\n--set=query.result_cache_max_bytes=268435456",
         ),
     ] {
         let mut system = StartedSystem::read(&repository().join(file)).unwrap();
