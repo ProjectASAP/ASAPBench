@@ -341,7 +341,6 @@ other data (`src/data_description.rs`). Every part of the file is optional:
   The first sample after a reset holds what was counted since, so the true increase
   is that of the same counter without `resets`. The parts of a histogram reset
   together. Without `resets`, a counter never resets.
-
 - **`parent_labels`** gives a label a parent, for every metric that has both. Each
   service is then in one region, and each region has as many services. The number of
   values stays that of `distinct_values_per_label`, so it has to be a multiple of
@@ -353,9 +352,9 @@ send the same samples.
 
 The workload file is what AsapDB plans from, so it wins. A description is refused
 when it contradicts the workload's `metric_type`, `column_signs`,
-`column_magnitudes` or `distinct_values_per_label_set`. An unbounded distribution (`normal`, `pareto`, `log_normal`) is
-accepted when at most 1 in 1,000 values lies past each end of the declared range;
-those values are moved to that end.
+`column_magnitudes` or `distinct_values_per_label_set`. An unbounded distribution
+(`normal`, `pareto`, `log_normal`) is accepted when at most 1 in 1,000 values lies
+past each end of the declared range; those values are moved to that end.
 
 ## Bursts
 
