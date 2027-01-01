@@ -14,6 +14,9 @@ system still works on it, the request is skipped. So every request that was due 
                                                    by the database behind AsapDB, not by AsapDB)
   comparison_latency_seconds{system,query}         histogram, of the answered and the late ones
 
+  comparison_answer{system,query,series}           the newest value of at most 20 series, of the
+                                                   latest answer; none after a failed request
+
 Answers are compared when both systems answered for the same time; the latest such pair:
 
   comparison_compared_total{query}                 how many pairs were compared
@@ -23,7 +26,6 @@ Answers are compared when both systems answered for the same time; the latest su
                                                    did not return
   comparison_unmatched_series{query}               series in only one of the two answers
   comparison_unmatched_points{query}               points in only one of them, of the series in both
-  comparison_answer{system,query,series}           the newest value of at most 20 series
 
   comparison_workload_info{text}                   the data and the queries of the workload, and
                                                    where AsapDB says its answers come from, in
@@ -72,7 +74,7 @@ BAD_ANSWER = (OSError, http.client.HTTPException, ValueError, LookupError, TypeE
 lock = threading.Lock()  # for the measurements below
 requests, compared = {}, {}  # (system, query, outcome) -> count, query -> count
 latencies = {}  # (system, query) -> [counts per bucket, sum]
-gauges = {}  # query -> its lines of the latest comparison
+gauges = {}  # query, or (system, query) -> the lines of the latest comparison, or answer
 unpaired = {}  # query -> {time: {system: answer, or None without one}}, for one system so far
 disk = []  # the lines of the disk use
 plan = {}  # query text -> where AsapDB says its answer comes from
@@ -243,14 +245,15 @@ def compare(name, ours, theirs):
     if errors:
         for over, value in ("max", max(errors)), ("mean", sum(errors) / len(errors)):
             lines.append(f'comparison_relative_error{{query="{name}",over="{over}"}} {number(value)}')
-    shown = sorted(ours.keys() | theirs.keys())[:MAX_SERIES]
-    for system, answer in (ASAPDB, ours), (COMPARED, theirs):
-        for series in shown:
-            if series in answer:
-                value = answer[series][max(answer[series])]
-                lines.append(f'comparison_answer{{system="{system}",query="{name}",'
-                             f'series="{escape(series)}"}} {number(value)}')
     return lines
+
+
+def newest_values(system, name, answer):
+    """The lines of the newest value of each series, as soon as one system has answered: a graph of
+    them shows a slow system's later."""
+    return [f'comparison_answer{{system="{system}",query="{name}",series="{escape(series)}"}} '
+            f"{number(answer[series][max(answer[series])])}"
+            for series in sorted(answer)[:MAX_SERIES]]
 
 
 def record(system, name, at, interval, skipped, reply):
@@ -271,7 +274,9 @@ def record(system, name, at, interval, skipped, reply):
     lines = compare(name, answers[ASAPDB], answers[COMPARED]) if comparable else []
     if complete:
         del times[at]
+    values = newest_values(system, name, answer) if answered else []
     with lock:
+        gauges[system, name] = values
         requests[system, name, outcome] += 1
         requests[system, name, "skipped"] += skipped
         if answered:

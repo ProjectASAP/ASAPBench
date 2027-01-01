@@ -133,6 +133,16 @@ class Comparison(unittest.TestCase):
                                        ("Prometheus", "skipped", 2)):
             self.assertEqual(counts[f'{{system="{system}",query="Q1",outcome="{outcome}"}}'], count)
 
+    def test_each_systems_values_show_when_it_has_answered(self):
+        comparison.start_at_zero("Q1")
+        self.record("AsapDB", 1, vector(("a", "1")))
+        self.record("Prometheus", 1, vector(("a", "1")))
+        lines = self.record("AsapDB", 2, vector(("a", "2")))  # the other one still works on it
+        values = metric(lines, "comparison_answer")
+        self.assertEqual(values, {'{system="AsapDB",query="Q1",series="job=a"}': 2,
+                                  '{system="Prometheus",query="Q1",series="job=a"}': 1})
+        self.assertEqual(len(metric(self.record("AsapDB", 3), "comparison_answer")), 1)
+
     def test_an_answer_of_the_database_behind_asapdb_can_be_late_too(self):
         comparison.start_at_zero("Q1")
         self.record("AsapDB", 1, vector(("a", "1")), outcome="forwarded")
