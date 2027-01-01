@@ -1813,7 +1813,7 @@ pub struct VictoriaMetricsOptions {
         long = "victoriametrics-query-parameter",
         value_parser = super::parse_setting,
         default_value = "nocache=1",
-        help = "An HTTP parameter sent with every query, as name=value, for example latency_offset=0s (repeatable); giving any replaces the default, which turns the server's rollup result cache off"
+        help = "An HTTP parameter sent with every query, as name=value, for example nocache=0 (repeatable); giving any replaces the default, which turns the server's rollup result cache off"
     )]
     pub victoriametrics_query_parameters: Vec<(String, String)>,
     #[arg(

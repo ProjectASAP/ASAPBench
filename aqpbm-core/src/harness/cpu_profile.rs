@@ -108,22 +108,25 @@ impl CpuProfiler {
     }
 
     /// Ends the recordings and writes `<base_name>.<component>.flame-graph.svg`
-    /// and the stacks it draws, `<base_name>.<component>.stacks.txt`. Returns
-    /// the SVG files' names. Call it while the server runs: the names of its
+    /// and the stacks it draws, `<base_name>.<component>.stacks.txt`. Returns,
+    /// per component, the SVG file's name or why it has none. Call it while the server runs: the names of its
     /// functions are read from its programs then.
-    pub fn finish(mut self) -> Result<Vec<String>, String> {
-        let mut graphs = Vec::new();
-        for recording in &mut self.recordings {
-            interrupt(&recording.perf);
-            recording
-                .perf
-                .wait()
-                .map_err(|error| format!("waiting for perf: {error}"))?;
-        }
+    pub fn finish(mut self) -> Vec<Result<String, String>> {
         for recording in &self.recordings {
-            graphs.push(draw(recording, self.call_graph)?);
+            interrupt(&recording.perf);
         }
-        Ok(graphs)
+        let call_graph = self.call_graph;
+        self.recordings
+            .iter_mut()
+            .map(|recording| {
+                recording
+                    .perf
+                    .wait()
+                    .map_err(|error| error.to_string())
+                    .and_then(|_| draw(recording, call_graph))
+                    .map_err(|error| format!("{}: {error}", recording.component))
+            })
+            .collect()
     }
 }
 
@@ -295,6 +298,27 @@ fn share_without_callers(stacks: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_graph_that_cannot_be_drawn_is_an_error_of_its_component_only() {
+        let directory = std::env::temp_dir().join(format!("asapbench-perf-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let recording = |component: &str| Recording {
+            component: component.into(),
+            cgroup: directory.join("no-such-group"),
+            perf: Command::new("true").spawn().unwrap(),
+            data: directory.join(format!("w__a.{component}.perf.data")),
+        };
+        let profiler = CpuProfiler {
+            call_graph: CallGraph::FramePointers,
+            recordings: vec![recording("store"), recording("index")],
+        };
+        let graphs = profiler.finish();
+        assert_eq!(graphs.len(), 2);
+        assert!(graphs[0].as_ref().unwrap_err().starts_with("store: "));
+        assert!(graphs[1].as_ref().unwrap_err().starts_with("index: "));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn rust_names_are_readable_and_keep_one_frame_per_semicolon() {

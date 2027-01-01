@@ -174,10 +174,9 @@ pub struct ScheduledSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<Stopped>,
     pub window_before_data: u64,
-    /// Requests answered although not all data through the end of their window
-    /// had been written when they were sent: the answers of a system that
-    /// does not refuse such a request may lack the newest samples. Counted with
-    /// more than one sender.
+    /// Requests answered although not all data due through the end of their
+    /// window had been written when they were sent: the answers of a system that
+    /// does not refuse such a request may lack the newest samples.
     #[serde(default)]
     pub answered_before_data_written: u64,
     pub core_busy: u64,
@@ -240,6 +239,9 @@ pub struct ScheduledSummary {
     /// One SVG per server component, in a run with flame graphs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flame_graph_files: Vec<String>,
+    /// The components without one, and why: the run's numbers stand without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flame_graph_errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_and_memory_over_time: Option<CpuAndMemoryOverTime>,
 }
@@ -326,6 +328,8 @@ struct RequestRecord<'a> {
     core_busy: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     window_before_data: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    answered_before_data_written: bool,
     #[serde(flatten)]
     outcome: Outcome<'a>,
 }
@@ -729,6 +733,7 @@ struct RequestLog {
     window_before_data: u64,
     answered_before_data_written: u64,
     data_through_ms: i64,
+    written_through: WrittenThrough,
     core_busy: u64,
     harness_late: Vec<f64>,
     queued: Vec<f64>,
@@ -804,6 +809,7 @@ impl RequestLog {
                 None,
                 None,
                 held.timing,
+                held.timing.map(|timing| timing.data_written_through_ms),
                 false,
                 window_before(request),
             )?;
@@ -843,6 +849,7 @@ impl RequestLog {
                 received_bytes: None,
                 core_busy: false,
                 window_before_data,
+                answered_before_data_written: false,
                 outcome: Outcome::Failed {
                     status: None,
                     error,
@@ -861,6 +868,7 @@ impl RequestLog {
         server_cpu_ns: Option<u64>,
         sent_late_ms: Option<f64>,
         sent: Option<SentTiming>,
+        data_written_through_ms: Option<i64>,
         core_busy: bool,
         window_before_data: bool,
     ) -> Result<(), ScheduledRunError> {
@@ -878,6 +886,12 @@ impl RequestLog {
                 self.data_behind.push(timing.data_behind_ms as f64);
             }
         }
+        // Data the schedule holds back on purpose (written_through_lag_ms) is not missing.
+        let due_ms = target_of(self.written_through, request.send_ms).min(self.data_through_ms);
+        let needed_ms = request.request.query_end_ms().min(due_ms);
+        let answered_before_data_written =
+            outcome.is_ok() && data_written_through_ms.is_some_and(|through| through < needed_ms);
+        self.answered_before_data_written += answered_before_data_written as u64;
         let kind = request.kind.name();
         let group = self
             .groups
@@ -896,10 +910,6 @@ impl RequestLog {
             Ok(response) => {
                 group.answered += 1;
                 self.answered += 1;
-                let needed_ms = request.request.query_end_ms().min(self.data_through_ms);
-                if sent.is_some_and(|timing| timing.data_written_through_ms < needed_ms) {
-                    self.answered_before_data_written += 1;
-                }
                 (Outcome::Answered {}, Some(response.as_str()))
             }
             Err(error) => {
@@ -934,7 +944,7 @@ impl RequestLog {
                 sent_late_ms,
                 harness_late_ms: sent.map(|timing| timing.harness_late_ms),
                 queued_ms: sent.map(|timing| timing.queued_ms),
-                data_written_through_ms: sent.map(|timing| timing.data_written_through_ms),
+                data_written_through_ms,
                 data_behind_ms: sent.map(|timing| timing.data_behind_ms),
                 wall_ns,
                 server_cpu_ns,
@@ -942,6 +952,7 @@ impl RequestLog {
                 received_bytes: transferred.map(|bytes| bytes.received_bytes),
                 core_busy,
                 window_before_data,
+                answered_before_data_written,
                 outcome,
             },
             response,
@@ -1177,6 +1188,7 @@ pub fn run_scheduled(
         window_before_data: 0,
         answered_before_data_written: 0,
         data_through_ms: through_ms,
+        written_through: settings.written_through,
         core_busy: 0,
         speed: settings.speed,
         on_time: BTreeMap::new(),
@@ -1251,6 +1263,7 @@ pub fn run_scheduled(
                     server_cpu_ns,
                     sent_late_ms,
                     None,
+                    Some(writer.written_through_ms),
                     busy,
                     window_before(request),
                 )?;
@@ -1277,9 +1290,16 @@ pub fn run_scheduled(
         }
         Ok(())
     })();
-    let flame_graph_files = profiler
-        .map_or(Ok(Vec::new()), CpuProfiler::finish)
-        .map_err(setup)?;
+    let (mut flame_graph_files, mut flame_graph_errors) = (Vec::new(), Vec::new());
+    for graph in profiler.map(CpuProfiler::finish).unwrap_or_default() {
+        match graph {
+            Ok(file) => flame_graph_files.push(file),
+            Err(error) => {
+                eprintln!("no flame graph of {error}");
+                flame_graph_errors.push(error);
+            }
+        }
+    }
     let stopped = ran.as_ref().err().map(|error| Stopped {
         written_through_ms: writer.written_through_ms,
         error: error.to_string(),
@@ -1299,6 +1319,7 @@ pub fn run_scheduled(
                     None,
                     None,
                     held.timing,
+                    held.timing.map(|timing| timing.data_written_through_ms),
                     false,
                     window_before(request),
                 )?,
@@ -1419,6 +1440,7 @@ pub fn run_scheduled(
         writes_file,
         server_cpu_by_second_file,
         flame_graph_files,
+        flame_graph_errors,
         cpu_and_memory_over_time,
     };
     let path = out_directory.join(format!("{base_name}.scheduled.json"));
@@ -2145,6 +2167,13 @@ mod tests {
             let summary = run(&engine, &root, &workload, &settings).unwrap();
             assert_eq!(summary.answered, 2);
             assert_eq!(summary.answered_before_data_written, answered_early);
+            // One sender writes before it asks, and a lag holds data back on purpose.
+            let settings = ScheduledRunSettings {
+                written_through: WrittenThrough::SendTime { lag_ms: 1000 },
+                ..ScheduledRunSettings::default()
+            };
+            let summary = run(&engine, &root, &workload, &settings).unwrap();
+            assert_eq!(summary.answered_before_data_written, 0);
         }
     }
 
