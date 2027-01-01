@@ -1,10 +1,12 @@
 //! What an AsapDB workload file does not say about its data, in an optional
-//! second file: how the values of a metric are spread, and when counters reset.
+//! second file: how the values of a metric are spread, when counters reset, and
+//! which labels belong to another label.
 //!
 //! ```
 //! use aqpbm_datagen::data_description::DataDescription;
 //!
 //! let description: DataDescription = serde_json::from_str(r#"{
+//!   "parent_labels": {"service": "region", "job": "service"},
 //!   "metrics": {
 //!     "latency": {
 //!       "values": {"kind": "log_normal", "median": 50.0, "sigma": 0.5, "seed": 1}
@@ -33,6 +35,11 @@ use crate::dist::DataDistribution;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DataDescription {
+    /// The parent of a label, such as `{"service": "region"}`: each service is
+    /// in one region, and each region has as many services. For every metric
+    /// that has both; one without the parent takes the parent's parent.
+    #[serde(default)]
+    pub parent_labels: BTreeMap<String, String>,
     /// Per metric of the workload; a histogram is named without `_bucket`.
     #[serde(default)]
     pub metrics: BTreeMap<String, MetricDescription>,

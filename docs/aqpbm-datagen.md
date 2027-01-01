@@ -283,7 +283,19 @@ metric there with the declared type, `series_count`, labels and
   than the declared labels allow, the series get an `instance` label, or
   `instance_2` when the workload declares `instance` itself.
 - **Label values:** every value of every label is used when there are as many
-  series as the label has values; fewer series have one value each.
+  series as the label has values; fewer series have one value each. Some values can
+  be missing when `distinct_values_per_label_set` gives a label fewer combinations
+  than it has values, or has an entry with a label that is a parent in
+  [`parent_labels`](#data-description).
+- **Skewed labels:** with `zipf_exponent_per_label`, value `i` of the label gets a
+  share of the series proportional to `1 / i^exponent`, so its last values may get
+  none. More series get an `instance` label then, because series with the same labels
+  would be one. The most common value gets fewer series than its share: usually 1 to
+  7 % fewer, but far fewer with a small exponent, many values and few series. In the
+  worst case measured (exponent 0.5, 1,000 values, 2,000 series) it was 35 % fewer,
+  21 series instead of 32.
+  Labels that always occur together need the same exponent. Refused for a label whose
+  values depend on another label's; the message says what to change in the file.
 - **Histograms** get their `_bucket`, `_sum` and `_count` series. What one of the
   entries `X`, `X_bucket`, `X_sum` and `X_count` declares holds for all three, and
   entries that disagree are refused. The declared number of `le` values counts
@@ -294,7 +306,8 @@ metric there with the declared type, `series_count`, labels and
   certain value finds no data.
 - **Refused:** SQL workloads, native histograms, Prometheus summaries, a label
   in two entries of `distinct_values_per_label_set` or twice in one, `le` in one,
-  and more combinations there than the labels' own counts allow.
+  more combinations there than the labels' own counts allow, and fewer than the
+  values of a label that is a parent in `parent_labels`.
 - **Other data:** see [Data description](#data-description).
 - **More series than one process can send in time:** start several, each with its
   part of the series. `--shard 1/4` to `--shard 4/4` together send exactly what
@@ -315,6 +328,7 @@ other data (`src/data_description.rs`). Every part of the file is optional:
 
 ```json
 {
+  "parent_labels": {"service": "region", "job": "service"},
   "metrics": {
     "request_latency_ms": {
       "values": {"kind": "log_normal", "median": 50.0, "sigma": 0.5, "seed": 1}
@@ -344,18 +358,23 @@ other data (`src/data_description.rs`). Every part of the file is optional:
   a whole number of samples in the given range.
   The first sample after a reset holds what was counted since, so the true increase
   is that of the same counter without `resets`. When that first sample is not below
-  the last one before the reset, no database can see the reset. The parts of a histogram reset
-  together. Without `resets`, a counter never resets.
+  the last one before the reset, no database can see the reset. The parts of a
+  histogram reset together. Without `resets`, a counter never resets.
+- **`parent_labels`** gives a label a parent, for every metric that has both. Each
+  service is then in one region, and each region has as many services. The number of
+  values stays that of `distinct_values_per_label`, so it has to be a multiple of
+  the parent's. A label value has the same parent in every metric. So two metrics in
+  which a region has a different number of services are refused.
 
 A metric has the name it has in the workload; a histogram, its name without
 `_bucket`. Everything said above still holds: two senders with the same two files
 send the same samples.
 
 The workload file is what AsapDB plans from, so it wins. A description is refused
-when it contradicts the workload's `metric_type`, `column_signs` or
-`column_magnitudes`. An unbounded distribution (`normal`, `pareto`, `log_normal`) is
-accepted when at most 1 in 1,000 values lies past each end of the declared range;
-those values are moved to that end.
+when it contradicts the workload's `metric_type`, `column_signs`,
+`column_magnitudes` or `distinct_values_per_label_set`. An unbounded distribution
+(`normal`, `pareto`, `log_normal`) is accepted when at most 1 in 1,000 values lies
+past each end of the declared range; those values are moved to that end.
 
 ## Bursts
 
