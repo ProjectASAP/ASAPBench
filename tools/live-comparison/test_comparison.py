@@ -17,6 +17,15 @@ def serve(answers):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if "endless" in self.path:  # one byte at a time, far beyond any deadline
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    while True:
+                        self.wfile.write(b" ")
+                        time.sleep(0.05)
+                except OSError:
+                    return
             status, execution, body = answers[self.path.split("query=")[1].split("&")[0]]
             self.send_response(status)
             self.send_header("x-asap-execution", execution)
@@ -42,7 +51,9 @@ ANSWERS = {"up": (200, "plan", vector(("a", "1.1"), ("b", "2"))),
            "gone": (422, "refused", b""), "none": (200, "plan", vector()),
            "other": (200, "forwarded", vector(("a", "1"))),
            "cut": (200, "plan", b"cut"), "text": (200, "plan", b"<html>"),
-           "null": (200, "plan", b'{"data": null}')}
+           "null": (200, "plan", b'{"data": null}'), "down": (503, "", b""),
+           "deep": (200, "plan", b"[" * 100_000),
+           "huge": (200, "plan", vector(("a", 10 ** 400)))}
 os.environ |= {"ASAPDB_URL": serve(ANSWERS), "COMPARED_URL": serve(ANSWERS),
                "COMPARED_NAME": "prometheus"}
 import comparison  # noqa: E402  (reads its settings when imported)
@@ -58,6 +69,9 @@ def metric(lines, name):
             for line in lines if line.startswith(name + "{")}
 
 
+INTERVAL_700_MS = 700, 0  # and the phase
+
+
 class Comparison(unittest.TestCase):
     def test_a_request_is_classified_by_its_answer(self):
         outcome, seconds, answer = ask("up")
@@ -70,13 +84,22 @@ class Comparison(unittest.TestCase):
         self.assertEqual(ask("other", "Prometheus")[0], "answered")
 
     def test_a_broken_answer_is_a_failed_request(self):
-        for query in "cut", "text", "null":
+        for query in "cut", "text", "null", "down", "deep", "huge":
             self.assertEqual(ask(query)[0], "failed", query)
 
-    def record(self, system, at, body=None, seconds=0.1, skipped=0):
+    def test_an_answer_that_never_ends_is_a_failed_request(self):
+        outcomes = []
+        with mock.patch.object(comparison, "TIMEOUT_S", 0.5):
+            request = threading.Thread(daemon=True,
+                                       target=lambda: outcomes.append(ask("endless")[0]))
+            request.start()
+            request.join(5)
+        self.assertEqual(outcomes, ["failed"])
+
+    def record(self, system, at, body=None, seconds=0.1, skipped=0, outcome="answered"):
         """Records one reply for "Q1", asked every second."""
-        reply = ("answered", seconds, body) if body else ("failed", None, None)
-        comparison.record(system, "Q1", at, 1.0, skipped, reply)
+        reply = (outcome, seconds, body) if body else ("failed", None, None)
+        comparison.record(system, "Q1", at, 1000, skipped, reply)
         return comparison.metrics([]).splitlines()
 
     def test_a_failure_replaces_the_last_error_and_counters_start_at_zero(self):
@@ -110,6 +133,38 @@ class Comparison(unittest.TestCase):
                                        ("Prometheus", "skipped", 2)):
             self.assertEqual(counts[f'{{system="{system}",query="Q1",outcome="{outcome}"}}'], count)
 
+    def test_an_answer_of_the_database_behind_asapdb_can_be_late_too(self):
+        comparison.start_at_zero("Q1")
+        self.record("AsapDB", 1, vector(("a", "1")), outcome="forwarded")
+        lines = self.record("AsapDB", 2, vector(("a", "1")), seconds=1.5, outcome="forwarded")
+        counts = metric(lines, "comparison_requests_total")
+        self.assertEqual([counts[f'{{system="AsapDB",query="Q1",outcome="{outcome}"}}']
+                          for outcome in ("forwarded", "late", "answered")], [1, 1, 0])
+
+    def test_both_systems_ask_for_the_same_times_after_a_slow_answer(self):
+        """One sender starts anew, the other goes on after a slow answer: the times are equal."""
+        now = [1_798_837_646.05]
+
+        def times(slow_first):
+            """The times asked for in 60 s of a clock that only `sleep` and a slow answer move."""
+            now[0], replies, asked = 1_798_837_646.05, queue.Queue(), []
+
+            def ask_(system, query, at, span):
+                if now[0] > 1_798_837_706:
+                    raise StopIteration
+                asked.append(at)
+                now[0] += 2.1 if slow_first and len(asked) == 1 else 0.01
+
+            clock = mock.Mock(time=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+            with mock.patch.object(comparison, "ask", ask_), \
+                    mock.patch.object(comparison, "time", clock), self.assertRaises(StopIteration):
+                comparison.send_query("AsapDB", "Q1", "q", *INTERVAL_700_MS, None, replies)
+            return asked
+
+        fast, slow = times(False), times(True)
+        self.assertGreater(len(slow), 70)
+        self.assertEqual(set(slow) - set(fast), set())
+
     def test_a_slow_query_skips_its_own_requests_only(self):
         replies = queue.Queue()
 
@@ -120,7 +175,7 @@ class Comparison(unittest.TestCase):
         with mock.patch.object(comparison, "ask", slow):
             for name in "slow", "fast":
                 threading.Thread(target=comparison.send_query, daemon=True,
-                                 args=("AsapDB", name, name, 0.1, 0, None, replies)).start()
+                                 args=("AsapDB", name, name, 100, 0, None, replies)).start()
             time.sleep(1.5)
         got = [replies.get_nowait() for _ in range(replies.qsize())]
         skipped = {name: [reply[4] for reply in got if reply[1] == name] for name in ("slow", "fast")}
@@ -129,14 +184,22 @@ class Comparison(unittest.TestCase):
         for name in "slow", "fast":
             times = [(reply[2], reply[4]) for reply in got if reply[1] == name]
             for (at, missed), (following, _) in zip(times, times[1:]):
-                self.assertAlmostEqual(following - at, 0.1 * (missed + 1), places=3)
+                self.assertEqual(following - at, 100 * (missed + 1))
+            # Every request that was due has one outcome: sent or skipped.
+            self.assertEqual(sum(1 + missed for _, missed in times),
+                             (times[-1][0] - times[0][0]) / 100 + 1 + times[-1][1])
 
     def test_errors_are_relative_to_the_compared_system(self):
         lines = comparison.compare("Q1", {"job=a": {0: 1.1}, "job=b": {0: 2.0}},
                                    {"job=a": {0: 1.0}, "job=b": {0: 2.0}, "job=c": {0: 3.0}})
+        # AsapDB did not return job=c, which counts as an error of 100 %.
+        errors = metric(lines, "comparison_relative_error")
+        self.assertAlmostEqual(errors['{query="Q1",over="max"}'], 1)
+        self.assertAlmostEqual(errors['{query="Q1",over="mean"}'], 1.1 / 3)
+        lines = comparison.compare("Q1", {"job=a": {0: 1.1}, "job=c": {0: 3.0}},
+                                   {"job=a": {0: 1.0}})
         errors = metric(lines, "comparison_relative_error")
         self.assertAlmostEqual(errors['{query="Q1",over="max"}'], 0.1)
-        self.assertAlmostEqual(errors['{query="Q1",over="mean"}'], 0.05)
         self.assertEqual(metric(lines, "comparison_unmatched_series"), {'{query="Q1"}': 1})
         self.assertEqual(metric(lines, "comparison_unmatched_points"), {'{query="Q1"}': 0})
 
@@ -147,7 +210,7 @@ class Comparison(unittest.TestCase):
 
     def test_the_description_follows_the_workload_and_the_plan(self):
         source = {"series_count": 10000, "sample_interval": 1000}
-        one, two = ("Q1", ("max(a[5m])", 1.0, 0, None)), ("Q2", ("b", 0.5, 0, None))
+        one, two = ("Q1", ("max(a[5m])", 1000, 0, None)), ("Q2", ("b", 500, 0, None))
         text = ("**Data:** 10,000 series of `a`, one sample per second each: 10,000 samples per "
                 "second.\n\n**Queries,** each every 1 s:\n\n```promql\nmax(a[5m])\n```")
         self.assertEqual(comparison.describe({"a": source}, [one], {}), text)
@@ -166,6 +229,10 @@ class Comparison(unittest.TestCase):
         self.assertIn("comparison_expected_samples_per_second 15", comparison.metrics([], "", 15))
         self.assertIsNone(comparison.samples_per_second({"a": a, "b": {}}))
         self.assertNotIn("comparison_expected", comparison.metrics([]))
+        # A histogram's series_count does not count all of its series.
+        histogram = {"series_count": 240, "metric_type": "histogram"}
+        self.assertIsNone(comparison.samples_per_second({"a": a, "h": histogram}))
+        self.assertIsNone(comparison.samples_per_second({"h_bucket": {"series_count": 240}}))
 
     def test_the_plan_is_what_the_server_reports(self):
         reported = {"queries": ["a", "b"], "query_sources": ["x", "y"]}

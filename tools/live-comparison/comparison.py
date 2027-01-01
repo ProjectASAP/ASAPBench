@@ -9,7 +9,8 @@ system still works on it, the request is skipped. So every request that was due 
 
   comparison_requests_total{system,query,outcome}  answered (before the query was due again), late
                                                    (answered, but after that), skipped, empty,
-                                                   refused (HTTP 4xx), failed, forwarded (answered
+                                                   refused (HTTP 4xx), failed (also: no whole
+                                                   answer within 60 s), forwarded (in time, but
                                                    by the database behind AsapDB, not by AsapDB)
   comparison_latency_seconds{system,query}         histogram, of the answered and the late ones
 
@@ -17,7 +18,9 @@ Answers are compared when both systems answered for the same time; the latest su
 
   comparison_compared_total{query}                 how many pairs were compared
   comparison_relative_error{query,over}            |AsapDB - compared| / |compared|: "max" and
-                                                   "mean" over the answer's values
+                                                   "mean" over the values that the compared system
+                                                   returned; 1 for each of a series that AsapDB
+                                                   did not return
   comparison_unmatched_series{query}               series in only one of the two answers
   comparison_unmatched_points{query}               points in only one of them, of the series in both
   comparison_answer{system,query,series}           the newest value of at most 20 series
@@ -26,7 +29,8 @@ Answers are compared when both systems answered for the same time; the latest su
                                                    where AsapDB says its answers come from, in
                                                    Markdown, for the page
   comparison_expected_samples_per_second           of the sample data, from the workload; missing
-                                                   when a metric there has no series_count
+                                                   when a metric there has no series_count or is
+                                                   a histogram, whose series are not all counted
   comparison_disk_bytes{system,folder}             what the files below /disk/FOLDER take on disk
 
 Settings (environment): ASAPDB_URL, COMPARED_NAME, COMPARED_URL and DELAY_S, 20 by default. The
@@ -41,6 +45,7 @@ import json
 import math
 import multiprocessing
 import os
+import socket
 import sys
 import threading
 import time
@@ -62,7 +67,7 @@ OUTCOMES = {ASAPDB: ["answered", "late", "skipped", "empty", "refused", "failed"
             COMPARED: ["answered", "late", "skipped", "empty", "refused", "failed"]}
 # What a broken connection or an answer of an unexpected form raises.
 BAD_ANSWER = (OSError, http.client.HTTPException, ValueError, LookupError, TypeError,
-              AttributeError)
+              AttributeError, OverflowError, RecursionError)
 
 lock = threading.Lock()  # for the measurements below
 requests, compared = {}, {}  # (system, query, outcome) -> count, query -> count
@@ -74,7 +79,8 @@ plan = {}  # query text -> where AsapDB says its answer comes from
 
 
 def queries():
-    """The workload's repeating queries as (text, interval, phase, range), times in seconds."""
+    """The workload's repeating queries as (text, interval, phase, range), times in whole ms: both
+    systems' requests are paired by their times, which must not differ by a rounding error."""
     workload = json.load(open(WORKLOAD))["query_workload"]
     if workload["language"] not in ("promql", "metricsql"):
         sys.exit("the comparison sends PromQL queries only; this workload has SQL queries")
@@ -85,9 +91,9 @@ def queries():
         demand = entry["demand"]
         if "fixed_interval_at" in demand:
             at = demand["fixed_interval_at"]
-            interval, phase = at["interval"] / 1000, at.get("evaluation_phase", 0) / 1000
+            interval, phase = int(at["interval"]), int(at.get("evaluation_phase", 0))
         elif "estimated_rate" in demand:
-            interval, phase = 1 / demand["estimated_rate"]["expected_rate"], 0
+            interval, phase = max(1, round(1000 / demand["estimated_rate"]["expected_rate"])), 0
         else:
             print(f"not compared, it has no fixed interval: {entry['query']}", file=sys.stderr)
             continue
@@ -100,8 +106,12 @@ def interval_s(source):
 
 
 def samples_per_second(sources):
-    """The samples per second of all metrics, or None when one has no number of series."""
+    """The samples per second of all metrics, or None when the workload does not tell."""
     if not sources or not all(source.get("series_count") for source in sources.values()):
+        return None
+    # A histogram's _bucket, _sum and _count may be one entry, or one each.
+    if any(source.get("metric_type") == "histogram" or metric.endswith("_bucket")
+           for metric, source in sources.items()):
         return None
     return sum(source["series_count"] / interval_s(source) for source in sources.values())
 
@@ -118,9 +128,9 @@ def describe(sources, named_queries, plan):
     data = "; ".join(parts) + (f": {total:,.0f} samples per second" if total else "")
     intervals = {interval for _, (_, interval, *_) in named_queries}
     same = len(intervals) == 1
-    lines = [text if same else f"{text}  # every {interval:g} s"
+    lines = [text if same else f"{text}  # every {interval / 1000:g} s"
              for _, (text, interval, *_) in named_queries]
-    heading = f"**Queries,** each every {intervals.pop():g} s:" if same else "**Queries:**"
+    heading = f"**Queries,** each every {intervals.pop() / 1000:g} s:" if same else "**Queries:**"
     answers_from = [plan.get(text) for _, (text, *_) in named_queries]
     if len(set(answers_from)) > 1:  # each below its query
         shown = "\n\n".join(f"`{line}`" + (f"  \nAsapDB: {source}" if source else "")
@@ -133,24 +143,45 @@ def describe(sources, named_queries, plan):
 
 
 def ask(system, query, at, span):
-    """One request: (outcome, seconds, body). An "answered" body is still to be read by `read`."""
-    path, params = "query", {"query": query, "time": at}
+    """One request for the time `at`, in ms: (outcome, seconds, body). An "answered" or "forwarded"
+    body is still to be read by `read`."""
+    path, params = "query", {"query": query, "time": at / 1000}
     if span:
         path = "query_range"
-        params = {"query": query, "start": at - span["span_ms"] / 1000, "end": at,
+        params = {"query": query, "start": (at - span["span_ms"]) / 1000, "end": at / 1000,
                   "step": span["step_ms"] / 1000}
-    url = f"{URLS[system]}/api/v1/{path}?{urllib.parse.urlencode(params)}"
-    started = time.perf_counter()
+    url = urllib.parse.urlsplit(f"{URLS[system]}/api/v1/{path}?{urllib.parse.urlencode(params)}")
+    kinds = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}
+    connection = kinds[url.scheme](url.netloc, timeout=TIMEOUT_S)
+    started, deadline = time.perf_counter(), None
     try:
-        with urllib.request.urlopen(url, timeout=TIMEOUT_S) as response:
-            body = response.read()
-            forwarded = (system == ASAPDB
-                         and response.headers.get("x-asap-execution") == "forwarded")
-    except urllib.error.HTTPError as error:
-        return ("refused" if error.code < 500 else "failed"), None, None
+        connection.connect()
+        # The timeout above is for each read. This one ends an answer that never does.
+        deadline = threading.Timer(TIMEOUT_S, hang_up, [connection.sock])
+        deadline.start()
+        connection.request("GET", f"{url.path}?{url.query}")
+        response = connection.getresponse()
+        body = response.read()
+        seconds = time.perf_counter() - started
     except BAD_ANSWER:
         return "failed", None, None
-    return ("forwarded" if forwarded else "answered"), time.perf_counter() - started, body
+    finally:
+        if deadline:
+            deadline.cancel()
+        connection.close()
+    if response.status != 200:
+        return ("refused" if 400 <= response.status < 500 else "failed"), None, None
+    if seconds >= TIMEOUT_S:
+        return "failed", None, None
+    forwarded = system == ASAPDB and response.headers.get("x-asap-execution") == "forwarded"
+    return ("forwarded" if forwarded else "answered"), seconds, body
+
+
+def hang_up(connected):
+    try:
+        connected.shutdown(socket.SHUT_RDWR)
+    except OSError:  # it has just ended
+        pass
 
 
 def read(outcome, seconds, body):
@@ -172,16 +203,17 @@ def read(outcome, seconds, body):
 
 
 def send_query(system, name, query, interval, phase, span, replies):
-    """Sends one query to one system each time it is due, forever."""
+    """Sends one query to one system each time it is due, forever. Times are in ms."""
     def next_time():
-        return (math.floor((time.time() - DELAY_S - phase) / interval) + 1) * interval + phase
+        now = time.time() * 1000 - DELAY_S * 1000
+        return (math.floor((now - phase) / interval) + 1) * interval + phase
 
     at = next_time()
     while True:
-        time.sleep(max(0.0, at + DELAY_S - time.time()))
+        time.sleep(max(0.0, at / 1000 + DELAY_S - time.time()))
         reply = ask(system, query, at, span)
         following = max(next_time(), at + interval)
-        replies.put((system, name, at, interval, round((following - at) / interval) - 1, reply))
+        replies.put((system, name, at, interval, (following - at) // interval - 1, reply))
         at = following
 
 
@@ -201,9 +233,9 @@ def relative_error(ours, theirs):
 
 def compare(name, ours, theirs):
     """The lines of one comparison of two answers."""
-    errors = [relative_error(value, theirs[series][t])
-              for series, points in ours.items() if series in theirs
-              for t, value in points.items() if t in theirs[series]]
+    errors = [relative_error(ours[series][t], value) if series in ours else 1.0
+              for series, points in theirs.items()
+              for t, value in points.items() if series not in ours or t in ours[series]]
     unmatched = sum(len(ours[series].keys() ^ theirs[series].keys())
                     for series in ours.keys() & theirs.keys())
     lines = [f'comparison_unmatched_series{{query="{name}"}} {len(ours.keys() ^ theirs.keys())}',
@@ -226,7 +258,7 @@ def record(system, name, at, interval, skipped, reply):
     the other system has answered for the same time."""
     outcome, seconds, answer = read(*reply)
     answered = outcome == "answered"
-    if answered and seconds > interval:
+    if outcome in ("answered", "forwarded") and seconds > interval / 1000:
         outcome = "late"
     times = unpaired[name]
     # A system's requests are in order: it skipped the earlier times that only the other one has.
