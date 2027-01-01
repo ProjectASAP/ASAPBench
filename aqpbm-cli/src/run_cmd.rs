@@ -2119,6 +2119,11 @@ fn scheduled_report(run: &Path, comparison: &Comparison, workloads: &[WorkloadSp
             arms.push(ArmResult {
                 workload: workload.name.clone(),
                 system: arm.name(),
+                server_flags: arm
+                    .system_file
+                    .as_ref()
+                    .map(|file| file.flags.clone())
+                    .unwrap_or_default(),
                 summary: read_json_if_written(&summary)?,
                 storage: read_json_if_written::<Vec<ComponentStorage>>(&storage_path(
                     run,
