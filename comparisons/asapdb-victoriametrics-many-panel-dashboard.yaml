@@ -15,6 +15,11 @@ schedule:
 arms:
   - system: systems/victoriametrics.yaml
     arm: single-node
+  # AsapDB follows PromQL, whose rate and increase extrapolate; VictoriaMetrics' own do not.
+  - system: systems/victoriametrics.yaml
+    arm: promql-rates
+    options:
+      victoriametrics_promql_rates: true
   - system: systems/asapdb.yaml
     arm: raw-samples-not-kept
     plan:
@@ -23,4 +28,4 @@ arms:
                 --workload, "{workload_directory}/{workload}.planner.json",
                 --deployment-capabilities, workloads/raw-samples-not-kept.json,
                 --out, "{plan_file}"]
-truth: victoriametrics/single-node
+truth: victoriametrics/promql-rates

@@ -60,8 +60,9 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 use aqpbm_core::harness::data::Sample;
 use aqpbm_core::harness::engine::{
     Answers, ArmSpec, CpuAccounting, EngineDescription, EngineError, EngineUnderTest, Footprint,
-    InstalledArm, PlanSummary, QueryLanguage, Request, RequestExchange, RequestSender, SampleChunk,
-    SampleWriter, SeriesLabels, SeriesRegions, StepReport, TransferredBytes, WorkloadSpec,
+    InstalledArm, PlanSummary, QueryLanguage, Request, RequestError, RequestExchange,
+    RequestSender, SampleChunk, SampleWriter, SeriesLabels, SeriesRegions, StepReport,
+    TransferredBytes, WorkloadSpec,
 };
 use aqpbm_core::harness::server_machines::{NetworkInterface, ServerComponent};
 use serde_json::Value;
@@ -73,6 +74,7 @@ use super::victoriametrics::{
     translate, MetricsQlQuery, StreamAggregation, VictoriaMetricsDeployment,
 };
 use super::victoriametrics_cluster::ClusterDeployment;
+use super::victoriametrics_promql_rates::{request_with_promql_rates, with_promql_rates};
 use super::NodeId;
 use crate::prometheus_api::query_text_arm::{
     ask_every_query, check_speed, connection_writers, queries_to_ask, replay_batches,
@@ -113,6 +115,8 @@ pub struct VictoriaMetricsServer {
 /// A VictoriaMetrics server; see the module docs.
 pub struct VictoriaMetricsEngine {
     query_parameters: Vec<(String, String)>,
+    /// Ask for PromQL's extrapolated `rate` and `increase`.
+    promql_rates: bool,
     server: VictoriaMetricsServer,
     http: VictoriaMetricsConnection,
     endpoints: Endpoints,
@@ -190,6 +194,7 @@ impl VictoriaMetricsEngine {
             .ok_or_else(|| EngineError("the server's /metrics has no vm_app_version".into()))?;
         Ok(VictoriaMetricsEngine {
             query_parameters: default_query_parameters(),
+            promql_rates: false,
             description: EngineDescription {
                 id: "victoriametrics".into(),
                 version,
@@ -232,7 +237,13 @@ impl VictoriaMetricsEngine {
         &self,
         workload: &WorkloadSpec,
     ) -> Result<Box<dyn InstalledArm>, EngineError> {
-        let queries = queries_to_ask(workload, &[QueryLanguage::MetricsQl, QueryLanguage::PromQl])?;
+        let languages = languages_asked(self.promql_rates);
+        let mut queries = queries_to_ask(workload, languages)?;
+        if self.promql_rates {
+            for query in &mut queries {
+                query.text = with_promql_rates(&query.text).map_err(EngineError)?;
+            }
+        }
         if self
             .arm_installed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -247,6 +258,7 @@ impl VictoriaMetricsEngine {
         self.restart_after_the_first_install()?;
         let mut installed = VictoriaMetricsQueryTextArm {
             query_parameters: self.query_parameters.clone(),
+            promql_rates: self.promql_rates,
             agent: self.http.agent.clone(),
             endpoints: self.endpoints.clone(),
             arm_installed: Arc::clone(&self.arm_installed),
@@ -1422,8 +1434,19 @@ impl SeriesRouting {
     }
 }
 
+/// The query languages an arm reads, the preferred one first. PromQL's rates
+/// are written out from the PromQL text.
+fn languages_asked(promql_rates: bool) -> &'static [QueryLanguage] {
+    if promql_rates {
+        &[QueryLanguage::PromQl]
+    } else {
+        &[QueryLanguage::MetricsQl, QueryLanguage::PromQl]
+    }
+}
+
 struct VictoriaMetricsQueryTextArm {
     query_parameters: Vec<(String, String)>,
+    promql_rates: bool,
     agent: ureq::Agent,
     endpoints: Endpoints,
     arm_installed: Arc<AtomicBool>,
@@ -1607,21 +1630,30 @@ impl InstalledArm for VictoriaMetricsQueryTextArm {
     }
 
     fn execute(&mut self, request: &Request) -> RequestExchange {
-        crate::prometheus_api::request::send(
-            &self.agent,
-            &self.endpoints.select_base,
-            request,
-            &[QueryLanguage::MetricsQl, QueryLanguage::PromQl],
-            &borrowed(&self.query_parameters),
-        )
+        match self.request_sender() {
+            Some(send) => send(request),
+            None => unreachable!("the arm has a request sender"),
+        }
     }
 
     fn request_sender(&self) -> Option<RequestSender> {
-        Some(crate::prometheus_api::request::sender(
+        let send = crate::prometheus_api::request::sender(
             self.agent.clone(),
             self.endpoints.select_base.clone(),
-            vec![QueryLanguage::MetricsQl, QueryLanguage::PromQl],
+            languages_asked(self.promql_rates).to_vec(),
             self.query_parameters.clone(),
+        );
+        if !self.promql_rates {
+            return Some(send);
+        }
+        Some(Arc::new(
+            move |request: &Request| match request_with_promql_rates(request) {
+                Ok(request) => send(&request),
+                Err(message) => RequestExchange::without_byte_counts(Err(RequestError {
+                    status: None,
+                    message,
+                })),
+            },
         ))
     }
 
@@ -1786,6 +1818,11 @@ pub struct VictoriaMetricsOptions {
     pub victoriametrics_query_parameters: Vec<(String, String)>,
     #[arg(
         long,
+        help = "Ask for PromQL's rate and increase, which extrapolate to the edges of the window: each rate(selector[window]) and increase(selector[window]) of a query's PromQL text is sent written out in MetricsQL, whose own functions do not extrapolate. For an arm that is the truth of systems that follow PromQL; its latencies are of the longer queries"
+    )]
+    pub victoriametrics_promql_rates: bool,
+    #[arg(
+        long,
         default_value_t = 600,
         help = "How long one HTTP request to the server may take, in seconds: a write, a mark that data is written through a time, or a query"
     )]
@@ -1847,6 +1884,7 @@ pub fn periodic_queries(
     engine.runs_per_arm = protocol.warmup_runs + protocol.measured_runs;
     engine.restart_command = options.victoriametrics_restart_command;
     engine.query_parameters = options.victoriametrics_query_parameters;
+    engine.promql_rates = options.victoriametrics_promql_rates;
     Ok(Box::new(engine))
 }
 
