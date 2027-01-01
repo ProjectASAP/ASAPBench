@@ -15,6 +15,9 @@ placement:
 flags:
   - "--set=ingest.first_sample_timestamp_ms={data_start_ms}"
   - "--set=ingest.allowed_lateness_ms=0"
+  # AsapDB's own default, 256 MiB, written out because systems/victoriametrics.yaml turns its cache of answers off. 0
+  # turns this one off.
+  - "--set=query.result_cache_max_bytes=268435456"
 options:
   asapquery_backend_no_completion_signal: true
 settings:

@@ -128,6 +128,9 @@ impl<'de> Deserialize<'de> for NonRepetitiveItem {
 pub struct ExpandedSchedule {
     pub queries: HashMap<String, Arc<ScheduledQuery>>,
     pub entries: Vec<ScheduleEntry>,
+    /// Per entry, the period of the rule it repeats by; `None` for a single
+    /// request.
+    pub periods_ms: Vec<Option<i64>>,
     pub repetitive_requests: usize,
 }
 
@@ -387,6 +390,12 @@ impl QuerySchedule {
         keyed.sort_by_key(|(key, _)| *key);
         Ok(ExpandedSchedule {
             queries,
+            periods_ms: keyed
+                .iter()
+                .map(|((_, group, position), _)| {
+                    (*group == 0).then(|| self.repetitive[*position].period_ms)
+                })
+                .collect(),
             entries: keyed.into_iter().map(|(_, entry)| entry).collect(),
             repetitive_requests,
         })
@@ -1125,8 +1134,16 @@ non_repetitive:
             .collect();
         assert_eq!(rules, vec!["strict", "sql", "names"]);
         let before = read_schedule(&jsonl_files(ScheduleFilter::default()), &root).unwrap();
+        // Only the rules of the schedule file know a request's period.
+        let without_periods = |mut requests: Vec<ScheduledRequest>| {
+            for request in &mut requests {
+                request.period_ms = None;
+            }
+            requests
+        };
         let after = read_schedule(&yaml_files(ScheduleFilter::default()), &root).unwrap();
-        assert_eq!(before, after);
+        assert!(after.iter().any(|request| request.period_ms.is_some()));
+        assert_eq!(before, without_periods(after));
         let filters = [
             ScheduleFilter {
                 after_ms: Some(2000),
@@ -1155,7 +1172,7 @@ non_repetitive:
             let before = read_schedule(&jsonl_files(filter.clone()), &root).unwrap();
             let after = read_schedule(&yaml_files(filter.clone()), &root).unwrap();
             assert!(!after.is_empty(), "{filter:?}");
-            assert_eq!(before, after, "{filter:?}");
+            assert_eq!(before, without_periods(after), "{filter:?}");
         }
     }
 

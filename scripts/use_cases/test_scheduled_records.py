@@ -116,7 +116,8 @@ class SavedComparisonsTest(unittest.TestCase):
                   {"outcome": {"NoPlan": {"reason": "no plan"}}})
             write(os.path.join(run, "start-plans", "noraw", "w.no-plan.json"), {"reason": "no plan"})
             write(os.path.join(run, "scheduled-comparisons", "w__victoriametrics__cluster.comparison.json"),
-                  {"overall": agreement(3), "without_window_before_data": agreement(3),
+                  {"overall": {**agreement(3), "compared": 1, "reference_before_data_written": 2,
+                               "candidate_before_data_written": 1}, "without_window_before_data": agreement(3),
                    "by_class_and_kind": {"rule instant": agreement(3)}, "failures": {}})
             cluster, backend = scheduled_records.saved_records(run)
         self.assertEqual((cluster["workload"], cluster["scope"], cluster["arm"]),
@@ -126,6 +127,9 @@ class SavedComparisonsTest(unittest.TestCase):
                          ["victoriametrics/single-node", "victoriametrics/cluster"])
         self.assertEqual([row["group"] for row in cluster["agreement"]],
                          ["all", "windows inside the data", "rule instant"])
+        early = ("compared", "reference_before_data_written", "candidate_before_data_written")
+        self.assertEqual([tuple(row[name] for name in early) for row in cluster["agreement"]],
+                         [(1, 2, 1), (3, 0, 0), (3, 0, 0)])  # the last two were saved without these counts
         self.assertEqual(backend["planning"], {"planned": False, "why": "no plan"})
         self.assertEqual(backend["agreement"], [])
         self.assertEqual(backend["totals"][1], {"system": "asapquery-backend/noraw",

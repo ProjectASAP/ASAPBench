@@ -111,6 +111,7 @@ fn runs_table(arms: &[ArmResult]) -> Table {
                 arm.system.clone(),
                 summary.requests.to_string(),
                 summary.answered.to_string(),
+                summary.answered_before_data_written.to_string(),
                 samples_written(summary).to_string(),
                 number(summary.server_cpu_ns_whole_run.map(|ns| ns as f64 / 1e9), 2),
                 mebibytes(
@@ -128,12 +129,13 @@ fn runs_table(arms: &[ArmResult]) -> Table {
         .collect();
     Table {
         title: "Runs",
-        note: "CPU is of the whole run. Memory is the server's at the end, page cache included. The server flags are those of the system file; they say how long a system waits for late samples, or hides the newest ones, when that is not its default.",
+        note: "An answer before its data was written may lack the newest samples. From the truth it is left out of the errors; from another system it is compared like the rest. CPU is of the whole run. Memory is the server's at the end, page cache included. The server flags are those of the system file; they say how long a system waits for late samples, or hides the newest ones, and whether it keeps the answers of earlier queries.",
         columns: &[
             "workload",
             "system",
             "requests",
             "answered",
+            "answered before its data was written",
             "samples written",
             "server CPU (s)",
             "server memory at the end (MiB)",
@@ -186,6 +188,50 @@ fn storage_table(arms: &[ArmResult]) -> Table {
     }
 }
 
+/// Each repeating query's answers that arrived before its next refresh.
+fn on_time_table(arms: &[ArmResult]) -> Table {
+    let mut rows = Vec::new();
+    for arm in arms {
+        let Some(summary) = &arm.summary else {
+            continue;
+        };
+        for query in &summary.on_time_by_query {
+            rows.push(vec![
+                arm.workload.clone(),
+                arm.system.clone(),
+                summary.settings.users.to_string(),
+                query.query.clone(),
+                number(Some(query.period_wall_ms), 0),
+                query.requests.to_string(),
+                query.on_time.to_string(),
+                format!(
+                    "{:.2}",
+                    100.0 * query.on_time as f64 / query.requests.max(1) as f64
+                ),
+                query.answered_late.to_string(),
+                query.not_answered.to_string(),
+            ]);
+        }
+    }
+    Table {
+        title: "Answers on time",
+        note: "An answer is on time when it arrives before the same user refreshes the query again, counted from when the request was due. The refresh period is the schedule's, divided by the speed. The server flags under Runs say how long each system waits for late samples.",
+        columns: &[
+            "workload",
+            "system",
+            "users",
+            "query",
+            "refresh period (ms)",
+            "requests",
+            "on time",
+            "on time (%)",
+            "late",
+            "not answered",
+        ],
+        rows,
+    }
+}
+
 fn planning_table(arms: &[ArmResult]) -> Table {
     let rows = arms
         .iter()
@@ -219,6 +265,7 @@ fn planning_table(arms: &[ArmResult]) -> Table {
 pub fn write_scheduled_report(run: &Path, arms: &[ArmResult]) -> Result<()> {
     let tables = [
         ("runs", runs_table(arms)),
+        ("on-time", on_time_table(arms)),
         ("storage", storage_table(arms)),
         ("planning", planning_table(arms)),
     ];
@@ -251,6 +298,8 @@ mod tests {
             "core_busy": 0, "idle_checks": 0, "idle_checks_busy": 0, "samples_not_written": 0,
             "writes_before_first_request": {"writes": 1, "samples": samples / 2, "wall_ns": 1},
             "writes_after_first_request": {"writes": 1, "samples": samples - samples / 2, "wall_ns": 1},
+            "on_time_by_query": [{"query": "q", "period_wall_ms": 1000.0, "requests": 4,
+                "on_time": 2, "answered_late": 1, "not_answered": 1}],
             "by_class_and_kind": [], "server_cpu_ns_whole_run": 2_500_000_000u64,
             "wall_seconds": 1.0, "requests_file": "", "writes_file": ""
         }))
@@ -303,6 +352,14 @@ mod tests {
     }
 
     #[test]
+    fn answers_on_time_are_a_share_of_every_request_of_the_query() {
+        assert_eq!(
+            on_time_table(&[arm("one/a", None, false)]).rows,
+            [["w", "one/a", "1", "q", "1000", "4", "2", "50.00", "1", "1"]]
+        );
+    }
+
+    #[test]
     fn planning_has_a_table_of_its_own_with_only_the_arms_a_command_planned() {
         let directory =
             std::env::temp_dir().join(format!("asapbench-report-{}", std::process::id()));
@@ -315,7 +372,7 @@ mod tests {
         let text = std::fs::read_to_string(directory.join("scheduled-summary.md")).unwrap();
         let (runs, planning) = text.split_once("## Planning").unwrap();
         assert!(
-            runs.contains("| w | two/a | 4 | 3 | 1000000 | 2.50 |"),
+            runs.contains("| w | two/a | 4 | 3 | 0 | 1000000 | 2.50 |"),
             "{runs}"
         );
         assert!(runs.contains(" | --wait=0 |\n"), "{runs}");

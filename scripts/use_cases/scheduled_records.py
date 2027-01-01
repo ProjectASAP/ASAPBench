@@ -98,7 +98,11 @@ def total_row(system, summary):
 
 
 def agreement_row(group, a):
+    # Results saved before these counts existed compared every request that both answered.
     return {"group": group, "requests": a["requests"], "both_answered": a["both_answered"],
+            "compared": a.get("compared", a["both_answered"]),
+            "reference_before_data_written": a.get("reference_before_data_written", 0),
+            "candidate_before_data_written": a.get("candidate_before_data_written", 0),
             "identical": a["identical_answers"], "candidate_failed": a["candidate_failed"],
             "reference_failed": a["reference_failed"], "points": a["points"], "exact_points": a["exact_points"],
             "missing_points": a["missing_points"], "extra_points": a["extra_points"],

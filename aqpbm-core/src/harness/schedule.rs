@@ -21,6 +21,9 @@ pub struct ScheduledRunSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
     pub senders: usize,
+    /// Simulated users: each sends every request of the schedule.
+    #[serde(default = "default_users")]
+    pub users: usize,
     pub idle_check_interval_ms: u64,
     pub samples_per_write: usize,
     #[serde(default = "default_harness_late_limit_ms")]
@@ -41,6 +44,10 @@ pub struct ScheduledRunSettings {
     pub cpu_and_memory_sample_interval_ms: Option<u64>,
 }
 
+fn default_users() -> usize {
+    1
+}
+
 fn default_harness_late_limit_ms() -> f64 {
     100.0
 }
@@ -59,6 +66,7 @@ impl Default for ScheduledRunSettings {
             written_through: WrittenThrough::SendTime { lag_ms: 0 },
             speed: None,
             senders: 1,
+            users: default_users(),
             idle_check_interval_ms: 1000,
             samples_per_write: 1 << 20,
             harness_late_limit_ms: default_harness_late_limit_ms(),
@@ -199,6 +207,11 @@ pub struct ScheduleEntry {
 pub struct ScheduledRequest {
     pub index: u64,
     pub send_ms: i64,
+    /// After this long the same user sends the query again; `None` for a
+    /// request that does not repeat.
+    pub period_ms: Option<i64>,
+    /// Which simulated user sends it, from 0.
+    pub user: usize,
     pub kind: RequestKind,
     pub class: Option<String>,
     pub query: Arc<ScheduledQuery>,
@@ -380,6 +393,7 @@ fn accept(
     filter: &ScheduleFilter,
     index: u64,
     entry: &ScheduleEntry,
+    period_ms: Option<i64>,
     out: &mut Vec<ScheduledRequest>,
 ) -> Result<(), String> {
     let query = queries
@@ -392,12 +406,37 @@ fn accept(
     out.push(ScheduledRequest {
         index,
         send_ms: entry.send_ms,
+        period_ms,
+        user: 0,
         kind,
         class: entry.class.clone(),
         request: request_of(query, entry, kind)?,
         query: Arc::clone(query),
     });
     Ok(())
+}
+
+/// Every request once per user, in send order. User `u` of `users` sends its
+/// copy `u / users` of the query's period after user 0, so the users' refreshes
+/// are spread over the period; all ask for the same evaluation time.
+pub fn requests_of_users(requests: Vec<ScheduledRequest>, users: usize) -> Vec<ScheduledRequest> {
+    if users <= 1 {
+        return requests;
+    }
+    let mut out = Vec::with_capacity(requests.len() * users);
+    for request in requests {
+        for user in 0..users {
+            let later_ms = request.period_ms.unwrap_or(0) * user as i64 / users as i64;
+            out.push(ScheduledRequest {
+                index: (request.index - 1) * users as u64 + user as u64 + 1,
+                send_ms: request.send_ms + later_ms,
+                user,
+                ..request.clone()
+            });
+        }
+    }
+    out.sort_by_key(|request| (request.send_ms, request.index));
+    out
 }
 
 pub fn read_schedule(
@@ -425,6 +464,7 @@ pub fn read_schedule(
                     &files.filter,
                     requests_read,
                     &entry,
+                    None,
                     &mut out,
                 )
             })?;
@@ -432,7 +472,8 @@ pub fn read_schedule(
         (None, None, Some(path)) => {
             let schedule = crate::harness::schedule_yaml::read_query_schedule(&root.join(path))?;
             let expanded = schedule.expand(path, root)?;
-            for (position, entry) in expanded.entries.iter().enumerate() {
+            let entries = expanded.entries.iter().zip(&expanded.periods_ms);
+            for (position, (entry, period_ms)) in entries.enumerate() {
                 let index = position as u64 + 1;
                 accept(
                     &expanded.queries,
@@ -440,6 +481,7 @@ pub fn read_schedule(
                     &files.filter,
                     index,
                     entry,
+                    *period_ms,
                     &mut out,
                 )
                 .map_err(|message| ScheduleReadError {
@@ -674,5 +716,56 @@ mod tests {
             ),
         );
         assert!(read_schedule(&files(ScheduleFilter::default()), &unordered).is_err());
+    }
+}
+
+#[cfg(test)]
+mod users_tests {
+    use super::*;
+
+    #[test]
+    fn users_spread_their_refreshes_over_the_period_and_ask_for_the_same_evaluation() {
+        let query: ScheduledQuery = serde_json::from_str(
+            r#"{"id":"q","kind":"instant","texts":[{"language":"PromQl","text":"up"}]}"#,
+        )
+        .unwrap();
+        let request = |index: u64, send_ms: i64, period_ms: Option<i64>| {
+            let entry: ScheduleEntry = serde_json::from_value(
+                serde_json::json!({"send_ms": send_ms, "query": "q", "time_ms": send_ms}),
+            )
+            .unwrap();
+            let query = Arc::new(query.clone());
+            ScheduledRequest {
+                index,
+                send_ms,
+                period_ms,
+                user: 0,
+                kind: RequestKind::Instant,
+                class: None,
+                request: request_of(&query, &entry, RequestKind::Instant).unwrap(),
+                query,
+            }
+        };
+        let one = vec![
+            request(1, 0, Some(1000)),
+            request(2, 250, None),
+            request(3, 1000, Some(1000)),
+        ];
+        assert_eq!(requests_of_users(one.clone(), 1), one);
+        let two = requests_of_users(one.clone(), 2);
+        assert_eq!(
+            two.iter()
+                .map(|r| (r.index, r.send_ms, r.user))
+                .collect::<Vec<_>>(),
+            [
+                (1, 0, 0),
+                (3, 250, 0),
+                (4, 250, 1),
+                (2, 500, 1),
+                (5, 1000, 0),
+                (6, 1500, 1)
+            ]
+        );
+        assert_eq!(two[3].request, one[0].request);
     }
 }

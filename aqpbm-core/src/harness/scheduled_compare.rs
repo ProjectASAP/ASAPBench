@@ -29,6 +29,8 @@ struct RequestLine {
     kind: String,
     #[serde(default)]
     window_before_data: bool,
+    #[serde(default)]
+    answered_before_data_written: bool,
     outcome: String,
     #[serde(default)]
     status: Option<u16>,
@@ -176,6 +178,17 @@ pub struct Agreement {
     pub reference_failed: u64,
     pub candidate_failed: u64,
     pub both_failed: u64,
+    /// Of `both_answered`: the requests behind the points and errors below.
+    #[serde(default)]
+    pub compared: u64,
+    /// Of `both_answered`: the reference answered before all due data of the
+    /// window was written. It may lack samples, so it is no truth to compare with.
+    #[serde(default)]
+    pub reference_before_data_written: u64,
+    /// The same for the candidate. Its answer is compared all the same: what it
+    /// lacks is its error.
+    #[serde(default)]
+    pub candidate_before_data_written: u64,
     pub identical_answers: u64,
     pub points: u64,
     pub exact_points: u64,
@@ -260,11 +273,16 @@ impl Tally {
         a.requests += 1;
         a.window_before_data += window_before_data as u64;
         match compared.status {
-            "both_answered" => a.both_answered += 1,
+            "both_answered" => {
+                a.both_answered += 1;
+                a.compared += !compared.reference_early as u64;
+            }
             "reference_failed" => a.reference_failed += 1,
             "candidate_failed" => a.candidate_failed += 1,
             _ => a.both_failed += 1,
         }
+        a.reference_before_data_written += compared.reference_early as u64;
+        a.candidate_before_data_written += compared.candidate_early as u64;
         a.identical_answers += compared.identical as u64;
         a.points += compared.errors.len() as u64;
         a.exact_points += compared.errors.iter().filter(|e| **e == 0.0).count() as u64;
@@ -289,8 +307,12 @@ impl Tally {
     }
 }
 
+#[derive(Default)]
 struct Compared {
     status: &'static str,
+    /// Both answered, and this side before its data was written: not compared.
+    reference_early: bool,
+    candidate_early: bool,
     identical: bool,
     errors: Vec<f64>,
     missing: u64,
@@ -479,6 +501,17 @@ fn response_of(line: &RequestLine, raw: &RawValue) -> Result<Response> {
 }
 
 fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared> {
+    if reference.answered_before_data_written
+        && reference.response.is_some()
+        && candidate.response.is_some()
+    {
+        return Ok(Compared {
+            status: "both_answered",
+            reference_early: true,
+            candidate_early: candidate.answered_before_data_written,
+            ..Compared::default()
+        });
+    }
     Ok(match (&reference.response, &candidate.response) {
         (Some(want), Some(got)) => {
             let (want, got) = (response_of(reference, want)?, response_of(candidate, got)?);
@@ -528,34 +561,23 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
                 extra,
                 duplicates,
                 series_values,
+                candidate_early: candidate.answered_before_data_written,
+                ..Compared::default()
             }
         }
         (None, Some(got)) => Compared {
             status: "reference_failed",
-            identical: false,
-            errors: Vec::new(),
-            missing: 0,
-            extra: 0,
-            duplicates: 0,
             series_values: one_side_values(candidate, got, false),
+            ..Compared::default()
         },
         (Some(want), None) => Compared {
             status: "candidate_failed",
-            identical: false,
-            errors: Vec::new(),
-            missing: 0,
-            extra: 0,
-            duplicates: 0,
             series_values: one_side_values(reference, want, true),
+            ..Compared::default()
         },
         (None, None) => Compared {
             status: "both_failed",
-            identical: false,
-            errors: Vec::new(),
-            missing: 0,
-            extra: 0,
-            duplicates: 0,
-            series_values: Vec::new(),
+            ..Compared::default()
         },
     })
 }
@@ -622,6 +644,10 @@ struct ComparedLine<'a> {
     send_ms: i64,
     query: &'a str,
     status: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reference_before_data_written: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    candidate_before_data_written: bool,
     identical: bool,
     points: usize,
     missing: u64,
@@ -700,6 +726,7 @@ impl Parts<'_> {
             class: reference.class.clone(),
             kind: reference.kind.clone(),
             window_before_data: false,
+            answered_before_data_written: false,
             outcome: "failed".to_string(),
             status: None,
             error: Some(
@@ -950,7 +977,9 @@ fn compare_with(
                     let entry = queries.entry(r.query.clone()).or_default();
                     entry.0.add(&compared, r.window_before_data);
                     entry.1.insert(r.kind.clone());
-                    entry.3.start_slot();
+                    if !compared.reference_early {
+                        entry.3.start_slot();
+                    }
                     for (series, truth, answer) in &compared.series_values {
                         entry.3.add(series.clone(), *truth, *answer);
                     }
@@ -973,6 +1002,8 @@ fn compare_with(
                             send_ms: r.send_ms,
                             query: &r.query,
                             status: compared.status,
+                            reference_before_data_written: compared.reference_early,
+                            candidate_before_data_written: compared.candidate_early,
                             identical: compared.identical,
                             points: compared.errors.len(),
                             missing: compared.missing,
@@ -1364,6 +1395,54 @@ mod tests {
         .unwrap();
         assert_eq!(comparison.overall.requests, 1);
         assert_eq!(comparison.unpaired_requests, 2);
+    }
+
+    #[test]
+    fn only_a_truth_from_before_its_data_was_written_is_not_compared() {
+        let directory = scratch("early");
+        let line = |index: u32, early: bool, value: &str| {
+            format!(
+                r#"{{"index":{index},"send_ms":1,"query":"a","kind":"instant","answered_before_data_written":{early},"outcome":"answered","response":{{"type":"scalar","value":"{value}"}}}}"#
+            )
+        };
+        let side = |name: &str, lines: [String; 3]| {
+            written(&directory, name, &lines.each_ref().map(String::as_str))
+        };
+        let reference = side(
+            "r.zst",
+            [
+                line(0, true, "1"),
+                line(1, false, "100"),
+                line(2, false, "100"),
+            ],
+        );
+        let candidate = side(
+            "c.zst",
+            [
+                line(0, false, "100"),
+                line(1, true, "1"),
+                line(2, false, "101"),
+            ],
+        );
+        let agreement = compare_scheduled(
+            &reference,
+            &candidate,
+            &QUERY_DATA_AGE_BOUNDS_MS,
+            SeriesMissingPoints::DropSeries,
+            &directory,
+            "early",
+        )
+        .unwrap()
+        .overall;
+        assert_eq!(agreement.both_answered, 3);
+        assert_eq!(agreement.reference_before_data_written, 1);
+        assert_eq!(agreement.candidate_before_data_written, 1);
+        assert_eq!(agreement.compared, 2);
+        assert_eq!(agreement.points, 2);
+        assert!(
+            (agreement.relative_error_max.unwrap() - 0.99).abs() < 1e-9,
+            "{agreement:?}"
+        );
     }
 
     fn compared_once(reference: &str, candidate: &str) -> Agreement {

@@ -228,6 +228,12 @@ pub struct PeriodicQueriesArgs {
     pub write_flush_interval_ms: u64,
     #[arg(
         long,
+        default_value_t = ScheduledRunSettings::default().users,
+        help = "A workload with a schedule, with --speed: this many simulated users each send every request; user u of N sends its copy u/N of the query's period later than user 0, for the same evaluation time"
+    )]
+    pub users: usize,
+    #[arg(
+        long,
         default_value_t = ScheduledRunSettings::default().pause_after_first_write_ms,
         help = "A workload with a schedule: wait this many ms after writing the data due before the first request, which is much at once, so that a system can finish taking it in; the same for every system"
     )]
@@ -909,6 +915,7 @@ pub fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSett
         },
         speed: args.speed,
         senders: args.senders,
+        users: args.users,
         idle_check_interval_ms: args.idle_check_interval_ms,
         samples_per_write: args.samples_per_write,
         harness_late_limit_ms: args.harness_late_limit_ms,
