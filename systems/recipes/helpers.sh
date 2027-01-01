@@ -258,6 +258,12 @@ disk_bytes() {
     END { printf "%.0f\n", bytes }' "$group/io.stat"
 }
 
+# Writes what a directory's files still hold in memory pages to disk. Not `sync -f`: on a shared machine that also waits
+# for everything others are writing to the same file system. A running server may delete files meanwhile.
+write_out_files() {
+  find "$1" -type f -exec sync {} + 2>/dev/null || true
+}
+
 # The verb storage of a recipe: measure_storage <component> <container> <data directory> [...]. Each component's disk
 # bytes since its container started, with the data it still held in memory pages written out first; then, after a clean
 # stop, the size of its data directory on disk.
@@ -270,7 +276,7 @@ measure_storage() {
   for at in "${!names[@]}"; do
     group=$(container_cgroup "${containers[$at]}") || return 1
     disk=$(disk_of "${directories[$at]}") || return 1
-    sync -f "${directories[$at]}"
+    write_out_files "${directories[$at]}"
     read_bytes+=("$(disk_bytes "$group" "$disk" rbytes)")
     written_bytes+=("$(disk_bytes "$group" "$disk" wbytes)")
   done
@@ -280,7 +286,7 @@ measure_storage() {
   {
     printf '['
     for at in "${!names[@]}"; do
-      sync -f "${directories[$at]}"
+      write_out_files "${directories[$at]}"
       printf '%s{"component": %s, "disk_read_bytes": %s, "disk_written_bytes": %s, "stored_bytes": %s}' "$separator" \
         "$(json_string "${names[$at]}")" "${read_bytes[$at]}" "${written_bytes[$at]}" \
         "$(du -s --block-size=1 "${directories[$at]}" | cut -f1)"

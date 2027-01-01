@@ -29,6 +29,9 @@ pub struct ComponentStorage {
 pub struct ArmResult {
     pub workload: String,
     pub system: String,
+    /// The `flags` of its system file, among them how long it waits for late
+    /// samples.
+    pub server_flags: Vec<String>,
     /// `None` when the arm did not run.
     pub summary: Option<ScheduledSummary>,
     /// `None` when its system cannot measure it.
@@ -116,12 +119,17 @@ fn runs_table(arms: &[ArmResult]) -> Table {
                         .server_memory_after
                         .map(|memory| memory.current_bytes),
                 ),
+                if arm.server_flags.is_empty() {
+                    "none".into()
+                } else {
+                    arm.server_flags.join(" ")
+                },
             ]
         })
         .collect();
     Table {
         title: "Runs",
-        note: "An answer before its data was written may lack the newest samples; in the truth system, that makes the other systems look wrong. CPU is of the whole run. Memory is the server's at the end, page cache included.",
+        note: "An answer before its data was written may lack the newest samples; in the truth system, that makes the other systems look wrong. CPU is of the whole run. Memory is the server's at the end, page cache included. The server flags are those of the system file; they say how long a system waits for late samples, or hides the newest ones, when that is not its default.",
         columns: &[
             "workload",
             "system",
@@ -131,6 +139,7 @@ fn runs_table(arms: &[ArmResult]) -> Table {
             "samples written",
             "server CPU (s)",
             "server memory at the end (MiB)",
+            "server flags",
         ],
         rows,
     }
@@ -206,7 +215,7 @@ fn on_time_table(arms: &[ArmResult]) -> Table {
     }
     Table {
         title: "Answers on time",
-        note: "An answer is on time when it arrives before the same user refreshes the query again, counted from when the request was due. The refresh period is the schedule's, divided by the speed. The benchmark says after each write that the data is complete, so a system's own wait for late samples is not in these times.",
+        note: "An answer is on time when it arrives before the same user refreshes the query again, counted from when the request was due. The refresh period is the schedule's, divided by the speed. The server flags under Runs say how long each system waits for late samples.",
         columns: &[
             "workload",
             "system",
@@ -301,6 +310,7 @@ mod tests {
         ArmResult {
             workload: "w".into(),
             system: system.into(),
+            server_flags: vec!["--wait=0".into()],
             summary: Some(summary(1_000_000)),
             storage,
             planning: planning.then_some(PlanningCost {
@@ -365,6 +375,7 @@ mod tests {
             runs.contains("| w | two/a | 4 | 3 | 0 | 1000000 | 2.50 |"),
             "{runs}"
         );
+        assert!(runs.contains(" | --wait=0 |\n"), "{runs}");
         assert!(!runs.contains("1.250"), "{runs}");
         assert!(
             planning.contains("| w | one/a | 1.250 | 1.000 | 3.00 |"),

@@ -1199,6 +1199,7 @@ pub fn run_scheduled(
             )?;
         }
         writer.flush_unless_each_write_was(install.as_mut(), cgroup.as_ref())?;
+        std::thread::sleep(Duration::from_millis(settings.pause_after_first_write_ms));
         if settings.senders == 1 {
             let paced_from = Instant::now();
             let first_send = requests.first().map_or(0, |request| request.send_ms);

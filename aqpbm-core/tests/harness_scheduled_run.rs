@@ -420,6 +420,23 @@ fn a_write_that_fails_keeps_the_logs_and_counts_the_rest_as_not_sent() {
 }
 
 #[test]
+fn the_first_request_waits_for_the_pause_after_the_first_write() {
+    for senders in [1, 4] {
+        let settings = ScheduledRunSettings {
+            speed: Some(1000.0),
+            senders,
+            pause_after_first_write_ms: 300,
+            ..ScheduledRunSettings::default()
+        };
+        let started = std::time::Instant::now();
+        let (_, _, ran) = run_with(&format!("paused-{senders}"), settings, None);
+        let summary = ran.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        assert_eq!(summary.failed, 0);
+    }
+}
+
+#[test]
 fn several_senders_stop_sending_soon_after_a_write_fails() {
     let settings = ScheduledRunSettings {
         speed: Some(0.5),

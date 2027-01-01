@@ -493,13 +493,14 @@ That form lists every request with absolute times, in send-time order. `derive-s
 | `written_through_lag_ms` | 0 | With `send-time`: data is written through this many milliseconds before each send time. May be negative. |
 | `senders` | 1 | The most requests that wait for an answer at once. More than 1 needs `speed`, unless `written_through` is `data-end`. |
 
-The block also takes `idle_check_interval_ms`, `samples_per_write`, `harness_late_limit_ms`, `flush_each_write`, `write_batch_samples`, `write_flush_interval_ms`, `network_interface` and `query_data_age_bounds_ms`.
+The block also takes `idle_check_interval_ms`, `samples_per_write`, `harness_late_limit_ms`, `flush_each_write`, `write_batch_samples`, `write_flush_interval_ms`, `pause_after_first_write_ms`, `network_interface` and `query_data_age_bounds_ms`.
 They are the flags of the same names in `asapbench system-bench periodic-queries --help` and `compare-scheduled --help`.
+The `pause_after_first_write_ms` field (default 0) is for a system that takes samples in after it has acknowledged them: all data before the first request is written at once, and without a pause that request can come before it is ready.
 
 `users: N` simulates N users of the same dashboard: each sends every request, user `u` its copy `u/N` of the query's period later than user 0, for the same evaluation time. It needs a `speed`, and usually more `senders`.
 The run's summary has, per repeating query, how many answers arrived before that user's next refresh (`on_time_by_query`).
 
-These are times on complete data: after each write, the harness flushes VictoriaMetrics and tells AsapDB and ASAPQuery-backend that the data is complete up to that time. Ordinary senders do not, and a system that waits for late samples (AsapDB: 15 s by default) then answers later.
+Compare systems only when they wait equally long for late samples; `scheduled-summary.md` shows each system's server flags.
 A request can still be sent before a slow write has finished. `answered_before_data_written` counts the answers that may lack those samples.
 
 With `send-time`, data is written only as far as the last request needs. Samples after that are not written, and the run's summary counts them in `samples_not_written`.
