@@ -87,11 +87,12 @@ true_or_false() {
   esac
 }
 
-memory_bytes() {
-  local text=$1 number power bytes
+# size_bytes <what> <size>: nothing for no size.
+size_bytes() {
+  local text=$2 number power
   [ -n "$text" ] || return 0
   [[ "$text" =~ ^([1-9][0-9]*)([bB]|([kKmMgGtT])([iI]?[bB])?)?$ ]] \
-    || { refuse "memory limit $text is not a size such as 8g (b, k, m, g or t, in powers of 1024)"; return 1; }
+    || { refuse "$1 $text is not a size such as 8g (b, k, m, g or t, in powers of 1024)"; return 1; }
   number=${BASH_REMATCH[1]}
   case ${BASH_REMATCH[3]:-} in
     k | K) power=10 ;;
@@ -100,7 +101,13 @@ memory_bytes() {
     t | T) power=40 ;;
     *) power=0 ;;
   esac
-  bytes=$((number << power))
+  echo "$((number << power))"
+}
+
+memory_bytes() {
+  local text=$1 bytes
+  bytes=$(size_bytes "memory limit" "$text") || return 1
+  [ -n "$bytes" ] || return 0
   [ "$((bytes % 65536))" = 0 ] || { refuse "memory limit $text is not a multiple of 64k, so the kernel would round it"; return 1; }
   echo "$bytes"
 }
@@ -112,6 +119,27 @@ container_resource_arguments() {
   [ -z "$1" ] || resource_arguments+=(--cpuset-cpus "$1")
   [ -z "$2" ] || resource_arguments+=(--cpuset-mems "$2")
   [ -z "$bytes" ] || resource_arguments+=(--memory "$bytes" --memory-swap "$bytes")
+}
+
+# The docker arguments for resources.disk_read_limit and disk_write_limit, on the disk that holds a container's data
+# directory, into disk_limit_arguments.
+container_disk_limit_arguments() {
+  local directory=$1 read_bytes write_bytes disk device
+  disk_limit_arguments=()
+  read_bytes=$(size_bytes "disk read limit" "${ASAPBENCH_DISK_READ_LIMIT:-}") || return 1
+  write_bytes=$(size_bytes "disk write limit" "${ASAPBENCH_DISK_WRITE_LIMIT:-}") || return 1
+  [ -n "$read_bytes$write_bytes" ] || return 0
+  disk=$(disk_of "$directory") || return 1
+  device=$(realpath "/dev/block/${disk:-none}")
+  [ -b "$device" ] || { refuse "a disk limit needs a block device under $directory, and there is none"; return 1; }
+  [ -z "$read_bytes" ] || disk_limit_arguments+=(--device-read-bps "$device:$read_bytes")
+  [ -z "$write_bytes" ] || disk_limit_arguments+=(--device-write-bps "$device:$write_bytes")
+}
+
+# The limit a control group has in bytes per second (rbps, wbps), from its io.max; nothing for no limit.
+cgroup_disk_limit() {
+  [ -f "$1/io.max" ] || return 0
+  awk -v limit="$2" '{ for (i = 2; i <= NF; i++) { split($i, pair, "="); if (pair[1] == limit && pair[2] != "max") print pair[2] } }' "$1/io.max"
 }
 
 container_user() {
@@ -342,8 +370,9 @@ container_json_fields() {
   local container=$1 group=$2 cores mems
   cores=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$container")
   mems=$(docker inspect -f '{{.HostConfig.CpusetMems}}' "$container")
-  printf '"cores": %s,\n    "memory_node": %s,\n    "memory_limit": %s,\n    "thread_siblings": %s,\n    "server_arguments": %s,\n    ' \
+  printf '"cores": %s,\n    "memory_node": %s,\n    "memory_limit": %s,\n    "disk_read_limit": %s,\n    "disk_write_limit": %s,\n    "thread_siblings": %s,\n    "server_arguments": %s,\n    ' \
     "$(json_string "$cores")" "$(json_string "$mems")" "$(json_string "$(cgroup_memory_limit "$group")")" \
+    "$(json_string "$(cgroup_disk_limit "$group" rbps)")" "$(json_string "$(cgroup_disk_limit "$group" wbps)")" \
     "$(json_string "$(thread_siblings "$cores")")" "$(docker inspect -f '{{json .Args}}' "$container")"
   machine_json_fields
 }

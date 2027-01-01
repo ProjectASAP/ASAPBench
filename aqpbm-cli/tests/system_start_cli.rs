@@ -245,6 +245,17 @@ fn a_started_system_that_is_not_the_stated_one_is_stopped() {
         &[("STUB_APPLIED_CORES", "1-2")],
     ));
     succeeded(&fixture.asapbench(&["stop", system.to_str().unwrap()], &[]));
+
+    // A recipe that does not know a limit does not report it either.
+    let system = fixture.system_file("resources: {disk_write_limit: 50m}\n");
+    let error = failure(&fixture.asapbench(&["start", system.to_str().unwrap(), skip], &[]));
+    assert!(
+        error.contains(
+            "resources.disk_write_limit: the system file says 50m, the recipe applied ''"
+        ),
+        "{error}"
+    );
+    assert_eq!(fixture.log().last().unwrap(), "down");
 }
 
 #[test]

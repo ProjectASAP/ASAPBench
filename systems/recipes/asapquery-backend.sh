@@ -15,6 +15,8 @@
 #                                   with one (asapdb serve), the server is configured through --set and --data-dir
 #   ASAPBENCH_CORES, ASAPBENCH_MEMORY_NODE   resources.cores, resources.memory_node
 #   ASAPBENCH_MEMORY_LIMIT          resources.memory_limit, such as 8g (left out: none); swap is not allowed on top
+#   ASAPBENCH_DISK_READ_LIMIT, ASAPBENCH_DISK_WRITE_LIMIT   resources.disk_read_limit, resources.disk_write_limit: bytes
+#                                   per second on the disk that holds the data, such as 50m (left out: none)
 #   ASAPBENCH_SETTING_NO_FORWARD    settings.no_forward, default true: the data plane answers every query
 #                                   itself or refuses it; false needs one of the next two
 #   ASAPBENCH_SETTING_PROMETHEUS_URL   settings.prometheus_url: the server that answers forwarded queries
@@ -173,12 +175,14 @@ up() {
   docker rm -f "$container" >/dev/null 2>&1 || true
   new_state_directory
   mkdir -p "$data_dir/views"
+  container_disk_limit_arguments "$data_dir/views"
   cp "$plan" "$data_dir/plan.json"
   save_recipe_settings "no_forward=$no_forward" "prometheus_url=$prometheus_url" "raw_store_url=$raw_store_url"
 
   user=$(container_user)
   docker run -d --name "$container" --network host \
-    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$user" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} ${disk_limit_arguments[@]+"${disk_limit_arguments[@]}"} \
+    --user "$user" \
     -v "$binary:/usr/local/bin/$server:ro" -v "$data_dir/plan.json:/plan.json:ro" \
     -v "$data_dir/views:/views" \
     "$image" "/usr/local/bin/$server" "${server_arguments[@]}" --plan /plan.json \

@@ -14,6 +14,8 @@
 #   ASAPBENCH_VERSION_IMAGE    version.image, pinned by digest
 #   ASAPBENCH_CORES, ASAPBENCH_MEMORY_NODE   resources.cores, resources.memory_node
 #   ASAPBENCH_MEMORY_LIMIT     resources.memory_limit, such as 8g (left out: none); swap is not allowed on top
+#   ASAPBENCH_DISK_READ_LIMIT, ASAPBENCH_DISK_WRITE_LIMIT   resources.disk_read_limit, resources.disk_write_limit: bytes
+#                                   per second on the disk that holds the data, such as 50m (left out: none)
 #   ASAPBENCH_SERVER_FLAGS     flags, each -name=value; one the recipe passes itself with a default
 #                              (-retentionPeriod=100y, -loggerLevel=WARN, -streamAggr.keepInput=true)
 #                              is replaced, and one for an address, -storageDataPath or
@@ -76,6 +78,7 @@ up() {
   docker rm -f "$container" >/dev/null 2>&1 || true
   new_state_directory
   mkdir -p "$data_dir/storage" "$data_dir/config"
+  container_disk_limit_arguments "$data_dir/storage"
   # The config directory is bind-mounted (not the file), so the harness's
   # temporary-file-and-rename replacement is seen by the server.
   echo "[]" > "$data_dir/config/stream-aggregation.yaml"
@@ -83,7 +86,8 @@ up() {
 
   user=$(container_user)
   docker run -d --name "$container" --network host \
-    ${resource_arguments[@]+"${resource_arguments[@]}"} --user "$user" \
+    ${resource_arguments[@]+"${resource_arguments[@]}"} ${disk_limit_arguments[@]+"${disk_limit_arguments[@]}"} \
+    --user "$user" \
     -v "$data_dir/storage:/storage" -v "$data_dir/config:/config:ro" \
     "$image" \
     -httpListenAddr="$ASAPBENCH_LISTEN_ADDRESS:$http_port" -storageDataPath=/storage \

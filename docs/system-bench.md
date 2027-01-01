@@ -42,6 +42,10 @@ For ClickBench, `scripts/dataset_tools/clickbench_workload.py` builds the one-sh
 `comparisons/asapdb-victoriametrics-dashboard.yaml` and `asapdb-victoriametrics-many-panel-dashboard.yaml` run dashboards on AsapDB and VictoriaMetrics; AsapDB starts with the plan that the arm's `plan.command` writes.
 For write throughput, `asapbench system-bench run` loads a system from a comparison file (such as `comparisons/victoriametrics-write-throughput.yaml`) or you can call `asapbench system-bench write-throughput` directly.
 
+A system file can give a system less of its machine, as in `resources: {cores: "2-9", memory_limit: 8g, disk_read_limit: 200m, disk_write_limit: 50m}`.
+The disk limits are bytes per second on the disk that holds the system's data. Writes that the system leaves in memory pages are limited when the kernel writes them out.
+A limit that the recipe did not apply stops the run before it starts. `victoriametrics`, `asapquery-backend` and `asapdb` take disk limits today.
+
 ## Output
 
 Each system's results are written to `results/<system>/` in the run directory:
