@@ -143,9 +143,10 @@ struct Magnitudes {
 /// `distinct_values_per_label_set` or `le` in one, and a histogram with a
 /// `min_abs` above its smallest values. `Err` also for facts that contradict
 /// each other: entries of one histogram that disagree, an entry of
-/// `distinct_values_per_label_set` that names a label twice or has more or
-/// fewer combinations than its labels' counts allow, a label without values, a
-/// `zipf_exponent_per_label` that no such label can have, and a
+/// `distinct_values_per_label_set` that names a label twice, has more
+/// combinations than its labels' counts allow, or fewer than one that is a
+/// parent has values; a label without values, a `zipf_exponent_per_label` that
+/// no such label can have, and a
 /// `min_abs` above `max_abs`; and when `description` contradicts the workload
 /// or describes a metric it does not have.
 pub fn workload_metrics(
@@ -555,11 +556,18 @@ impl Labels {
                     set.distinct_values
                 )));
             }
-            // Fewer could not have every value of each label.
-            if let Some((label, count)) = labels.iter().find(|l| l.1 > set.distinct_values) {
+            // With fewer combinations than values of a label, some of its
+            // values are left out. Their children would be missing, and
+            // `covering` would make some label sets twice.
+            let is_parent = |label: &String| counts.keys().any(|l| parent_of(l) == Some(label));
+            let too_many =
+                |(label, count): &&(String, u64)| *count > set.distinct_values && is_parent(label);
+            if let Some((label, count)) = labels.iter().find(too_many) {
                 return Err(bad(format!(
                     "distinct_values_per_label_set gives {} together {} combinations, but \
-                     {label} alone has {count} values in distinct_values_per_label",
+                     {label}, a parent in parent_labels, alone has {count} values in \
+                     distinct_values_per_label. Raise the one, lower the other, or remove \
+                     {label} from parent_labels",
                     set.labels.join(", "),
                     set.distinct_values
                 )));
@@ -1294,6 +1302,22 @@ mod tests {
         }
     }
 
+    /// Fewer combinations of two labels than one of them has values: the series
+    /// are as many as declared and all different, and some values have none.
+    #[test]
+    fn labels_may_have_more_values_than_combinations() {
+        for series_count in [625, 5000] {
+            let metrics = promql(json!({"m": {"series_count": series_count,
+                "distinct_values_per_label": {"endpoint": 630, "service": 25},
+                "distinct_values_per_label_set":
+                    [{"labels": ["service", "endpoint"], "distinct_values": 625}]}}));
+            let series = series(&metrics[0], NOW_MS);
+            assert_eq!(series.len(), series_count);
+            assert_eq!(values_of(&series, "endpoint").len(), 625);
+            assert_eq!(values_of(&series, "service").len(), 25);
+        }
+    }
+
     /// A declared `instance` does not stand in the way of more series than the
     /// declared labels allow; the counts are those of an AsapDB test workload.
     #[test]
@@ -1881,7 +1905,13 @@ mod tests {
                 json!({}),
                 "the exponent of zone must be 0 or more",
             ),
-            (metric(19, json!({})), json!({}), "service alone has 20"),
+            (
+                json!({"m": {"distinct_values_per_label": {"region": 4, "service": 20, "job": 200},
+                    "distinct_values_per_label_set":
+                        [{"labels": ["region", "service"], "distinct_values": 19}]}}),
+                json!({"job": "service"}),
+                "service, a parent in parent_labels, alone has 20",
+            ),
             (
                 json!({"m": {"distinct_values_per_label": {"host": 9, "rack": 9},
                     "distinct_values_per_label_set":

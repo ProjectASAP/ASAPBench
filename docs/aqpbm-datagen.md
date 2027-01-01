@@ -283,14 +283,19 @@ metric there with the declared type, `series_count`, labels and
   than the declared labels allow, the series get an `instance` label, or
   `instance_2` when the workload declares `instance` itself.
 - **Label values:** every value of every label is used when there are as many
-  series as the label has values; fewer series have one value each.
+  series as the label has values; fewer series have one value each. Some values can
+  be missing when `distinct_values_per_label_set` gives a label fewer combinations
+  than it has values, or has an entry with a label that is a parent in
+  [`parent_labels`](#data-description).
 - **Skewed labels:** with `zipf_exponent_per_label`, value `i` of the label gets a
   share of the series proportional to `1 / i^exponent`, so its last values may get
   none. More series get an `instance` label then, because series with the same labels
-  would be one. The most common value gets slightly fewer series than its share,
-  usually 1 to 7 % fewer (for example 33.3 % of the series instead of 34.1 %).
-  Labels that always occur together need the same exponent. Refused for a label whose values depend on another label's; the
-  message says what to change in the file.
+  would be one. The most common value gets fewer series than its share: usually 1 to
+  7 % fewer, but far fewer with a small exponent, many values and few series. In the
+  worst case measured (exponent 0.5, 1,000 values, 2,000 series) it was 35 % fewer,
+  21 series instead of 32.
+  Labels that always occur together need the same exponent. Refused for a label whose
+  values depend on another label's; the message says what to change in the file.
 - **Histograms** get their `_bucket`, `_sum` and `_count` series. What one of the
   entries `X`, `X_bucket`, `X_sum` and `X_count` declares holds for all three, and
   entries that disagree are refused. The declared number of `le` values counts
@@ -301,7 +306,8 @@ metric there with the declared type, `series_count`, labels and
   certain value finds no data.
 - **Refused:** SQL workloads, native histograms, Prometheus summaries, a label
   in two entries of `distinct_values_per_label_set` or twice in one, `le` in one,
-  and more or fewer combinations there than the labels' own counts allow.
+  more combinations there than the labels' own counts allow, and fewer than the
+  values of a label that is a parent in `parent_labels`.
 - **Other data:** see [Data description](#data-description).
 - **More series than one process can send in time:** start several, each with its
   part of the series. `--shard 1/4` to `--shard 4/4` together send exactly what
