@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verbs: install (clones the repository at the commit and builds it into the install directory),
-# up, restart, down.
+# up, restart, storage, down.
 #
 # Settings, from the system file:
 #   ASAPBENCH_LISTEN_ADDRESS        placement.listen_address
@@ -21,7 +21,7 @@
 #   ASAPBENCH_SETTING_RAW_STORE_URL    settings.raw_store_url: a VictoriaMetrics server that also gets every
 #                                   sample written to the data plane
 #   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, default 60
-#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
+#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart and storage, default 10
 #   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments, but not those that set what the recipe sets
 #
 # restart comes back empty, for repeated periodic runs; it does not empty the server queries are
@@ -141,6 +141,10 @@ restart() {
   docker start "$container" >/dev/null
   wait_until "$ready_timeout" "$container" answering "$(listen_address_of "$container")"
   write_deployment_record
+}
+
+storage() {
+  measure_storage server "$container" "$data_dir/views"
 }
 
 up() {

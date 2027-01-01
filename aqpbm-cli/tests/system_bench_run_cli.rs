@@ -501,6 +501,10 @@ fn a_periodic_comparison_makes_every_arms_plans_then_runs_each_cell_and_reports(
         serde_json::json!({"reason": "error: nothing to plan w2"})
     );
     assert!(run.join("plan-logs/by-command/w2.log").is_file());
+    for workload in ["w1", "w2"] {
+        let cost = json(&run.join(format!("planning-costs/by-command/{workload}.json")));
+        assert!(cost["wall_seconds"].as_f64().unwrap() > 0.0, "{cost}");
+    }
     for (cell, outcome) in [
         ("w1__text", serde_json::json!("Ran")),
         ("w1__from-file", serde_json::json!("Ran")),
@@ -696,6 +700,16 @@ fn a_scheduled_comparison_prepares_and_describes_each_workload_runs_each_arm_onc
             .join(format!("results/fake/w__{arm}.cell.json"))
             .is_file());
     }
+    let summary = std::fs::read_to_string(run.join("scheduled-summary.md")).unwrap();
+    for arm in ["fake/reference", "fake/candidate"] {
+        assert!(
+            summary.contains(&format!(
+                "| w | {arm} | server | not measured | not measured | not measured | not measured |"
+            )),
+            "{summary}"
+        );
+    }
+    assert!(!summary.contains("Planning"), "{summary}");
     if cfg!(target_os = "linux") {
         assert!(lines.contains("compare-scheduled --reference "), "{lines}");
         assert!(lines.contains("--query-data-age-bounds-ms=0"), "{lines}");

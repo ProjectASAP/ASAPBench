@@ -9,6 +9,7 @@ use aqpbm_core::harness::cgroup::CgroupSource;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::scheduled_report::ComponentStorage;
 use crate::system_file::{CpuAndMemory, StartedBy, SystemFile, LOCAL_MACHINE};
 
 pub const TABLE_FILES_DIRECTORY_PLACEHOLDER: &str = "{table_files_directory}";
@@ -25,7 +26,7 @@ Start a system whose system file says started_by: benchmark: run its recipe's in
 
 Before the start, placement.listen_address and every address in placement.components must be a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) address. After it: the listening sockets of the system's processes (the record's control groups or process ids, listed with ss -ltunp on their machines) and every listening socket on a port of placement.ports (such as a port Docker publishes for a container with a network of its own) are on one of those addresses or a loopback one; the record's control groups are readable (unless the system file says cpu_and_memory: not-measured); the cores, memory node and memory limit of resources are the ones applied; every field of version equals the one the record reports. If any check fails, the system is stopped and start fails. Interrupted (SIGINT, SIGTERM) or failing, start and run stop every system they started.
 
-The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it, either keeping its data or deleting it, and writes the record again; reach and cpu_and_memory must not change), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory, thread_siblings, seconds_setting, true_or_false, memory_bytes, container_resource_arguments, container_cgroup, require_memory_limit, wait_until, stop_keeping_data, with_default_flags, refuse_flags and container_json_fields. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only, and settings for it: asapbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
+The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it, either keeping its data or deleting it, and writes the record again; reach and cpu_and_memory must not change), storage (optional; system-bench run calls it after a scheduled run: it writes storage.json in the state directory, a list of component, disk_read_bytes, disk_written_bytes and stored_bytes, each null when not known, and leaves the system stopped with its data), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory, thread_siblings, seconds_setting, true_or_false, memory_bytes, container_resource_arguments, container_cgroup, require_memory_limit, wait_until, stop_keeping_data, measure_storage, with_default_flags, refuse_flags and container_json_fields. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only, and settings for it: asapbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
 
 Settings reach the recipe as environment variables:
   ASAPBENCH_SYSTEM_NAME              the system file's name without extension
@@ -702,6 +703,26 @@ impl StartedSystem {
         self.run_recipe("restart")?;
         self.finish(Some(&before), sockets)
             .map_err(|error| self.stop_after(error))
+    }
+
+    /// What each component wrote to and keeps on disk. Afterwards the system
+    /// is stopped and its data kept. `None`: its recipe has no storage verb.
+    pub fn measure_storage(&self) -> Result<Option<Vec<ComponentStorage>>> {
+        if !self.defines_verb("storage")? {
+            return Ok(None);
+        }
+        self.run_recipe("storage")?;
+        let path = self.state_directory.join("storage.json");
+        let text = self.machine.read_file(&path)?.ok_or_else(|| {
+            anyhow!(
+                "storage of the recipe wrote no {} on {}",
+                path.display(),
+                self.machine.name()
+            )
+        })?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("parsing {}", path.display()))
+            .map(Some)
     }
 
     pub fn stop(&self) -> Result<()> {

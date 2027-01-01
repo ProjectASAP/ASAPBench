@@ -273,6 +273,34 @@ fn a_clickhouse_state_directory_the_benchmark_did_not_make_is_never_wiped() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+#[test]
+fn disk_bytes_are_the_given_disks_and_null_without_an_io_controller_or_a_disk() {
+    let group = scratch("disk-bytes");
+    let read = |disk: &str| {
+        let script = recipe_script("probe() { disk_bytes \"$GROUP\" \"$DISK\" wbytes; }");
+        let output = Command::new("bash")
+            .args(["-c", &script, "recipe", "probe"])
+            .env("GROUP", &group)
+            .env("DISK", disk)
+            .env("ASAPBENCH_STATE_DIRECTORY", &group)
+            .env("ASAPBENCH_DEPLOYMENT_RECORD", group.join("deployment.json"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(read("8:0"), "null");
+    std::fs::write(
+        group.join("io.stat"),
+        "8:16 rbytes=1 wbytes=2 rios=1 wios=1 dbytes=0 dios=0\n8:0 rbytes=4096 wbytes=12345678901234 rios=1 wios=3 dbytes=0 dios=0\n",
+    )
+    .unwrap();
+    assert_eq!(read("8:0"), "12345678901234");
+    assert_eq!(read("253:0"), "0");
+    assert_eq!(read(""), "null");
+    std::fs::remove_dir_all(&group).unwrap();
+}
+
 /// Runs the backend recipe's `up` with a `docker` that only records the arguments of `docker run` and then fails.
 /// Returns those arguments (none when the recipe refused before) and what the recipe wrote to stderr.
 fn backend_run_arguments(
@@ -478,5 +506,48 @@ fn the_backend_refuses_settings_that_do_not_say_where_queries_go_or_that_contrad
         arguments[arguments.len() - 3..],
         flags.lines().collect::<Vec<_>>()
     );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_disk_of_a_directory_is_a_device_number_without_the_padding_of_findmnt() {
+    let directory = scratch("disk-of");
+    let programs = directory.join("bin");
+    std::fs::create_dir_all(&programs).unwrap();
+    let Some(device) = std::fs::read_dir("/sys/dev/block")
+        .ok()
+        .and_then(|devices| {
+            devices
+                .flatten()
+                .find(|device| !device.path().join("partition").exists())
+        })
+    else {
+        return;
+    };
+    let device = device.file_name().into_string().unwrap();
+    let findmnt = programs.join("findmnt");
+    std::fs::write(&findmnt, format!("#!/bin/sh\necho '  {device} '\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&findmnt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            &recipe_script("probe() { disk_of /; }"),
+            "recipe",
+            "probe",
+        ])
+        .env(
+            "PATH",
+            format!("{}:{}", programs.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("ASAPBENCH_STATE_DIRECTORY", &directory)
+        .env(
+            "ASAPBENCH_DEPLOYMENT_RECORD",
+            directory.join("deployment.json"),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), device);
     let _ = std::fs::remove_dir_all(&directory);
 }

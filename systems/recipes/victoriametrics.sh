@@ -6,7 +6,7 @@
 # `--server-cgroup-directory`, `--victoriametrics-stream-aggregation-config`)
 # and reloads the config for each arm.
 #
-# Verbs: install, up, restart, down.
+# Verbs: install, up, restart, storage, down.
 #
 # Settings, from the system file:
 #   ASAPBENCH_LISTEN_ADDRESS   placement.listen_address
@@ -19,7 +19,7 @@
 #                              is replaced, and one for an address, -storageDataPath or
 #                              -streamAggr.config is refused
 #   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, default 60
-#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
+#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart and storage, default 10
 #
 # restart comes back empty, for repeated periodic runs.
 #
@@ -59,6 +59,10 @@ restart() {
   docker start "$container" >/dev/null
   wait_until "$ready_timeout" "$container" healthy "$(listen_address_of "$container")"
   write_deployment_record
+}
+
+storage() {
+  measure_storage server "$container" "$data_dir/storage"
 }
 
 up() {
