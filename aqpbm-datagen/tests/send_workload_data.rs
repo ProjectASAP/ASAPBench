@@ -1,11 +1,11 @@
 //! `send-workload-data`, run as a process against a small HTTP server.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aqpbm_datagen::remote_write::WriteRequest;
 use prost::Message;
@@ -69,9 +69,28 @@ fn listen() -> (TcpListener, String) {
     (listener, url)
 }
 
+/// The next connection, which must come within 30 seconds.
+fn accept(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let begun = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(begun.elapsed() < Duration::from_secs(30), "no request");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 /// The next request at `listener`, one connection each; not yet answered.
 fn receive(listener: &TcpListener) -> (TcpStream, WriteRequest) {
-    let mut stream = BufReader::new(listener.accept().unwrap().0);
+    let mut stream = BufReader::new(accept(listener));
     let (mut line, mut length) = (String::new(), 0);
     stream.read_line(&mut line).unwrap();
     assert!(line.starts_with("POST /api/v1/write "), "{line}");
@@ -249,7 +268,8 @@ fn backfills_of_two_senders_agree() {
 }
 
 /// The file that says that the backfill is done is there only then, also when an
-/// earlier run left one. Without a backfill it is there at once.
+/// earlier run left one. Without a backfill it is there at once. A path that
+/// cannot be written fails before anything is sent.
 #[test]
 fn a_file_tells_that_the_backfill_is_done() {
     let file = std::env::temp_dir().join(format!("backfill-done-{}", std::process::id()));
@@ -276,6 +296,11 @@ fn a_file_tells_that_the_backfill_is_done() {
     assert!(file.exists());
     sender.stop();
     std::fs::remove_file(&file).unwrap();
+
+    let unwritable = ["--backfill-done-file", "/no/such/directory/done"];
+    let (code, stderr) = send_sources(&url, sources, &unwritable).end();
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("/no/such/directory/done"), "{stderr}");
 }
 
 /// Past samples that the server will never take, as when it has newer ones, are
