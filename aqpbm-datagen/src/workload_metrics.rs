@@ -11,7 +11,7 @@
 //!
 //! A [`DataDescription`] adds what the workload file does not say.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -49,6 +49,11 @@ const LONGEST_MEAN_DURATION_S: f64 = 0.5;
 const DEFAULT_BUCKET_BOUNDS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
+
+/// With a skewed label, how many label sets there are for each series of the
+/// label set drawn most often. Series differ in their labels, so with few to
+/// choose from the most common values would get fewer series than declared.
+const LABEL_SETS_PER_SKEWED_SERIES: f64 = 10.0;
 
 /// The label added when the declared labels allow too few series; with a number
 /// (`instance_2`) when it is declared itself.
@@ -96,6 +101,10 @@ struct Source {
     distinct_values_per_label: BTreeMap<String, u64>,
     #[serde(default)]
     distinct_values_per_label_set: Vec<DependentLabels>,
+    /// Value `i` (from 1) of the label is in a share of the samples, here of
+    /// the series, proportional to `1 / i^exponent`.
+    #[serde(default)]
+    zipf_exponent_per_label: BTreeMap<String, f64>,
     /// Per column; a metric's column is `value`.
     #[serde(default)]
     column_magnitudes: BTreeMap<String, Magnitudes>,
@@ -151,6 +160,7 @@ pub fn workload_metrics(
             ))
         }
     };
+    check_parent_labels(&description.parent_labels, sources)?;
     let mut metrics: Vec<WorkloadMetric> = Vec::new();
     for name in sources.keys() {
         let of_source = metrics_of_source(sources, name, description)
@@ -171,6 +181,31 @@ pub fn workload_metrics(
         }
     }
     Ok(metrics)
+}
+
+/// Refuses parents that form a circle, and labels that no metric declares.
+fn check_parent_labels(
+    parents: &BTreeMap<String, String>,
+    sources: &BTreeMap<String, Source>,
+) -> Result<(), DataGenError> {
+    for (label, parent) in parents {
+        for label in [label, parent] {
+            let counts = |source: &Source| source.distinct_values_per_label.contains_key(label);
+            if !sources.values().any(counts) {
+                return Err(bad(format!(
+                    "parent_labels: no metric of the workload has the label {label} in \
+                     distinct_values_per_label"
+                )));
+            }
+        }
+        let mut ancestors = std::iter::successors(Some(label), |label| parents.get(*label));
+        if ancestors.nth(parents.len() + 1).is_some() {
+            return Err(bad(format!(
+                "parent_labels: {label} is its own parent, or its parents are"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The metrics of the source `name`: one, or the three of a histogram.
@@ -200,7 +235,8 @@ fn metrics_of_source(
         || (name.ends_with("_bucket") && source.distinct_values_per_label.contains_key("le"))
     {
         let family = name.strip_suffix("_bucket").unwrap_or(name);
-        return histogram(sources, family, &described(family));
+        let parents = &description.parent_labels;
+        return histogram(sources, family, parents, &described(family));
     }
     if histogram_of("_sum").or(histogram_of("_count")).is_some() {
         return Ok(Vec::new()); // Made with the family.
@@ -233,7 +269,7 @@ fn metrics_of_source(
         }
         Some(MetricType::Histogram) => unreachable!("handled above"),
     };
-    let labels = Labels::of(source)?;
+    let labels = Labels::of(source, &description.parent_labels)?;
     let metric = WorkloadMetric::new(
         name,
         name,
@@ -250,6 +286,7 @@ fn metrics_of_source(
 fn histogram(
     sources: &BTreeMap<String, Source>,
     family: &str,
+    parents: &BTreeMap<String, String>,
     described: &MetricDescription,
 ) -> Result<Vec<WorkloadMetric>, DataGenError> {
     if described.values.is_some() {
@@ -313,12 +350,13 @@ fn histogram(
         _ => bucket_bounds(DEFAULT_BUCKET_BOUNDS.len() + 1),
     };
     let sets_of_buckets = bucket_series.map(|series| (series / bounds.len() as u64).max(1));
-    let labels = Labels::of(&Source {
+    let of_histogram = Source {
         series_count: one_value("the number of series", [sets, sets_of_buckets])?,
         distinct_values_per_label: labels,
         distinct_values_per_label_set: label_sets,
         ..Source::default()
-    })?;
+    };
+    let labels = Labels::of(&of_histogram, parents)?;
 
     let mut most_events = f64::INFINITY;
     for (entry, seconds_per_event) in [
@@ -392,17 +430,42 @@ fn bucket_bounds(count: usize) -> Vec<f64> {
 /// The label sets of a metric's series, without a histogram's `le`.
 #[derive(Debug, Clone)]
 struct Labels {
-    /// What each label of the [`TimeSeriesDescription`] stands for: one label,
-    /// or several that depend on each other, with their value counts.
-    groups: Vec<Vec<(String, u64)>>,
+    /// What each label of the [`TimeSeriesDescription`] stands for. A parent
+    /// comes before its children.
+    groups: Vec<LabelGroup>,
     specs: Vec<SeriesLabelSpec>,
     series_num: u64,
 }
 
+/// Labels whose values one draw gives.
+#[derive(Debug, Clone)]
+enum LabelGroup {
+    /// One label, or several that depend on each other, with their value
+    /// counts.
+    Together(Vec<(String, u64)>),
+    /// The draw is one of the `per_parent` values that `label` has for the
+    /// value of `parent`, which has `parents` values.
+    Child {
+        label: String,
+        parent: String,
+        parents: u64,
+        per_parent: u64,
+    },
+}
+
 impl Labels {
-    fn of(source: &Source) -> Result<Self, DataGenError> {
+    fn of(source: &Source, parents: &BTreeMap<String, String>) -> Result<Self, DataGenError> {
         let counts = &source.distinct_values_per_label;
-        let sets = &source.distinct_values_per_label_set;
+        // The nearest ancestor that this metric has.
+        let parent_of = |label: &String| {
+            counts.get(label)?;
+            let mut ancestors = std::iter::successors(parents.get(label), |l| parents.get(*l));
+            ancestors.find(|ancestor| counts.contains_key(*ancestor))
+        };
+        let (parented, sets): (Vec<_>, Vec<_>) = source
+            .distinct_values_per_label_set
+            .iter()
+            .partition(|set| set.labels.iter().any(|label| parent_of(label).is_some()));
         let sets_with = |label: &String| sets.iter().filter(|s| s.labels.contains(label)).count();
         if let Some(label) = sets
             .iter()
@@ -411,12 +474,12 @@ impl Labels {
         {
             return Err(bad(format!(
                 "label {label} is in two entries of distinct_values_per_label_set, which is not \
-                 made here"
+                 made here unless parent_labels in the data description explains them"
             )));
         }
         // Each group, and how many combinations of values it takes.
-        let mut groups: Vec<(Vec<(String, u64)>, u64)> = Vec::new();
-        for set in sets {
+        let mut groups: Vec<(LabelGroup, u64)> = Vec::new();
+        for set in sets.iter() {
             let count = |label: &String| {
                 let declared = counts.get(label).copied();
                 (label.clone(), declared.unwrap_or(set.distinct_values))
@@ -431,47 +494,84 @@ impl Labels {
                     set.distinct_values
                 )));
             }
-            groups.push((labels, set.distinct_values));
+            groups.push((LabelGroup::Together(labels), set.distinct_values));
         }
-        for (label, &count) in counts.iter().filter(|(label, _)| sets_with(label) == 0) {
-            groups.push((vec![(label.clone(), count)], count));
-        }
-        if groups
+        let single = |(label, _): &(&String, &u64)| sets_with(label) == 0;
+        let (children, roots): (Vec<_>, Vec<_>) = counts
             .iter()
-            .flat_map(|(labels, _)| labels)
-            .any(|l| l.1 == 0)
-        {
+            .filter(single)
+            .partition(|(label, _)| parent_of(label).is_some());
+        for (label, &count) in roots {
+            groups.push((LabelGroup::Together(vec![(label.clone(), count)]), count));
+        }
+        if groups.iter().any(|(group, _)| match group {
+            LabelGroup::Together(labels) => labels.iter().any(|l| l.1 == 0),
+            LabelGroup::Child { .. } => false,
+        }) {
             return Err(bad("a label needs at least one value".into()));
         }
+        let children = children_after_parents(children, parent_of, counts)?;
+        check_parented_sets(&parented, &children, source)?;
+        groups.extend(children.into_iter().map(|child| {
+            let LabelGroup::Child { per_parent, .. } = child else {
+                unreachable!("only children")
+            };
+            (child, per_parent)
+        }));
+
+        let skewness = skewness_of_groups(source, &groups)?;
         let combinations = groups.iter().fold(1u64, |n, g| n.saturating_mul(g.1));
         let series_num = source.series_count.unwrap_or(combinations);
-        if series_num > combinations {
+        let mut instances = series_num.div_ceil(combinations.max(1));
+        if skewness.iter().any(|skewness| *skewness > 0.0) {
+            // How often the label set of the most common values is drawn.
+            let share = |(group, skewness): (&(LabelGroup, u64), &f64)| {
+                let weights = (1..=group.1).map(|i| (i as f64).powf(-skewness));
+                1.0 / weights.sum::<f64>()
+            };
+            let most_common: f64 = groups.iter().zip(&skewness).map(share).product();
+            let needed = most_common * series_num as f64 * LABEL_SETS_PER_SKEWED_SERIES;
+            instances = instances.max(needed.ceil() as u64);
+        }
+        if instances > 1 {
             let taken = |label: &String| counts.contains_key(label) || sets_with(label) > 0;
             let label = std::iter::once(EXTRA_LABEL.to_owned())
                 .chain((2..).map(|number| format!("{EXTRA_LABEL}_{number}")))
                 .find(|label| !taken(label))
                 .expect("there is always another number");
-            let instances = series_num.div_ceil(combinations.max(1));
-            groups.push((vec![(label, instances)], instances));
+            groups.push((LabelGroup::Together(vec![(label, instances)]), instances));
         }
-        let specs = groups.iter().enumerate().map(|(i, group)| SeriesLabelSpec {
+        let skewness = skewness.into_iter().chain([0.0]);
+        let specs = groups.iter().zip(skewness).enumerate();
+        let specs = specs.map(|(i, (group, skewness))| SeriesLabelSpec {
             name: i.to_string(),
             cardinality: group.1,
-            skewness: 0.0,
+            skewness,
         });
         Ok(Self {
             specs: specs.collect(),
-            groups: groups.into_iter().map(|(labels, _)| labels).collect(),
+            groups: groups.into_iter().map(|(group, _)| group).collect(),
             series_num,
         })
     }
 
-    /// The first label sets, which together have every value of every group,
-    /// as far as there are enough series; then those of `drawn`.
+    /// The first label sets, which together have every value of every label,
+    /// as far as there are enough series; then those of `drawn`. Only `drawn`
+    /// with a skewed label, whose rare values may have no series.
     fn covering(&self, drawn: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
-        let largest = self.specs.iter().map(|spec| spec.cardinality).max();
-        let covering = (0..largest.unwrap_or(0).min(self.series_num)).map(|i| {
-            let values = self.specs.iter().map(|spec| i % spec.cardinality);
+        if self.specs.iter().any(|spec| spec.skewness > 0.0) {
+            return drawn;
+        }
+        // A child's draw counts up each time `i` has gone through the parent's
+        // values, so as many `i` as a label has values give it each of them.
+        let parents = |group: &LabelGroup| match group {
+            LabelGroup::Together(_) => 1,
+            LabelGroup::Child { parents, .. } => *parents,
+        };
+        let groups = || self.groups.iter().map(parents).zip(&self.specs);
+        let largest = groups().map(|(parents, spec)| parents * spec.cardinality);
+        let covering = (0..largest.max().unwrap_or(0).min(self.series_num)).map(|i| {
+            let values = groups().map(|(parents, spec)| i / parents % spec.cardinality);
             values.collect::<Vec<u64>>()
         });
         let mut sets: Vec<_> = covering.collect();
@@ -483,14 +583,129 @@ impl Labels {
 
     /// The labels of the label set `set`, a value index per group.
     fn values(&self, set: &[u64]) -> Vec<(String, String)> {
-        let mut labels = Vec::new();
-        for (group, &combination) in self.groups.iter().zip(set) {
-            for ((label, _), value) in group.iter().zip(dependent_values(combination, group)) {
-                labels.push((label.clone(), format!("{label}_{value}")));
+        let mut indexes: Vec<(&String, u64)> = Vec::new();
+        for (group, &drawn) in self.groups.iter().zip(set) {
+            match group {
+                LabelGroup::Together(labels) => {
+                    let values = dependent_values(drawn, labels);
+                    indexes.extend(labels.iter().map(|(label, _)| label).zip(values));
+                }
+                LabelGroup::Child {
+                    label,
+                    parent,
+                    per_parent,
+                    ..
+                } => {
+                    let parent = indexes.iter().find(|(label, _)| *label == parent);
+                    let (_, parent) = parent.expect("a parent comes before its children");
+                    indexes.push((label, parent * per_parent + drawn));
+                }
             }
         }
-        labels
+        let text = |(label, index)| (String::clone(label), format!("{label}_{index}"));
+        indexes.into_iter().map(text).collect()
     }
+}
+
+/// The groups of the labels `children`, each after its parent.
+fn children_after_parents<'a>(
+    mut children: Vec<(&'a String, &'a u64)>,
+    parent_of: impl Fn(&String) -> Option<&'a String>,
+    counts: &BTreeMap<String, u64>,
+) -> Result<Vec<LabelGroup>, DataGenError> {
+    let ancestors = |label: &'a String| std::iter::successors(Some(label), |l| parent_of(l));
+    children.sort_by_key(|(label, _)| ancestors(label).count());
+    let group = |(label, count): (&String, &u64)| {
+        let parent = parent_of(label).expect("a child has a parent");
+        let of_parent = counts[parent];
+        if *count == 0 || count % of_parent != 0 {
+            return Err(bad(format!(
+                "parent_labels: {label} has {count} values and its parent {parent} has \
+                 {of_parent}; the number has to be a multiple, so that each {parent} gets as many"
+            )));
+        }
+        Ok(LabelGroup::Child {
+            label: label.clone(),
+            parent: parent.clone(),
+            parents: of_parent,
+            per_parent: count / of_parent,
+        })
+    };
+    children.into_iter().map(group).collect()
+}
+
+/// Refuses a declared number of combinations in `sets`, the entries of
+/// `distinct_values_per_label_set` with a label in `children`, that the parents
+/// do not give.
+fn check_parented_sets(
+    sets: &[&DependentLabels],
+    children: &[LabelGroup],
+    source: &Source,
+) -> Result<(), DataGenError> {
+    for set in sets {
+        // A label's ancestors follow from it, so they add no combinations, and
+        // each child multiplies those of its parent.
+        let mut labels: BTreeSet<&String> = set.labels.iter().collect();
+        let mut combinations = 1;
+        for child in children.iter().rev() {
+            if let LabelGroup::Child {
+                label,
+                parent,
+                per_parent,
+                ..
+            } = child
+            {
+                if labels.remove(label) {
+                    combinations *= per_parent;
+                    labels.insert(parent);
+                }
+            }
+        }
+        for label in labels {
+            let count = source.distinct_values_per_label.get(label);
+            combinations *= count.ok_or_else(|| {
+                bad(format!(
+                    "distinct_values_per_label does not have {label}, which \
+                     distinct_values_per_label_set lists with a label that has a parent"
+                ))
+            })?;
+        }
+        if combinations != set.distinct_values {
+            return Err(bad(format!(
+                "parent_labels give {} together {combinations} combinations of values, but \
+                 distinct_values_per_label_set says {}",
+                set.labels.join(", "),
+                set.distinct_values
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The Zipf skewness of the draws of each of `groups`
+/// (`zipf_exponent_per_label`), 0 when none is declared.
+fn skewness_of_groups(
+    source: &Source,
+    groups: &[(LabelGroup, u64)],
+) -> Result<Vec<f64>, DataGenError> {
+    let mut skewness = vec![0.0; groups.len()];
+    for (label, exponent) in &source.zipf_exponent_per_label {
+        // With as many values as the group has combinations, the label's value
+        // is the draw (`dependent_values`).
+        let drawn = groups.iter().position(|(group, combinations)| match group {
+            LabelGroup::Together(labels) => labels.contains(&(label.clone(), *combinations)),
+            LabelGroup::Child { .. } => false,
+        });
+        let Some(drawn) = drawn else {
+            return Err(bad(format!(
+                "zipf_exponent_per_label has the label {label}, whose skew is not made here: \
+                 distinct_values_per_label does not have it, or its values depend on another \
+                 label's (distinct_values_per_label_set, or parent_labels in the data description)"
+            )));
+        };
+        skewness[drawn] = *exponent;
+    }
+    Ok(skewness)
 }
 
 /// The value index of each label of `group` in its combination `combination`:
@@ -870,8 +1085,6 @@ impl WorkloadMetric {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use serde_json::{json, Value};
 
     use super::*;
@@ -1330,6 +1543,155 @@ mod tests {
             metric.series(7, NOW_MS + sample * 5000).pop().unwrap().1
         };
         assert!((0..1000).all(|s| series_at("d_bucket", s) == series_at("d_count", s)));
+    }
+
+    /// Each value of a label belongs to one value of its parent, also where a
+    /// metric does not have the parent itself, and every metric puts it in the
+    /// same one.
+    #[test]
+    fn a_label_value_has_one_parent() {
+        let counts = json!({"region": 4, "service": 20, "job": 200, "host": 40, "code": 3});
+        let sources = json!({
+            "all": {"series_count": 3000, "distinct_values_per_label": counts,
+                "distinct_values_per_label_set": [
+                    {"labels": ["region", "service"], "distinct_values": 20},
+                    {"labels": ["job", "region"], "distinct_values": 200},
+                    {"labels": ["host", "job"], "distinct_values": 400}]},
+            "jobs": {"series_count": 200,
+                "distinct_values_per_label": {"region": 4, "job": 200}},
+        });
+        let parents = json!({"service": "region", "job": "service", "host": "service"});
+        let description = json!({"parent_labels": parents});
+        let metrics = with_description(sources, description).unwrap();
+        let pairs = |metric: &WorkloadMetric, child: &str, parent: &str| {
+            let of = |labels: &Vec<(String, String)>, name: &str| {
+                labels.iter().find(|l| l.0 == name).unwrap().1.clone()
+            };
+            let series = series(metric, NOW_MS).into_keys();
+            let pairs = series.map(|labels| (of(&labels, child), of(&labels, parent)));
+            pairs
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        };
+        let combinations = |metric: &WorkloadMetric, labels: [&str; 2]| {
+            let series = series(metric, NOW_MS).into_keys();
+            let values = series.map(|all| {
+                let named = all.into_iter().filter(|l| labels.contains(&l.0.as_str()));
+                named.collect::<Vec<_>>()
+            });
+            values.collect::<BTreeSet<_>>().len()
+        };
+        let [all, jobs] = &metrics[..] else {
+            panic!("two metrics")
+        };
+        assert_eq!(series(all, NOW_MS).len(), 3000);
+        assert_eq!(combinations(all, ["region", "service"]), 20);
+        assert_eq!(combinations(all, ["region", "job"]), 200);
+        assert_eq!(combinations(all, ["service", "job"]), 200);
+        assert_eq!(combinations(all, ["host", "job"]), 400);
+        assert_eq!(pairs(all, "job", "region"), pairs(jobs, "job", "region"));
+        // Every value, even with as few series as jobs.
+        assert_eq!(pairs(jobs, "job", "region").len(), 200);
+    }
+
+    /// A label declared as skewed gets that share of the series per value.
+    #[test]
+    fn a_declared_skew_sets_the_series_per_value() {
+        // Alone; with every label set needed; with `instance` declared; and with
+        // a label that depends on it.
+        let host = json!({"host": 100});
+        let host_and_code = json!({"host": 100, "code": 50});
+        let racks = json!([{"labels": ["host", "rack"], "distinct_values": 100}]);
+        for (counts, sets) in [
+            (&host, json!([])),
+            (&host_and_code, json!([])),
+            (&json!({"host": 100, "instance": 2}), json!([])),
+            (&host, racks),
+        ] {
+            let metrics = promql(json!({"up": {"series_count": 5000,
+                "distinct_values_per_label": counts, "distinct_values_per_label_set": sets,
+                "zipf_exponent_per_label": {"host": 1.0}}}));
+            let series = series(&metrics[0], NOW_MS);
+            assert_eq!(series.len(), 5000);
+            let weights: f64 = (1..=100).map(|i| 1.0 / f64::from(i)).sum();
+            for (host, rank) in [("host_0", 1.0), ("host_1", 2.0), ("host_9", 10.0)] {
+                let has = |labels: &&Vec<(String, String)>| labels.iter().any(|l| l.1 == host);
+                let share = series.keys().filter(has).count() as f64 / 5000.0;
+                let declared = 1.0 / rank / weights;
+                assert!(
+                    (share - declared).abs() < 0.02,
+                    "{host}: {share} {declared}"
+                );
+            }
+        }
+    }
+
+    /// Two generators with the same files agree with every option in use,
+    /// whatever each made before.
+    #[test]
+    fn two_generators_of_one_description_agree() {
+        let make = || {
+            let counter = json!({"metric_type": "counter", "series_count": 300,
+                "distinct_values_per_label": {"region": 4, "service": 20},
+                "zipf_exponent_per_label": {"region": 0.5}});
+            let resets =
+                json!({"share_of_series": 0.5, "min_interval_s": 20, "max_interval_s": 60});
+            let values = json!({"kind": "pareto", "alpha": 1.5, "scale": 3.0, "seed": 1});
+            let description = json!({"parent_labels": {"service": "region"}, "metrics": {
+                "requests": {"values": values, "series_skewness": 0.5, "resets": resets}}});
+            let sources = json!({"requests": counter});
+            with_description(sources, description).unwrap().remove(0)
+        };
+        let (first, second) = (make(), make());
+        let times = (0..100).map(|second| NOW_MS + second * 1000);
+        let forward: Vec<Series> = times.clone().map(|time| series(&first, time)).collect();
+        let backward = times.rev().map(|time| series(&second, time));
+        assert!(forward.iter().rev().eq(backward.collect::<Vec<_>>().iter()));
+    }
+
+    /// Labels that contradict the workload are refused with the reason.
+    #[test]
+    fn labels_that_contradict_the_workload_are_refused() {
+        let metric = |set: u64, zipf: Value| {
+            json!({"m": {"distinct_values_per_label": {"region": 4, "service": 20, "zone": 6},
+                "distinct_values_per_label_set":
+                    [{"labels": ["region", "service"], "distinct_values": set}],
+                "zipf_exponent_per_label": zipf}})
+        };
+        for (sources, parents, reason) in [
+            (
+                metric(40, json!({})),
+                json!({"service": "region"}),
+                "says 40",
+            ),
+            (
+                metric(20, json!({})),
+                json!({"zone": "region"}),
+                "has to be a multiple",
+            ),
+            (metric(20, json!({})), json!({"pod": "region"}), "no metric"),
+            (
+                metric(20, json!({})),
+                json!({"service": "region", "region": "service"}),
+                "its own parent",
+            ),
+            (
+                metric(20, json!({"service": 1.0})),
+                json!({"service": "region"}),
+                "depend on another label's",
+            ),
+            (
+                metric(20, json!({"pod": 1.0})),
+                json!({}),
+                "does not have it",
+            ),
+        ] {
+            let description = json!({"parent_labels": parents});
+            let error = with_description(sources, description.clone());
+            let error = error.err().expect("refused").to_string();
+            assert!(error.contains(reason), "{description}: {error}");
+        }
     }
 
     /// A description that the workload contradicts is refused with the reason.

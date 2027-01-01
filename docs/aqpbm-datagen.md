@@ -284,6 +284,10 @@ metric there with the declared type, `series_count`, labels and
   `instance_2` when the workload declares `instance` itself.
 - **Label values:** every value of every label is used when there are as many
   series as the label has values; fewer series have one value each.
+- **Skewed labels:** with `zipf_exponent_per_label`, value `i` of the label gets a
+  share of the series proportional to `1 / i^exponent`, so its last values may get
+  none. More series get an `instance` label then, because series with the same labels
+  would be one.
 - **Histograms** get their `_bucket`, `_sum` and `_count` series. What one of the
   entries `X`, `X_bucket`, `X_sum` and `X_count` declares holds for all three, and
   entries that disagree are refused. The declared number of `le` values counts
@@ -312,6 +316,7 @@ other data (`src/data_description.rs`). Every part of the file is optional:
 
 ```json
 {
+  "parent_labels": {"service": "region", "job": "service"},
   "metrics": {
     "request_latency_ms": {
       "values": {"kind": "log_normal", "median": 50.0, "sigma": 0.5, "seed": 1}
@@ -337,13 +342,18 @@ other data (`src/data_description.rs`). Every part of the file is optional:
   is that of the same counter without `resets`. The parts of a histogram reset
   together. Without `resets`, a counter never resets.
 
+- **`parent_labels`** gives a label a parent, for every metric that has both. Each
+  service is then in one region, and each region has as many services. The number of
+  values stays that of `distinct_values_per_label`, so it has to be a multiple of
+  the parent's.
+
 A metric has the name it has in the workload; a histogram, its name without
 `_bucket`. Everything said above still holds: two senders with the same two files
 send the same samples.
 
 The workload file is what AsapDB plans from, so it wins. A description is refused
-when it contradicts the workload's `metric_type`, `column_signs` or
-`column_magnitudes`. An unbounded distribution (`normal`, `pareto`, `log_normal`) is
+when it contradicts the workload's `metric_type`, `column_signs`,
+`column_magnitudes` or `distinct_values_per_label_set`. An unbounded distribution (`normal`, `pareto`, `log_normal`) is
 accepted when at most 1 in 1,000 values lies past each end of the declared range;
 those values are moved to that end.
 
