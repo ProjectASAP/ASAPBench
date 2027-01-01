@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -41,6 +41,12 @@ struct Args {
 
 const SERIES_PER_REQUEST: usize = 2_000;
 
+/// How many requests are sent at the same time: in a backfill in all, in real time
+/// for each metric. They have different series and the same sample time. All are
+/// answered before the next time begins, because AsapDB may drop a sample that is
+/// older than the newest it has.
+const PARALLEL_REQUESTS: usize = 4;
+
 /// How long the server may take to answer: one sample interval, within these.
 const SHORTEST_TIMEOUT: Duration = Duration::from_secs(5);
 const LONGEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,7 +83,11 @@ fn main() -> Result<()> {
     let target: &'static Target = Box::leak(Box::new(Target {
         url: full_url(&args.url)?,
         // A redirected POST would become a GET without the samples.
-        agent: ureq::AgentBuilder::new().redirects(0).build(),
+        // By default, it would keep only one connection open between requests.
+        agent: ureq::AgentBuilder::new()
+            .redirects(0)
+            .max_idle_connections_per_host(PARALLEL_REQUESTS)
+            .build(),
         trouble: Mutex::default(),
     }));
     for metric in &metrics {
@@ -156,10 +166,10 @@ fn parts(metric: &WorkloadMetric) -> Vec<Vec<usize>> {
 /// Sends the samples of the last `seconds` seconds, and those that become due
 /// meanwhile. Returns the time up to which every sample has been sent.
 ///
-/// One request at a time, the samples of all metrics in the order of their
-/// times: AsapDB compares a sample's time with the newest one of any metric, and
-/// may drop it when it is older. So a refused request is sent again before any
-/// later sample, as often as it takes.
+/// The samples of all metrics in the order of their times: AsapDB compares a
+/// sample's time with the newest one of any metric, and may drop it when it is
+/// older. So a refused request is sent again before any later sample, as often as
+/// it takes.
 fn backfill(metrics: &[WorkloadMetric], seconds: u64, target: &Target) -> Result<u64> {
     let begun = Instant::now();
     let from = now_ms().saturating_sub(seconds.saturating_mul(1000)).max(1);
@@ -180,19 +190,30 @@ fn backfill(metrics: &[WorkloadMetric], seconds: u64, target: &Target) -> Result
             break;
         }
         let due = |(metric, _): &&(&WorkloadMetric, _)| next % metric.sample_interval_ms == 0;
-        for (metric, parts) in requests.iter().filter(due) {
-            for sets in parts {
-                let request = request(metric, sets, next as i64);
-                let in_request = request.timeseries.len();
-                samples += in_request;
-                if let Some(error) = send_until_answered(&encode(&request), target)? {
-                    if refused == 0 {
-                        eprintln!("backfill: samples are left out, because {error}");
-                    }
-                    refused += in_request;
+        let due_requests: Vec<_> = requests
+            .iter()
+            .filter(due)
+            .flat_map(|(metric, parts)| parts.iter().map(move |sets| (*metric, sets)))
+            .collect();
+        let unsent = Mutex::new(due_requests.iter());
+        let counts = Mutex::new((samples, refused));
+        in_parallel(due_requests.len(), || loop {
+            let Some((metric, sets)) = lock(&unsent).next() else {
+                return Ok(());
+            };
+            let request = request(metric, sets, next as i64);
+            let in_request = request.timeseries.len();
+            let answer = send_until_answered(&encode(&request), target)?;
+            let (samples, refused) = &mut *lock(&counts);
+            *samples += in_request;
+            if let Some(error) = answer {
+                if *refused == 0 {
+                    eprintln!("backfill: samples are left out, because {error}");
                 }
+                *refused += in_request;
             }
-        }
+        })?;
+        (samples, refused) = *lock(&counts);
         sent_until = next;
         if begun.elapsed() >= next_progress {
             let behind = now_ms().saturating_sub(sent_until) / 1000;
@@ -221,6 +242,22 @@ fn send_until_answered(body: &[u8], target: &Target) -> Result<Option<BadRequest
     }
 }
 
+/// Calls `send_some` in up to [`PARALLEL_REQUESTS`] threads at the same time, no
+/// more than there are `requests`, and returns once all have ended.
+fn in_parallel(requests: usize, send_some: impl Fn() -> Result<()> + Sync) -> Result<()> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..requests.min(PARALLEL_REQUESTS))
+            .map(|_| scope.spawn(&send_some))
+            .collect();
+        let mut results = threads.into_iter().map(|thread| thread.join());
+        results.try_for_each(|result| result.expect("no thread panics"))
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("no thread panics")
+}
+
 /// Sends `metric`'s samples at each multiple of its interval from `first` on,
 /// when that time comes. Samples not accepted before the next ones are due are
 /// left out.
@@ -235,32 +272,46 @@ fn send_without_end(metric: &WorkloadMetric, first: u64, target: &Target) -> Res
     loop {
         std::thread::sleep(Duration::from_millis(timestamp.saturating_sub(now_ms())));
         let deadline_ms = timestamp + interval_ms;
-        let mut unsent = requests.len();
-        let mut refused_in_a_row = 0;
-        let mut refusal = None;
-        while unsent > 0 {
-            // The unsent requests are in front. What is still there at the
-            // deadline is the first to be sent at the next time.
-            let sets = requests.pop_front().expect("at least `unsent` requests");
+        let count = requests.len();
+        let sending = Mutex::new(Sending {
+            unsent: requests,
+            ..Sending::default()
+        });
+        in_parallel(count, || loop {
+            let Some(sets) = lock(&sending).unsent.pop_front() else {
+                return Ok(());
+            };
             let body = encode(&request(metric, &sets, timestamp as i64));
             let Some(problem) = target.send(&body, timeout)? else {
-                unsent -= 1;
-                refused_in_a_row = 0;
-                requests.push_back(sets);
+                let mut sending = lock(&sending);
+                sending.sent.push_back(sets);
+                sending.refused_in_a_row = 0;
                 continue;
             };
-            refusal = Some(problem);
-            refused_in_a_row += 1;
-            // Behind the other unsent ones, which the server may accept.
-            requests.insert(unsent - 1, sets);
-            if refused_in_a_row >= unsent {
+            let all_refused = {
+                let mut sending = lock(&sending);
+                sending.refusal = Some(problem);
+                // Behind the other unsent ones, which the server may accept.
+                sending.unsent.push_back(sets);
+                sending.refused_in_a_row += 1;
+                let all_refused = sending.refused_in_a_row >= sending.unsent.len();
+                if all_refused {
+                    sending.refused_in_a_row = 0;
+                }
+                all_refused
+            };
+            if all_refused {
                 std::thread::sleep(pause);
-                refused_in_a_row = 0;
             }
             if now_ms() >= deadline_ms {
-                break;
+                return Ok(());
             }
-        }
+        })?;
+        let sending = sending.into_inner().expect("no thread panics");
+        let (unsent, refusal) = (sending.unsent.len(), sending.refusal);
+        // What is still unsent is the first to be sent at the next time.
+        requests = sending.unsent;
+        requests.extend(sending.sent);
         // The next multiple, or the latest one when sending fell behind.
         let next = deadline_ms.max(now_ms() / interval_ms * interval_ms);
         let left_out = unsent > 0 || next > deadline_ms;
@@ -282,6 +333,17 @@ fn send_without_end(metric: &WorkloadMetric, first: u64, target: &Target) -> Res
         }
         timestamp = next;
     }
+}
+
+/// The requests for one sample time of a metric.
+#[derive(Default)]
+struct Sending {
+    /// Without those that are being sent.
+    unsent: VecDeque<Vec<usize>>,
+    sent: VecDeque<Vec<usize>>,
+    refused_in_a_row: usize,
+    /// What the server last did when it refused one.
+    refusal: Option<String>,
 }
 
 /// The samples of `metric`'s label sets `sets` at `timestamp`.
@@ -393,7 +455,7 @@ impl Target {
 
     /// Takes in whether the server refused a request; whether to report it.
     fn trouble(&self, refused: bool) -> bool {
-        let mut trouble = self.trouble.lock().expect("no thread panics");
+        let mut trouble = lock(&self.trouble);
         trouble.changed(refused, REPORTED_AFTER).is_some()
     }
 }

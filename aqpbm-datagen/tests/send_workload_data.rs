@@ -235,6 +235,42 @@ fn a_backfill_has_no_gap_and_no_duplicate() {
     assert!(stderr.contains(" 0 of them refused"), "{stderr}");
 }
 
+/// Four requests are sent at the same time, with different series. None has a
+/// later sample time than one that is not answered yet: a server may drop samples
+/// older than the newest it has. Both in a backfill and in real time.
+#[test]
+fn parallel_requests_have_one_sample_time() {
+    for options in [&["--backfill-seconds", "20"][..], &[]] {
+        let (listener, url) = listen();
+        let sources = r#"{"up": {"series_count": 8000, "sample_interval": 2000}}"#;
+        let sender = send_sources(&url, sources, options);
+        let mut previous = None;
+        for _ in 0..3 {
+            // All four come before the first is answered.
+            let requests: Vec<_> = (0..4).map(|_| receive(&listener)).collect();
+            let series = || requests.iter().flat_map(|(_, request)| &request.timeseries);
+            let time = series().next().unwrap().samples[0].timestamp;
+            assert!(series().all(|series| series.samples[0].timestamp == time));
+            let labels: BTreeSet<_> = series().map(|s| format!("{:?}", s.labels)).collect();
+            assert_eq!(labels.len(), 8000);
+            if let Some(previous) = previous.replace(time) {
+                assert_eq!(time - previous, 2000);
+            }
+            // With three answered, no request for the next time comes.
+            let mut streams: Vec<_> = requests.into_iter().map(|(stream, _)| stream).collect();
+            let last = streams.pop().unwrap();
+            for stream in streams {
+                reply(stream, "204 No Content");
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let early = listener.accept().map(|_| ());
+            assert_eq!(early.unwrap_err().kind(), ErrorKind::WouldBlock);
+            reply(last, "204 No Content");
+        }
+        sender.stop();
+    }
+}
+
 /// Two senders send the same values for the same times, whenever they start and
 /// however far back they begin.
 #[test]
