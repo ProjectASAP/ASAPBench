@@ -9,7 +9,7 @@
 //! ([`TimeSeriesDescription::values_by_time`]), so two processes with the same
 //! file send the same samples, and a counter goes on after a restart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 
@@ -33,12 +33,17 @@ const SERIES_WEIGHTS: u64 = 20;
 
 const EVENTS_PER_SECOND: f64 = 5.0;
 
+/// The mean duration of a histogram's events is between these, by series.
+const SHORTEST_MEAN_DURATION_S: f64 = 0.05;
+const LONGEST_MEAN_DURATION_S: f64 = 0.5;
+
 /// The finite bucket bounds of Prometheus' client libraries, in seconds.
 const DEFAULT_BUCKET_BOUNDS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
-/// The label added when the declared labels allow too few series.
+/// The label added when the declared labels allow too few series; with a number
+/// (`instance_2`) when it is declared itself.
 const EXTRA_LABEL: &str = "instance";
 
 /// The parts of an AsapDB workload file read here; the rest is ignored.
@@ -160,32 +165,25 @@ fn metrics_of_source(
         let is_histogram = sources.get(family)?.metric_type == Some(MetricType::Histogram);
         is_histogram.then_some(family)
     };
+    if let Some(magnitudes) = source.column_magnitudes.get("value") {
+        if magnitudes.min_abs > magnitudes.max_abs {
+            return Err(bad("column_magnitudes: min_abs is above max_abs".into()));
+        }
+    }
     if source.metric_type == Some(MetricType::Histogram)
         || histogram_of("_bucket").is_some()
         || (name.ends_with("_bucket") && source.distinct_values_per_label.contains_key("le"))
     {
         let family = name.strip_suffix("_bucket").unwrap_or(name);
-        // The type and the interval may be the family's, but counts differ
-        // per series name: those of the buckets are in the buckets' entry.
-        let mut buckets = sources
-            .get(&format!("{family}_bucket"))
-            .unwrap_or(source)
-            .clone();
-        let interval = sources
-            .get(family)
-            .and_then(|family| family.sample_interval);
-        buckets.sample_interval = interval.or(buckets.sample_interval);
-        return histogram(family, buckets);
+        return histogram(sources, family);
     }
     if histogram_of("_sum").or(histogram_of("_count")).is_some() {
         return Ok(Vec::new()); // Made with the family.
     }
     let magnitudes = source.column_magnitudes.get("value");
-    let (counter, range, kind) = match source.metric_type {
-        Some(MetricType::Counter) => {
-            let largest = magnitudes.map(|m| m.max_abs);
-            (true, None, Kind::Counter { largest })
-        }
+    let range = magnitudes.map(|m| (m.min_abs, m.max_abs));
+    let kind = match source.metric_type {
+        Some(MetricType::Counter) => Kind::Counter { range },
         Some(MetricType::Gauge) | None => {
             let negative = source.column_signs.get("value").map(String::as_str);
             let sign = if negative == Some("non_positive") {
@@ -193,8 +191,10 @@ fn metrics_of_source(
             } else {
                 1.0
             };
-            let range = magnitudes.map_or((1.0, 100.0), |m| (m.min_abs, m.max_abs));
-            (false, Some(range), Kind::Gauge { sign })
+            Kind::Gauge {
+                sign,
+                range: range.unwrap_or((1.0, 100.0)),
+            }
         }
         Some(MetricType::NativeHistogram) => {
             return Err(bad("native histograms are not made here".into()))
@@ -205,40 +205,130 @@ fn metrics_of_source(
         Some(MetricType::Histogram) => unreachable!("handled above"),
     };
     let labels = Labels::of(source)?;
-    let metric = WorkloadMetric::new(name, name, &labels, source, counter, range, kind)?;
+    let metric = WorkloadMetric::new(name, name, &labels, source.sample_interval, kind)?;
     Ok(vec![metric])
 }
 
-/// `family`'s `_bucket`, `_sum` and `_count`; `buckets` is what the file says
-/// about `_bucket`.
-fn histogram(family: &str, mut buckets: Source) -> Result<Vec<WorkloadMetric>, DataGenError> {
-    let sets = &buckets.distinct_values_per_label_set;
-    if sets.iter().any(|set| set.labels.iter().any(|l| l == "le")) {
-        return Err(bad(
-            "a histogram whose `le` is in distinct_values_per_label_set is not made here".into(),
-        ));
+/// `family`'s `_bucket`, `_sum` and `_count`. Each may have its own entry in
+/// `sources`, and so may `family`: what one leaves out is in another.
+fn histogram(
+    sources: &BTreeMap<String, Source>,
+    family: &str,
+) -> Result<Vec<WorkloadMetric>, DataGenError> {
+    let part = |suffix: &str| sources.get(&format!("{family}{suffix}"));
+    let (whole, buckets) = (part(""), part("_bucket"));
+    let (sum, count) = (part("_sum"), part("_count"));
+    let entries = || [whole, buckets, sum, count].into_iter().flatten();
+    let mut labels = BTreeMap::new();
+    let mut label_sets: Vec<DependentLabels> = Vec::new();
+    for entry in entries() {
+        for (label, &values) in &entry.distinct_values_per_label {
+            let known = labels.insert(label.clone(), values);
+            one_value(
+                &format!("how many values `{label}` has"),
+                [known, Some(values)],
+            )?;
+        }
+        for set in &entry.distinct_values_per_label_set {
+            let mut set = set.clone();
+            set.labels.sort();
+            if set.labels.iter().any(|label| label == "le") {
+                return Err(bad(
+                    "a histogram whose `le` is in distinct_values_per_label_set is not made here"
+                        .into(),
+                ));
+            }
+            match label_sets.iter().find(|known| known.labels == set.labels) {
+                Some(known) => {
+                    let values = [known.distinct_values, set.distinct_values];
+                    let what = format!("the combinations of {}", set.labels.join(", "));
+                    one_value(&what, values.map(Some))?;
+                }
+                None => label_sets.push(set),
+            }
+        }
     }
-    let bounds = match buckets.distinct_values_per_label.remove("le") {
-        Some(0) => return Err(bad("`le` needs at least one value, +Inf".into())),
-        Some(count) => bucket_bounds(count as usize),
-        None => bucket_bounds(DEFAULT_BUCKET_BOUNDS.len() + 1),
+    let sample_interval = one_value("sample_interval", entries().map(|e| e.sample_interval))?;
+
+    let series_of = |entry: Option<&Source>| entry.and_then(|entry| entry.series_count);
+    // `_sum` and `_count` have one series per label set, `_bucket` has one per
+    // label set and bound. The histogram's own entry counts as `_bucket`'s.
+    let sets = one_value(
+        "how many series `_sum` and `_count` have",
+        [series_of(sum), series_of(count)],
+    )?;
+    let bucket_series = one_value(
+        "how many series `_bucket` has",
+        [series_of(whole), series_of(buckets)],
+    )?;
+    let bounds = match (labels.remove("le"), sets, bucket_series) {
+        (Some(0), ..) => return Err(bad("`le` needs at least one value, +Inf".into())),
+        (Some(count), ..) => bucket_bounds(count as usize),
+        (None, Some(sets), Some(series)) if sets > 0 && series >= sets => {
+            bucket_bounds((series / sets) as usize)
+        }
+        _ => bucket_bounds(DEFAULT_BUCKET_BOUNDS.len() + 1),
     };
-    if let Some(series) = &mut buckets.series_count {
-        *series = (*series / bounds.len() as u64).max(1);
+    let sets_of_buckets = bucket_series.map(|series| (series / bounds.len() as u64).max(1));
+    let labels = Labels::of(&Source {
+        series_count: one_value("the number of series", [sets, sets_of_buckets])?,
+        distinct_values_per_label: labels,
+        distinct_values_per_label_set: label_sets,
+        ..Source::default()
+    })?;
+
+    let mut most_events = f64::INFINITY;
+    for (entry, seconds_per_event) in [
+        (buckets, None),
+        (count, None),
+        (
+            sum,
+            Some((SHORTEST_MEAN_DURATION_S, LONGEST_MEAN_DURATION_S)),
+        ),
+    ] {
+        let Some(range) = entry.and_then(|entry| entry.column_magnitudes.get("value")) else {
+            continue;
+        };
+        let (lowest, highest) = seconds_per_event.unwrap_or((1.0, 1.0));
+        if range.min_abs > lowest {
+            return Err(bad(format!(
+                "column_magnitudes: this histogram's values start at {lowest}, below min_abs"
+            )));
+        }
+        most_events = most_events.min(range.max_abs / highest);
     }
-    let labels = Labels::of(&buckets)?;
     [
         ("_bucket", Kind::Buckets { bounds }),
         ("_sum", Kind::DurationSum),
-        ("_count", Kind::Counter { largest: None }),
+        ("_count", Kind::EventCount),
     ]
     .into_iter()
     .map(|(suffix, kind)| {
         // The three share `family`'s events.
         let name = format!("{family}{suffix}");
-        WorkloadMetric::new(&name, family, &labels, &buckets, true, None, kind)
+        let mut metric = WorkloadMetric::new(&name, family, &labels, sample_interval, kind)?;
+        metric.share_of_events = (most_events / metric.most_events).min(1.0);
+        Ok(metric)
     })
     .collect()
+}
+
+/// The one value among those declared; `Err` when they differ.
+fn one_value(
+    what: &str,
+    declared: impl IntoIterator<Item = Option<u64>>,
+) -> Result<Option<u64>, DataGenError> {
+    let mut known = None;
+    for value in declared.into_iter().flatten() {
+        if *known.get_or_insert(value) != value {
+            return Err(bad(format!(
+                "the entries of this histogram (its name, _bucket, _sum and _count) disagree on \
+                 {what}: {} and {value}",
+                known.expect("just set")
+            )));
+        }
+    }
+    Ok(known)
 }
 
 /// `count` bucket bounds, the last one infinite.
@@ -287,7 +377,17 @@ impl Labels {
                 let declared = counts.get(label).copied();
                 (label.clone(), declared.unwrap_or(set.distinct_values))
             };
-            groups.push((set.labels.iter().map(count).collect(), set.distinct_values));
+            let labels: Vec<_> = set.labels.iter().map(count).collect();
+            let most = labels.iter().fold(1u64, |n, l| n.saturating_mul(l.1));
+            if set.distinct_values > most {
+                return Err(bad(format!(
+                    "distinct_values_per_label_set gives {} together {} combinations, but \
+                     distinct_values_per_label allows only {most}",
+                    set.labels.join(", "),
+                    set.distinct_values
+                )));
+            }
+            groups.push((labels, set.distinct_values));
         }
         for (label, &count) in counts.iter().filter(|(label, _)| sets_with(label) == 0) {
             groups.push((vec![(label.clone(), count)], count));
@@ -302,14 +402,13 @@ impl Labels {
         let combinations = groups.iter().fold(1u64, |n, g| n.saturating_mul(g.1));
         let series_num = source.series_count.unwrap_or(combinations);
         if series_num > combinations {
-            if counts.contains_key(EXTRA_LABEL) || sets_with(&EXTRA_LABEL.to_owned()) > 0 {
-                return Err(bad(format!(
-                    "series_count is {series_num}, but the declared labels, `{EXTRA_LABEL}` \
-                     among them, allow only {combinations} series"
-                )));
-            }
+            let taken = |label: &String| counts.contains_key(label) || sets_with(label) > 0;
+            let label = std::iter::once(EXTRA_LABEL.to_owned())
+                .chain((2..).map(|number| format!("{EXTRA_LABEL}_{number}")))
+                .find(|label| !taken(label))
+                .expect("there is always another number");
             let instances = series_num.div_ceil(combinations.max(1));
-            groups.push((vec![(EXTRA_LABEL.to_owned(), instances)], instances));
+            groups.push((vec![(label, instances)], instances));
         }
         let specs = groups.iter().enumerate().map(|(i, group)| SeriesLabelSpec {
             name: i.to_string(),
@@ -321,6 +420,21 @@ impl Labels {
             groups: groups.into_iter().map(|(labels, _)| labels).collect(),
             series_num,
         })
+    }
+
+    /// The first label sets, which together have every value of every group,
+    /// as far as there are enough series; then those of `drawn`.
+    fn covering(&self, drawn: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+        let largest = self.specs.iter().map(|spec| spec.cardinality).max();
+        let covering = (0..largest.unwrap_or(0).min(self.series_num)).map(|i| {
+            let values = self.specs.iter().map(|spec| i % spec.cardinality);
+            values.collect::<Vec<u64>>()
+        });
+        let mut sets: Vec<_> = covering.collect();
+        let known: HashSet<_> = sets.iter().cloned().collect();
+        sets.extend(drawn.into_iter().filter(|set| !known.contains(set)));
+        sets.truncate(self.series_num as usize);
+        sets
     }
 
     /// The labels of the label set `set`, a value index per group.
@@ -363,10 +477,14 @@ enum Kind {
     Gauge {
         /// 1, or -1 for values declared never positive.
         sign: f64,
+        /// The lowest and highest value, before `sign`.
+        range: (f64, f64),
     },
-    /// The events so far; with a declared largest value, a share of them that
-    /// stays below it.
-    Counter { largest: Option<f64> },
+    /// The events so far; with a declared range, moved into it so that the
+    /// counter reaches its end after [`COUNTER_LIFETIME_MS`].
+    Counter { range: Option<(f64, f64)> },
+    /// The events of a histogram so far.
+    EventCount,
     /// Per bound, the events so far that took at most that many seconds.
     Buckets { bounds: Vec<f64> },
     /// The seconds all events so far took.
@@ -382,28 +500,31 @@ pub struct WorkloadMetric {
     label_sets: Vec<Vec<u64>>,
     values: ValuesByTime,
     kind: Kind,
+    /// Histograms: the share of the events that is counted, so that the
+    /// values stay in the declared range. 1 when none is declared.
+    share_of_events: f64,
     /// Counters: the most events one label set can have after
     /// [`COUNTER_LIFETIME_MS`].
     most_events: f64,
 }
 
 impl WorkloadMetric {
-    /// `seed_name` fixes the values. `gauge_range` is a gauge's lowest and
-    /// highest value.
+    /// `seed_name` fixes the values.
     fn new(
         name: &str,
         seed_name: &str,
         labels: &Labels,
-        source: &Source,
-        counter: bool,
-        gauge_range: Option<(f64, f64)>,
+        sample_interval_ms: Option<u64>,
         kind: Kind,
     ) -> Result<Self, DataGenError> {
-        let sample_interval_ms = source.sample_interval.unwrap_or(DEFAULT_SAMPLE_INTERVAL_MS);
+        let sample_interval_ms = sample_interval_ms.unwrap_or(DEFAULT_SAMPLE_INTERVAL_MS);
         // A counter's events per sample are drawn from 0 to this many, and as
         // many are added besides (`values_by_time`).
         let events_per_sample = (EVENTS_PER_SECOND * sample_interval_ms as f64 / 1000.0).max(1.0);
-        let (lower_bound, upper_bound) = gauge_range.unwrap_or((0.0, events_per_sample));
+        let (counter, (lower_bound, upper_bound)) = match &kind {
+            Kind::Gauge { range, .. } => (false, *range),
+            _ => (true, (0.0, events_per_sample)),
+        };
         let seed = seed_name
             .bytes()
             .fold(0, |seed, byte| splitmix64(seed ^ u64::from(byte)));
@@ -427,10 +548,11 @@ impl WorkloadMetric {
         Ok(Self {
             name: name.to_owned(),
             sample_interval_ms,
-            label_sets: description.label_sets()?,
+            label_sets: labels.covering(description.label_sets()?),
             values: description.values_by_time()?,
             labels: labels.clone(),
             kind,
+            share_of_events: 1.0,
             most_events: COUNTER_LIFETIME_MS / sample_interval_ms as f64
                 * events_per_sample
                 * SERIES_WEIGHTS as f64,
@@ -458,15 +580,18 @@ impl WorkloadMetric {
         labels.push(("__name__".to_owned(), self.name.clone()));
         let value = self.values.value(index as u64, timestamp_ms);
         let events = value.floor() * (index as u64 % SERIES_WEIGHTS + 1) as f64;
-        // 50 to 500 ms, exponentially distributed.
-        let mean_duration_s = 0.05 * (index as u64 * 3 % 10 + 1) as f64;
+        let of_histogram = (events * self.share_of_events).floor();
+        // By series; the durations are exponentially distributed.
+        let mean_duration_s = SHORTEST_MEAN_DURATION_S * (index as u64 * 3 % 10 + 1) as f64;
         let value = match &self.kind {
-            Kind::Gauge { sign } => value * sign,
-            Kind::Counter { largest: None } => events,
+            // A range of one value is drawn a little wider.
+            Kind::Gauge { sign, range } => value.min(range.1) * sign,
+            Kind::Counter { range: None } => events,
             Kind::Counter {
-                largest: Some(largest),
-            } => events / self.most_events * largest,
-            Kind::DurationSum => events * mean_duration_s,
+                range: Some((lowest, highest)),
+            } => lowest + events / self.most_events * (highest - lowest),
+            Kind::EventCount => of_histogram,
+            Kind::DurationSum => of_histogram * mean_duration_s,
             Kind::Buckets { bounds } => {
                 let bucket = |bound: &f64| {
                     let mut labels = labels.clone();
@@ -478,7 +603,7 @@ impl WorkloadMetric {
                     labels.push(("le".to_owned(), le));
                     labels.sort_unstable();
                     let share = 1.0 - (-bound / mean_duration_s).exp();
-                    (labels, (events * share).floor())
+                    (labels, (of_histogram * share).floor())
                 };
                 return bounds.iter().map(bucket).collect();
             }
@@ -536,15 +661,45 @@ mod tests {
     /// label is added when the declared labels allow too few.
     #[test]
     fn series_are_as_many_as_declared() {
-        for (declared, instances) in [(5000, 250), (20, 0), (15, 0)] {
+        for (declared, instances) in [(5000, 250), (20, 0), (5, 0)] {
             let metrics = promql(json!({"requests": {"metric_type": "counter",
                 "series_count": declared, "distinct_values_per_label": {"job": 4, "region": 5}}}));
             let series = series(&metrics[0], NOW_MS);
             assert_eq!(series.len(), declared);
+            // Every declared value, even with as few series as values.
             assert_eq!(values_of(&series, "job").len(), 4);
             assert_eq!(values_of(&series, "region").len(), 5);
             assert_eq!(values_of(&series, "instance").len(), instances);
         }
+    }
+
+    /// A declared `instance` does not stand in the way of more series than the
+    /// declared labels allow; the counts are those of an AsapDB test workload.
+    #[test]
+    fn a_declared_instance_label_allows_more_series() {
+        let metrics = promql(json!({"m": {"series_count": 1000,
+            "distinct_values_per_label": {"instance": 50, "job": 5, "region": 3}}}));
+        let series = series(&metrics[0], NOW_MS);
+        assert_eq!(series.len(), 1000);
+        for (label, count) in [
+            ("instance", 50),
+            ("job", 5),
+            ("region", 3),
+            ("instance_2", 2),
+        ] {
+            assert_eq!(values_of(&series, label).len(), count, "{label}");
+        }
+    }
+
+    /// Many values in few series: each value has one.
+    #[test]
+    fn every_declared_value_is_used() {
+        let metrics = promql(json!({"up": {"series_count": 1000,
+            "distinct_values_per_label": {"host": 1000, "region": 4}}}));
+        let series = series(&metrics[0], NOW_MS);
+        assert_eq!(series.len(), 1000);
+        assert_eq!(values_of(&series, "host").len(), 1000);
+        assert_eq!(values_of(&series, "region").len(), 4);
     }
 
     /// Labels declared to depend on each other take no more combinations
@@ -572,14 +727,15 @@ mod tests {
         let metrics = promql(json!({
             "requests": {"metric_type": "counter", "series_count": 40},
             "small": {"metric_type": "counter", "series_count": 40,
-                "column_magnitudes": {"value": {"min_abs": 0.001, "max_abs": 1000.0}}},
+                "column_magnitudes": {"value": {"min_abs": 100.0, "max_abs": 1000.0}}},
         }));
         for metric in metrics {
             let mut earlier = series(&metric, NOW_MS);
             for second in 1..=600 {
                 let now = series(&metric, NOW_MS + second * 1000);
                 assert!(now.iter().all(|(labels, value)| *value >= earlier[labels]));
-                assert!(metric.name != "small" || now.values().all(|value| *value <= 1000.0));
+                let in_range = |value: &f64| (100.0..=1000.0).contains(value);
+                assert!(metric.name != "small" || now.values().all(in_range));
                 earlier = now;
             }
             assert!(earlier.values().all(|value| *value > 0.0));
@@ -648,6 +804,36 @@ mod tests {
         }
     }
 
+    /// What one entry of a histogram leaves out is in another, and its parts
+    /// stay in their declared ranges.
+    #[test]
+    fn a_histogram_takes_its_facts_from_all_its_entries() {
+        let only_count = json!({"d": {"metric_type": "histogram"}, "d_count":
+            {"series_count": 20, "sample_interval": 5000, "distinct_values_per_label": {"job": 4}}});
+        let all = json!({"d": {"metric_type": "histogram", "distinct_values_per_label": {"job": 4}},
+            "d_bucket": {"series_count": 100, "column_magnitudes":
+                {"value": {"min_abs": 1.0, "max_abs": 1e6}}},
+            "d_sum": {"column_magnitudes": {"value": {"min_abs": 0.01, "max_abs": 1e5}}},
+            "d_count": {"series_count": 20, "sample_interval": 5000}});
+        for (sources, bounds) in [(only_count, 12), (all, 5)] {
+            let limited = bounds == 5;
+            for metric in promql(sources) {
+                assert_eq!(metric.sample_interval_ms, 5000);
+                let (now, later) = (
+                    series(&metric, NOW_MS),
+                    series(&metric, NOW_MS + 1_000_000_000),
+                );
+                let is_bucket = metric.name == "d_bucket";
+                assert_eq!(now.len(), if is_bucket { 20 * bounds } else { 20 });
+                assert_eq!(values_of(&now, "job").len(), 4);
+                assert!(later.iter().all(|(labels, value)| *value >= now[labels]));
+                assert!(later.values().sum::<f64>() > now.values().sum());
+                let largest = if metric.name == "d_sum" { 1e5 } else { 1e6 };
+                assert!(!limited || later.values().all(|value| *value <= largest));
+            }
+        }
+    }
+
     /// Two generators of the same file agree at every time, whatever each made
     /// before, so one can feed AsapDB and another the system it is compared
     /// with; and metrics with the same labels have the same label sets.
@@ -695,8 +881,30 @@ mod tests {
             ),
             (json!({"d": {"metric_type": "summary"}}), "summaries"),
             (
-                json!({"d": {"series_count": 9, "distinct_values_per_label": {"instance": 3}}}),
-                "allow only 3 series",
+                json!({"d": {"distinct_values_per_label": {"a": 2, "b": 3},
+                    "distinct_values_per_label_set":
+                        [{"labels": ["a", "b"], "distinct_values": 7}]}}),
+                "allows only 6",
+            ),
+            (
+                json!({"d": {"metric_type": "histogram", "distinct_values_per_label": {"job": 4}},
+                    "d_count": {"distinct_values_per_label": {"job": 5}}}),
+                "disagree on how many values `job` has: 4 and 5",
+            ),
+            (
+                json!({"d_bucket": {"metric_type": "histogram", "series_count": 240,
+                    "distinct_values_per_label": {"le": 12}},
+                    "d": {"metric_type": "histogram"}, "d_sum": {"series_count": 30}}),
+                "disagree on the number of series: 30 and 20",
+            ),
+            (
+                json!({"d": {"metric_type": "histogram"}, "d_count":
+                    {"column_magnitudes": {"value": {"min_abs": 5.0, "max_abs": 1e9}}}}),
+                "below min_abs",
+            ),
+            (
+                json!({"d": {"column_magnitudes": {"value": {"min_abs": 5.0, "max_abs": 1.0}}}}),
+                "min_abs is above max_abs",
             ),
             (
                 json!({"d": {"distinct_values_per_label_set": [
