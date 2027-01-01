@@ -3,17 +3,16 @@ started_by: benchmark
 recipe: systems/recipes/asapquery-backend.sh
 version:
   repository: https://github.com/ProjectASAP/AsapDB
-  commit: 6a8009fa4c740d37c686dde70020a1fb42171cdb
+  commit: a7f582b95c5168efec7cc249de0507100cec9ba2
   base_image: ubuntu@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 placement:
   machine: local
   listen_address: 127.0.0.1
   ports:
     http: 18089
-flags: ["--stream-start-ms={data_start_ms}"]
+flags: ["--set=ingest.first_sample_timestamp_ms={data_start_ms}"]
 settings:
   plan_file: "{plan_file}"
   system_name: AsapDB
-  planner_command: asapdb-cli plan
-  server_program: asapdb-server
-  merge_plans_script: eval/harness/merge_plans.py
+  planner_command: asapdb plan
+  server_program: asapdb serve

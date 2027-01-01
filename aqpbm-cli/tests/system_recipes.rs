@@ -93,9 +93,6 @@ fn the_backend_starts_with_the_plan_file_it_is_given_and_without_one_the_setting
 
 #[test]
 fn the_backend_starts_with_the_data_start_it_is_given_and_without_one_the_flag_is_left_out() {
-    let path = repository().join("systems/asapquery-backend.yaml");
-    let mut system = StartedSystem::read(&path).unwrap();
-    assert!(system.file.takes_data_start());
     let flags = |system: &StartedSystem| {
         system
             .environment()
@@ -103,12 +100,22 @@ fn the_backend_starts_with_the_data_start_it_is_given_and_without_one_the_flag_i
             .find(|(name, _)| name == "ASAPBENCH_SERVER_FLAGS")
             .map(|(_, value)| value)
     };
-    assert_eq!(flags(&system).as_deref(), Some(""));
-    system.data_start_ms = Some(1_767_225_600_000);
-    assert_eq!(
-        flags(&system).as_deref(),
-        Some("--stream-start-ms=1767225600000")
-    );
+    for (file, flag) in [
+        (
+            "systems/asapquery-backend.yaml",
+            "--stream-start-ms=1767225600000",
+        ),
+        (
+            "systems/asapdb.yaml",
+            "--set=ingest.first_sample_timestamp_ms=1767225600000",
+        ),
+    ] {
+        let mut system = StartedSystem::read(&repository().join(file)).unwrap();
+        assert!(system.file.takes_data_start(), "{file}");
+        assert_eq!(flags(&system).as_deref(), Some(""), "{file}");
+        system.data_start_ms = Some(1_767_225_600_000);
+        assert_eq!(flags(&system).as_deref(), Some(flag), "{file}");
+    }
     let victoriametrics =
         StartedSystem::read(&repository().join("systems/victoriametrics.yaml")).unwrap();
     assert!(!victoriametrics.file.takes_data_start());

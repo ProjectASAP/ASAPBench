@@ -39,6 +39,7 @@ asapbench system-bench write-throughput --help
 What to run comes from a run directory: the workloads, and the plans if a system runs planned queries.
 `asapbench system-bench run <comparison.yaml>` prepares a run directory and runs a comparison of periodic queries, one-shot queries or write throughput (examples in `comparisons/`).
 For ClickBench, `scripts/dataset_tools/clickbench_workload.py` builds the one-shot workload file first.
+`comparisons/asapdb-victoriametrics-dashboard.yaml` and `asapdb-victoriametrics-many-panel-dashboard.yaml` run dashboards on AsapDB and VictoriaMetrics; AsapDB starts with the plan that the arm's `plan.command` writes.
 For write throughput, `asapbench system-bench run` loads a system from a comparison file (such as `comparisons/victoriametrics-write-throughput.yaml`) or you can call `asapbench system-bench write-throughput` directly.
 
 ## Output

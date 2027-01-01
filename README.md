@@ -91,6 +91,18 @@ Before the run:
 - **Skip an engine**: pass `--only <system>/<arm>,...` to run only those arms, or leave `--only` out to run every arm in `comparisons/clickbench-one-shot.yaml`.
 - **All options**: `asapbench system-bench run --help`. The same command runs any other comparison file under `comparisons/`.
 
+### System benchmark: a dashboard on VictoriaMetrics and AsapDB
+
+Compares: the same samples and the same dashboard queries on both systems, one after the other. AsapDB plans the queries first and keeps no raw samples.
+
+```sh
+asapbench system-bench install systems/victoriametrics.yaml
+asapbench system-bench install systems/asapdb.yaml
+asapbench system-bench run comparisons/asapdb-victoriametrics-dashboard.yaml
+```
+
+What to expect: per system, each request's answer and latency and the server's CPU and memory (`results/`), and AsapDB's answers compared with VictoriaMetrics' (`scheduled-comparisons/`). `dashboard` has 4 queries over windows of up to 5 minutes, `many-panel-dashboard` 11 over windows of up to 1 hour. Both write 2,000 samples per second for 2,000 series and run 10 times faster than real time; for a larger load, raise `series_num`, the label cardinalities and `duration_ms` in the workload, and the same facts in its `.planner.json`.
+
 ### System benchmark: a use case on VictoriaMetrics and ASAPQuery-backend
 
 The use-case study has five use cases. In each one, an application makes decisions from query answers. The five are: 1 DDoS detection, 2 resource scaling, 3 video experience, 4 canary release, 5 rate limiting ([pages](./docs/phase2-use-cases/)). This example runs use case 5, rate limiting, on VictoriaMetrics and ASAPQuery-backend, and compares their answers and the decisions taken from them. To run another use case, change `5` to its number.
