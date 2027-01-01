@@ -25,6 +25,8 @@ pub mod conformance;
 pub mod cpu_and_memory_over_time;
 pub mod cpu_by_thread_name;
 pub mod cpu_frequency;
+#[cfg(feature = "import")]
+pub mod cpu_profile;
 pub mod data;
 pub mod data_stats;
 pub mod engine;

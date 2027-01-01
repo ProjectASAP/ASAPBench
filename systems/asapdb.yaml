@@ -1,6 +1,7 @@
 adapter: asapquery-backend
 started_by: benchmark
 recipe: systems/recipes/asapquery-backend.sh
+call_graph: unwind-tables
 version:
   repository: https://github.com/ProjectASAP/AsapDB
   commit: a7f582b95c5168efec7cc249de0507100cec9ba2

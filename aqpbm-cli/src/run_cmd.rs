@@ -84,6 +84,11 @@ pub struct RunArgs {
     pub keep_running: bool,
     #[arg(
         long,
+        help = "Scheduled periodic queries: draw a CPU flame graph of each arm's server while requests are sent, with the call_graph its system file states (periodic-queries --flame-graphs). Sampling costs CPU time, so do not compare such a run's numbers"
+    )]
+    pub flame_graphs: bool,
+    #[arg(
+        long,
         help = "Start the systems the run starts without listing their listening sockets, as system-bench start --skip-listening-socket-check"
     )]
     pub skip_listening_socket_check: bool,
@@ -2057,6 +2062,20 @@ fn run_periodic_arms(
             }
             step.extend(speed_and_schedule_flags(comparison));
             step.extend(sample_interval_flags(comparison));
+            if args.flame_graphs {
+                let call_graph = arm
+                    .system_file
+                    .as_ref()
+                    .and_then(|file| file.call_graph)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "arm {}: --flame-graphs needs call_graph in its system file",
+                            arm.name()
+                        )
+                    })?;
+                let call_graph = serde_json::to_value(call_graph)?;
+                step.push(format!("--flame-graphs={}", setting_text(&call_graph)));
+            }
             let measurement = registry::find::<PeriodicQueries>(arm.adapter())
                 .ok_or_else(|| anyhow!("unknown system {}", arm.adapter()))?;
             step.extend(option_arguments(
