@@ -98,7 +98,9 @@ impl MeasuredAt {
             DataDistribution::Pareto(p) => Some(MeasuredShape::Pareto {
                 tail_index: p.alpha,
             }),
-            DataDistribution::Uniform(_) | DataDistribution::Normal(_) => None,
+            DataDistribution::Uniform(_)
+            | DataDistribution::Normal(_)
+            | DataDistribution::LogNormal(_) => None,
         }
     }
 }
@@ -312,7 +314,9 @@ fn measured_at(record: &MergedRecord, groups_measured: Option<f64>) -> MeasuredA
                 match &c.distribution {
                     DataDistribution::Zipf(p) => Some([1.0, p.population_size as f64]),
                     DataDistribution::Uniform(p) => Some([p.lower_bound, p.upper_bound]),
-                    DataDistribution::Normal(_) | DataDistribution::Pareto(_) => None,
+                    DataDistribution::Normal(_)
+                    | DataDistribution::Pareto(_)
+                    | DataDistribution::LogNormal(_) => None,
                 }
                 .map(|[lo, hi]| [lo + shift, hi + shift])
             }),

@@ -680,6 +680,38 @@
             "scale",
             "seed"
           ]
+        },
+        {
+          "description": "Log-normal: `median * e^(sigma * z)`, `z` standard normal. The usual shape\nof latencies. Above 0 and unbounded, so like Normal it has no domain.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "log_normal"
+            },
+            "median": {
+              "description": "Half of the values are below it.",
+              "type": "number",
+              "format": "double"
+            },
+            "seed": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "sigma": {
+              "description": "The spread: 68% of the values are within a factor `e^sigma` of `median`.",
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "median",
+            "sigma",
+            "seed"
+          ]
         }
       ]
     },

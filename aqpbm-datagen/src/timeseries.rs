@@ -141,8 +141,50 @@ pub struct ValuesByTime {
     seed: u64,
     start_ms: i64,
     sample_interval_ms: u64,
-    /// Counter mode: how much every sample adds before the draw.
-    counter_step: Option<f64>,
+    counting: Counting,
+}
+
+/// What a sample's value is made of.
+enum Counting {
+    /// One draw.
+    Draw,
+    /// This much for every sample so far, and one draw.
+    Step(f64),
+    /// The sum of one increase per sample so far.
+    Increases(Increases),
+}
+
+/// How many samples it takes until a series has used every increase once.
+const INCREASES: usize = 1 << 16;
+
+/// Increases whose sum over any number of samples takes two reads, so that a
+/// counter's value needs no earlier value.
+///
+/// Every series goes through the same [`INCREASES`] draws in a circle. For
+/// each round it starts at another place, a function of the series and the
+/// round. A round always adds the same total, so the sum before sample `k` is
+/// that total for each full round, and a part of the circle.
+struct Increases {
+    /// `sums[i]` is the sum of the first `i` increases. Whole numbers, which an
+    /// `f64` adds without rounding up to 2^53.
+    sums: Vec<f64>,
+}
+
+impl Increases {
+    /// The sum of the increases of samples 0 to `sample`; `stream` is the
+    /// series' seed.
+    fn sum(&self, stream: u64, sample: u64) -> f64 {
+        let round = sample / INCREASES as u64;
+        let start = series_stream_seed(stream, round) as usize % INCREASES;
+        let end = start + (sample % INCREASES as u64) as usize + 1;
+        let total = self.sums[INCREASES];
+        let part = if end <= INCREASES {
+            self.sums[end] - self.sums[start]
+        } else {
+            total - self.sums[start] + self.sums[end - INCREASES]
+        };
+        round as f64 * total + part
+    }
 }
 
 impl ValuesByTime {
@@ -152,10 +194,15 @@ impl ValuesByTime {
         let elapsed_ms = timestamp_ms.saturating_sub(self.start_ms).max(0) as u64;
         let sample = elapsed_ms / self.sample_interval_ms;
         let stream = series_stream_seed(self.seed, series);
-        let mut rng = Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(stream, sample));
-        let draw = self.sampler.sample(&mut rng);
-        self.counter_step
-            .map_or(draw, |step| sample as f64 * step + draw)
+        let draw = || {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(stream, sample));
+            self.sampler.sample(&mut rng)
+        };
+        match &self.counting {
+            Counting::Draw => draw(),
+            Counting::Step(step) => sample as f64 * step + draw(),
+            Counting::Increases(increases) => increases.sum(stream, sample),
+        }
     }
 }
 
@@ -320,10 +367,12 @@ impl TimeSeriesDescription {
     /// Uniform from 0 or more.
     pub fn values_by_time(&self) -> Result<ValuesByTime, DataGenError> {
         self.validate()?;
-        let counter_step = match (self.counter, &self.value_distribution) {
-            (false, _) => None,
-            (true, DataDistribution::Zipf(p)) => Some(p.population_size as f64),
-            (true, DataDistribution::Uniform(p)) if p.lower_bound >= 0.0 => Some(p.upper_bound),
+        let counting = match (self.counter, &self.value_distribution) {
+            (false, _) => Counting::Draw,
+            (true, DataDistribution::Zipf(p)) => Counting::Step(p.population_size as f64),
+            (true, DataDistribution::Uniform(p)) if p.lower_bound >= 0.0 => {
+                Counting::Step(p.upper_bound)
+            }
             (true, other) => {
                 return Err(bad(format!(
                     "time series: a counter by time needs values from 0 to an upper bound, \
@@ -332,12 +381,45 @@ impl TimeSeriesDescription {
                 )))
             }
         };
+        self.by_time(counting)
+    }
+
+    /// Counters as [`Self::values_by_time`] gives them, whose *increases* per
+    /// sample follow the distribution, each rounded to a whole number and
+    /// floored at zero. In [`Self::values_by_time`]'s counter mode they do not:
+    /// there nearly the whole increase is the same for every sample.
+    ///
+    /// The increases are [`INCREASES`] draws that every series takes in
+    /// another order, so a tail rarer than that is cut off, and all series grow
+    /// by the same total over that many samples. `counter` is not read.
+    pub fn counters_by_time(&self) -> Result<ValuesByTime, DataGenError> {
+        self.validate()?;
+        let sampler = self.value_distribution.sampler()?;
+        let seed = self.seed ^ self.value_distribution.seed();
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let mut sums = vec![0.0];
+        let mut sum = 0.0;
+        for _ in 0..INCREASES {
+            sum += sampler.sample(&mut rng).round().max(0.0);
+            sums.push(sum);
+        }
+        if sum == 0.0 {
+            return Err(bad(
+                "time series: a counter grows by whole numbers, and every increase drawn \
+                 rounds to 0"
+                    .into(),
+            ));
+        }
+        self.by_time(Counting::Increases(Increases { sums }))
+    }
+
+    fn by_time(&self, counting: Counting) -> Result<ValuesByTime, DataGenError> {
         Ok(ValuesByTime {
             sampler: self.value_distribution.sampler()?,
             seed: self.seed ^ self.value_distribution.seed(),
             start_ms: self.start_ms,
             sample_interval_ms: self.sample_interval_ms,
-            counter_step,
+            counting,
         })
     }
 
@@ -996,6 +1078,52 @@ mod tests {
             ..counter
         };
         assert!(unbounded.values_by_time().is_err());
+    }
+
+    /// The increases of a counter by time are draws of the distribution, for
+    /// any series and across the end of a round; its value needs no earlier
+    /// one.
+    #[test]
+    fn counters_by_time_grow_by_draws_of_the_distribution() {
+        let description = TimeSeriesDescription {
+            value_distribution: DataDistribution::Zipf(ZipfParameter {
+                skewness: 1.1,
+                population_size: 1000,
+                seed: 7,
+            }),
+            ..grid_description()
+        };
+        let counters = description.counters_by_time().unwrap();
+        let again = description.counters_by_time().unwrap();
+        let interval = description.sample_interval_ms as i64;
+        let time = |sample: i64| description.start_ms + sample * interval;
+        // Of Zipf(1.1) over 1000 values, the share of value 1.
+        let ones = 1.0 / (1..=1000).map(|i| f64::from(i).powf(-1.1)).sum::<f64>();
+        let round = INCREASES as i64;
+        for series in 0..5 {
+            for first in [0, round - 10_000, 7 * round - 10_000] {
+                let increases: Vec<f64> = (first + 1..first + 20_000)
+                    .map(|k| counters.value(series, time(k)) - counters.value(series, time(k - 1)))
+                    .collect();
+                assert!(increases
+                    .iter()
+                    .all(|i| (1.0..=1000.0).contains(i) && i.fract() == 0.0));
+                let share = increases.iter().filter(|i| **i == 1.0).count() as f64 / 20_000.0;
+                assert!((share / ones - 1.0).abs() < 0.1, "{share} {ones}");
+            }
+            let later = time(3 * round + 5);
+            assert_eq!(counters.value(series, later), again.value(series, later));
+        }
+        assert_ne!(counters.value(0, time(99)), counters.value(1, time(99)));
+        let none = TimeSeriesDescription {
+            value_distribution: DataDistribution::Uniform(UniformParameter {
+                lower_bound: 0.0,
+                upper_bound: 0.1,
+                seed: 0,
+            }),
+            ..description
+        };
+        assert!(none.counters_by_time().is_err());
     }
 
     fn grid_description() -> TimeSeriesDescription {
