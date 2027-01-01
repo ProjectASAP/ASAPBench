@@ -18,14 +18,12 @@ are parsed after both have arrived, so that queries do not slow each other down.
   comparison_unmatched_series{query}               series in only one of the two latest answers
   comparison_unmatched_points{query}               points in only one of them, of the series in both
   comparison_answer{system,query,series}           the latest answer, at most 20 series
-  comparison_cpu_seconds_total{system,service}, comparison_memory_bytes{system,service}
-                                                   of the containers, from Docker
-  comparison_disk_bytes{system,service}            of the containers' volumes, from Docker, once
-                                                   a minute
+  comparison_disk_bytes{system,folder}             what the files below /disk/FOLDER take on disk
 
-Settings (environment): ASAPDB_URL, COMPARED_NAME, COMPARED_URL, and PROJECT, the Compose project
-whose services are `asapdb`, `compared` and, optionally, `database`: the one behind AsapDB, whose
-cost counts on AsapDB's side. DELAY_S is 20 by default. The workload is /workload.json.
+Settings (environment): ASAPDB_URL, COMPARED_NAME, COMPARED_URL and DELAY_S, 20 by default. The
+workload is /workload.json. Mount the data of AsapDB at /disk/asapdb, of the compared system at
+/disk/compared, and of a database behind AsapDB, which counts on AsapDB's side, at /disk/database.
+CPU and memory are not measured here: each system serves its own on its /metrics.
 """
 import bisect
 import http.client
@@ -34,7 +32,6 @@ import itertools
 import json
 import math
 import os
-import socket
 import sys
 import threading
 import time
@@ -45,8 +42,8 @@ import urllib.request
 NAMES = {"prometheus": "Prometheus", "victoriametrics": "VictoriaMetrics"}
 ASAPDB, COMPARED = "AsapDB", NAMES.get(os.environ["COMPARED_NAME"], os.environ["COMPARED_NAME"])
 URLS = {ASAPDB: os.environ["ASAPDB_URL"], COMPARED: os.environ["COMPARED_URL"]}
-# Compose service -> the system its cost belongs to
-SERVICES = {"asapdb": ASAPDB, "database": ASAPDB, "compared": COMPARED}
+# Folder below DISK -> the system whose data it holds
+DISK, FOLDERS = "/disk", {"asapdb": ASAPDB, "database": ASAPDB, "compared": COMPARED}
 # AsapDB answers for a time once its allowed lateness (15 s by default) has passed.
 DELAY_S = float(os.environ.get("DELAY_S", "20"))
 TIMEOUT_S, MAX_SERIES = 60, 20
@@ -62,7 +59,7 @@ lock = threading.Lock()  # for the measurements below
 requests, skipped = {}, {}  # (system, query, outcome) -> count, query -> count
 latencies = {}  # (system, query) -> [counts per bucket, sum]
 gauges = {}  # query -> its lines of the latest comparison
-costs = []
+disk = []  # the lines of the disk use
 
 
 def queries():
@@ -198,64 +195,26 @@ def run_query(name, query, interval, phase, span):
         at = following
 
 
-class DockerConnection(http.client.HTTPConnection):
-    """HTTP to the Docker daemon over its socket."""
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX)
-        self.sock.settimeout(TIMEOUT_S)
-        self.sock.connect("/var/run/docker.sock")
-
-
-def docker(path):
-    connection = DockerConnection("localhost")
-    connection.request("GET", path)
-    body = connection.getresponse().read()
-    connection.close()
-    return json.loads(body)
-
-
-def service_costs(service, system, volume_bytes):
-    """The lines of one service's CPU time, memory and volumes; none when it does not run."""
-    labels = f'{{system="{system}",service="{service}"}}'
-    filters = json.dumps({"label": [f"com.docker.compose.project={os.environ['PROJECT']}",
-                                    f"com.docker.compose.service={service}"]})
-    lines = []
-    for container in docker("/containers/json?filters=" + urllib.parse.quote(filters)):
-        stats = docker(f"/containers/{container['Id']}/stats?stream=false&one-shot=true")
-        memory = stats["memory_stats"]
-        # File cache that the kernel can drop at once is not counted, as in `docker stats`.
-        detail = memory["stats"]
-        cache = detail.get("inactive_file", detail.get("total_inactive_file", 0))
-        cpu_s = stats["cpu_stats"]["cpu_usage"]["total_usage"] / 1e9
-        lines += [f"comparison_cpu_seconds_total{labels} {cpu_s}",
-                  f"comparison_memory_bytes{labels} {memory['usage'] - cache}"]
-        volumes = [mount["Name"] for mount in container["Mounts"] if mount["Type"] == "volume"]
-        if all(volume in volume_bytes for volume in volumes):
-            disk = sum(volume_bytes[volume] for volume in volumes)
-            lines.append(f"comparison_disk_bytes{labels} {disk}")
-    return lines
-
-
-def watch_costs():
-    """Reads the costs every 5 s; the volume sizes, which Docker adds up by file, every 60 s."""
-    global costs
-    for turn in itertools.count():
-        if turn % 12 == 0:
-            volume_bytes = {}
+def disk_bytes(folder):
+    """The disk blocks of all files below `folder`, as `du` counts them."""
+    total = 0
+    for parent, _, files in os.walk(folder):
+        for file in files:
             try:
-                for volume in docker("/system/df?type=volume")["Volumes"]:
-                    volume_bytes[volume["Name"]] = volume["UsageData"]["Size"]
-            except BAD_ANSWER as error:
-                print(f"volume sizes not read: {error!r}", file=sys.stderr)
-        lines = []
-        for service, system in SERVICES.items():
-            try:
-                lines += service_costs(service, system, volume_bytes)
-            except BAD_ANSWER as error:
-                print(f"no cost of {service}: {error!r}", file=sys.stderr)
-        costs = lines
-        time.sleep(5)
+                total += os.lstat(os.path.join(parent, file)).st_blocks * 512
+            except FileNotFoundError:  # deleted since it was listed
+                pass
+    return total
+
+
+def watch_disk():
+    """Measures the disk use every 10 s."""
+    global disk
+    while True:
+        disk = [f'comparison_disk_bytes{{system="{system}",folder="{folder}"}} '
+                f"{disk_bytes(f'{DISK}/{folder}')}"
+                for folder, system in FOLDERS.items() if os.path.isdir(f"{DISK}/{folder}")]
+        time.sleep(10)
 
 
 def escape(text):
@@ -282,7 +241,7 @@ def metrics(names):
                       f"comparison_latency_seconds_count{{{labels}}} {seen}"]
         for comparison in gauges.values():
             lines += comparison
-        return "\n".join(lines + costs) + "\n"
+        return "\n".join(lines + disk) + "\n"
 
 
 def start_at_zero(name):
@@ -301,7 +260,7 @@ def main():
         names.append((name, text))
         start_at_zero(name)
         threading.Thread(target=run_query, args=(name, text, *when), daemon=True).start()
-    threading.Thread(target=watch_costs, daemon=True).start()
+    threading.Thread(target=watch_disk, daemon=True).start()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):

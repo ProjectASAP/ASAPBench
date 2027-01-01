@@ -3,6 +3,7 @@ import http.server
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -41,7 +42,7 @@ ANSWERS = {"up": (200, "plan", vector(("a", "1.1"), ("b", "2"))),
            "cut": (200, "plan", b"cut"), "text": (200, "plan", b"<html>"),
            "null": (200, "plan", b'{"data": null}')}
 os.environ |= {"ASAPDB_URL": serve(ANSWERS), "COMPARED_URL": serve(ANSWERS),
-               "COMPARED_NAME": "prometheus", "PROJECT": "p"}
+               "COMPARED_NAME": "prometheus"}
 import comparison  # noqa: E402  (reads its settings when imported)
 
 
@@ -113,6 +114,18 @@ class Comparison(unittest.TestCase):
         lines = comparison.compare("Q1", {"job=a": {0: 1.0, 15: 1.0}},
                                    {"job=a": {0: 1.0, 30: 1.0, 45: 1.0}})
         self.assertEqual(metric(lines, "comparison_unmatched_points"), {'{query="Q1"}': 3})
+
+    def test_disk_use_counts_blocks_of_nested_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os.mkdir(f"{folder}/wal")
+            for name in "a", "wal/b":
+                with open(f"{folder}/{name}", "wb") as file:
+                    file.write(os.urandom(100_000))
+                    os.fsync(file.fileno())
+            with open(f"{folder}/sparse", "wb") as file:
+                file.truncate(10**9)
+            self.assertGreaterEqual(comparison.disk_bytes(folder), 200_000)
+            self.assertLess(comparison.disk_bytes(folder), 10**6)
 
     def test_an_error_without_bound_is_infinite(self):
         inf = math.inf
