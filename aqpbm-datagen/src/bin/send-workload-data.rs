@@ -3,9 +3,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
 use aqpbm_datagen::remote_write::{
@@ -62,9 +61,13 @@ const SERIES_PER_REQUEST: usize = 2_000;
 const SHORTEST_TIMEOUT: Duration = Duration::from_secs(5);
 const LONGEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The pause after a request that was not accepted: a tenth of the sample
-/// interval, and at most this.
+/// The pause once the server has refused every unsent request in a row: a tenth
+/// of the sample interval, and at most this.
 const LONGEST_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// A change is reported once it has held for this long, so that a server that
+/// refuses some of the requests does not fill the log.
+const REPORTED_AFTER: Duration = Duration::from_secs(5);
 
 fn main() -> Result<()> {
     exit_on_stop_signals();
@@ -78,7 +81,7 @@ fn main() -> Result<()> {
         url: full_url(&args.url)?,
         // A redirected POST would become a GET without the samples.
         agent: ureq::AgentBuilder::new().redirects(0).build(),
-        failing: AtomicBool::new(false),
+        trouble: Mutex::default(),
     }));
     let (ended, end) = mpsc::channel();
     for metric in metrics {
@@ -144,25 +147,33 @@ fn send_without_end(metric: &WorkloadMetric, sets: &[usize], target: &Target) ->
     let timeout = interval.clamp(SHORTEST_TIMEOUT, LONGEST_TIMEOUT);
     let sets_per_request = (SERIES_PER_REQUEST / metric.series_per_label_set()).max(1);
     let mut requests: VecDeque<&[usize]> = sets.chunks(sets_per_request).collect();
-    let mut leaving_out = false;
+    let mut leaving_out = Trouble::default();
     let mut timestamp = (now_ms() / interval_ms + 1) * interval_ms;
     loop {
         std::thread::sleep(Duration::from_millis(timestamp.saturating_sub(now_ms())));
         let deadline_ms = timestamp + interval_ms;
         let mut unsent = requests.len();
+        let mut refused_in_a_row = 0;
+        let mut refusal = None;
         while unsent > 0 {
             // The unsent requests are in front. What is still there at the
             // deadline is the first to be sent at the next time.
             let sets = requests.pop_front().expect("at least `unsent` requests");
             let body = encode(&request(metric, sets, timestamp as i64));
-            if target.send(&body, timeout)? {
+            let Some(problem) = target.send(&body, timeout)? else {
                 unsent -= 1;
+                refused_in_a_row = 0;
                 requests.push_back(sets);
                 continue;
-            }
+            };
+            refusal = Some(problem);
+            refused_in_a_row += 1;
             // Behind the other unsent ones, which the server may accept.
             requests.insert(unsent - 1, sets);
-            std::thread::sleep(pause);
+            if refused_in_a_row >= unsent {
+                std::thread::sleep(pause);
+                refused_in_a_row = 0;
+            }
             if now_ms() >= deadline_ms {
                 break;
             }
@@ -170,17 +181,21 @@ fn send_without_end(metric: &WorkloadMetric, sets: &[usize], target: &Target) ->
         // The next multiple, or the latest one when sending fell behind.
         let next = deadline_ms.max(now_ms() / interval_ms * interval_ms);
         let left_out = unsent > 0 || next > deadline_ms;
-        if left_out != leaving_out {
-            leaving_out = left_out;
-            let name = &metric.name;
-            if left_out {
-                eprintln!(
-                    "{name}: some samples are left out, because sending all of them took longer \
-                     than the sample interval, {interval_ms} ms"
+        let name = &metric.name;
+        // Lost samples are reported at once: a sender that is a little too slow
+        // loses them only now and then.
+        match leaving_out.changed(left_out, Duration::ZERO) {
+            Some(true) => {
+                let reason = refusal.map_or_else(
+                    || {
+                        format!("sending all of them takes longer than the sample interval, {interval_ms} ms")
+                    },
+                    |problem| format!("the server {problem}"),
                 );
-            } else {
-                eprintln!("{name}: all samples are sent in time again");
+                eprintln!("{name}: some samples are left out, because {reason}");
             }
+            Some(false) => eprintln!("{name}: all samples are sent in time again"),
+            None => {}
         }
         timestamp = next;
     }
@@ -199,26 +214,59 @@ fn request(metric: &WorkloadMetric, sets: &[usize], timestamp: i64) -> WriteRequ
     }
 }
 
+/// Whether something is known to go wrong: what was last reported about it.
+#[derive(Default)]
+struct Trouble {
+    reported: bool,
+    /// Since when it has been the other way round.
+    changed_at: Option<Instant>,
+}
+
+impl Trouble {
+    /// Takes in whether it goes wrong now. The new state when it is time to
+    /// report it: trouble after it has held for `trouble_after`, its end after
+    /// [`REPORTED_AFTER`].
+    fn changed(&mut self, trouble: bool, trouble_after: Duration) -> Option<bool> {
+        if trouble == self.reported {
+            self.changed_at = None;
+            return None;
+        }
+        let held = self.changed_at.get_or_insert_with(Instant::now).elapsed();
+        if held
+            < (if trouble {
+                trouble_after
+            } else {
+                REPORTED_AFTER
+            })
+        {
+            return None;
+        }
+        self.changed_at = None;
+        self.reported = trouble;
+        Some(trouble)
+    }
+}
+
 struct Target {
     url: String,
     agent: ureq::Agent,
-    /// Whether the last request was not accepted: only a change is reported.
-    failing: AtomicBool,
+    /// Whether the server refuses requests, those of all metrics.
+    trouble: Mutex<Trouble>,
 }
 
 impl Target {
-    /// Sends `body`: whether the server accepted it. `Err` when it refuses the
-    /// data itself.
-    fn send(&self, body: &[u8], timeout: Duration) -> Result<bool> {
+    /// Sends `body`. `None` when the server accepted it, else what it did, such
+    /// as `answered 503`. `Err` when it refuses the data itself.
+    fn send(&self, body: &[u8], timeout: Duration) -> Result<Option<String>> {
         let request = post(&self.agent, &self.url).timeout(timeout);
         let problem = match request.send_bytes(body) {
             Ok(response) if response.status() < 300 => {
-                if self.failing.swap(false, Ordering::Relaxed) {
+                if self.trouble(false) {
                     eprintln!("{} accepts data again", self.url);
                 }
                 // The connection is used again once the body is read.
                 let _ = std::io::copy(&mut response.into_reader(), &mut std::io::sink());
-                return Ok(true);
+                return Ok(None);
             }
             Ok(response) => bail!(
                 "{} answered {}, a redirect to {}: give that address as --url",
@@ -228,7 +276,7 @@ impl Target {
             ),
             Err(ureq::Error::Status(code @ (429 | 500..=599), response)) => {
                 let _ = std::io::copy(&mut response.into_reader(), &mut std::io::sink());
-                format!("is busy or not ready yet (it answered {code})")
+                format!("is busy or not ready (it answered {code})")
             }
             Err(ureq::Error::Status(code, response)) => {
                 let text = response.into_string().unwrap_or_default();
@@ -236,9 +284,15 @@ impl Target {
             }
             Err(error) => format!("did not answer ({error})"),
         };
-        if !self.failing.swap(true, Ordering::Relaxed) {
+        if self.trouble(true) {
             eprintln!("{} {problem}; trying again until it accepts data", self.url);
         }
-        Ok(false)
+        Ok(Some(problem))
+    }
+
+    /// Takes in whether the server refused a request; whether to report it.
+    fn trouble(&self, refused: bool) -> bool {
+        let mut trouble = self.trouble.lock().expect("no thread panics");
+        trouble.changed(refused, REPORTED_AFTER).is_some()
     }
 }
