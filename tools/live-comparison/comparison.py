@@ -2,22 +2,27 @@
 """Sends every query of a workload to AsapDB and to the compared system, and serves what it
 measured on GET /metrics, for the comparison dashboard.
 
-Each query is sent at its own interval, to both systems at the same moment and for the same
-evaluation time, DELAY_S behind now so that both have the samples. An answer that AsapDB forwarded
-from the database behind it is not AsapDB's. Latencies count, and answers are compared, only when
-both systems answered, so both are over the same queries. One query is sent at a time, and answers
-are parsed after both have arrived, so that queries do not slow each other down.
+Each query is due at its own interval, and asks for the time DELAY_S ago so that both systems have
+the samples. Each system gets its requests from its own process, and each query waits only for its
+own last answer: a slow system or query does not delay the others. When a query is due while that
+system still works on it, the request is skipped. So every request that was due has one outcome:
 
-  comparison_requests_total{system,query,outcome}  answered, empty, refused (HTTP 4xx), failed,
-                                                   forwarded (answered by the database behind AsapDB)
-  comparison_skipped_total{query}                  times not asked for, because the queries before
-                                                   took too long
-  comparison_latency_seconds{system,query}         histogram, when both answered
-  comparison_relative_error{query,over}            |AsapDB - compared| / |compared|, latest answer:
-                                                   "max" and "mean" over its values
-  comparison_unmatched_series{query}               series in only one of the two latest answers
+  comparison_requests_total{system,query,outcome}  answered (before the query was due again), late
+                                                   (answered, but after that), skipped, empty,
+                                                   refused (HTTP 4xx), failed, forwarded (answered
+                                                   by the database behind AsapDB, not by AsapDB)
+  comparison_latency_seconds{system,query}         histogram, of the answered and the late ones
+
+Answers are compared when both systems answered for the same time; the latest such pair:
+
+  comparison_compared_total{query}                 how many pairs were compared
+  comparison_relative_error{query,over}            |AsapDB - compared| / |compared|: "max" and
+                                                   "mean" over the answer's values
+  comparison_unmatched_series{query}               series in only one of the two answers
   comparison_unmatched_points{query}               points in only one of them, of the series in both
-  comparison_answer{system,query,series}           the latest answer, at most 20 series
+  comparison_series{query}                         series in the two answers together
+  comparison_answer{system,query,series}           the newest value of at most 20 of these series
+
   comparison_disk_bytes{system,folder}             what the files below /disk/FOLDER take on disk
 
 Settings (environment): ASAPDB_URL, COMPARED_NAME, COMPARED_URL and DELAY_S, 20 by default. The
@@ -28,9 +33,9 @@ CPU and memory are not measured here: each system serves its own on its /metrics
 import bisect
 import http.client
 import http.server
-import itertools
 import json
 import math
+import multiprocessing
 import os
 import sys
 import threading
@@ -48,17 +53,17 @@ DISK, FOLDERS = "/disk", {"asapdb": ASAPDB, "database": ASAPDB, "compared": COMP
 DELAY_S = float(os.environ.get("DELAY_S", "20"))
 TIMEOUT_S, MAX_SERIES = 60, 20
 BUCKETS = [float(f"{0.0005 * 1.1 ** i:.4g}") for i in range(124)]  # 0.5 ms to 62 s
-OUTCOMES = {ASAPDB: ["answered", "empty", "refused", "failed", "forwarded"],
-            COMPARED: ["answered", "empty", "refused", "failed"]}
+OUTCOMES = {ASAPDB: ["answered", "late", "skipped", "empty", "refused", "failed", "forwarded"],
+            COMPARED: ["answered", "late", "skipped", "empty", "refused", "failed"]}
 # What a broken connection or an answer of an unexpected form raises.
 BAD_ANSWER = (OSError, http.client.HTTPException, ValueError, LookupError, TypeError,
               AttributeError)
 
-sending = threading.Lock()  # held while one query is with both systems
 lock = threading.Lock()  # for the measurements below
-requests, skipped = {}, {}  # (system, query, outcome) -> count, query -> count
+requests, compared = {}, {}  # (system, query, outcome) -> count, query -> count
 latencies = {}  # (system, query) -> [counts per bucket, sum]
 gauges = {}  # query -> its lines of the latest comparison
+unpaired = {}  # query -> {time: {system: answer, or None without one}}, for one system so far
 disk = []  # the lines of the disk use
 
 
@@ -122,18 +127,24 @@ def read(outcome, seconds, body):
     return ("answered" if answer else "empty"), seconds, answer
 
 
-def ask_both(query, at, span, first):
-    """Asks both systems at the same moment, `first` a hair earlier: {system: result of `read`}."""
-    replies = {}
-    threads = [threading.Thread(target=lambda s=s: replies.update({s: ask(s, query, at, span)}))
-               for s in sorted(URLS, key=lambda s: s != first)]
-    with sending:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        # Parsing holds the interpreter: it would count as latency if a request were under way.
-        return {system: read(*reply) for system, reply in replies.items()}
+def send_query(system, name, query, interval, phase, span, replies):
+    """Sends one query to one system each time it is due, forever."""
+    def next_time():
+        return (math.floor((time.time() - DELAY_S - phase) / interval) + 1) * interval + phase
+
+    at = next_time()
+    while True:
+        time.sleep(max(0.0, at + DELAY_S - time.time()))
+        reply = ask(system, query, at, span)
+        following = max(next_time(), at + interval)
+        replies.put((system, name, at, interval, round((following - at) / interval) - 1, reply))
+        at = following
+
+
+def send_all(system, named_queries, replies):
+    """Sends every query to one system. Runs as a process of its own."""
+    for name, query in named_queries:
+        threading.Thread(target=send_query, args=(system, name, *query, replies)).start()
 
 
 def relative_error(ours, theirs):
@@ -152,7 +163,8 @@ def compare(name, ours, theirs):
     unmatched = sum(len(ours[series].keys() ^ theirs[series].keys())
                     for series in ours.keys() & theirs.keys())
     lines = [f'comparison_unmatched_series{{query="{name}"}} {len(ours.keys() ^ theirs.keys())}',
-             f'comparison_unmatched_points{{query="{name}"}} {unmatched}']
+             f'comparison_unmatched_points{{query="{name}"}} {unmatched}',
+             f'comparison_series{{query="{name}"}} {len(ours.keys() | theirs.keys())}']
     if errors:
         for over, value in ("max", max(errors)), ("mean", sum(errors) / len(errors)):
             lines.append(f'comparison_relative_error{{query="{name}",over="{over}"}} {number(value)}')
@@ -166,33 +178,34 @@ def compare(name, ours, theirs):
     return lines
 
 
-def record(name, results):
-    """Counts one query's results from both systems and compares the answers."""
-    both_answered = all(outcome == "answered" for outcome, _, _ in results.values())
-    compared = compare(name, results[ASAPDB][2], results[COMPARED][2]) if both_answered else []
+def record(system, name, at, interval, skipped, reply):
+    """Counts one reply of a system and the requests skipped after it, and compares the answer when
+    the other system has answered for the same time."""
+    outcome, seconds, answer = read(*reply)
+    answered = outcome == "answered"
+    if answered and seconds > interval:
+        outcome = "late"
+    times = unpaired[name]
+    # A system's requests are in order: it skipped the earlier times that only the other one has.
+    for earlier in [time_ for time_, one in times.items() if time_ < at and system not in one]:
+        del times[earlier]
+    answers = times.setdefault(at, {})
+    answers[system] = answer if answered else None
+    complete = len(answers) == 2
+    comparable = complete and None not in answers.values()
+    lines = compare(name, answers[ASAPDB], answers[COMPARED]) if comparable else []
+    if complete:
+        del times[at]
     with lock:
-        for system, (outcome, seconds, _) in results.items():
-            requests[system, name, outcome] += 1
-            if both_answered:
-                counts = latencies[system, name]
-                counts[0][bisect.bisect_left(BUCKETS, seconds)] += 1
-                counts[1] += seconds
-        gauges[name] = compared
-
-
-def run_query(name, query, interval, phase, span):
-    """Sends one query to both systems at each of its evaluation times, forever."""
-    def next_time():
-        return (math.floor((time.time() - DELAY_S - phase) / interval) + 1) * interval + phase
-
-    at = next_time()
-    for first in itertools.cycle(URLS):
-        time.sleep(max(0.0, at + DELAY_S - time.time()))
-        record(name, ask_both(query, at, span, first))
-        following = max(next_time(), at + interval)
-        with lock:
-            skipped[name] += round((following - at) / interval) - 1
-        at = following
+        requests[system, name, outcome] += 1
+        requests[system, name, "skipped"] += skipped
+        if answered:
+            counts = latencies[system, name]
+            counts[0][bisect.bisect_left(BUCKETS, seconds)] += 1
+            counts[1] += seconds
+        if complete:
+            compared[name] += comparable
+            gauges[name] = lines
 
 
 def disk_bytes(folder):
@@ -231,7 +244,7 @@ def metrics(names):
                  for name, text in names]
         lines += [f'comparison_requests_total{{system="{s}",query="{q}",outcome="{o}"}} {n}'
                   for (s, q, o), n in requests.items()]
-        lines += [f'comparison_skipped_total{{query="{q}"}} {n}' for q, n in skipped.items()]
+        lines += [f'comparison_compared_total{{query="{q}"}} {n}' for q, n in compared.items()]
         for (system, query), (counts, total) in latencies.items():
             labels, seen = f'system="{system}",query="{query}"', 0
             for bound, count in zip([*map(str, BUCKETS), "+Inf"], counts):
@@ -246,7 +259,7 @@ def metrics(names):
 
 def start_at_zero(name):
     """Every counter of a query from 0, so that Prometheus sees the first event as an increase."""
-    skipped[name] = 0
+    compared[name], unpaired[name] = 0, {}
     for system, outcomes in OUTCOMES.items():
         latencies[system, name] = [[0] * (len(BUCKETS) + 1), 0.0]
         for outcome in outcomes:
@@ -254,12 +267,14 @@ def start_at_zero(name):
 
 
 def main():
-    names = []
-    for number_, (text, *when) in enumerate(queries(), 1):
-        name = f"Q{number_}"
-        names.append((name, text))
+    named_queries = [(f"Q{i}", query) for i, query in enumerate(queries(), 1)]
+    names = [(name, text) for name, (text, *_) in named_queries]
+    for name, _ in names:
         start_at_zero(name)
-        threading.Thread(target=run_query, args=(name, text, *when), daemon=True).start()
+    replies = multiprocessing.Queue()
+    for system in URLS:
+        multiprocessing.Process(target=send_all, args=(system, named_queries, replies),
+                                daemon=True).start()
     threading.Thread(target=watch_disk, daemon=True).start()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -273,7 +288,10 @@ def main():
         def log_message(self, *_):
             pass
 
-    http.server.ThreadingHTTPServer(("", 9100), Handler).serve_forever()
+    server = http.server.ThreadingHTTPServer(("", 9100), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    while True:
+        record(*replies.get())
 
 
 if __name__ == "__main__":

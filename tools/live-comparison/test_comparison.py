@@ -3,6 +3,7 @@ import http.server
 import json
 import math
 import os
+import queue
 import tempfile
 import threading
 import time
@@ -71,35 +72,63 @@ class Comparison(unittest.TestCase):
         for query in "cut", "text", "null":
             self.assertEqual(ask(query)[0], "failed", query)
 
+    def record(self, system, at, body=None, seconds=0.1, skipped=0):
+        """Records one reply for "Q1", asked every second."""
+        reply = ("answered", seconds, body) if body else ("failed", None, None)
+        comparison.record(system, "Q1", at, 1.0, skipped, reply)
+        return comparison.metrics([]).splitlines()
+
     def test_a_failure_replaces_the_last_error_and_counters_start_at_zero(self):
         comparison.start_at_zero("Q1")
         failed = '{system="AsapDB",query="Q1",outcome="failed"}'
         name = "comparison_requests_total"
-        comparison.record("Q1", comparison.ask_both("up", 0, None, "AsapDB"))
-        lines = comparison.metrics([]).splitlines()
+        self.record("AsapDB", 1, vector(("a", "1")))
+        lines = self.record("Prometheus", 1, vector(("a", "1")))
         self.assertEqual(metric(lines, name)[failed], 0)
         self.assertEqual(len(metric(lines, "comparison_relative_error")), 2)
-        comparison.record("Q1", comparison.ask_both("text", 0, None, "Prometheus"))
-        lines = comparison.metrics([]).splitlines()
+        self.record("Prometheus", 2, vector(("a", "1")))
+        lines = self.record("AsapDB", 2)
         self.assertEqual(metric(lines, name)[failed], 1)
         self.assertEqual(metric(lines, "comparison_relative_error"), {})
+        self.assertEqual(metric(lines, "comparison_compared_total"), {'{query="Q1"}': 1})
 
-    def test_parsing_one_answer_does_not_count_in_the_other_latency(self):
-        arrived = []
+    def test_only_answers_for_the_same_time_are_compared(self):
+        comparison.start_at_zero("Q1")
+        for at in 1, 2, 3, 4:
+            self.record("AsapDB", at, vector(("a", str(at))))
+        lines = self.record("Prometheus", 1, vector(("a", "1")), seconds=2.5, skipped=2)
+        error = '{query="Q1",over="max"}'
+        self.assertEqual(metric(lines, "comparison_relative_error")[error], 0)
+        lines = self.record("Prometheus", 4, vector(("a", "8")))
+        self.assertEqual(metric(lines, "comparison_relative_error")[error], 0.5)
+        self.assertEqual(metric(lines, "comparison_compared_total"), {'{query="Q1"}': 2})
+        self.assertEqual(comparison.unpaired["Q1"], {})
+        counts = metric(lines, "comparison_requests_total")
+        for system, outcome, count in (("AsapDB", "answered", 4), ("AsapDB", "skipped", 0),
+                                       ("Prometheus", "answered", 1), ("Prometheus", "late", 1),
+                                       ("Prometheus", "skipped", 2)):
+            self.assertEqual(counts[f'{{system="{system}",query="Q1",outcome="{outcome}"}}'], count)
 
-        def slow_to_arrive(system, *_):
-            time.sleep(0.05 if system == "AsapDB" else 0)
-            arrived.append(system)
-            return "answered", 0.0, vector()
+    def test_a_slow_query_skips_its_own_requests_only(self):
+        replies = queue.Queue()
 
-        def parse(body):
-            self.assertEqual(len(arrived), 2)
-            return {"data": {"resultType": "vector", "result": []}}
+        def slow(system, query, at, span):
+            time.sleep(0.25 if query == "slow" else 0)
+            return "answered", 0.0, b""
 
-        with mock.patch.object(comparison, "ask", slow_to_arrive), \
-                mock.patch.object(comparison.json, "loads", parse):
-            results = comparison.ask_both("up", 0, None, "Prometheus")
-        self.assertEqual({outcome for outcome, _, _ in results.values()}, {"empty"})
+        with mock.patch.object(comparison, "ask", slow):
+            for name in "slow", "fast":
+                threading.Thread(target=comparison.send_query, daemon=True,
+                                 args=("AsapDB", name, name, 0.1, 0, None, replies)).start()
+            time.sleep(1.5)
+        got = [replies.get_nowait() for _ in range(replies.qsize())]
+        skipped = {name: [reply[4] for reply in got if reply[1] == name] for name in ("slow", "fast")}
+        self.assertGreaterEqual(min(skipped["slow"]), 2)
+        self.assertGreaterEqual(len(skipped["fast"]), 2 * len(skipped["slow"]))
+        for name in "slow", "fast":
+            times = [(reply[2], reply[4]) for reply in got if reply[1] == name]
+            for (at, missed), (following, _) in zip(times, times[1:]):
+                self.assertAlmostEqual(following - at, 0.1 * (missed + 1), places=3)
 
     def test_errors_are_relative_to_the_compared_system(self):
         lines = comparison.compare("Q1", {"job=a": {0: 1.1}, "job=b": {0: 2.0}},
