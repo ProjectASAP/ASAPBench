@@ -1668,10 +1668,13 @@ def scheduled_dashboard():
     b.row("Do the candidate's answers match the reference's?", 17)
     scheduled_table(b, "Agreement", "Points are series (and range steps) of an answer; relative error per point "
                     "against the reference. Unbounded errors (reference 0, or NaN on one side only) are counted apart and "
-                    "left out of the percentiles. Windows that start before the data start are counted apart: both "
+                    "left out of the percentiles. compared: the requests behind the points and errors; a "
+                    "request that the reference answered before all due data of its window was written is left out, "
+                    "one that only the candidate answered early is not. Windows that start before the data start are counted apart: both "
                     "systems answer them from partial data.", "agreement",
                     [("group", "string"), ("requests", "number"), ("both_answered", "number"),
-                     ("identical", "number"), ("candidate_failed", "number"), ("reference_failed", "number"),
+                     ("compared", "number"), ("reference_before_data_written", "number"),
+                     ("candidate_before_data_written", "number"), ("identical", "number"), ("candidate_failed", "number"), ("reference_failed", "number"),
                      ("points", "number"), ("exact_points", "number"), ("missing_points", "number"),
                      ("extra_points", "number"), ("unbounded_error_points", "number"),
                      ("median_relative_error", "number"),
