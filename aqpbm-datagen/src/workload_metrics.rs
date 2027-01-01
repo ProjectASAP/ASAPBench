@@ -13,13 +13,15 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use rand::{Rng, SeedableRng};
+use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::Deserialize;
 
-use crate::data_description::{DataDescription, MetricDescription};
+use crate::data_description::{CounterResets, DataDescription, MetricDescription};
 use crate::dist::{DataDistribution, UniformParameter};
 use crate::error::{bad, DataGenError};
 use crate::table::splitmix64;
-use crate::timeseries::{SeriesLabelSpec, TimeSeriesDescription, ValuesByTime};
+use crate::timeseries::{series_stream_seed, SeriesLabelSpec, TimeSeriesDescription, ValuesByTime};
 
 /// How often a series gets a sample when the file does not say.
 const DEFAULT_SAMPLE_INTERVAL_MS: u64 = 1_000;
@@ -582,6 +584,66 @@ impl SeriesFactors {
     }
 }
 
+/// When each series of a counter resets: [`CounterResets`] in samples.
+struct ResetSchedule {
+    share_of_series: f64,
+    min_samples: u64,
+    max_samples: u64,
+    seed: u64,
+}
+
+impl ResetSchedule {
+    /// `family_seed` is the same for the parts of a histogram, which reset
+    /// together.
+    fn new(
+        resets: &CounterResets,
+        sample_interval_ms: u64,
+        family_seed: u64,
+    ) -> Result<Self, DataGenError> {
+        if !(0.0..=1.0).contains(&resets.share_of_series) {
+            return Err(bad(format!(
+                "resets: share_of_series must be from 0 to 1, not {}",
+                resets.share_of_series
+            )));
+        }
+        let ms = |seconds: u64| seconds.saturating_mul(1000);
+        let schedule = Self {
+            share_of_series: resets.share_of_series,
+            // Rounded to samples inside the declared range.
+            min_samples: ms(resets.min_interval_s).div_ceil(sample_interval_ms),
+            max_samples: ms(resets.max_interval_s) / sample_interval_ms,
+            seed: splitmix64(family_seed),
+        };
+        if schedule.min_samples < 2 || resets.max_interval_s < resets.min_interval_s {
+            return Err(bad(format!(
+                "resets: min_interval_s must be at least two samples ({sample_interval_ms} ms \
+                 each) and at most max_interval_s"
+            )));
+        }
+        if schedule.max_samples < schedule.min_samples {
+            return Err(bad(format!(
+                "resets: a series resets after a whole number of samples ({sample_interval_ms} ms \
+                 each), and none fits between min_interval_s {} and max_interval_s {}",
+                resets.min_interval_s, resets.max_interval_s
+            )));
+        }
+        Ok(schedule)
+    }
+
+    /// The sample at which series `series` last reset, up to sample `sample`.
+    fn last_reset(&self, series: u64, sample: u64) -> Option<u64> {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(self.seed, series));
+        if rng.random::<f64>() >= self.share_of_series {
+            return None;
+        }
+        let interval = rng.random_range(self.min_samples..=self.max_samples);
+        // So that series with the same interval reset at different times.
+        let first = rng.random_range(1..=interval);
+        let since_first = sample.checked_sub(first)?;
+        Some(first + since_first / interval * interval)
+    }
+}
+
 /// Refuses a described distribution, times a factor up to `largest_factor`,
 /// that goes past what the workload declares for the values, or a counter that
 /// would decrease.
@@ -632,6 +694,7 @@ pub struct WorkloadMetric {
     factors: SeriesFactors,
     /// A counter whose increases are described: what it starts from.
     counter_start: f64,
+    resets: Option<ResetSchedule>,
     /// Counters: the most events one label set can have after
     /// [`COUNTER_LIFETIME_MS`].
     most_events: f64,
@@ -699,6 +762,30 @@ impl WorkloadMetric {
         if is_described {
             check_range(&description.value_distribution, factors.largest(), &kind)?;
         }
+        let most_events =
+            COUNTER_LIFETIME_MS / sample_interval_ms as f64 * events_per_sample * factors.largest();
+        if is_gauge && described.resets.is_some() {
+            return Err(bad("resets: only counters and histograms reset".into()));
+        }
+        let resets = described.resets.as_ref();
+        let resets = resets
+            .map(|resets| ResetSchedule::new(resets, sample_interval_ms, family_seed))
+            .transpose()?;
+        if let (Some(_), Kind::Counter { range: Some(range) }) = (&resets, &mut kind) {
+            // One event, in the unit that the value has.
+            let smallest = match described.values {
+                Some(_) => 1.0,
+                None => range.1 / most_events,
+            };
+            if range.0 > smallest {
+                return Err(bad(format!(
+                    "resets: a counter can be as low as {smallest:e} after a reset, but the \
+                     workload (column_magnitudes) allows only {:e} and more",
+                    range.0
+                )));
+            }
+            range.0 = 0.0;
+        }
         let mut counter_start = 0.0;
         let values = match &mut kind {
             Kind::Counter { range } if described.values.is_some() => {
@@ -731,9 +818,8 @@ impl WorkloadMetric {
             share_of_events: 1.0,
             factors,
             counter_start,
-            most_events: COUNTER_LIFETIME_MS / sample_interval_ms as f64
-                * events_per_sample
-                * factors.largest(),
+            resets,
+            most_events,
         })
     }
 
@@ -750,6 +836,21 @@ impl WorkloadMetric {
         }
     }
 
+    /// Counters: what series `series` counted before its last reset, which its
+    /// value at `timestamp_ms` leaves out. So the increases from sample to
+    /// sample are those of a counter that never resets.
+    fn counted_before_last_reset(&self, series: u64, timestamp_ms: i64) -> f64 {
+        let Some(resets) = &self.resets else {
+            return 0.0;
+        };
+        let interval_ms = self.sample_interval_ms as i64;
+        let sample = (timestamp_ms - COUNTERS_START_MS).max(0) / interval_ms;
+        resets.last_reset(series, sample as u64).map_or(0.0, |at| {
+            let before_ms = COUNTERS_START_MS + (at as i64 - 1) * interval_ms;
+            self.values.value(series, before_ms).floor()
+        })
+    }
+
     /// The series of the label set numbered `index`: the labels of each, in
     /// the order of their names and with `__name__`, and its value at
     /// `timestamp_ms`.
@@ -758,8 +859,13 @@ impl WorkloadMetric {
         labels.push(("__name__".to_owned(), self.name.clone()));
         let value = self.values.value(index as u64, timestamp_ms);
         let factor = self.factors.of(index as u64);
-        let events = value.floor() * factor;
-        let of_histogram = (events * self.share_of_events).floor();
+        let counted = value.floor() * factor;
+        let counted_before = self.counted_before_last_reset(index as u64, timestamp_ms) * factor;
+        let events = counted - counted_before;
+        let of_histogram = |events: f64| (events * self.share_of_events).floor();
+        // Rounded before the difference is taken, so that a reset does not
+        // change what the histogram counts.
+        let of_histogram = of_histogram(counted) - of_histogram(counted_before);
         // By series; the durations are exponentially distributed.
         let mean_duration_s = SHORTEST_MEAN_DURATION_S * (index as u64 * 3 % 10 + 1) as f64;
         let value = match &self.kind {
@@ -1216,6 +1322,72 @@ mod tests {
         }
     }
 
+    /// The described share of the series resets, each at its own interval in
+    /// the described range. With the resets corrected as `increase` does, the
+    /// counter is the one that never resets. A histogram's parts reset at the
+    /// same time and stay cumulative.
+    #[test]
+    fn counters_reset_and_keep_their_increases() {
+        let sources = json!({
+            "requests": {"metric_type": "counter", "series_count": 200, "sample_interval": 5000},
+            "skewed": {"metric_type": "counter", "series_count": 200, "sample_interval": 5000},
+            "d": {"metric_type": "histogram", "sample_interval": 5000},
+            "d_bucket": {"series_count": 2400}});
+        let make = |resets: Value| {
+            let values = json!({"kind": "zipf", "skewness": 1.1, "population_size": 50, "seed": 1});
+            let description = json!({"metrics": {"requests": {"resets": resets},
+                "skewed": {"values": values, "resets": resets}, "d": {"resets": resets}}});
+            with_description(sources.clone(), description).unwrap()
+        };
+        // 120 to 240 samples.
+        let resets = json!({"share_of_series": 0.3, "min_interval_s": 600, "max_interval_s": 1200});
+        let (with, without) = (make(resets), make(json!(null)));
+        for (with, without) in with.iter().zip(&without) {
+            let mut resetting = 0;
+            for index in 0..200 {
+                let at = |metric: &WorkloadMetric, sample: i64| -> Vec<f64> {
+                    let series = metric.series(index, NOW_MS + sample * 5000);
+                    series.into_iter().map(|(_, value)| value).collect()
+                };
+                let first = at(with, 0);
+                let mut earlier = first.clone();
+                let mut increase = vec![0.0; first.len()];
+                let mut reset_at = Vec::new();
+                for sample in 1..=1000 {
+                    let now = at(with, sample);
+                    assert!(now.is_sorted());
+                    let last = now.len() - 1;
+                    if now[last] < earlier[last] {
+                        reset_at.push(sample);
+                    }
+                    for (i, value) in now.iter().enumerate() {
+                        let before = if *value < earlier[i] { 0.0 } else { earlier[i] };
+                        increase[i] += value - before;
+                    }
+                    earlier = now;
+                }
+                let between: Vec<i64> = reset_at.windows(2).map(|r| r[1] - r[0]).collect();
+                assert!(
+                    between.iter().all(|n| (120..=240).contains(n)),
+                    "{between:?}"
+                );
+                assert!(between.windows(2).all(|n| n[0] == n[1]), "{between:?}");
+                resetting += usize::from(!reset_at.is_empty());
+                let (start, end) = (at(without, 0), at(without, 1000));
+                let last = first.len() - 1;
+                // Buckets round down, and so do not add up exactly.
+                let error = (increase[last] - (end[last] - start[last])).abs();
+                assert!(error <= 1e-9 * end[last], "{} {error}", with.name);
+            }
+            assert!((40..=80).contains(&resetting), "{} {resetting}", with.name);
+        }
+        let series_at = |name: &str, sample: i64| {
+            let metric = with.iter().find(|m| m.name == name).unwrap();
+            metric.series(7, NOW_MS + sample * 5000).pop().unwrap().1
+        };
+        assert!((0..1000).all(|s| series_at("d_bucket", s) == series_at("d_count", s)));
+    }
+
     /// A description that the workload contradicts is refused with the reason.
     #[test]
     fn a_description_that_contradicts_the_workload_is_refused() {
@@ -1224,12 +1396,24 @@ mod tests {
         let positive = json!({"m": {"column_signs": {"value": "non_negative"}}});
         let negative = json!({"m": {"column_signs": {"value": "non_positive"}}});
         let counter = json!({"m": {"metric_type": "counter"}});
+        let every_10_s = json!({"m": {"metric_type": "counter", "sample_interval": 10_000}});
         let small = json!({"m": {"metric_type": "counter", "column_magnitudes": range}});
         let histogram = json!({"m_bucket": {"metric_type": "histogram"}});
         let zipf = json!({"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": 1});
         let normal = json!({"kind": "normal", "mean": 1.0, "standard_deviation": 1.0, "seed": 1});
         let huge = json!({"kind": "pareto", "alpha": 1.0, "scale": 1e9, "seed": 1});
+        let resets = |share: f64, min: u64, max: u64| {
+            json!({"m": {"resets":
+                {"share_of_series": share, "min_interval_s": min, "max_interval_s": max}}})
+        };
         for (sources, described, reason) in [
+            (&gauge, resets(0.1, 60, 90), "only counters and histograms"),
+            (&small, resets(0.1, 60, 90), "allows only 1e0 and more"),
+            (&counter, resets(1.1, 60, 90), "from 0 to 1"),
+            (&counter, resets(0.1, 90, 60), "at most max_interval_s"),
+            (&counter, resets(0.1, 1, 60), "at least two samples"),
+            (&every_10_s, resets(0.1, 10, 30), "at least two samples"),
+            (&every_10_s, resets(0.1, 61, 69), "none fits between"),
             (
                 &gauge,
                 json!({"m": {"values": zipf}}),

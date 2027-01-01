@@ -321,7 +321,8 @@ other data (`src/data_description.rs`). Every part of the file is optional:
     },
     "requests_total": {
       "values": {"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": 1},
-      "series_skewness": 0.5
+      "series_skewness": 0.5,
+      "resets": {"share_of_series": 0.05, "min_interval_s": 1800, "max_interval_s": 7200}
     }
   }
 }
@@ -337,6 +338,14 @@ other data (`src/data_description.rs`). Every part of the file is optional:
 - **`series_skewness`** makes some series larger than others, for top-k queries:
   of `n` series, the values of number `i` are multiplied by
   `(n / i)^series_skewness`, rounded.
+- **`resets`** makes some series of a counter or histogram start again from 0, as
+  when a process restarts. `share_of_series` is the chance of each series to be one
+  of them, so with few series the share can differ. Each resets at its own interval,
+  a whole number of samples in the given range.
+  The first sample after a reset holds what was counted since, so the true increase
+  is that of the same counter without `resets`. When that first sample is not below
+  the last one before the reset, no database can see the reset. The parts of a histogram reset
+  together. Without `resets`, a counter never resets.
 
 A metric has the name it has in the workload; a histogram, its name without
 `_bucket`. Everything said above still holds: two senders with the same two files
