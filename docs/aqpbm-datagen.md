@@ -324,8 +324,8 @@ backfill done in 2.3 s: 1324000 samples up to Unix time 1798803122 s, 0 of them 
 - **To wait for the end of it,** give `--backfill-done-file /tmp/backfill-done`. The
   sender creates this empty file when the server has answered the whole backfill, at
   once without one, and removes a file left from an earlier run when it starts. It ends
-  at once when it cannot write there. In
-  Docker Compose, another service can then wait with `condition: service_healthy`:
+  at once when it cannot write there. In Docker Compose, another service can then wait
+  with `condition: service_healthy`:
 
   ```yaml
   healthcheck:
