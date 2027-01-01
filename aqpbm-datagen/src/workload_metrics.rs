@@ -837,17 +837,25 @@ impl ResetSchedule {
                 resets.share_of_series
             )));
         }
-        let samples = |seconds: u64| seconds.saturating_mul(1000) / sample_interval_ms;
+        let ms = |seconds: u64| seconds.saturating_mul(1000);
         let schedule = Self {
             share_of_series: resets.share_of_series,
-            min_samples: samples(resets.min_interval_s),
-            max_samples: samples(resets.max_interval_s),
+            // Rounded to samples inside the declared range.
+            min_samples: ms(resets.min_interval_s).div_ceil(sample_interval_ms),
+            max_samples: ms(resets.max_interval_s) / sample_interval_ms,
             seed: splitmix64(family_seed),
         };
-        if schedule.min_samples < 2 || schedule.max_samples < schedule.min_samples {
+        if schedule.min_samples < 2 || resets.max_interval_s < resets.min_interval_s {
             return Err(bad(format!(
                 "resets: min_interval_s must be at least two samples ({sample_interval_ms} ms \
                  each) and at most max_interval_s"
+            )));
+        }
+        if schedule.max_samples < schedule.min_samples {
+            return Err(bad(format!(
+                "resets: a series resets after a whole number of samples ({sample_interval_ms} ms \
+                 each), and none fits between min_interval_s {} and max_interval_s {}",
+                resets.min_interval_s, resets.max_interval_s
             )));
         }
         Ok(schedule)
@@ -884,9 +892,16 @@ fn check_range(
     let lowest = lowest.min(lowest * largest_factor);
     let highest = highest.max(highest * largest_factor);
     if lowest < allowed.0 || highest > allowed.1 {
+        let sign_note = match kind {
+            Kind::Gauge { sign, .. } if *sign < 0.0 => {
+                " before the minus sign, which comes from column_signs: describe the values \
+                 without it"
+            }
+            _ => "",
+        };
         return Err(bad(format!(
             "the data description gives values from {lowest} to {highest}, but the workload \
-             (metric_type, column_signs, column_magnitudes) allows only {} to {}",
+             (metric_type, column_signs, column_magnitudes) allows only {} to {}{sign_note}",
             allowed.0, allowed.1
         )));
     }
@@ -1762,7 +1777,9 @@ mod tests {
         let range = json!({"value": {"min_abs": 1.0, "max_abs": 100.0}});
         let gauge = json!({"m": {"series_count": 10, "column_magnitudes": range}});
         let positive = json!({"m": {"column_signs": {"value": "non_negative"}}});
+        let negative = json!({"m": {"column_signs": {"value": "non_positive"}}});
         let counter = json!({"m": {"metric_type": "counter"}});
+        let every_10_s = json!({"m": {"metric_type": "counter", "sample_interval": 10_000}});
         let small = json!({"m": {"metric_type": "counter", "column_magnitudes": range}});
         let histogram = json!({"m_bucket": {"metric_type": "histogram"}});
         let zipf = json!({"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": 1});
@@ -1778,6 +1795,8 @@ mod tests {
             (&counter, resets(1.1, 60, 90), "from 0 to 1"),
             (&counter, resets(0.1, 90, 60), "at most max_interval_s"),
             (&counter, resets(0.1, 1, 60), "at least two samples"),
+            (&every_10_s, resets(0.1, 10, 30), "at least two samples"),
+            (&every_10_s, resets(0.1, 61, 69), "none fits between"),
             (
                 &gauge,
                 json!({"m": {"values": zipf}}),
@@ -1792,6 +1811,12 @@ mod tests {
                 &positive,
                 json!({"m": {"values": normal}}),
                 "allows only 0 to inf",
+            ),
+            (
+                &negative,
+                json!({"m": {"values": {"kind": "uniform", "lower_bound": -5.0,
+                    "upper_bound": -1.0, "seed": 1}}}),
+                "describe the values without it",
             ),
             (
                 &counter,

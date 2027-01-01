@@ -50,7 +50,9 @@ pub struct DataDescription {
 #[serde(deny_unknown_fields)]
 pub struct MetricDescription {
     /// A gauge's values, or how much a counter grows per sample, in whole
-    /// numbers. Not for histograms.
+    /// numbers. Not for histograms. A gauge that the workload declares
+    /// `non_positive` gets these values with a minus sign, so describe them
+    /// without one.
     #[serde(default)]
     pub values: Option<DataDistribution>,
     /// Makes some series larger than others: of `n` series, the values of
@@ -65,13 +67,15 @@ pub struct MetricDescription {
 
 /// Some series of a counter start again from 0, as they do when the process
 /// that counts restarts. The sample after a reset holds what was counted since.
+/// When that is not below the sample before, no database can see the reset.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CounterResets {
-    /// How many of the series reset, from 0 to 1.
+    /// The chance of each series to be one that resets, from 0 to 1. With few
+    /// series, the share that does can differ from it.
     pub share_of_series: f64,
-    /// Each of them resets at its own interval, between these two, at least
-    /// two samples long.
+    /// Each of them resets at its own interval, a whole number of samples
+    /// between these two, and at least two.
     pub min_interval_s: u64,
     pub max_interval_s: u64,
 }

@@ -336,14 +336,21 @@ other data (`src/data_description.rs`). Every part of the file is optional:
 
 - **`values`** is a `DataDistribution` (see above): `zipf`, `uniform`, `normal`,
   `pareto` or `log_normal`. A gauge's values are its draws. A counter grows by one
-  draw per sample, rounded to a whole number. Not for histograms.
+  draw per sample, rounded to a whole number. Not for histograms. A gauge declared
+  `non_positive` in `column_signs` gets the values with a minus sign: describe them
+  without one. The increases of a counter are 65,536 draws that all its series share,
+  each series in another order. So rarer values are mostly missing, and every series
+  grows by the same total over 131,072 samples.
 - **`series_skewness`** makes some series larger than others, for top-k queries:
   of `n` series, the values of number `i` are multiplied by
   `(n / i)^series_skewness`, rounded.
-- **`resets`** makes that share of a counter's or histogram's series start again
-  from 0, as when a process restarts, each at its own interval in the given range.
+- **`resets`** makes some series of a counter or histogram start again from 0, as
+  when a process restarts. `share_of_series` is the chance of each series to be one
+  of them, so with few series the share can differ. Each resets at its own interval,
+  a whole number of samples in the given range.
   The first sample after a reset holds what was counted since, so the true increase
-  is that of the same counter without `resets`. The parts of a histogram reset
+  is that of the same counter without `resets`. When that first sample is not below
+  the last one before the reset, no database can see the reset. The parts of a histogram reset
   together. Without `resets`, a counter never resets.
 - **`parent_labels`** gives a label a parent, for every metric that has both. Each
   service is then in one region, and each region has as many services. The number of
