@@ -2,6 +2,7 @@
 //! Remote Write URL, in real time, until SIGTERM or SIGINT.
 
 use std::collections::VecDeque;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +28,16 @@ struct Args {
     /// without a path.
     #[arg(long, default_value = "http://localhost:8088/api/v1/write")]
     url: String,
+    /// First send the samples of this many past seconds, as fast as the server
+    /// takes them, and then go on in real time without a gap. For a server
+    /// without data: one that has newer samples may refuse the older ones.
+    #[arg(long, value_name = "SECONDS", default_value_t = 0)]
+    backfill_seconds: u64,
+    /// Create this empty file when the backfill is done, at once without one. A
+    /// file left from an earlier run is removed first. A container's health
+    /// check can test for it.
+    #[arg(long, value_name = "FILE")]
+    backfill_done_file: Option<PathBuf>,
 }
 
 const SERIES_PER_REQUEST: usize = 2_000;
@@ -39,6 +50,12 @@ const LONGEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// of the sample interval, and at most this.
 const LONGEST_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
+/// The pause during a backfill once the server has refused a request.
+const BACKFILL_RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// How often a backfill says how far it is.
+const BACKFILL_PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
 /// A change is reported once it has held for this long, so that a server that
 /// refuses some of the requests does not fill the log.
 const REPORTED_AFTER: Duration = Duration::from_secs(5);
@@ -46,6 +63,14 @@ const REPORTED_AFTER: Duration = Duration::from_secs(5);
 fn main() -> Result<()> {
     exit_on_stop_signals();
     let args = Args::parse();
+    if let Some(file) = &args.backfill_done_file {
+        match std::fs::remove_file(file) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("removing {}", file.display()))
+            }
+            _ => {}
+        }
+    }
     let text = std::fs::read_to_string(&args.workload)
         .with_context(|| format!("reading {}", args.workload.display()))?;
     let workload = serde_json::from_str(&text)
@@ -57,16 +82,26 @@ fn main() -> Result<()> {
         agent: ureq::AgentBuilder::new().redirects(0).build(),
         trouble: Mutex::default(),
     }));
-    let (ended, end) = mpsc::channel();
-    for metric in metrics {
+    for metric in &metrics {
         eprintln!(
             "sending {}: {} series, one sample every {} ms",
             metric.name,
             metric.label_set_count() * metric.series_per_label_set(),
             metric.sample_interval_ms
         );
+    }
+    let sent_until = match args.backfill_seconds {
+        0 => now_ms(),
+        seconds => backfill(&metrics, seconds, target)?,
+    };
+    if let Some(file) = &args.backfill_done_file {
+        std::fs::write(file, "").with_context(|| format!("creating {}", file.display()))?;
+    }
+    let (ended, end) = mpsc::channel();
+    for metric in metrics {
+        let first = next_multiple(sent_until, metric.sample_interval_ms);
         let ended = ended.clone();
-        std::thread::spawn(move || ended.send(send_without_end(&metric, target)));
+        std::thread::spawn(move || ended.send(send_without_end(&metric, first, target)));
     }
     // A thread ends only when the server refuses the data for good.
     end.recv().expect("this function holds a sender")
@@ -108,18 +143,97 @@ fn now_ms() -> u64 {
     now.expect("the clock is past 1970").as_millis() as u64
 }
 
-/// Sends `metric`'s samples at each multiple of its interval, when that time
-/// comes. Samples not accepted before the next ones are due are left out.
-fn send_without_end(metric: &WorkloadMetric, target: &Target) -> Result<()> {
+/// The first multiple of `interval_ms` after `time_ms`.
+fn next_multiple(time_ms: u64, interval_ms: u64) -> u64 {
+    (time_ms / interval_ms + 1) * interval_ms
+}
+
+/// The label sets of `metric`, in the parts that are sent as one request.
+fn parts(metric: &WorkloadMetric) -> Vec<Vec<usize>> {
+    let sets_per_request = (SERIES_PER_REQUEST / metric.series_per_label_set()).max(1);
+    let sets: Vec<usize> = (0..metric.label_set_count()).collect();
+    sets.chunks(sets_per_request).map(<[_]>::to_vec).collect()
+}
+
+/// Sends the samples of the last `seconds` seconds, and those that become due
+/// meanwhile. Returns the time up to which every sample has been sent.
+///
+/// One request at a time, the samples of all metrics in the order of their
+/// times: AsapDB compares a sample's time with the newest one of any metric, and
+/// may drop it when it is older. So a refused request is sent again before any
+/// later sample, as often as it takes.
+fn backfill(metrics: &[WorkloadMetric], seconds: u64, target: &Target) -> Result<u64> {
+    let begun = Instant::now();
+    let from = now_ms().saturating_sub(seconds.saturating_mul(1000)).max(1);
+    let requests: Vec<_> = metrics
+        .iter()
+        .map(|metric| (metric, parts(metric)))
+        .collect();
+    let (mut samples, mut refused) = (0, 0);
+    let mut next_progress = BACKFILL_PROGRESS_EVERY;
+    let mut sent_until = from - 1;
+    loop {
+        let next = metrics
+            .iter()
+            .map(|metric| next_multiple(sent_until, metric.sample_interval_ms))
+            .min()
+            .expect("a workload has metrics");
+        if next > now_ms() {
+            break;
+        }
+        let due = |(metric, _): &&(&WorkloadMetric, _)| next % metric.sample_interval_ms == 0;
+        for (metric, parts) in requests.iter().filter(due) {
+            for sets in parts {
+                let request = request(metric, sets, next as i64);
+                let in_request = request.timeseries.len();
+                samples += in_request;
+                if let Some(error) = send_until_answered(&encode(&request), target)? {
+                    if refused == 0 {
+                        eprintln!("backfill: samples are left out, because {error}");
+                    }
+                    refused += in_request;
+                }
+            }
+        }
+        sent_until = next;
+        if begun.elapsed() >= next_progress {
+            let behind = now_ms().saturating_sub(sent_until) / 1000;
+            eprintln!("backfill: {behind} s behind");
+            next_progress = begun.elapsed() + BACKFILL_PROGRESS_EVERY;
+        }
+    }
+    eprintln!(
+        "backfill done in {:.1} s: {samples} samples up to Unix time {} s, {refused} of them \
+         refused by the server",
+        begun.elapsed().as_secs_f64(),
+        sent_until as f64 / 1000.0
+    );
+    Ok(sent_until)
+}
+
+/// Sends `body` until the server takes it, or answers that it never will
+/// ([`BadRequest`]).
+fn send_until_answered(body: &[u8], target: &Target) -> Result<Option<BadRequest>> {
+    loop {
+        match target.send(body, LONGEST_TIMEOUT) {
+            Ok(None) => return Ok(None),
+            Ok(Some(_)) => std::thread::sleep(BACKFILL_RETRY_PAUSE),
+            Err(error) => return error.downcast().map(Some),
+        }
+    }
+}
+
+/// Sends `metric`'s samples at each multiple of its interval from `first` on,
+/// when that time comes. Samples not accepted before the next ones are due are
+/// left out.
+fn send_without_end(metric: &WorkloadMetric, first: u64, target: &Target) -> Result<()> {
     let interval_ms = metric.sample_interval_ms;
     let interval = Duration::from_millis(interval_ms);
     let pause = (interval / 10).min(LONGEST_RETRY_PAUSE);
     let timeout = interval.clamp(SHORTEST_TIMEOUT, LONGEST_TIMEOUT);
-    let sets_per_request = (SERIES_PER_REQUEST / metric.series_per_label_set()).max(1);
-    let sets: Vec<usize> = (0..metric.label_set_count()).collect();
-    let mut requests: VecDeque<&[usize]> = sets.chunks(sets_per_request).collect();
+    let mut requests = VecDeque::from(parts(metric));
     let mut leaving_out = Trouble::default();
-    let mut timestamp = (now_ms() / interval_ms + 1) * interval_ms;
+    let mut timestamp = first;
     loop {
         std::thread::sleep(Duration::from_millis(timestamp.saturating_sub(now_ms())));
         let deadline_ms = timestamp + interval_ms;
@@ -130,7 +244,7 @@ fn send_without_end(metric: &WorkloadMetric, target: &Target) -> Result<()> {
             // The unsent requests are in front. What is still there at the
             // deadline is the first to be sent at the next time.
             let sets = requests.pop_front().expect("at least `unsent` requests");
-            let body = encode(&request(metric, sets, timestamp as i64));
+            let body = encode(&request(metric, &sets, timestamp as i64));
             let Some(problem) = target.send(&body, timeout)? else {
                 unsent -= 1;
                 refused_in_a_row = 0;
@@ -218,6 +332,19 @@ impl Trouble {
     }
 }
 
+/// The server answered 400: these samples will never be accepted. Prometheus
+/// does so for samples older than those it has.
+#[derive(Debug)]
+struct BadRequest(String);
+
+impl std::fmt::Display for BadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadRequest {}
+
 struct Target {
     url: String,
     agent: ureq::Agent,
@@ -227,7 +354,8 @@ struct Target {
 
 impl Target {
     /// Sends `body`. `None` when the server accepted it, else what it did, such
-    /// as `answered 503`. `Err` when it refuses the data itself.
+    /// as `answered 503`. `Err` when it refuses the data itself, a
+    /// [`BadRequest`] when it answered 400.
     fn send(&self, body: &[u8], timeout: Duration) -> Result<Option<String>> {
         let request = post(&self.agent, &self.url).timeout(timeout);
         let problem = match request.send_bytes(body) {
@@ -251,7 +379,11 @@ impl Target {
             }
             Err(ureq::Error::Status(code, response)) => {
                 let text = response.into_string().unwrap_or_default();
-                bail!("{} answered {code}: {text}", self.url);
+                let problem = format!("{} answered {code}: {text}", self.url);
+                if code == 400 {
+                    bail!(BadRequest(problem));
+                }
+                bail!(problem);
             }
             Err(error) => format!("did not answer ({error})"),
         };
