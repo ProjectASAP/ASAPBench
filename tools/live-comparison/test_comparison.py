@@ -53,6 +53,10 @@ class Comparison(unittest.TestCase):
         self.assertAlmostEqual(errors["mean"], 0.05)
         self.assertIn('comparison_unmatched_series{query="Q1"} 1', lines)
 
+    def test_metrics_are_read_from_the_published_port(self):
+        ports = [{"PrivatePort": 8428}, {"PrivatePort": 9090, "PublicPort": 9091}]
+        self.assertEqual(comparison.published_port(ports), 9090)
+
     def test_a_wrong_answer_to_zero_has_no_bound(self):
         self.assertEqual(comparison.relative_error(0.0, 0.0), 0)
         self.assertEqual(comparison.relative_error(1.0, 0.0), float("inf"))

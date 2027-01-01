@@ -181,6 +181,11 @@ def docker(path):
     return json.loads(body)
 
 
+def published_port(ports):
+    """The container's own port that Compose publishes; its image may expose others."""
+    return next(port["PrivatePort"] for port in ports if "PublicPort" in port)
+
+
 def service_costs(service, system):
     """The lines of one service's CPU time, memory and data files; none when it does not run."""
     labels = f'{{system="{system}",service="{service}"}}'
@@ -196,7 +201,7 @@ def service_costs(service, system):
         cpu_s = stats["cpu_stats"]["cpu_usage"]["total_usage"] / 1e9
         lines += [f"comparison_cpu_seconds_total{labels} {cpu_s}",
                   f"comparison_memory_bytes{labels} {memory['usage'] - cache}"]
-        port = container["Ports"][0]["PrivatePort"]
+        port = published_port(container["Ports"])
         with urllib.request.urlopen(f"http://{service}:{port}/metrics", timeout=5) as response:
             text = response.read().decode()
         sizes = [float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
@@ -213,7 +218,7 @@ def watch_costs():
         for service, system in SERVICES.items():
             try:
                 lines += service_costs(service, system)
-            except (OSError, LookupError, http.client.HTTPException) as error:
+            except (OSError, LookupError, StopIteration, http.client.HTTPException) as error:
                 print(f"no cost of {service}: {error!r}", file=sys.stderr)
         costs = lines
         time.sleep(5)
