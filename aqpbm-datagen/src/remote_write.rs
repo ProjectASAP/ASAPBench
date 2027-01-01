@@ -63,6 +63,15 @@ pub fn send_to(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<Sent> {
     send_counted(agent, url, body).map(|(sent, _)| sent)
 }
 
+/// A Remote Write request to `url`, whose body ([`encode`]) `send_bytes` takes.
+pub fn post(agent: &ureq::Agent, url: &str) -> ureq::Request {
+    agent
+        .post(url)
+        .set("Content-Encoding", "snappy")
+        .set("Content-Type", "application/x-protobuf")
+        .set("X-Prometheus-Remote-Write-Version", "0.1.0")
+}
+
 fn body_bytes(response: ureq::Response) -> u64 {
     std::io::copy(&mut response.into_reader(), &mut std::io::sink()).unwrap_or(0)
 }
@@ -71,13 +80,7 @@ fn body_bytes(response: ureq::Response) -> u64 {
 /// answered with. `Err` for any other status, and when no answer came; then the
 /// error holds a [`ureq::Error::Transport`].
 pub fn send_counted(agent: &ureq::Agent, url: &str, body: &[u8]) -> Result<(Sent, u64)> {
-    let response = agent
-        .post(url)
-        .set("Content-Encoding", "snappy")
-        .set("Content-Type", "application/x-protobuf")
-        .set("X-Prometheus-Remote-Write-Version", "0.1.0")
-        .send_bytes(body);
-    match response {
+    match post(agent, url).send_bytes(body) {
         Ok(response) => Ok((Sent::Accepted, body_bytes(response))),
         Err(ureq::Error::Status(429 | 503, response)) => Ok((Sent::Busy, body_bytes(response))),
         Err(ureq::Error::Status(code, response)) => {

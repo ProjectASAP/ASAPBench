@@ -1,14 +1,15 @@
 //! Sends sample data for the metrics of an AsapDB workload file to a Prometheus
 //! Remote Write URL, in real time, until SIGTERM or SIGINT.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use aqpbm_datagen::remote_write::{
-    encode, send_to, write_url, Label, Sample, Sent, TimeSeries, WriteRequest,
+    encode, post, write_url, Label, Sample, TimeSeries, WriteRequest,
 };
 use aqpbm_datagen::workload_metrics::{workload_metrics, WorkloadMetric};
 use clap::Parser;
@@ -31,10 +32,13 @@ struct Args {
 
 const SERIES_PER_REQUEST: usize = 2_000;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the server may take to answer: one sample interval, within these.
+const SHORTEST_TIMEOUT: Duration = Duration::from_secs(5);
+const LONGEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The pause before a request that was not accepted is sent again.
-const RETRY_PAUSE: Duration = Duration::from_secs(1);
+/// The pause after a request that was not accepted: a tenth of the sample
+/// interval, and at most this.
+const LONGEST_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 fn main() -> Result<()> {
     exit_on_stop_signals();
@@ -46,7 +50,8 @@ fn main() -> Result<()> {
     let metrics = workload_metrics(&workload)?;
     let target: &'static Target = Box::leak(Box::new(Target {
         url: full_url(&args.url)?,
-        agent: ureq::AgentBuilder::new().timeout(REQUEST_TIMEOUT).build(),
+        // A redirected POST would become a GET without the samples.
+        agent: ureq::AgentBuilder::new().redirects(0).build(),
         failing: AtomicBool::new(false),
     }));
     let (ended, end) = mpsc::channel();
@@ -82,11 +87,17 @@ fn full_url(url: &str) -> Result<String> {
     let rest = url
         .strip_prefix("http://")
         .with_context(|| format!("--url {url}: must start with http://"))?;
-    ensure!(!rest.is_empty(), "--url {url}: names no server");
-    Ok(match rest.split_once('/') {
+    let has_server = !rest.is_empty() && !rest.starts_with('/');
+    ensure!(has_server, "--url {url}: names no server");
+    let full = match rest.split_once('/') {
         None | Some((_, "")) => write_url(url.trim_end_matches('/')),
         Some(_) => url.to_owned(),
-    })
+    };
+    let parsed = ureq::post(&full)
+        .request_url()
+        .with_context(|| format!("--url {url}"))?;
+    ensure!(parsed.port() != Some(0), "--url {url}: 0 is not a port");
+    Ok(full)
 }
 
 fn now_ms() -> u64 {
@@ -97,20 +108,52 @@ fn now_ms() -> u64 {
 /// Sends `metric`'s samples at each multiple of its interval, when that time
 /// comes. Samples not accepted before the next ones are due are left out.
 fn send_without_end(metric: &WorkloadMetric, target: &Target) -> Result<()> {
-    let interval = metric.sample_interval_ms;
+    let interval_ms = metric.sample_interval_ms;
+    let interval = Duration::from_millis(interval_ms);
+    let pause = (interval / 10).min(LONGEST_RETRY_PAUSE);
+    let timeout = interval.clamp(SHORTEST_TIMEOUT, LONGEST_TIMEOUT);
     let sets_per_request = (SERIES_PER_REQUEST / metric.series_per_label_set()).max(1);
     let sets: Vec<usize> = (0..metric.label_set_count()).collect();
-    let mut timestamp = (now_ms() / interval + 1) * interval;
+    let mut requests: VecDeque<&[usize]> = sets.chunks(sets_per_request).collect();
+    let mut leaving_out = false;
+    let mut timestamp = (now_ms() / interval_ms + 1) * interval_ms;
     loop {
         std::thread::sleep(Duration::from_millis(timestamp.saturating_sub(now_ms())));
-        for sets in sets.chunks(sets_per_request) {
+        let deadline_ms = timestamp + interval_ms;
+        let mut unsent = requests.len();
+        while unsent > 0 {
+            // The unsent requests are in front. What is still there at the
+            // deadline is the first to be sent at the next time.
+            let sets = requests.pop_front().expect("at least `unsent` requests");
             let body = encode(&request(metric, sets, timestamp as i64));
-            if !target.send(&body, timestamp + interval)? {
+            if target.send(&body, timeout)? {
+                unsent -= 1;
+                requests.push_back(sets);
+                continue;
+            }
+            // Behind the other unsent ones, which the server may accept.
+            requests.insert(unsent - 1, sets);
+            std::thread::sleep(pause);
+            if now_ms() >= deadline_ms {
                 break;
             }
         }
         // The next multiple, or the latest one when sending fell behind.
-        timestamp = (timestamp + interval).max(now_ms() / interval * interval);
+        let next = deadline_ms.max(now_ms() / interval_ms * interval_ms);
+        let left_out = unsent > 0 || next > deadline_ms;
+        if left_out != leaving_out {
+            leaving_out = left_out;
+            let name = &metric.name;
+            if left_out {
+                eprintln!(
+                    "{name}: some samples are left out, because sending all of them took longer \
+                     than the sample interval, {interval_ms} ms"
+                );
+            } else {
+                eprintln!("{name}: all samples are sent in time again");
+            }
+        }
+        timestamp = next;
     }
 }
 
@@ -135,29 +178,38 @@ struct Target {
 }
 
 impl Target {
-    /// Sends `body` until it is accepted (`true`) or it is `deadline_ms`
-    /// (`false`). `Err` when the server refuses the data itself.
-    fn send(&self, body: &[u8], deadline_ms: u64) -> Result<bool> {
-        loop {
-            let problem = match send_to(&self.agent, &self.url, body) {
-                Ok(Sent::Accepted) => {
-                    if self.failing.swap(false, Ordering::Relaxed) {
-                        eprintln!("{} accepts data again", self.url);
-                    }
-                    return Ok(true);
+    /// Sends `body`: whether the server accepted it. `Err` when it refuses the
+    /// data itself.
+    fn send(&self, body: &[u8], timeout: Duration) -> Result<bool> {
+        let request = post(&self.agent, &self.url).timeout(timeout);
+        let problem = match request.send_bytes(body) {
+            Ok(response) if response.status() < 300 => {
+                if self.failing.swap(false, Ordering::Relaxed) {
+                    eprintln!("{} accepts data again", self.url);
                 }
-                Ok(Sent::Busy) => "is busy or not ready yet (429 or 503)".to_owned(),
-                // Without an answer there is a transport error.
-                Err(error) if error.is::<ureq::Error>() => format!("did not answer ({error:#})"),
-                Err(error) => return Err(error),
-            };
-            if !self.failing.swap(true, Ordering::Relaxed) {
-                eprintln!("{} {problem}; trying again until it accepts data", self.url);
+                // The connection is used again once the body is read.
+                let _ = std::io::copy(&mut response.into_reader(), &mut std::io::sink());
+                return Ok(true);
             }
-            std::thread::sleep(RETRY_PAUSE);
-            if now_ms() >= deadline_ms {
-                return Ok(false);
+            Ok(response) => bail!(
+                "{} answered {}, a redirect to {}: give that address as --url",
+                self.url,
+                response.status(),
+                response.header("Location").unwrap_or("nowhere")
+            ),
+            Err(ureq::Error::Status(code @ (429 | 500..=599), response)) => {
+                let _ = std::io::copy(&mut response.into_reader(), &mut std::io::sink());
+                format!("is busy or not ready yet (it answered {code})")
             }
+            Err(ureq::Error::Status(code, response)) => {
+                let text = response.into_string().unwrap_or_default();
+                bail!("{} answered {code}: {text}", self.url);
+            }
+            Err(error) => format!("did not answer ({error})"),
+        };
+        if !self.failing.swap(true, Ordering::Relaxed) {
+            eprintln!("{} {problem}; trying again until it accepts data", self.url);
         }
+        Ok(false)
     }
 }

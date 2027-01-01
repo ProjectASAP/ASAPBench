@@ -245,9 +245,9 @@ With default features the crate depends only on serde, rand, rand_distr,
 rand_xoshiro and thiserror, so another workspace can use it as a git
 dependency without the benchmark. The `files` feature adds serde_json and
 serde_norway for `TableDescription::from_path`; `import` adds polars, csv,
-chrono, flate2 and anyhow for external datasets; `remote-write` adds prost, snap and ureq to send series to a server;
-`schema` adds schemars, so
-`aqpbm-core` can export a JSON schema of its report records, whose
+chrono, flate2 and anyhow for external datasets; `remote-write` adds prost, snap
+and ureq to send series to a server; `schema` adds schemars, so `aqpbm-core` can
+export a JSON schema of its report records, whose
 `workload` field holds a description.
 
 ## Sample data for an AsapDB workload
@@ -273,15 +273,25 @@ metric there with the declared type, `series_count`, labels and
 - **Not declared:** a metric without `sample_interval` gets one sample per
   second, one without `metric_type` is a gauge, and a gauge without
   `column_magnitudes` lies between 1 and 100. When `series_count` is larger
-  than the declared labels allow, the series get an `instance` label.
-- **Histograms** get their `_bucket`, `_sum` and `_count` series. The declared
-  number of `le` values counts `+Inf`; the default is 12.
+  than the declared labels allow, the series get an `instance` label, or
+  `instance_2` when the workload declares `instance` itself.
+- **Label values:** every value of every label is used when there are as many
+  series as the label has values; fewer series have one value each.
+- **Histograms** get their `_bucket`, `_sum` and `_count` series. What one of the
+  entries `X`, `X_bucket`, `X_sum` and `X_count` declares holds for all three, and
+  entries that disagree are refused. The declared number of `le` values counts
+  `+Inf`; the default is 12. Each label set has all of its buckets, so the number of
+  `_bucket` series is rounded down to a multiple of the number of `le` values.
 - **Labels** have the values `job_0`, `job_1`, and so on, so a query for one
   certain value finds no data.
 - **Refused:** SQL workloads, native histograms, Prometheus summaries, a label
-  in two entries of `distinct_values_per_label_set`, and `le` in one.
-- **When the server does not answer, or answers 429 or 503,** it says so once
-  on standard error and tries again. Any other refusal ends it with code 1.
+  in two entries of `distinct_values_per_label_set`, `le` in one, and more
+  combinations there than the labels' own counts allow.
+- **When the server does not answer, or answers 429 or 5xx,** it says so once
+  on standard error, goes on with the other series, and tries again until the next
+  samples are due. Any other refusal, and a redirect, ends it with code 1.
+- **When not all samples can be sent in time,** it says so, and again when it is
+  over. The series left out are the first to be sent next time.
 
 ## Bursts
 
