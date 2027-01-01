@@ -96,6 +96,21 @@ pub struct Resources {
         skip_serializing_if = "Option::is_none"
     )]
     pub memory_limit: Option<String>,
+    /// Bytes per second the system may read from the disk that holds its
+    /// data, such as 50m.
+    #[serde(
+        default,
+        deserialize_with = "text_or_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disk_read_limit: Option<String>,
+    /// The same for writes.
+    #[serde(
+        default,
+        deserialize_with = "text_or_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disk_write_limit: Option<String>,
 }
 
 impl Resources {

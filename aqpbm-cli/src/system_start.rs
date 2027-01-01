@@ -24,9 +24,9 @@ pub const DEFAULT_STATE_ROOT: &str = "system-state";
 pub const RECIPE_CONTRACT: &str = "\
 Start a system whose system file says started_by: benchmark: run its recipe's install and up verbs on placement.machine (local, or an SSH destination), then check it and write its deployment record.
 
-Before the start, placement.listen_address and every address in placement.components must be a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) address. After it: the listening sockets of the system's processes (the record's control groups or process ids, listed with ss -ltunp on their machines) and every listening socket on a port of placement.ports (such as a port Docker publishes for a container with a network of its own) are on one of those addresses or a loopback one; the record's control groups are readable (unless the system file says cpu_and_memory: not-measured); the cores, memory node and memory limit of resources are the ones applied; every field of version equals the one the record reports. If any check fails, the system is stopped and start fails. Interrupted (SIGINT, SIGTERM) or failing, start and run stop every system they started.
+Before the start, placement.listen_address and every address in placement.components must be a loopback (127.0.0.0/8, ::1) or private (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) address. After it: the listening sockets of the system's processes (the record's control groups or process ids, listed with ss -ltunp on their machines) and every listening socket on a port of placement.ports (such as a port Docker publishes for a container with a network of its own) are on one of those addresses or a loopback one; the record's control groups are readable (unless the system file says cpu_and_memory: not-measured); the cores, memory node and limits of resources are the ones applied; every field of version equals the one the record reports. If any check fails, the system is stopped and start fails. Interrupted (SIGINT, SIGTERM) or failing, start and run stop every system they started.
 
-The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it, either keeping its data or deleting it, and writes the record again; reach and cpu_and_memory must not change), storage (optional; system-bench run calls it after a scheduled run: it writes storage.json in the state directory, a list of component, disk_read_bytes, disk_written_bytes and stored_bytes, each null when not known, and leaves the system stopped with its data), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory, thread_siblings, seconds_setting, true_or_false, memory_bytes, container_resource_arguments, container_cgroup, require_memory_limit, wait_until, stop_keeping_data, measure_storage, with_default_flags, refuse_flags and container_json_fields. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only, and settings for it: asapbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
+The recipe is a bash file that defines one shell function per verb: install (optional; makes up possible, such as pulling an image or building a binary, into the install directory; does nothing when what it installs is there), up (starts the system from an empty state directory and writes the deployment record), restart (optional; restarts it, either keeping its data or deleting it, and writes the record again; reach and cpu_and_memory must not change), storage (optional; system-bench run calls it after a scheduled run: it writes storage.json in the state directory, a list of component, disk_read_bytes, disk_written_bytes and stored_bytes, each null when not known, and leaves the system stopped with its data), down (stops it). It runs with set -euo pipefail after the shared helpers of systems/recipes/helpers.sh, which define server_flags (an array), json_string, refuse_setting, require_own_state_directory, new_state_directory, existing_state_directory, thread_siblings, seconds_setting, true_or_false, memory_bytes, container_resource_arguments, container_disk_limit_arguments, container_cgroup, require_memory_limit, wait_until, stop_keeping_data, measure_storage, with_default_flags, refuse_flags and container_json_fields. A system the adapter starts (started_by: adapter) may name a recipe with an install verb only, and settings for it: asapbench system-bench install runs it, and so does system-bench run before the first arm on the system; the system file's options name what it installed with {install_directory}.
 
 Settings reach the recipe as environment variables:
   ASAPBENCH_SYSTEM_NAME              the system file's name without extension
@@ -44,11 +44,13 @@ Settings reach the recipe as environment variables:
   ASAPBENCH_CORES                    resources.cores
   ASAPBENCH_MEMORY_NODE              resources.memory_node
   ASAPBENCH_MEMORY_LIMIT             resources.memory_limit
+  ASAPBENCH_DISK_READ_LIMIT          resources.disk_read_limit, in bytes per second
+  ASAPBENCH_DISK_WRITE_LIMIT         resources.disk_write_limit, in bytes per second
   ASAPBENCH_MOUNT_<NAME>             mounts.<name>; {table_files_directory} in it is --table-files-directory, or the comparison's table_files_directory in system-bench run, and without one the mount is left out
   ASAPBENCH_SETTING_<NAME>           settings.<name>, a setting of the recipe, such as ASAPBENCH_SETTING_DATABASE; {plan_file} in it is --plan-file, or in system-bench run the plan the arm's plan source made for the workload; {data_start_ms} in it is --data-start-ms, or in system-bench run the time, in milliseconds, at which the workload's data starts; without one the setting is left out
 A setting the system file leaves out is not set.
 
-The deployment record (JSON) the recipe writes: reach (how the benchmark talks to the system, by the adapter's option names without the system's prefix, such as url), cpu_and_memory ({\"cgroup\": {\"directory\": ...}} or {\"process\": {\"id\": ...}}), or for a system of several processes components (a list of name, machine and cgroup_directory), version (what the running system reports, with the keys of the system file's version), resources (cores, memory_node and memory_limit as applied, and what else describes the machine), state_directory. The benchmark adds system_file, recipe, machine, state_directory_marker, listening_sockets, listening_sockets_checked, and the restart (when the recipe has a restart verb) and stop command lines. Measuring commands given the system file read the record for reach, cpu_and_memory and the restart command.";
+The deployment record (JSON) the recipe writes: reach (how the benchmark talks to the system, by the adapter's option names without the system's prefix, such as url), cpu_and_memory ({\"cgroup\": {\"directory\": ...}} or {\"process\": {\"id\": ...}}), or for a system of several processes components (a list of name, machine and cgroup_directory), version (what the running system reports, with the keys of the system file's version), resources (cores, memory_node, memory_limit, disk_read_limit and disk_write_limit as applied, and what else describes the machine), state_directory. The benchmark adds system_file, recipe, machine, state_directory_marker, listening_sockets, listening_sockets_checked, and the restart (when the recipe has a restart verb) and stop command lines. Measuring commands given the system file read the record for reach, cpu_and_memory and the restart command.";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeploymentRecord {
@@ -95,7 +97,7 @@ pub enum Machine {
     Ssh(String),
 }
 
-fn memory_bytes(text: &str) -> Result<u64> {
+fn size_bytes(text: &str) -> Result<u64> {
     let lower = text.to_ascii_lowercase();
     let digits = lower.trim_end_matches(|c: char| !c.is_ascii_digit());
     let power = match &lower[digits.len()..] {
@@ -104,13 +106,13 @@ fn memory_bytes(text: &str) -> Result<u64> {
         "m" | "mb" | "mib" => 20,
         "g" | "gb" | "gib" => 30,
         "t" | "tb" | "tib" => 40,
-        _ => bail!("'{text}' is not a memory size such as 8g"),
+        _ => bail!("'{text}' is not a size such as 8g"),
     };
     digits
         .parse::<u64>()
         .ok()
         .and_then(|number| number.checked_mul(1 << power))
-        .ok_or_else(|| anyhow!("'{text}' is not a memory size such as 8g"))
+        .ok_or_else(|| anyhow!("'{text}' is not a size such as 8g"))
 }
 
 fn ssh_options() -> [String; 4] {
@@ -467,6 +469,11 @@ impl StartedSystem {
             ("ASAPBENCH_CORES", &file.resources.cores),
             ("ASAPBENCH_MEMORY_NODE", &file.resources.memory_node),
             ("ASAPBENCH_MEMORY_LIMIT", &file.resources.memory_limit),
+            ("ASAPBENCH_DISK_READ_LIMIT", &file.resources.disk_read_limit),
+            (
+                "ASAPBENCH_DISK_WRITE_LIMIT",
+                &file.resources.disk_write_limit,
+            ),
         ] {
             if let Some(value) = value {
                 environment.push((name.to_string(), value.clone()));
@@ -1029,10 +1036,19 @@ impl StartedSystem {
                 );
             }
         }
-        if let Some(limit) = &resources.memory_limit {
-            let applied = applied("memory_limit").unwrap_or_default();
-            if memory_bytes(limit)? != memory_bytes(&applied).unwrap_or(0) {
-                bail!("resources.memory_limit: the system file says {limit}, the recipe applied '{applied}'");
+        for (key, limit) in [
+            ("memory_limit", &resources.memory_limit),
+            ("disk_read_limit", &resources.disk_read_limit),
+            ("disk_write_limit", &resources.disk_write_limit),
+        ] {
+            let Some(limit) = limit else {
+                continue;
+            };
+            let applied = applied(key).unwrap_or_default();
+            if size_bytes(limit)? != size_bytes(&applied).unwrap_or(0) {
+                bail!(
+                    "resources.{key}: the system file says {limit}, the recipe applied '{applied}'"
+                );
             }
         }
         Ok(())
@@ -1533,10 +1549,10 @@ mod tests {
             ("512m", 512 << 20),
             ("8589934592", 8 << 30),
         ] {
-            assert_eq!(memory_bytes(text).unwrap(), bytes, "{text}");
+            assert_eq!(size_bytes(text).unwrap(), bytes, "{text}");
         }
         for text in ["", "g", "8x", "max", "99999999999t"] {
-            assert!(memory_bytes(text).is_err(), "{text}");
+            assert!(size_bytes(text).is_err(), "{text}");
         }
     }
 

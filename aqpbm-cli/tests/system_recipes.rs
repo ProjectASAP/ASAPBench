@@ -507,45 +507,109 @@ fn the_backend_refuses_settings_that_do_not_say_where_queries_go_or_that_contrad
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// Runs a line of shell after the recipes' helpers, with `findmnt` saying that every directory is on a disk of this
+/// host. Returns the disk and the output; `None` on a host that shows no whole disk.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_disk_of_a_directory_is_a_device_number_without_the_padding_of_findmnt() {
-    let directory = scratch("disk-of");
-    let programs = directory.join("bin");
-    std::fs::create_dir_all(&programs).unwrap();
-    let Some(device) = std::fs::read_dir("/sys/dev/block")
-        .ok()
-        .and_then(|devices| {
-            devices
-                .flatten()
-                .find(|device| !device.path().join("partition").exists())
-        })
-    else {
-        return;
-    };
-    let device = device.file_name().into_string().unwrap();
-    let findmnt = programs.join("findmnt");
-    std::fs::write(&findmnt, format!("#!/bin/sh\necho '  {device} '\n")).unwrap();
+fn on_a_disk(name: &str, line: &str, environment: &[(&str, &str)]) -> Option<(String, Output)> {
     use std::os::unix::fs::PermissionsExt;
+    let device = std::fs::read_dir("/sys/dev/block")
+        .ok()?
+        .flatten()
+        .find(|device| {
+            !device.path().join("partition").exists()
+                && Path::new("/dev/block").join(device.file_name()).exists()
+        })?
+        .file_name()
+        .into_string()
+        .unwrap();
+    let directory = scratch(name);
+    let findmnt = directory.join("findmnt");
+    std::fs::write(&findmnt, format!("#!/bin/sh\necho '  {device} '\n")).unwrap();
     std::fs::set_permissions(&findmnt, std::fs::Permissions::from_mode(0o755)).unwrap();
     let output = Command::new("bash")
         .args([
             "-c",
-            &recipe_script("probe() { disk_of /; }"),
+            &recipe_script(&format!("probe() {{ {line}; }}")),
             "recipe",
             "probe",
         ])
         .env(
             "PATH",
-            format!("{}:{}", programs.display(), std::env::var("PATH").unwrap()),
+            format!("{}:{}", directory.display(), std::env::var("PATH").unwrap()),
         )
         .env("ASAPBENCH_STATE_DIRECTORY", &directory)
         .env(
             "ASAPBENCH_DEPLOYMENT_RECORD",
             directory.join("deployment.json"),
         )
+        .envs(environment.iter().copied())
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), device);
     let _ = std::fs::remove_dir_all(&directory);
+    Some((device, output))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_disk_of_a_directory_is_a_device_number_without_the_padding_of_findmnt() {
+    if let Some((device, output)) = on_a_disk("disk-of", "disk_of /", &[]) {
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), device);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disk_limits_become_docker_arguments_for_the_disk_of_the_data() {
+    let line = "container_disk_limit_arguments /; printf '%s\\n' ${disk_limit_arguments[@]+\"${disk_limit_arguments[@]}\"}";
+    let run = |read: &str, write: &str| {
+        on_a_disk(
+            "disk-limits",
+            line,
+            &[
+                ("ASAPBENCH_DISK_READ_LIMIT", read),
+                ("ASAPBENCH_DISK_WRITE_LIMIT", write),
+            ],
+        )
+    };
+    let Some((device, both)) = run("50m", "1024") else {
+        return;
+    };
+    let device = std::fs::canonicalize(Path::new("/dev/block").join(device)).unwrap();
+    let device = device.display();
+    assert_eq!(
+        String::from_utf8_lossy(&both.stdout),
+        format!("--device-read-bps\n{device}:52428800\n--device-write-bps\n{device}:1024\n")
+    );
+    assert_eq!(run("", "").unwrap().1.stdout, b"\n");
+    let wrong = run("fast", "").unwrap().1;
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("disk read limit fast"));
+}
+
+#[test]
+fn the_applied_disk_limits_are_read_from_the_control_group() {
+    let group = scratch("io-max");
+    let read = |limit: &str| {
+        let script = recipe_script(&format!(
+            "probe() {{ cgroup_disk_limit \"$GROUP\" {limit}; }}"
+        ));
+        let output = Command::new("bash")
+            .args(["-c", &script, "recipe", "probe"])
+            .env("GROUP", &group)
+            .env("ASAPBENCH_STATE_DIRECTORY", &group)
+            .env("ASAPBENCH_DEPLOYMENT_RECORD", group.join("deployment.json"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(read("wbps"), "");
+    std::fs::write(
+        group.join("io.max"),
+        "8:0 rbps=max wbps=52428800 riops=max wiops=max\n",
+    )
+    .unwrap();
+    assert_eq!(read("wbps"), "52428800");
+    assert_eq!(read("rbps"), "");
+    let _ = std::fs::remove_dir_all(&group);
 }
