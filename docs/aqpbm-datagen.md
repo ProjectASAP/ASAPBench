@@ -292,21 +292,24 @@ metric there with the declared type, `series_count`, labels and
   entries `X`, `X_bucket`, `X_sum` and `X_count` declares holds for all three, and
   entries that disagree are refused. The declared number of `le` values counts
   `+Inf`; the default is 12. Each label set has all of its buckets, so the number of
-  `_bucket` series is rounded down to a multiple of the number of `le` values.
+  `_bucket` series is rounded down to a multiple of the number of `le` values, but
+  not below one label set.
 - **Labels** have the values `job_0`, `job_1`, and so on, so a query for one
   certain value finds no data.
 - **Refused:** SQL workloads, native histograms, Prometheus summaries, a label
-  in two entries of `distinct_values_per_label_set`, `le` in one, and more
-  combinations there than the labels' own counts allow.
+  in two entries of `distinct_values_per_label_set` or twice in one, `le` in one,
+  and more combinations there than the labels' own counts allow.
 - **Other data:** see [Data description](#data-description).
 - **More series than one process can send in time:** start several, each with its
   part of the series. `--shard 1/4` to `--shard 4/4` together send exactly what
   one without `--shard` sends.
-- **When the server does not answer, or answers 429 or 5xx,** it says so once
-  on standard error, goes on with the other series, and tries again until the next
-  samples are due. Any other refusal, and a redirect, ends it with code 1.
-- **When not all samples can be sent in time,** it says so, and again when it is
-  over. The series left out are the first to be sent next time.
+- **When the server does not answer, or answers 429 or 5xx,** it goes on with the
+  other series at once, and tries the refused ones again until the next samples are
+  due. It pauses only when the server has refused all of them in a row. Any other
+  refusal, and a redirect, ends it with code 1.
+- **When samples are left out,** it says so and why on standard error. The series
+  left out are the first to be sent next time. It also reports a server that has
+  refused everything for 5 seconds. The end of either is reported after 5 seconds.
 
 ### Data description
 
