@@ -42,6 +42,9 @@ const DEFAULT_BUCKET_BOUNDS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 
+/// How long a gauge takes to rise and fall once.
+const GAUGE_WAVE_MS: u64 = 600_000;
+
 /// The label added when the declared labels allow too few series; with a number
 /// (`instance_2`) when it is declared itself.
 const EXTRA_LABEL: &str = "instance";
@@ -454,13 +457,13 @@ impl Labels {
         sets
     }
 
-    /// The labels of the label set `set`, a value index per group.
-    fn values(&self, set: &[u64]) -> Vec<(String, String)> {
+    /// The labels of the label set `set`, a value index per group, each with
+    /// the index of its value.
+    fn value_indexes(&self, set: &[u64]) -> Vec<(&str, u64)> {
         let mut labels = Vec::new();
         for (group, &combination) in self.groups.iter().zip(set) {
-            for ((label, _), value) in group.iter().zip(dependent_values(combination, group)) {
-                labels.push((label.clone(), format!("{label}_{value}")));
-            }
+            let values = dependent_values(combination, group);
+            labels.extend(group.iter().map(|(label, _)| label.as_str()).zip(values));
         }
         labels
     }
@@ -488,6 +491,46 @@ fn dependent_values(combination: u64, group: &[(String, u64)]) -> Vec<u64> {
     values
 }
 
+/// Where in its range a gauge is at `timestamp_ms`, from 0 to 1. Three quarters
+/// are the mean over its labels, where every value of a label has its own level
+/// with a slow wave around it, so that groups by any label differ. One quarter is
+/// `noise`, from 0 to 1. Without labels there is only the noise.
+fn gauge_position(seed: u64, labels: &[(&str, u64)], timestamp_ms: i64, noise: f64) -> f64 {
+    if labels.is_empty() {
+        return noise;
+    }
+    let fraction = |hash: u64| hash as f64 / u64::MAX as f64;
+    let wave = timestamp_ms.rem_euclid(GAUGE_WAVE_MS as i64) as f64 / GAUGE_WAVE_MS as f64;
+    let of_label = |&(label, value): &(&str, u64)| {
+        let label_seed = name_seed(seed, label);
+        // Steps of the golden ratio keep the levels of a label's values apart,
+        // however many there are; hashes could put two next to each other.
+        let steps = value as f64 * 0.618_033_988_749_895;
+        let level = (fraction(label_seed) + steps).fract();
+        let phase = fraction(splitmix64(label_seed ^ value));
+        0.75 * level + 0.125 * (1.0 + (std::f64::consts::TAU * (wave + phase)).sin())
+    };
+    let mean = labels.iter().map(of_label).sum::<f64>() / labels.len() as f64;
+    0.75 * mean + 0.25 * noise
+}
+
+/// The value at `position`, 0 to 1, of the range from `lowest` to `highest`: on a
+/// log scale, so that high values are rare, or evenly when the range has zero.
+fn value_in_range((lowest, highest): (f64, f64), position: f64) -> f64 {
+    let value = if lowest > 0.0 {
+        lowest * (highest / lowest).powf(position)
+    } else {
+        lowest + (highest - lowest) * position
+    };
+    value.clamp(lowest, highest)
+}
+
+/// A seed from `seed` and `name`.
+fn name_seed(seed: u64, name: &str) -> u64 {
+    name.bytes()
+        .fold(seed, |seed, byte| splitmix64(seed ^ u64::from(byte)))
+}
+
 /// What a metric makes of its [`TimeSeriesDescription`]'s values.
 #[derive(Debug, Clone)]
 enum Kind {
@@ -513,9 +556,11 @@ pub struct WorkloadMetric {
     pub name: String,
     pub sample_interval_ms: u64,
     labels: Labels,
-    /// Each label set, as value indexes ([`Labels::values`]).
+    /// Each label set, as value indexes ([`Labels::value_indexes`]).
     label_sets: Vec<Vec<u64>>,
+    /// Gauges: noise from 0 to 1. Else the events so far.
     values: ValuesByTime,
+    seed: u64,
     kind: Kind,
     /// Histograms: the share of the events that is counted, so that the
     /// values stay in the declared range. 1 when none is declared.
@@ -538,23 +583,20 @@ impl WorkloadMetric {
         // A counter's events per sample are drawn from 0 to this many, and as
         // many are added besides (`values_by_time`).
         let events_per_sample = (EVENTS_PER_SECOND * sample_interval_ms as f64 / 1000.0).max(1.0);
-        let (counter, (lower_bound, upper_bound)) = match &kind {
-            Kind::Gauge { range, .. } => (false, *range),
-            _ => (true, (0.0, events_per_sample)),
+        let (counter, upper_bound) = match &kind {
+            Kind::Gauge { .. } => (false, 1.0),
+            _ => (true, events_per_sample),
         };
-        let seed = seed_name
-            .bytes()
-            .fold(0, |seed, byte| splitmix64(seed ^ u64::from(byte)));
+        let seed = name_seed(0, seed_name);
         let description = TimeSeriesDescription {
             labels: labels.specs.clone(),
             series_num: labels.series_num,
             start_ms: COUNTERS_START_MS,
             sample_interval_ms,
             duration_ms: sample_interval_ms, // Not read: the series are endless.
-            // A range of one value is a constant, which no Uniform draws.
             value_distribution: DataDistribution::Uniform(UniformParameter {
-                lower_bound,
-                upper_bound: upper_bound.max(lower_bound.next_up()),
+                lower_bound: 0.0,
+                upper_bound,
                 seed,
             }),
             counter,
@@ -568,6 +610,7 @@ impl WorkloadMetric {
             label_sets: labels.covering(description.label_sets()?),
             values: description.values_by_time()?,
             labels: labels.clone(),
+            seed,
             kind,
             share_of_events: 1.0,
             most_events: COUNTER_LIFETIME_MS / sample_interval_ms as f64
@@ -593,7 +636,11 @@ impl WorkloadMetric {
     /// the order of their names and with `__name__`, and its value at
     /// `timestamp_ms`.
     pub fn series(&self, index: usize, timestamp_ms: i64) -> Vec<(Vec<(String, String)>, f64)> {
-        let mut labels = self.labels.values(&self.label_sets[index]);
+        let value_indexes = self.labels.value_indexes(&self.label_sets[index]);
+        let mut labels: Vec<(String, String)> = value_indexes
+            .iter()
+            .map(|(label, value)| (label.to_string(), format!("{label}_{value}")))
+            .collect();
         labels.push(("__name__".to_owned(), self.name.clone()));
         let value = self.values.value(index as u64, timestamp_ms);
         let events = value.floor() * (index as u64 % SERIES_WEIGHTS + 1) as f64;
@@ -601,8 +648,10 @@ impl WorkloadMetric {
         // By series; the durations are exponentially distributed.
         let mean_duration_s = SHORTEST_MEAN_DURATION_S * (index as u64 * 3 % 10 + 1) as f64;
         let value = match &self.kind {
-            // A range of one value is drawn a little wider.
-            Kind::Gauge { sign, range } => value.min(range.1) * sign,
+            Kind::Gauge { sign, range } => {
+                let position = gauge_position(self.seed, &value_indexes, timestamp_ms, value);
+                value_in_range(*range, position) * sign
+            }
             Kind::Counter { range: None } => events,
             Kind::Counter {
                 range: Some((lowest, highest)),
@@ -777,6 +826,64 @@ mod tests {
                 }
             }
             assert!(seen.len() > 2900);
+        }
+    }
+
+    /// The range may start at zero or have one value only.
+    #[test]
+    fn gauges_take_any_range() {
+        for (lowest, highest) in [(0.0, 5.0), (0.0, 0.0), (7.3, 7.3), (1e-9, 1e9)] {
+            let metrics = promql(json!({"m": {"distinct_values_per_label": {"job": 20},
+                "column_magnitudes": {"value": {"min_abs": lowest, "max_abs": highest}}}}));
+            let values: Vec<f64> = series(&metrics[0], NOW_MS).into_values().collect();
+            assert!(values.iter().all(|v| (lowest..=highest).contains(v)));
+            let equal = values.iter().all(|value| *value == values[0]);
+            assert_eq!(equal, lowest == highest);
+        }
+    }
+
+    /// Groups of series by any one label have clearly different p99 at each
+    /// time, also by a label that depends on another, and they change with time.
+    #[test]
+    fn gauge_quantiles_differ_between_groups() {
+        let metrics = promql(json!({
+            "independent": {"distinct_values_per_label": {"region": 10, "service": 10, "host": 10},
+                "column_magnitudes": {"value": {"min_abs": 1.0, "max_abs": 1000.0}}},
+            "dependent": {"distinct_values_per_label": {"service": 5, "endpoint": 50, "region": 20},
+                "distinct_values_per_label_set":
+                    [{"labels": ["service", "endpoint"], "distinct_values": 50}],
+                "column_magnitudes": {"value": {"min_abs": 1.0, "max_abs": 1000.0}}},
+        }));
+        for metric in metrics {
+            for label in ["region", "service"] {
+                let p99_by_group = |timestamp_ms| -> Vec<f64> {
+                    let mut groups: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+                    for (labels, value) in series(&metric, timestamp_ms) {
+                        let of_label = labels.into_iter().find(|l| l.0 == label).unwrap();
+                        groups.entry(of_label.1).or_default().push(value);
+                    }
+                    let p99 = |mut values: Vec<f64>| {
+                        values.sort_by(f64::total_cmp);
+                        values[(values.len() * 99).div_ceil(100) - 1]
+                    };
+                    groups.into_values().map(p99).collect()
+                };
+                let largest_ratio = |values: &[f64]| {
+                    let (lowest, highest) = values
+                        .iter()
+                        .fold((f64::MAX, 0f64), |(l, h), v| (l.min(*v), h.max(*v)));
+                    highest / lowest
+                };
+                let over_time: Vec<_> = (0..10)
+                    .map(|minute| p99_by_group(NOW_MS + minute * 60_000))
+                    .collect();
+                for groups in &over_time {
+                    let ratio = largest_ratio(groups);
+                    assert!(ratio > 1.5, "{} by {label}: {ratio}", metric.name);
+                }
+                let first_group: Vec<f64> = over_time.iter().map(|groups| groups[0]).collect();
+                assert!(largest_ratio(&first_group) > 1.1);
+            }
         }
     }
 

@@ -275,6 +275,11 @@ metric there with the declared type, `series_count`, labels and
   `column_magnitudes` lies between 1 and 100. When `series_count` is larger
   than the declared labels allow, the series get an `instance` label, or
   `instance_2` when the workload declares `instance` itself.
+- **Gauges differ between groups,** so that the lines of a graph by any one label do
+  too. Each value of each label has its own level, which rises and falls a little
+  within 10 minutes. A series lies at the mean of its labels' levels, with noise of a
+  quarter of the range. High values are rare, as for latencies: the range is used on a
+  log scale, or evenly when it starts at 0. Without labels there is only the noise.
 - **Label values:** every value of every label is used when there are as many
   series as the label has values; fewer series have one value each.
 - **Histograms** get their `_bucket`, `_sum` and `_count` series. What one of the
