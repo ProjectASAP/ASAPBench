@@ -178,11 +178,15 @@ pub struct Agreement {
     pub reference_failed: u64,
     pub candidate_failed: u64,
     pub both_failed: u64,
-    /// Of `both_answered`: requests one system or the other answered before all
-    /// data of their window was written. Such an answer may lack the newest
-    /// samples, so these are left out of the points and errors below.
+    /// Of `both_answered`: the requests behind the points and errors below.
+    #[serde(default)]
+    pub compared: u64,
+    /// Of `both_answered`: the reference answered before all due data of the
+    /// window was written. It may lack samples, so it is no truth to compare with.
     #[serde(default)]
     pub reference_before_data_written: u64,
+    /// The same for the candidate. Its answer is compared all the same: what it
+    /// lacks is its error.
     #[serde(default)]
     pub candidate_before_data_written: u64,
     pub identical_answers: u64,
@@ -269,7 +273,10 @@ impl Tally {
         a.requests += 1;
         a.window_before_data += window_before_data as u64;
         match compared.status {
-            "both_answered" => a.both_answered += 1,
+            "both_answered" => {
+                a.both_answered += 1;
+                a.compared += !compared.reference_early as u64;
+            }
             "reference_failed" => a.reference_failed += 1,
             "candidate_failed" => a.candidate_failed += 1,
             _ => a.both_failed += 1,
@@ -494,12 +501,14 @@ fn response_of(line: &RequestLine, raw: &RawValue) -> Result<Response> {
 }
 
 fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared> {
-    let early = [reference, candidate].map(|line| line.answered_before_data_written);
-    if early != [false; 2] && reference.response.is_some() && candidate.response.is_some() {
+    if reference.answered_before_data_written
+        && reference.response.is_some()
+        && candidate.response.is_some()
+    {
         return Ok(Compared {
             status: "both_answered",
-            reference_early: early[0],
-            candidate_early: early[1],
+            reference_early: true,
+            candidate_early: candidate.answered_before_data_written,
             ..Compared::default()
         });
     }
@@ -552,6 +561,7 @@ fn compare(reference: &RequestLine, candidate: &RequestLine) -> Result<Compared>
                 extra,
                 duplicates,
                 series_values,
+                candidate_early: candidate.answered_before_data_written,
                 ..Compared::default()
             }
         }
@@ -967,7 +977,7 @@ fn compare_with(
                     let entry = queries.entry(r.query.clone()).or_default();
                     entry.0.add(&compared, r.window_before_data);
                     entry.1.insert(r.kind.clone());
-                    if !(compared.reference_early || compared.candidate_early) {
+                    if !compared.reference_early {
                         entry.3.start_slot();
                     }
                     for (series, truth, answer) in &compared.series_values {
@@ -1388,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_from_before_its_data_was_written_is_counted_but_not_compared() {
+    fn only_a_truth_from_before_its_data_was_written_is_not_compared() {
         let directory = scratch("early");
         let line = |index: u32, early: bool, value: &str| {
             format!(
@@ -1427,9 +1437,10 @@ mod tests {
         assert_eq!(agreement.both_answered, 3);
         assert_eq!(agreement.reference_before_data_written, 1);
         assert_eq!(agreement.candidate_before_data_written, 1);
-        assert_eq!(agreement.points, 1);
+        assert_eq!(agreement.compared, 2);
+        assert_eq!(agreement.points, 2);
         assert!(
-            (agreement.relative_error_max.unwrap() - 0.01).abs() < 1e-9,
+            (agreement.relative_error_max.unwrap() - 0.99).abs() < 1e-9,
             "{agreement:?}"
         );
     }

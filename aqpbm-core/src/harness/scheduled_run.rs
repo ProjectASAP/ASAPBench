@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -173,9 +173,8 @@ pub struct ScheduledSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<Stopped>,
     pub window_before_data: u64,
-    /// Requests answered although not all data due through the end of their
-    /// window had been written when they were sent: the answers of a system that
-    /// does not refuse such a request may lack the newest samples.
+    /// Requests answered although, when they were sent, a sample of their window
+    /// that was due had not been written yet. Such an answer may lack it.
     #[serde(default)]
     pub answered_before_data_written: u64,
     pub core_busy: u64,
@@ -447,6 +446,14 @@ impl Pace {
     }
 }
 
+/// How far the data is written.
+#[derive(Debug, Clone, Copy)]
+struct Written {
+    through_ms: i64,
+    /// The time of the first sample not written yet; `None` after the last one.
+    next_sample_ms: Option<i64>,
+}
+
 struct DataWriter {
     cursor: ReadAhead,
     written_through_ms: i64,
@@ -459,12 +466,34 @@ struct DataWriter {
     before: WriteTotals,
     after: WriteTotals,
     pace: Option<Pace>,
-    acked_through_ms: Arc<AtomicI64>,
+    acked: Arc<Mutex<Written>>,
     last_acked_at: Option<Instant>,
     harness_late_ms: Vec<f64>,
 }
 
 impl DataWriter {
+    fn written(&mut self) -> Result<Written, ScheduledRunError> {
+        let through_ms = self.written_through_ms;
+        let next_sample_ms = self
+            .cursor
+            .next_ms()
+            .map_err(|error| ScheduledRunError::Write {
+                through_ms,
+                message: format!("{error:#}"),
+            })?;
+        Ok(Written {
+            through_ms,
+            next_sample_ms,
+        })
+    }
+
+    /// Tells the senders how far the data is written.
+    fn publish_written(&mut self) -> Result<(), ScheduledRunError> {
+        let written = self.written()?;
+        *self.acked.lock().expect("acked lock") = written;
+        Ok(())
+    }
+
     fn write_through(
         &mut self,
         install: &mut dyn InstalledArm,
@@ -475,7 +504,7 @@ impl DataWriter {
         if !self.empty_writes_advance_visible_time && !self.samples_due(target_ms)? {
             if target_ms > self.written_through_ms {
                 self.written_through_ms = target_ms;
-                self.acked_through_ms.store(target_ms, Ordering::SeqCst);
+                self.publish_written()?;
             }
             return Ok(());
         }
@@ -553,8 +582,7 @@ impl DataWriter {
                 .zip(cgroup_cpu(cgroup))
                 .map(|(a, b)| b.saturating_sub(a));
             self.written_through_ms = self.written_through_ms.max(end_ms);
-            self.acked_through_ms
-                .store(self.written_through_ms, Ordering::SeqCst);
+            self.publish_written()?;
             self.last_acked_at = Some(Instant::now());
             self.cursor.discard(chunk.samples);
             if let Some(late) = harness_late_ms {
@@ -643,7 +671,7 @@ impl DataWriter {
         }
         if !self.empty_writes_advance_visible_time {
             self.written_through_ms = target_ms;
-            self.acked_through_ms.store(target_ms, Ordering::SeqCst);
+            self.publish_written()?;
             return Ok(());
         }
         if self
@@ -725,7 +753,6 @@ struct RequestLog {
     next_to_record: usize,
     window_before_data: u64,
     answered_before_data_written: u64,
-    data_through_ms: i64,
     written_through: WrittenThrough,
     core_busy: u64,
     harness_late: Vec<f64>,
@@ -741,7 +768,7 @@ struct SentTiming {
     sent_late_ms: f64,
     harness_late_ms: f64,
     queued_ms: f64,
-    data_written_through_ms: i64,
+    written: Written,
     data_behind_ms: i64,
 }
 
@@ -802,7 +829,7 @@ impl RequestLog {
                 None,
                 None,
                 held.timing,
-                held.timing.map(|timing| timing.data_written_through_ms),
+                held.timing.map(|timing| timing.written),
                 false,
                 window_before(request),
             )?;
@@ -861,7 +888,7 @@ impl RequestLog {
         server_cpu_ns: Option<u64>,
         sent_late_ms: Option<f64>,
         sent: Option<SentTiming>,
-        data_written_through_ms: Option<i64>,
+        written: Option<Written>,
         core_busy: bool,
         window_before_data: bool,
     ) -> Result<(), ScheduledRunError> {
@@ -880,10 +907,12 @@ impl RequestLog {
             }
         }
         // Data the schedule holds back on purpose (written_through_lag_ms) is not missing.
-        let due_ms = target_of(self.written_through, request.send_ms).min(self.data_through_ms);
+        let due_ms = target_of(self.written_through, request.send_ms);
         let needed_ms = request.request.query_end_ms().min(due_ms);
-        let answered_before_data_written =
-            outcome.is_ok() && data_written_through_ms.is_some_and(|through| through < needed_ms);
+        let answered_before_data_written = outcome.is_ok()
+            && written
+                .and_then(|written| written.next_sample_ms)
+                .is_some_and(|next_sample_ms| next_sample_ms <= needed_ms);
         self.answered_before_data_written += answered_before_data_written as u64;
         let kind = request.kind.name();
         let group = self
@@ -937,7 +966,7 @@ impl RequestLog {
                 sent_late_ms,
                 harness_late_ms: sent.map(|timing| timing.harness_late_ms),
                 queued_ms: sent.map(|timing| timing.queued_ms),
-                data_written_through_ms,
+                data_written_through_ms: written.map(|written| written.through_ms),
                 data_behind_ms: sent.map(|timing| timing.data_behind_ms),
                 wall_ns,
                 server_cpu_ns,
@@ -1160,7 +1189,10 @@ pub fn run_scheduled(
         before: WriteTotals::default(),
         after: WriteTotals::default(),
         pace: None,
-        acked_through_ms: Arc::new(AtomicI64::new(after_ms)),
+        acked: Arc::new(Mutex::new(Written {
+            through_ms: after_ms,
+            next_sample_ms: None,
+        })),
         last_acked_at: None,
         harness_late_ms: Vec::new(),
     };
@@ -1180,7 +1212,6 @@ pub fn run_scheduled(
         transferred: None,
         window_before_data: 0,
         answered_before_data_written: 0,
-        data_through_ms: through_ms,
         written_through: settings.written_through,
         core_busy: 0,
         speed: settings.speed,
@@ -1231,6 +1262,7 @@ pub fn run_scheduled(
                     Instant::now().saturating_duration_since(due).as_secs_f64() * 1000.0
                 });
                 let busy = idle.check(probe, core.unwrap_or(0))?;
+                let written = writer.written()?;
                 let cpu_before = cgroup_cpu(cgroup.as_ref());
                 let asked = Instant::now();
                 let exchange = install.execute(&request.request);
@@ -1247,7 +1279,7 @@ pub fn run_scheduled(
                     server_cpu_ns,
                     sent_late_ms,
                     None,
-                    Some(writer.written_through_ms),
+                    Some(written),
                     busy,
                     window_before(request),
                 )?;
@@ -1293,7 +1325,7 @@ pub fn run_scheduled(
                     None,
                     None,
                     held.timing,
-                    held.timing.map(|timing| timing.data_written_through_ms),
+                    held.timing.map(|timing| timing.written),
                     false,
                     window_before(request),
                 )?,
@@ -1537,7 +1569,8 @@ fn concurrent(
     });
     writer.pace = pace;
     writer.last_acked_at = None;
-    let acked_through_ms = Arc::clone(&writer.acked_through_ms);
+    writer.publish_written()?;
+    let acked = Arc::clone(&writer.acked);
     let stop = Arc::new(AtomicBool::new(false));
     let (work_tx, work_rx) = mpsc::sync_channel::<(usize, Option<(Instant, f64)>)>(
         settings.senders * benchmark.queued_requests_per_sender,
@@ -1551,7 +1584,7 @@ fn concurrent(
             let work_rx = Arc::clone(&work_rx);
             let done_tx = done_tx.clone();
             let sender = Arc::clone(&sender);
-            let acked_through_ms = Arc::clone(&acked_through_ms);
+            let acked = Arc::clone(&acked);
             let sender_stop = Arc::clone(&stop);
             scope.spawn(move || loop {
                 let next = work_rx.lock().expect("work lock").recv();
@@ -1563,7 +1596,7 @@ fn concurrent(
                 }
                 let request = &requests[position];
                 let picked = Instant::now();
-                let data_written_through_ms = acked_through_ms.load(Ordering::SeqCst);
+                let written = *acked.lock().expect("acked lock");
                 let timing = paced.map(|(due_at, harness_late_ms)| {
                     let sent_late_ms =
                         picked.saturating_duration_since(due_at).as_secs_f64() * 1000.0;
@@ -1571,9 +1604,9 @@ fn concurrent(
                         sent_late_ms,
                         harness_late_ms,
                         queued_ms: (sent_late_ms - harness_late_ms).max(0.0),
-                        data_written_through_ms,
+                        written,
                         data_behind_ms: (target_of(written_through, request.send_ms)
-                            - data_written_through_ms)
+                            - written.through_ms)
                             .max(0),
                     }
                 });
@@ -2147,6 +2180,44 @@ mod tests {
             let summary = run(&engine, &root, &workload, &settings).unwrap();
             assert_eq!(summary.answered_before_data_written, 0);
         }
+    }
+
+    #[test]
+    fn with_a_lag_only_answers_that_miss_a_due_sample_are_left_out_of_the_comparison() {
+        // The samples of 1000 and 3000 are due at 1500 and 3500. The last request
+        // is sent in the 700 ms that the write of the second sample takes.
+        let mut sends: Vec<i64> = (0..40).map(|n| 1600 + 40 * n).collect();
+        sends.push(3600);
+        let root = scratch("lag-several-senders");
+        let workload = workload(&root, &[1000, 3000, 9000], &sends);
+        let settings = ScheduledRunSettings {
+            speed: Some(1.0),
+            senders: 8,
+            written_through: WrittenThrough::SendTime { lag_ms: 500 },
+            ..ScheduledRunSettings::default()
+        };
+        let engine = Recorder {
+            writes_take: Duration::from_millis(700),
+            ..Recorder::default()
+        };
+        let summary = run(&engine, &root, &workload, &settings).unwrap();
+        assert_eq!(summary.answered, 41);
+        assert_eq!(summary.answered_before_data_written, 1);
+        let requests = root.join("out").join(&summary.requests_file);
+        let same_arm_twice = crate::harness::scheduled_compare::compare_scheduled(
+            &requests,
+            &requests,
+            &[0],
+            crate::harness::series_fidelity::SeriesMissingPoints::DropSeries,
+            &root,
+            "lag",
+        )
+        .unwrap()
+        .overall;
+        assert_eq!(same_arm_twice.both_answered, 41);
+        assert_eq!(same_arm_twice.compared, 40);
+        assert_eq!(same_arm_twice.points, 40);
+        assert_eq!(same_arm_twice.relative_error_max, Some(0.0));
     }
 
     #[test]
