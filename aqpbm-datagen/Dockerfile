@@ -9,7 +9,7 @@ FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe5
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY aqpbm-datagen aqpbm-datagen
-# The other crates' git dependencies are not needed, and not all are public. The
+# Cargo would otherwise fetch the git dependencies of the other crates too. The
 # versions stay those of Cargo.lock; `--locked` would refuse its unused entries.
 RUN sed -i '/^members = \[/,/^\]/c members = ["aqpbm-datagen"]' Cargo.toml
 # The image may run on another CPU than the one that builds it: this replaces
