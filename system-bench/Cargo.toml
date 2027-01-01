@@ -28,14 +28,15 @@ name = "declared_truth"
 required-features = ["planeval"]
 
 [dependencies]
-asap-planner = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "b822553f1ea7e5fc60940dd23536d1f6c99c5334", default-features = false, features = ["test-support"], optional = true }
-asap-executor = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "b822553f1ea7e5fc60940dd23536d1f6c99c5334", optional = true }
-asap-types = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "b822553f1ea7e5fc60940dd23536d1f6c99c5334", optional = true }
-asap-frontend-promql = { git = "https://github.com/ProjectASAP/ASAPPlanner", rev = "b822553f1ea7e5fc60940dd23536d1f6c99c5334", optional = true }
+asap-planner = { git = "https://github.com/ProjectASAP/AsapDB", rev = "b822553f1ea7e5fc60940dd23536d1f6c99c5334", default-features = false, features = ["test-support"], optional = true }
+asap-executor = { git = "https://github.com/ProjectASAP/AsapDB", rev = "b822553f1ea7e5fc60940dd23536d1f6c99c5334", optional = true }
+asap-types = { git = "https://github.com/ProjectASAP/AsapDB", rev = "b822553f1ea7e5fc60940dd23536d1f6c99c5334", optional = true }
+asap-frontend-promql = { git = "https://github.com/ProjectASAP/AsapDB", rev = "b822553f1ea7e5fc60940dd23536d1f6c99c5334", optional = true }
 asap_sketchlib = { workspace = true, optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt", "macros"], optional = true }
 aqpbm-core.workspace = true
+aqpbm-datagen = { workspace = true, features = ["remote-write"] }
 usecase-study.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -46,6 +47,3 @@ thiserror.workspace = true
 prost = "0.13"
 snap = "1.1"
 ureq = { version = "2", default-features = false }
-
-[dev-dependencies]
-aqpbm-datagen.workspace = true

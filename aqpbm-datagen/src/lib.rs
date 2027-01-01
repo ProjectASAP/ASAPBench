@@ -9,7 +9,8 @@
 //! workspace can use it as a git dependency without the benchmark. The
 //! `files` feature adds serde_json and serde_norway for
 //! `TableDescription::from_path`; `import` adds polars, csv, chrono, flate2,
-//! zstd and anyhow for external datasets; `schema` adds schemars.
+//! zstd and anyhow for external datasets; `schema` adds schemars;
+//! `remote-write` and `send-workload-data` send series to a server.
 
 pub mod burst;
 pub mod column;
@@ -17,12 +18,15 @@ pub mod dist;
 pub mod error;
 #[cfg(feature = "import")]
 pub mod import;
+#[cfg(feature = "remote-write")]
+pub mod remote_write;
 pub mod rule;
 pub mod table;
 pub mod timeseries;
 pub mod value;
 #[cfg(feature = "import")]
 pub mod victoriametrics_json_lines;
+pub mod workload_metrics;
 
 pub use burst::{inject_interval_bursts, BurstSpec};
 pub use column::{ColumnSpec, KeyOffset, DATA_TYPES};
@@ -38,7 +42,7 @@ pub use table::{splitmix64, GeneratedTable, TableDescription};
 pub use timeseries::{
     sample_offsets_ms, series_stream_seed, GeneratedTimeSeries, OwnedTimeSeriesSamples,
     SeriesLabelSpec, SeriesRangeSamples, TimeSeriesDescription, TimeSeriesSample,
-    TimeSeriesSamples,
+    TimeSeriesSamples, ValuesByTime,
 };
 pub use value::{ColumnData, ColumnItem, StrCfg, StringOpts};
 #[cfg(feature = "import")]

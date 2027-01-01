@@ -151,9 +151,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "clap",
  "csv",
  "flate2",
+ "libc",
  "polars",
+ "prost",
  "rand 0.9.4",
  "rand_distr 0.5.1",
  "rand_xoshiro",
@@ -161,7 +164,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "snap",
  "thiserror 2.0.18",
+ "ureq",
  "zstd",
 ]
 
@@ -416,7 +421,7 @@ dependencies = [
 [[package]]
 name = "asap-accuracy"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-types",
  "asap_sketchlib 0.4.0 (git+https://github.com/ProjectASAP/asap_sketchlib?rev=21b63578c2e612e153f5aaa4d3848f1035a13c60)",
@@ -426,7 +431,7 @@ dependencies = [
 [[package]]
 name = "asap-cost"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-types",
  "asap_sketchlib 0.4.0 (git+https://github.com/ProjectASAP/asap_sketchlib?rev=21b63578c2e612e153f5aaa4d3848f1035a13c60)",
@@ -438,7 +443,7 @@ dependencies = [
 [[package]]
 name = "asap-executor"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "ahash",
  "arrow",
@@ -455,7 +460,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-common"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-types",
  "serde",
@@ -465,7 +470,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-metricsql"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-frontend-common",
  "asap-types",
@@ -476,7 +481,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-promql"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-frontend-common",
  "asap-types",
@@ -486,7 +491,7 @@ dependencies = [
 [[package]]
 name = "asap-frontend-sql"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-frontend-common",
  "asap-sql-function-catalog",
@@ -498,7 +503,7 @@ dependencies = [
 [[package]]
 name = "asap-logical-asap-optimization"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-accuracy",
  "asap-types",
@@ -512,7 +517,7 @@ dependencies = [
 [[package]]
 name = "asap-physical-asap-optimization"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-accuracy",
  "asap-types",
@@ -525,7 +530,7 @@ dependencies = [
 [[package]]
 name = "asap-plan-selection"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-accuracy",
  "asap-cost",
@@ -544,7 +549,7 @@ dependencies = [
 [[package]]
 name = "asap-planner"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap-cost",
  "asap-executor",
@@ -562,12 +567,12 @@ dependencies = [
 [[package]]
 name = "asap-sql-function-catalog"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 
 [[package]]
 name = "asap-types"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "asap_sketchlib 0.4.0 (git+https://github.com/ProjectASAP/asap_sketchlib?rev=21b63578c2e612e153f5aaa4d3848f1035a13c60)",
  "serde",
@@ -2647,7 +2652,7 @@ dependencies = [
 [[package]]
 name = "metricsql_common"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "chrono",
 ]
@@ -2655,7 +2660,7 @@ dependencies = [
 [[package]]
 name = "metricsql_parser"
 version = "0.1.0"
-source = "git+https://github.com/ProjectASAP/ASAPPlanner?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
+source = "git+https://github.com/ProjectASAP/AsapDB?rev=b822553f1ea7e5fc60940dd23536d1f6c99c5334#b822553f1ea7e5fc60940dd23536d1f6c99c5334"
 dependencies = [
  "ahash",
  "chrono",
