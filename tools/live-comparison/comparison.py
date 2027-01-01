@@ -22,6 +22,8 @@ Answers are compared when both systems answered for the same time; the latest su
   comparison_unmatched_points{query}               points in only one of them, of the series in both
   comparison_answer{system,query,series}           the newest value of at most 20 series
 
+  comparison_workload_info{text}                   the data and the queries of the workload, in
+                                                   Markdown, for the page
   comparison_disk_bytes{system,folder}             what the files below /disk/FOLDER take on disk
 
 Settings (environment): ASAPDB_URL, COMPARED_NAME, COMPARED_URL and DELAY_S, 20 by default. The
@@ -51,6 +53,7 @@ DISK, FOLDERS = "/disk", {"asapdb": ASAPDB, "database": ASAPDB, "compared": COMP
 # AsapDB answers for a time once its allowed lateness (15 s by default) has passed.
 DELAY_S = float(os.environ.get("DELAY_S", "20"))
 TIMEOUT_S, MAX_SERIES = 60, 20
+WORKLOAD = "/workload.json"
 BUCKETS = [float(f"{0.0005 * 1.1 ** i:.4g}") for i in range(124)]  # 0.5 ms to 62 s
 OUTCOMES = {ASAPDB: ["answered", "late", "skipped", "empty", "refused", "failed", "forwarded"],
             COMPARED: ["answered", "late", "skipped", "empty", "refused", "failed"]}
@@ -68,7 +71,7 @@ disk = []  # the lines of the disk use
 
 def queries():
     """The workload's repeating queries as (text, interval, phase, range), times in seconds."""
-    workload = json.load(open("/workload.json"))["query_workload"]
+    workload = json.load(open(WORKLOAD))["query_workload"]
     if workload["language"] not in ("promql", "metricsql"):
         sys.exit("the comparison sends PromQL queries only; this workload has SQL queries")
     if workload.get("query_batch"):
@@ -85,6 +88,28 @@ def queries():
             print(f"not compared, it has no fixed interval: {entry['query']}", file=sys.stderr)
             continue
         yield entry["query"], interval, phase, entry.get("range_evaluation")
+
+
+def describe(sources, named_queries):
+    """The data and the queries of a workload, in Markdown."""
+    def every(seconds):
+        return f"every {seconds:g} s"
+
+    parts, samples_per_s = [], 0
+    for metric, source in sources.items():
+        count, interval_ms = source.get("series_count"), source.get("sample_interval")
+        if count and interval_ms:
+            samples_per_s += count * 1000 / interval_ms
+            parts.append(f"{count:,} series of `{metric}`, one sample {every(interval_ms / 1000)}")
+        else:
+            parts.append(f"`{metric}`")
+    data = "; ".join(parts) + (f"; {samples_per_s:,.0f} samples per second" if samples_per_s else "")
+    intervals = {interval for _, (_, interval, *_) in named_queries}
+    same = len(intervals) == 1
+    lines = [text if same else f"{text}  # {every(interval)}"
+             for _, (text, interval, *_) in named_queries]
+    heading = f"**Queries,** each {every(*intervals)}:" if same else "**Queries:**"
+    return f"**Data:** {data}.\n\n{heading}\n\n```promql\n" + "\n".join(lines) + "\n```"
 
 
 def ask(system, query, at, span):
@@ -236,9 +261,10 @@ def number(value):
     return "+Inf" if value == math.inf else "-Inf" if value == -math.inf else repr(value)
 
 
-def metrics(names):
+def metrics(names, description=""):
     with lock:
-        lines = [f'comparison_query_info{{query="{name}",text="{escape(text)}"}} 1'
+        lines = [f'comparison_workload_info{{text="{escape(description)}"}} 1']
+        lines += [f'comparison_query_info{{query="{name}",text="{escape(text)}"}} 1'
                  for name, text in names]
         lines += [f'comparison_requests_total{{system="{s}",query="{q}",outcome="{o}"}} {n}'
                   for (s, q, o), n in requests.items()]
@@ -269,6 +295,8 @@ def main():
     names = [(name, text) for name, (text, *_) in named_queries]
     for name, _ in names:
         start_at_zero(name)
+    sources = json.load(open(WORKLOAD)).get("data_workload", {}).get("sources", {})
+    description = describe(sources, named_queries)
     replies = multiprocessing.Queue()
     for system in URLS:
         multiprocessing.Process(target=send_all, args=(system, named_queries, replies),
@@ -277,7 +305,7 @@ def main():
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            body = metrics(names).encode()
+            body = metrics(names, description).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()
