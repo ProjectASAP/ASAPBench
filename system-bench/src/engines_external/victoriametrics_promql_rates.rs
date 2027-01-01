@@ -7,7 +7,9 @@
 //! (`extrapolatedRate`, Prometheus 3). [`with_promql_rates`] writes that
 //! computation out as an expression over `increase_prometheus`, the change
 //! between the first and the last sample in the window with counter resets
-//! corrected.
+//! corrected. One difference remains: VictoriaMetrics takes a counter that
+//! drops by less than 1/8 for one that did not change, and Prometheus takes
+//! every drop for a reset.
 
 use std::sync::Arc;
 
@@ -156,17 +158,20 @@ fn extrapolated(function: &str, argument: &str) -> Result<String, String> {
     let count = format!("count_over_time{over}");
     let sampled = format!("({last_time} - {first_time})");
     let interval = format!("({sampled} / ({count} - 1))");
+    // `or` in what follows, not `default`: a comparison drops the series it is false for, and `default` does not bring a
+    // series back that is missing on its left.
+    //
     // To each edge of the window: all of it when the nearest sample is within
     // 1.1 sample intervals, else half an interval.
     let to_edge =
-        |distance: String| format!("(({distance} < 1.1 * {interval}) default ({interval} / 2))");
+        |distance: String| format!("(({distance} < 1.1 * {interval}) or ({interval} / 2))");
     let to_start = to_edge(format!("({first_time} - (time() - {seconds}))"));
     let to_end = to_edge(format!("(time() - {last_time})"));
     // A counter was not below zero: no further back than where it would be 0.
     let first = format!("first_over_time{over}");
     let to_zero =
         format!("(({sampled} * {first} / {increase}) if ({increase} > 0) if ({first} >= 0))");
-    let to_start = format!("((({to_start} <= {to_zero}) default {to_zero}) default {to_start})");
+    let to_start = format!("((({to_start} <= {to_zero}) or {to_zero}) or {to_start})");
     let change = format!("({increase} * ({sampled} + {to_start} + {to_end}) / {sampled})");
     Ok(if function == "rate" {
         format!("(({change} / {seconds}) if ({count} >= 2))")
