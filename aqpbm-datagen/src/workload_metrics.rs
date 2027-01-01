@@ -599,9 +599,16 @@ fn check_range(
     let lowest = lowest.min(lowest * largest_factor);
     let highest = highest.max(highest * largest_factor);
     if lowest < allowed.0 || highest > allowed.1 {
+        let sign_note = match kind {
+            Kind::Gauge { sign, .. } if *sign < 0.0 => {
+                " before the minus sign, which comes from column_signs: describe the values \
+                 without it"
+            }
+            _ => "",
+        };
         return Err(bad(format!(
             "the data description gives values from {lowest} to {highest}, but the workload \
-             (metric_type, column_signs, column_magnitudes) allows only {} to {}",
+             (metric_type, column_signs, column_magnitudes) allows only {} to {}{sign_note}",
             allowed.0, allowed.1
         )));
     }
@@ -1215,6 +1222,7 @@ mod tests {
         let range = json!({"value": {"min_abs": 1.0, "max_abs": 100.0}});
         let gauge = json!({"m": {"series_count": 10, "column_magnitudes": range}});
         let positive = json!({"m": {"column_signs": {"value": "non_negative"}}});
+        let negative = json!({"m": {"column_signs": {"value": "non_positive"}}});
         let counter = json!({"m": {"metric_type": "counter"}});
         let small = json!({"m": {"metric_type": "counter", "column_magnitudes": range}});
         let histogram = json!({"m_bucket": {"metric_type": "histogram"}});
@@ -1236,6 +1244,12 @@ mod tests {
                 &positive,
                 json!({"m": {"values": normal}}),
                 "allows only 0 to inf",
+            ),
+            (
+                &negative,
+                json!({"m": {"values": {"kind": "uniform", "lower_bound": -5.0,
+                    "upper_bound": -1.0, "seed": 1}}}),
+                "describe the values without it",
             ),
             (
                 &counter,

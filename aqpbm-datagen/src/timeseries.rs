@@ -154,16 +154,21 @@ enum Counting {
     Increases(Increases),
 }
 
-/// How many samples it takes until a series has used every increase once.
+/// How many different increases a counter has ([`Increases`]).
 const INCREASES: usize = 1 << 16;
 
-/// Increases whose sum over any number of samples takes two reads, so that a
+/// Increases whose sum over any number of samples takes few reads, so that a
 /// counter's value needs no earlier value.
 ///
-/// Every series goes through the same [`INCREASES`] draws in a circle. For
-/// each round it starts at another place, a function of the series and the
-/// round. A round always adds the same total, so the sum before sample `k` is
-/// that total for each full round, and a part of the circle.
+/// All series share one circle of [`INCREASES`] draws. A series goes through it
+/// in two walks at once: one gives the increases of its even samples, the other
+/// those of its odd samples. A walk starts each round at another place, a
+/// function of the series, the walk and the round. With one walk, about 15 of
+/// 1,000,000 series would start at each place and grow alike; two walks have
+/// 2^32 pairs of places.
+///
+/// A round always adds the same total, so the sum of a walk is that total for
+/// each full round, and a part of the circle.
 struct Increases {
     /// `sums[i]` is the sum of the first `i` increases. Whole numbers, which an
     /// `f64` adds without rounding up to 2^53.
@@ -174,9 +179,16 @@ impl Increases {
     /// The sum of the increases of samples 0 to `sample`; `stream` is the
     /// series' seed.
     fn sum(&self, stream: u64, sample: u64) -> f64 {
-        let round = sample / INCREASES as u64;
-        let start = series_stream_seed(stream, round) as usize % INCREASES;
-        let end = start + (sample % INCREASES as u64) as usize + 1;
+        let even = self.sum_of_walk(series_stream_seed(stream, 0), sample / 2 + 1);
+        let odd = self.sum_of_walk(series_stream_seed(stream, 1), sample.div_ceil(2));
+        even + odd
+    }
+
+    /// The sum of the first `steps` increases of the walk with seed `walk`.
+    fn sum_of_walk(&self, walk: u64, steps: u64) -> f64 {
+        let round = steps / INCREASES as u64;
+        let start = series_stream_seed(walk, round) as usize % INCREASES;
+        let end = start + (steps % INCREASES as u64) as usize;
         let total = self.sums[INCREASES];
         let part = if end <= INCREASES {
             self.sums[end] - self.sums[start]
@@ -391,7 +403,7 @@ impl TimeSeriesDescription {
     ///
     /// The increases are [`INCREASES`] draws that every series takes in
     /// another order, so a tail rarer than that is cut off, and all series grow
-    /// by the same total over that many samples. `counter` is not read.
+    /// by the same total over twice that many samples. `counter` is not read.
     pub fn counters_by_time(&self) -> Result<ValuesByTime, DataGenError> {
         self.validate()?;
         let sampler = self.value_distribution.sampler()?;
@@ -1099,7 +1111,8 @@ mod tests {
         let time = |sample: i64| description.start_ms + sample * interval;
         // Of Zipf(1.1) over 1000 values, the share of value 1.
         let ones = 1.0 / (1..=1000).map(|i| f64::from(i).powf(-1.1)).sum::<f64>();
-        let round = INCREASES as i64;
+        // Each of the two walks takes every other sample.
+        let round = 2 * INCREASES as i64;
         for series in 0..5 {
             for first in [0, round - 10_000, 7 * round - 10_000] {
                 let increases: Vec<f64> = (first + 1..first + 20_000)
@@ -1124,6 +1137,31 @@ mod tests {
             ..description
         };
         assert!(none.counters_by_time().is_err());
+    }
+
+    /// The series that grow most differ in how much, so a top-k has one answer.
+    #[test]
+    fn the_largest_increases_of_many_counters_differ() {
+        let description = TimeSeriesDescription {
+            value_distribution: DataDistribution::Zipf(ZipfParameter {
+                skewness: 1.1,
+                population_size: 1_000_000,
+                seed: 7,
+            }),
+            ..grid_description()
+        };
+        let counters = description.counters_by_time().unwrap();
+        let time =
+            |sample: i64| description.start_ms + sample * description.sample_interval_ms as i64;
+        let mut increases: Vec<f64> = (0..1_000_000)
+            .map(|series| counters.value(series, time(160)) - counters.value(series, time(100)))
+            .collect();
+        increases.sort_by(|a, b| b.total_cmp(a));
+        let largest = &increases[..12];
+        assert!(
+            largest.windows(2).all(|pair| pair[0] > pair[1]),
+            "{largest:?}"
+        );
     }
 
     fn grid_description() -> TimeSeriesDescription {
