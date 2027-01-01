@@ -42,6 +42,22 @@ pub struct ScheduledRunSettings {
     pub network_interfaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_and_memory_sample_interval_ms: Option<u64>,
+    /// Draw a CPU flame graph of each server component while requests are
+    /// sent, with this way to find a function's callers. Sampling costs CPU
+    /// time, so the run's numbers are not for comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flame_graphs: Option<CallGraph>,
+}
+
+/// How a profiler finds the callers of a sampled function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CallGraph {
+    /// By the frame pointer, which Go programs keep.
+    FramePointers,
+    /// By the program's unwind tables: for a program built without frame
+    /// pointers, such as a Rust release build.
+    UnwindTables,
 }
 
 fn default_users() -> usize {
@@ -76,6 +92,7 @@ impl Default for ScheduledRunSettings {
             pause_after_first_write_ms: 0,
             network_interfaces: Vec::new(),
             cpu_and_memory_sample_interval_ms: None,
+            flame_graphs: None,
         }
     }
 }

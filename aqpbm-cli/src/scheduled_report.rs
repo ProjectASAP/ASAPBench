@@ -232,6 +232,26 @@ fn on_time_table(arms: &[ArmResult]) -> Table {
     }
 }
 
+fn flame_graphs_table(arms: &[ArmResult]) -> Table {
+    let mut rows = Vec::new();
+    for arm in arms {
+        let Some(run) = &arm.summary else {
+            continue;
+        };
+        let errors = run.flame_graph_errors.iter();
+        let errors = errors.map(|error| format!("not drawn: {}", error.replace('\n', " ")));
+        for file in run.flame_graph_files.iter().cloned().chain(errors) {
+            rows.push(vec![arm.workload.clone(), arm.system.clone(), file]);
+        }
+    }
+    Table {
+        title: "Flame graphs",
+        note: "The servers were profiled while requests were sent, which costs CPU time: do not compare this run's numbers.",
+        columns: &["workload", "system", "file in the system's results"],
+        rows,
+    }
+}
+
 fn planning_table(arms: &[ArmResult]) -> Table {
     let rows = arms
         .iter()
@@ -268,6 +288,7 @@ pub fn write_scheduled_report(run: &Path, arms: &[ArmResult]) -> Result<()> {
         ("on-time", on_time_table(arms)),
         ("storage", storage_table(arms)),
         ("planning", planning_table(arms)),
+        ("flame-graphs", flame_graphs_table(arms)),
     ];
     let mut markdown = Vec::new();
     for (name, table) in &tables {

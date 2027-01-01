@@ -13,6 +13,7 @@ use crate::harness::cpu_and_memory_over_time::{
     CpuAndMemoryOverTime, CpuAndMemorySampler, SampledSource,
 };
 use crate::harness::cpu_by_thread_name::{CpuByThreadName, ServerThreads};
+use crate::harness::cpu_profile::CpuProfiler;
 use crate::harness::data::{PreparedDataLocation, SampleChunk};
 use crate::harness::engine::{
     ArmSpec, CpuAccounting, EngineUnderTest, Footprint, InstalledArm, RequestAnswer, RequestError,
@@ -234,6 +235,12 @@ pub struct ScheduledSummary {
     pub writes_file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cpu_by_second_file: Option<String>,
+    /// One SVG per server component, in a run with flame graphs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flame_graph_files: Vec<String>,
+    /// The components without one, and why: the run's numbers stand without it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flame_graph_errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_and_memory_over_time: Option<CpuAndMemoryOverTime>,
 }
@@ -1229,6 +1236,7 @@ pub fn run_scheduled(
         data_first_ms.is_some_and(|first| request.window_starts_before(first))
     };
     let mut server_cpu_by_second_file = None;
+    let mut profiler = None;
     let ran = (|| -> Result<(), ScheduledRunError> {
         if let Some(first) = requests.first() {
             writer.write_through(
@@ -1240,6 +1248,14 @@ pub fn run_scheduled(
         }
         writer.flush_unless_each_write_was(install.as_mut(), cgroup.as_ref())?;
         std::thread::sleep(Duration::from_millis(settings.pause_after_first_write_ms));
+        if let Some(call_graph) = settings.flame_graphs {
+            let components = cgroup.as_ref().ok_or_else(|| {
+                setup("flame graphs need the control group of a server, and this engine has none")
+            })?;
+            let started =
+                CpuProfiler::start(&components.components, call_graph, out_directory, base_name);
+            profiler = Some(started.map_err(setup)?);
+        }
         if settings.senders == 1 {
             let paced_from = Instant::now();
             let first_send = requests.first().map_or(0, |request| request.send_ms);
@@ -1306,6 +1322,16 @@ pub fn run_scheduled(
         }
         Ok(())
     })();
+    let (mut flame_graph_files, mut flame_graph_errors) = (Vec::new(), Vec::new());
+    for graph in profiler.map(CpuProfiler::finish).unwrap_or_default() {
+        match graph {
+            Ok(file) => flame_graph_files.push(file),
+            Err(error) => {
+                eprintln!("no flame graph of {error}");
+                flame_graph_errors.push(error);
+            }
+        }
+    }
     let stopped = ran.as_ref().err().map(|error| Stopped {
         written_through_ms: writer.written_through_ms,
         error: error.to_string(),
@@ -1445,6 +1471,8 @@ pub fn run_scheduled(
         requests_file,
         writes_file,
         server_cpu_by_second_file,
+        flame_graph_files,
+        flame_graph_errors,
         cpu_and_memory_over_time,
     };
     let path = out_directory.join(format!("{base_name}.scheduled.json"));

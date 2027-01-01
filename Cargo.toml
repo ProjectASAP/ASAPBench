@@ -32,6 +32,10 @@ flate2 = "1"
 zstd = "0.13"
 sha2 = "0.10"
 
+# Flame graphs from `perf` samples.
+inferno = { version = "0.12", default-features = false }
+rustc-demangle = "0.1"
+
 # Memory metrics (opt-in via feature).
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
 tikv-jemallocator = "0.7"

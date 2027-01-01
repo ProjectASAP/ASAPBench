@@ -33,7 +33,7 @@ use aqpbm_core::harness::query_arrival_rates::{
     QueryOrder,
 };
 use aqpbm_core::harness::run_directory::RunDirectory;
-use aqpbm_core::harness::schedule::{ScheduledRunSettings, WrittenThrough};
+use aqpbm_core::harness::schedule::{CallGraph, ScheduledRunSettings, WrittenThrough};
 use aqpbm_core::harness::scheduled_run::check_write_batching;
 use aqpbm_core::harness::series_fidelity::SeriesMissingPoints;
 use aqpbm_core::harness::write_throughput::{
@@ -243,6 +243,13 @@ pub struct PeriodicQueriesArgs {
         help = "A workload with a schedule: a network interface of this host, such as eth1, whose received and sent bytes are read from /proc/net/dev at the run's start and end, and every second with more than one sender (repeatable); omitted reads none"
     )]
     pub network_interfaces: Vec<String>,
+    #[arg(
+        long,
+        value_name = "frame-pointers|unwind-tables",
+        value_parser = call_graph,
+        help = "A workload with a schedule: sample the server's CPU with perf from the first request to the last and draw a flame graph of each component (<workload>__<arm>.<component>.flame-graph.svg, and the stacks it draws in .stacks.txt); the value is how perf finds a function's callers: frame-pointers for a Go program, unwind-tables for a Rust release build. Needs a server on this host, perf, and kernel.perf_event_paranoid at most 0. Sampling costs CPU time, so do not compare such a run's numbers"
+    )]
+    pub flame_graphs: Option<CallGraph>,
     #[arg(
         long,
         value_parser = clap::value_parser!(u64).range(1..),
@@ -905,6 +912,10 @@ pub fn write_throughput_cmd(args: WriteThroughputArgs) -> Result<()> {
     Ok(())
 }
 
+fn call_graph(name: &str) -> Result<CallGraph, String> {
+    serde_json::from_value(name.into()).map_err(|error| error.to_string())
+}
+
 pub fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSettings> {
     let settings = ScheduledRunSettings {
         written_through: match args.written_through {
@@ -916,6 +927,7 @@ pub fn scheduled_settings(args: &PeriodicQueriesArgs) -> Result<ScheduledRunSett
         speed: args.speed,
         senders: args.senders,
         users: args.users,
+        flame_graphs: args.flame_graphs,
         idle_check_interval_ms: args.idle_check_interval_ms,
         samples_per_write: args.samples_per_write,
         harness_late_limit_ms: args.harness_late_limit_ms,

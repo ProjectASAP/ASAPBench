@@ -1,6 +1,7 @@
 adapter: victoriametrics
 started_by: benchmark
 recipe: systems/recipes/victoriametrics.sh
+call_graph: frame-pointers
 version:
   image: victoriametrics/victoria-metrics@sha256:c7884f32920dd45a9d86542a717227e63af03e060e53bbf8031e6e6fd0e1e05d
 flags:
