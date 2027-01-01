@@ -129,8 +129,13 @@ struct Magnitudes {
 /// The metrics `workload` describes. `Err` when it describes none, is not a
 /// PromQL or MetricsQL workload, or asks for data that is not made here:
 /// native histograms, Prometheus summaries, a label in two entries of
-/// `distinct_values_per_label_set`, or `le` in one; and when `description`
-/// contradicts it or describes a metric it does not have.
+/// `distinct_values_per_label_set` or `le` in one, and a histogram with a
+/// `min_abs` above its smallest values. `Err` also for facts that contradict
+/// each other: entries of one histogram that disagree, an entry of
+/// `distinct_values_per_label_set` that names a label twice or has more
+/// combinations than its labels' counts allow, a label without values, and a
+/// `min_abs` above `max_abs`; and when `description` contradicts the workload
+/// or describes a metric it does not have.
 pub fn workload_metrics(
     workload: &Workload,
     description: &DataDescription,
@@ -300,14 +305,17 @@ fn histogram(
         "how many series `_sum` and `_count` have",
         [series_of(sum), series_of(count)],
     )?;
+    // It may also say how many label sets there are, as `_count` does.
+    let whole_series = series_of(whole).filter(|series| Some(*series) != sets);
     let bucket_series = one_value(
         "how many series `_bucket` has",
-        [series_of(whole), series_of(buckets)],
+        [whole_series, series_of(buckets)],
     )?;
     let bounds = match (labels.remove("le"), sets, bucket_series) {
         (Some(0), ..) => return Err(bad("`le` needs at least one value, +Inf".into())),
         (Some(count), ..) => bucket_bounds(count as usize),
-        (None, Some(sets), Some(series)) if sets > 0 && series >= sets => {
+        // One bound would be `+Inf` alone.
+        (None, Some(sets), Some(series)) if sets > 0 && series / sets >= 2 => {
             bucket_bounds((series / sets) as usize)
         }
         _ => bucket_bounds(DEFAULT_BUCKET_BOUNDS.len() + 1),
@@ -413,6 +421,15 @@ impl Labels {
                 "label {label} is in two entries of distinct_values_per_label_set, which is not \
                  made here"
             )));
+        }
+        for set in sets {
+            let names: HashSet<_> = set.labels.iter().collect();
+            if names.len() < set.labels.len() {
+                return Err(bad(format!(
+                    "an entry of distinct_values_per_label_set names a label twice: {}",
+                    set.labels.join(", ")
+                )));
+            }
         }
         // Each group, and how many combinations of values it takes.
         let mut groups: Vec<(Vec<(String, u64)>, u64)> = Vec::new();
@@ -1103,6 +1120,25 @@ mod tests {
         }
     }
 
+    /// A histogram's own entry may say how many label sets it has, as `_count`
+    /// does; that says nothing about its buckets, which are the default ones.
+    #[test]
+    fn a_histogram_entry_may_count_its_label_sets() {
+        let metrics = promql(
+            json!({"d": {"metric_type": "histogram", "series_count": 20},
+            "d_count": {"series_count": 20}}),
+        );
+        for metric in metrics {
+            let buckets = if metric.name == "d_bucket" { 12 } else { 1 };
+            assert_eq!(
+                series(&metric, NOW_MS).len(),
+                20 * buckets,
+                "{}",
+                metric.name
+            );
+        }
+    }
+
     /// Two generators of the same file agree at every time, whatever each made
     /// before, so one can feed AsapDB and another the system it is compared
     /// with; and metrics with the same labels have the same label sets.
@@ -1154,6 +1190,11 @@ mod tests {
                     "distinct_values_per_label_set":
                         [{"labels": ["a", "b"], "distinct_values": 7}]}}),
                 "allows only 6",
+            ),
+            (
+                json!({"d": {"distinct_values_per_label_set":
+                    [{"labels": ["a", "a"], "distinct_values": 4}]}}),
+                "names a label twice: a, a",
             ),
             (
                 json!({"d": {"metric_type": "histogram", "distinct_values_per_label": {"job": 4}},

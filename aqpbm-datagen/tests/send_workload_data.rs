@@ -109,21 +109,28 @@ fn it_waits_for_the_server_and_stops_on_sigterm() {
     answer(&listener, "204 No Content");
     let (code, stderr) = sender.stop();
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stderr.contains("it answered 503"), "{stderr}");
-    assert!(stderr.contains("accepts data again"), "{stderr}");
+    // It was over too soon to be worth a message.
+    assert!(!stderr.contains("503"), "{stderr}");
 }
 
-/// At the shortest usual interval, a server that refuses every third request
-/// for the moment still gets every series at every time.
+/// A server that refuses many requests for the moment still gets every series
+/// at every time, and the log stays quiet: the sender tries the other series at
+/// once. First at the shortest usual interval; then with 24 refusals for 8
+/// requests, which would not fit in the interval with a pause after each.
 #[test]
-fn a_busy_server_gets_every_series_each_second() {
+fn a_busy_server_gets_every_series_each_time() {
+    gets_every_series(9000, 1000, |number| number % 3 != 0);
+    gets_every_series(16_000, 2000, |number| number % 4 == 0);
+}
+
+fn gets_every_series(series_count: usize, interval_ms: u64, accepted: fn(u32) -> bool) {
     let (listener, url) = listen();
-    let sender = send(&url, 9000, 1000); // Five requests.
+    let sender = send(&url, series_count as u64, interval_ms);
     let mut series_at: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     let mut number = 0;
     while series_at.len() < 5 {
         number += 1;
-        if number % 3 == 0 {
+        if !accepted(number) {
             answer(&listener, "429 Too Many Requests");
             continue;
         }
@@ -137,10 +144,10 @@ fn a_busy_server_gets_every_series_each_second() {
         }
     }
     let (_, stderr) = sender.stop();
-    assert!(!stderr.contains("left out"), "{stderr}");
-    // The last time is not complete yet.
+    assert_eq!(stderr.lines().count(), 1, "{stderr}"); // `sending up`
+                                                       // The last time is not complete yet.
     for (time, series) in series_at.iter().take(4) {
-        assert_eq!(series.len(), 9000, "{time}");
+        assert_eq!(series.len(), series_count, "{time}");
     }
 }
 
@@ -152,14 +159,21 @@ fn it_waits_for_a_server_that_is_down() {
     let address = listener.local_addr().unwrap();
     drop(listener);
     let sender = send(&url, 3, 1000);
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    std::thread::sleep(std::time::Duration::from_millis(7000));
     let listener = TcpListener::bind(address).unwrap();
-    assert_eq!(answer(&listener, "204 No Content").timeseries.len(), 3);
-    answer(&listener, "204 No Content");
+    for _ in 0..8 {
+        assert_eq!(answer(&listener, "204 No Content").timeseries.len(), 3);
+    }
     let (code, stderr) = sender.stop();
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stderr.contains("did not answer"), "{stderr}");
-    assert!(stderr.contains("some samples are left out"), "{stderr}");
+    for message in [
+        "left out, because the server did not answer",
+        "trying again until it accepts data",
+        "accepts data again",
+        "sent in time again",
+    ] {
+        assert_eq!(stderr.matches(message).count(), 1, "{message}: {stderr}");
+    }
 }
 
 /// A server that takes a request and never answers is given up on, and the
@@ -174,11 +188,9 @@ fn it_gives_up_on_a_request_without_an_answer() {
     let time = |request: &WriteRequest| request.timeseries[0].samples[0].timestamp;
     assert!(time(&next) >= time(&request) + 5000);
     answer(&listener, "204 No Content");
-    answer(&listener, "204 No Content");
     let (_, stderr) = sender.stop();
-    assert!(stderr.contains("did not answer"), "{stderr}");
-    assert!(stderr.contains("some samples are left out"), "{stderr}");
-    assert!(stderr.contains("sent in time again"), "{stderr}");
+    let message = "left out, because the server did not answer";
+    assert!(stderr.contains(message), "{stderr}");
 }
 
 /// A server that refuses the data, or sends it elsewhere, ends the sender.
