@@ -338,10 +338,13 @@ other data (`src/data_description.rs`). Every part of the file is optional:
 - **`series_skewness`** makes some series larger than others, for top-k queries:
   of `n` series, the values of number `i` are multiplied by
   `(n / i)^series_skewness`, rounded.
-- **`resets`** makes that share of a counter's or histogram's series start again
-  from 0, as when a process restarts, each at its own interval in the given range.
+- **`resets`** makes some series of a counter or histogram start again from 0, as
+  when a process restarts. `share_of_series` is the chance of each series to be one
+  of them, so with few series the share can differ. Each resets at its own interval,
+  a whole number of samples in the given range.
   The first sample after a reset holds what was counted since, so the true increase
-  is that of the same counter without `resets`. The parts of a histogram reset
+  is that of the same counter without `resets`. When that first sample is not below
+  the last one before the reset, no database can see the reset. The parts of a histogram reset
   together. Without `resets`, a counter never resets.
 
 A metric has the name it has in the workload; a histogram, its name without
