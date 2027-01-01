@@ -148,17 +148,24 @@ class Comparison(unittest.TestCase):
     def test_the_description_follows_the_workload_and_the_plan(self):
         source = {"series_count": 10000, "sample_interval": 1000}
         one, two = ("Q1", ("max(a[5m])", 1.0, 0, None)), ("Q2", ("b", 0.5, 0, None))
-        text = ("**Data:** 10,000 series of `a`, one sample every 1 s; 10,000 samples per second."
-                "\n\n**Queries,** each every 1 s:\n\n```promql\nmax(a[5m])\n```")
+        text = ("**Data:** 10,000 series of `a`, one sample per second each: 10,000 samples per "
+                "second.\n\n**Queries,** each every 1 s:\n\n```promql\nmax(a[5m])\n```")
         self.assertEqual(comparison.describe({"a": source}, [one], {}), text)
         self.assertEqual(comparison.describe({"a": source}, [one], {"max(a[5m])": "view 1"}),
                          text + "\n\n**AsapDB's plan:** view 1.")
         text = comparison.describe({"a": source, "b": {}}, [one, two], {})
-        self.assertIn("one sample every 1 s; `b`; 10,000 samples", text)
+        self.assertIn("one sample per second each; `b`.", text)
         self.assertIn("**Queries:**\n\n```promql\nmax(a[5m])  # every 1 s\nb  # every 0.5 s\n", text)
         text = comparison.describe({"a": source}, [one, two], {"max(a[5m])": "view 1", "b": "raw"})
         self.assertIn("`max(a[5m])  # every 1 s`  \nAsapDB: view 1\n\n"
                       "`b  # every 0.5 s`  \nAsapDB: raw", text)
+
+    def test_the_expected_rate_needs_the_number_of_series_of_every_metric(self):
+        a, b = {"series_count": 100, "sample_interval": 10000}, {"series_count": 5}
+        self.assertEqual(comparison.samples_per_second({"a": a, "b": b}), 15)
+        self.assertIn("comparison_expected_samples_per_second 15", comparison.metrics([], "", 15))
+        self.assertIsNone(comparison.samples_per_second({"a": a, "b": {}}))
+        self.assertNotIn("comparison_expected", comparison.metrics([]))
 
     def test_the_plan_is_what_the_server_reports(self):
         reported = {"queries": ["a", "b"], "query_sources": ["x", "y"]}

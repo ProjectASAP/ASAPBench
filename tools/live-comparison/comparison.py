@@ -25,6 +25,8 @@ Answers are compared when both systems answered for the same time; the latest su
   comparison_workload_info{text}                   the data and the queries of the workload, and
                                                    where AsapDB says its answers come from, in
                                                    Markdown, for the page
+  comparison_expected_samples_per_second           of the sample data, from the workload; missing
+                                                   when a metric there has no series_count
   comparison_disk_bytes{system,folder}             what the files below /disk/FOLDER take on disk
 
 Settings (environment): ASAPDB_URL, COMPARED_NAME, COMPARED_URL and DELAY_S, 20 by default. The
@@ -92,25 +94,33 @@ def queries():
         yield entry["query"], interval, phase, entry.get("range_evaluation")
 
 
+def interval_s(source):
+    """Seconds between two samples of a series: 1 when not declared, as the generator does."""
+    return (source.get("sample_interval") or 1000) / 1000
+
+
+def samples_per_second(sources):
+    """The samples per second of all metrics, or None when one has no number of series."""
+    if not sources or not all(source.get("series_count") for source in sources.values()):
+        return None
+    return sum(source["series_count"] / interval_s(source) for source in sources.values())
+
+
 def describe(sources, named_queries, plan):
     """The data and the queries of a workload, and AsapDB's plan for them, in Markdown."""
     def every(seconds):
-        return f"every {seconds:g} s"
+        return "per second" if seconds == 1 else f"every {seconds:g} s"
 
-    parts, samples_per_s = [], 0
-    for metric, source in sources.items():
-        count, interval_ms = source.get("series_count"), source.get("sample_interval")
-        if count and interval_ms:
-            samples_per_s += count * 1000 / interval_ms
-            parts.append(f"{count:,} series of `{metric}`, one sample {every(interval_ms / 1000)}")
-        else:
-            parts.append(f"`{metric}`")
-    data = "; ".join(parts) + (f"; {samples_per_s:,.0f} samples per second" if samples_per_s else "")
+    parts = [f"{source['series_count']:,} series of `{metric}`, one sample "
+             f"{every(interval_s(source))} each" if source.get("series_count") else f"`{metric}`"
+             for metric, source in sources.items()]
+    total = samples_per_second(sources)
+    data = "; ".join(parts) + (f": {total:,.0f} samples per second" if total else "")
     intervals = {interval for _, (_, interval, *_) in named_queries}
     same = len(intervals) == 1
-    lines = [text if same else f"{text}  # {every(interval)}"
+    lines = [text if same else f"{text}  # every {interval:g} s"
              for _, (text, interval, *_) in named_queries]
-    heading = f"**Queries,** each {every(*intervals)}:" if same else "**Queries:**"
+    heading = f"**Queries,** each every {intervals.pop():g} s:" if same else "**Queries:**"
     answers_from = [plan.get(text) for _, (text, *_) in named_queries]
     if len(set(answers_from)) > 1:  # each below its query
         shown = "\n\n".join(f"`{line}`" + (f"  \nAsapDB: {source}" if source else "")
@@ -282,9 +292,11 @@ def number(value):
     return "+Inf" if value == math.inf else "-Inf" if value == -math.inf else repr(value)
 
 
-def metrics(names, description=""):
+def metrics(names, description="", expected=None):
     with lock:
         lines = [f'comparison_workload_info{{text="{escape(description)}"}} 1']
+        if expected:
+            lines.append(f"comparison_expected_samples_per_second {expected}")
         lines += [f'comparison_query_info{{query="{name}",text="{escape(text)}"}} 1'
                  for name, text in names]
         lines += [f'comparison_requests_total{{system="{s}",query="{q}",outcome="{o}"}} {n}'
@@ -325,7 +337,8 @@ def main():
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            body = metrics(names, describe(sources, named_queries, plan)).encode()
+            description = describe(sources, named_queries, plan)
+            body = metrics(names, description, samples_per_second(sources)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()
