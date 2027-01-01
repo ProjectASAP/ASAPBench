@@ -20,8 +20,7 @@ Answers are compared when both systems answered for the same time; the latest su
                                                    "mean" over the answer's values
   comparison_unmatched_series{query}               series in only one of the two answers
   comparison_unmatched_points{query}               points in only one of them, of the series in both
-  comparison_series{query}                         series in the two answers together
-  comparison_answer{system,query,series}           the newest value of at most 20 of these series
+  comparison_answer{system,query,series}           the newest value of at most 20 series
 
   comparison_disk_bytes{system,folder}             what the files below /disk/FOLDER take on disk
 
@@ -163,8 +162,7 @@ def compare(name, ours, theirs):
     unmatched = sum(len(ours[series].keys() ^ theirs[series].keys())
                     for series in ours.keys() & theirs.keys())
     lines = [f'comparison_unmatched_series{{query="{name}"}} {len(ours.keys() ^ theirs.keys())}',
-             f'comparison_unmatched_points{{query="{name}"}} {unmatched}',
-             f'comparison_series{{query="{name}"}} {len(ours.keys() | theirs.keys())}']
+             f'comparison_unmatched_points{{query="{name}"}} {unmatched}']
     if errors:
         for over, value in ("max", max(errors)), ("mean", sum(errors) / len(errors)):
             lines.append(f'comparison_relative_error{{query="{name}",over="{over}"}} {number(value)}')
