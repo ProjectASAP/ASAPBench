@@ -134,6 +134,31 @@ pub struct GeneratedTimeSeries {
     sampler: Sampler,
 }
 
+/// The values of a series at any time, from
+/// [`TimeSeriesDescription::values_by_time`].
+pub struct ValuesByTime {
+    sampler: Sampler,
+    seed: u64,
+    start_ms: i64,
+    sample_interval_ms: u64,
+    /// Counter mode: how much every sample adds before the draw.
+    counter_step: Option<f64>,
+}
+
+impl ValuesByTime {
+    /// Series `series`' value at `timestamp_ms`, the same for every time within
+    /// one sample interval. A time before `start_ms` counts as `start_ms`.
+    pub fn value(&self, series: u64, timestamp_ms: i64) -> f64 {
+        let elapsed_ms = timestamp_ms.saturating_sub(self.start_ms).max(0) as u64;
+        let sample = elapsed_ms / self.sample_interval_ms;
+        let stream = series_stream_seed(self.seed, series);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(stream, sample));
+        let draw = self.sampler.sample(&mut rng);
+        self.counter_step
+            .map_or(draw, |step| sample as f64 * step + draw)
+    }
+}
+
 /// One sample: the series' label set, the timestamp in milliseconds, and the value.
 pub type TimeSeriesSample<'a> = (&'a [(String, String)], i64, f64);
 
@@ -248,19 +273,8 @@ impl TimeSeriesDescription {
     /// Draw the series' label sets. Values come later, from
     /// [`GeneratedTimeSeries::samples`].
     pub fn generate(&self) -> Result<GeneratedTimeSeries, DataGenError> {
-        self.validate()?;
-        let mut rng =
-            Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(self.seed, LABEL_STREAM));
-        let weighted_label_sets = self.label_set_count().filter(|&n| {
-            n <= self
-                .series_num
-                .saturating_mul(WEIGHTED_SAMPLING_SETS_PER_SERIES)
-        });
-        let indexes = match weighted_label_sets {
-            Some(label_sets) => self.weighted_label_sets(label_sets, &mut rng),
-            None => self.drawn_label_sets(&mut rng)?,
-        };
-        let labels = indexes
+        let labels = self
+            .label_sets()?
             .iter()
             .map(|set| {
                 self.labels
@@ -274,6 +288,56 @@ impl TimeSeriesDescription {
             labels,
             sampler: self.value_distribution.sampler()?,
             description: self.clone(),
+        })
+    }
+
+    /// Each series' label set as value indexes, in `labels` order: `[17, 0]`
+    /// is `host_17`, `endpoint_0`.
+    pub fn label_sets(&self) -> Result<Vec<Vec<u64>>, DataGenError> {
+        self.validate()?;
+        let mut rng =
+            Xoshiro256PlusPlus::seed_from_u64(series_stream_seed(self.seed, LABEL_STREAM));
+        let weighted_label_sets = self.label_set_count().filter(|&n| {
+            n <= self
+                .series_num
+                .saturating_mul(WEIGHTED_SAMPLING_SETS_PER_SERIES)
+        });
+        match weighted_label_sets {
+            Some(label_sets) => Ok(self.weighted_label_sets(label_sets, &mut rng)),
+            None => self.drawn_label_sets(&mut rng),
+        }
+    }
+
+    /// The values as a function of the series and the time, for a generator
+    /// that runs without end: two processes, started at any times, give the
+    /// same value at the same timestamp. The values are not those of
+    /// [`GeneratedTimeSeries::samples`], whose draws follow one another.
+    /// `duration_ms` is not read.
+    ///
+    /// In counter mode, sample `k` is `k * b` plus a draw, `b` the
+    /// distribution's upper bound, so it never decreases and grows by `b` per
+    /// sample on average. That needs a distribution within `0..=b`: Zipf, or a
+    /// Uniform from 0 or more.
+    pub fn values_by_time(&self) -> Result<ValuesByTime, DataGenError> {
+        self.validate()?;
+        let counter_step = match (self.counter, &self.value_distribution) {
+            (false, _) => None,
+            (true, DataDistribution::Zipf(p)) => Some(p.population_size as f64),
+            (true, DataDistribution::Uniform(p)) if p.lower_bound >= 0.0 => Some(p.upper_bound),
+            (true, other) => {
+                return Err(bad(format!(
+                    "time series: a counter by time needs values from 0 to an upper bound, \
+                     which this {} distribution does not give",
+                    other.tag()
+                )))
+            }
+        };
+        Ok(ValuesByTime {
+            sampler: self.value_distribution.sampler()?,
+            seed: self.seed ^ self.value_distribution.seed(),
+            start_ms: self.start_ms,
+            sample_interval_ms: self.sample_interval_ms,
+            counter_step,
         })
     }
 
@@ -887,6 +951,51 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// Values by time depend on the series and the timestamp alone; a counter
+    /// never decreases and grows by the upper bound per sample on average.
+    #[test]
+    fn values_by_time_need_no_earlier_draw() {
+        let gauge = TimeSeriesDescription {
+            value_distribution: uniform(7),
+            ..grid_description()
+        };
+        let counter = TimeSeriesDescription {
+            counter: true,
+            ..gauge.clone()
+        };
+        let UniformParameter { upper_bound, .. } = match uniform(7) {
+            DataDistribution::Uniform(p) => p,
+            _ => unreachable!(),
+        };
+        let interval = gauge.sample_interval_ms as i64;
+        let (first, second) = (gauge.values_by_time(), gauge.values_by_time());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        let sums = counter.values_by_time().unwrap();
+        let time = |k: i64| gauge.start_ms + k * interval;
+        for series in 0..5 {
+            let forward: Vec<f64> = (0..500).map(|k| first.value(series, time(k))).collect();
+            let backward: Vec<f64> = (0..500)
+                .rev()
+                .map(|k| second.value(series, time(k)))
+                .collect();
+            assert!(forward.iter().eq(backward.iter().rev()));
+            let sum: Vec<f64> = (0..500).map(|k| sums.value(series, time(k))).collect();
+            assert!(sum.is_sorted());
+            let growth = (sum[499] - sum[0]) / 499.0;
+            assert!((growth / upper_bound - 1.0).abs() < 0.01, "{growth}");
+        }
+        assert_ne!(first.value(0, time(1)), first.value(1, time(1)));
+        let unbounded = TimeSeriesDescription {
+            value_distribution: DataDistribution::Pareto(ParetoParameter {
+                alpha: 1.5,
+                scale: 1.0,
+                seed: 0,
+            }),
+            ..counter
+        };
+        assert!(unbounded.values_by_time().is_err());
     }
 
     fn grid_description() -> TimeSeriesDescription {

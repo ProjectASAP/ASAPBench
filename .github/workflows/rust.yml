@@ -108,6 +108,11 @@ jobs:
       env:
         RUSTC_WRAPPER: sccache
 
+    - name: Test the workload data sender
+      run: cargo test -p aqpbm-datagen --features send-workload-data --test send_workload_data --locked
+      env:
+        RUSTC_WRAPPER: sccache
+
     - name: Show free disk space
       run: df -h /
 

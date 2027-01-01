@@ -15,6 +15,14 @@ schema = ["dep:schemars"]
 # Off by default: a library caller builds descriptions in code.
 files = ["dep:serde_json", "dep:serde_norway"]
 import = ["files", "dep:anyhow", "dep:chrono", "dep:csv", "dep:flate2", "dep:polars", "dep:zstd"]
+# Prometheus Remote Write requests, and sending one.
+remote-write = ["dep:anyhow", "dep:prost", "dep:snap", "dep:ureq"]
+# The `send-workload-data` program.
+send-workload-data = ["remote-write", "dep:clap", "dep:libc", "dep:serde_json"]
+
+[[bin]]
+name = "send-workload-data"
+required-features = ["send-workload-data"]
 
 [dependencies]
 serde.workspace = true
@@ -31,6 +39,16 @@ csv = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 polars = { workspace = true, optional = true }
+prost = { version = "0.13", optional = true }
+snap = { version = "1.1", optional = true }
+ureq = { version = "2", default-features = false, optional = true }
+clap = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_norway.workspace = true
+serde_json.workspace = true
+
+[[test]]
+name = "send_workload_data"
+required-features = ["send-workload-data"]

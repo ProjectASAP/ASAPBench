@@ -151,9 +151,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "clap",
  "csv",
  "flate2",
+ "libc",
  "polars",
+ "prost",
  "rand 0.9.4",
  "rand_distr 0.5.1",
  "rand_xoshiro",
@@ -161,7 +164,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "snap",
  "thiserror 2.0.18",
+ "ureq",
  "zstd",
 ]
 
