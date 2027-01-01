@@ -35,6 +35,7 @@ pub struct AsapqueryBackendEngine {
     installed_once: AtomicBool,
     restart_command: Option<String>,
     cpu_by_thread_name: Vec<ThreadGroup>,
+    completion_signal: bool,
 }
 
 #[derive(Clone)]
@@ -135,6 +136,7 @@ impl AsapqueryBackendEngine {
             installed_once: AtomicBool::new(false),
             restart_command: None,
             cpu_by_thread_name: Vec::new(),
+            completion_signal: true,
             version: "unreported".into(),
         })
     }
@@ -203,6 +205,7 @@ impl EngineUnderTest for AsapqueryBackendEngine {
                 .filter(|_| workload.schedule.is_none())
                 .map(|speed| Replay::new(speed, workload.data_start_ms().unwrap_or(0))),
             encoders: connection_writers(self.server.write_connections),
+            completion_signal: self.completion_signal,
         }))
     }
 }
@@ -212,6 +215,8 @@ struct AsapqueryBackendArm {
     queries: Vec<QueryToAsk>,
     replay: Option<Replay>,
     encoders: ConnectionWriters,
+    /// Tell the server after each write that the data is complete up to then.
+    completion_signal: bool,
 }
 
 impl InstalledArm for AsapqueryBackendArm {
@@ -230,9 +235,11 @@ impl InstalledArm for AsapqueryBackendArm {
         if let Some(replay) = &mut self.replay {
             replay.wait_until(chunk.end_ms);
         }
-        self.connection
-            .make_visible(chunk.end_ms)
-            .map_err(|error| EngineError(format!("{error:#}")))?;
+        if self.completion_signal {
+            self.connection
+                .make_visible(chunk.end_ms)
+                .map_err(|error| EngineError(format!("{error:#}")))?;
+        }
         Ok(StepReport {
             transferred_bytes: Some(transferred),
             ..StepReport::default()
@@ -240,7 +247,7 @@ impl InstalledArm for AsapqueryBackendArm {
     }
 
     fn empty_writes_advance_visible_time(&self) -> bool {
-        true
+        self.completion_signal
     }
 
     fn evaluate(&mut self, at_ms: i64) -> Result<(Answers, StepReport), EngineError> {
@@ -311,6 +318,11 @@ pub struct AsapqueryBackendOptions {
     pub asapquery_backend_restart_command: Option<String>,
     #[arg(
         long,
+        help = "Do not tell the server after each write that the data is complete up to that time (POST /api/v1/precompute/watermark). Ordinary senders do not; the server then waits for late samples as long as its settings say before it computes a window"
+    )]
+    pub asapquery_backend_no_completion_signal: bool,
+    #[arg(
+        long,
         default_value_t = 600,
         help = "How long one HTTP request to the server may take, in seconds: a write, a mark that data is written through a time, or a query"
     )]
@@ -362,6 +374,7 @@ pub fn periodic_queries(
     )?;
     engine.restart_command = options.asapquery_backend_restart_command;
     engine.cpu_by_thread_name = cpu_by_thread_name;
+    engine.completion_signal = !options.asapquery_backend_no_completion_signal;
     engine.version = options.asapquery_backend_version;
     Ok(Box::new(engine))
 }

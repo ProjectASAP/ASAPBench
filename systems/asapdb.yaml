@@ -10,7 +10,13 @@ placement:
   listen_address: 127.0.0.1
   ports:
     http: 18089
-flags: ["--set=ingest.first_sample_timestamp_ms={data_start_ms}"]
+# The benchmark writes in time order, so AsapDB does not wait for late samples (its default is 15 s), as
+# systems/victoriametrics.yaml does not hide the newest ones, and it is not told when data is complete.
+flags:
+  - "--set=ingest.first_sample_timestamp_ms={data_start_ms}"
+  - "--set=ingest.allowed_lateness_ms=0"
+options:
+  asapquery_backend_no_completion_signal: true
 settings:
   plan_file: "{plan_file}"
   system_name: AsapDB
