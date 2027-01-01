@@ -192,7 +192,7 @@ write_deployment_record() {
   "reach": {"url": $(json_string "http://$address")},
   "cpu_and_memory": {"cgroup": {"directory": $(json_string "$group")}},
   "version": {
-    "repository": $(json_string "$(git -C "$build_dir/source" remote get-url origin)"),
+    "repository": $(json_string "$(git -C "$build_dir/source" config --get remote.origin.url)"),
     "commit": $(json_string "$(sed -n 's/^commit //p' "$build_dir/build.txt")"),
     "base_image": $(json_string "$(running_image_of "$container" "$image")"),
     "data_plane_sha256": $(json_string "$(sha256sum "$build_dir/target/release/$server" | cut -d' ' -f1)"),
