@@ -47,6 +47,7 @@ enum DataDistribution {
     Uniform(UniformParameter),
     Normal(NormalParameter),
     Pareto(ParetoParameter),
+    LogNormal(LogNormalParameter),
 }
 
 struct ZipfParameter {
@@ -70,6 +71,12 @@ struct NormalParameter {
 struct ParetoParameter {
     pub alpha: f64, // shape
     pub scale: f64, // minimum value
+    pub seed: u64,
+}
+
+struct LogNormalParameter { // latencies
+    pub median: f64,
+    pub sigma: f64, // 68% of the values are within a factor e^sigma of the median
     pub seed: u64,
 }
 ```
@@ -288,6 +295,7 @@ metric there with the declared type, `series_count`, labels and
 - **Refused:** SQL workloads, native histograms, Prometheus summaries, a label
   in two entries of `distinct_values_per_label_set` or twice in one, `le` in one,
   and more combinations there than the labels' own counts allow.
+- **Other data:** see [Data description](#data-description).
 - **More series than one process can send in time:** start several, each with its
   part of the series. `--shard 1/4` to `--shard 4/4` together send exactly what
   one without `--shard` sends.
@@ -298,6 +306,47 @@ metric there with the declared type, `series_count`, labels and
 - **When samples are left out,** it says so and why on standard error. The series
   left out are the first to be sent next time. It also reports a server that has
   refused everything for 5 seconds. The end of either is reported after 5 seconds.
+
+### Data description
+
+By default the values of a gauge are uniform in the declared range, and a counter
+grows by about the same amount per sample. `--data-description FILE` describes
+other data (`src/data_description.rs`). Every part of the file is optional:
+
+```json
+{
+  "metrics": {
+    "request_latency_ms": {
+      "values": {"kind": "log_normal", "median": 50.0, "sigma": 0.5, "seed": 1}
+    },
+    "requests_total": {
+      "values": {"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": 1},
+      "series_skewness": 0.5
+    }
+  }
+}
+```
+
+- **`values`** is a `DataDistribution` (see above): `zipf`, `uniform`, `normal`,
+  `pareto` or `log_normal`. A gauge's values are its draws. A counter grows by one
+  draw per sample, rounded to a whole number. Not for histograms. A gauge declared
+  `non_positive` in `column_signs` gets the values with a minus sign: describe them
+  without one. The increases of a counter are 65,536 draws that all its series share,
+  each series in another order. So rarer values are mostly missing, and every series
+  grows by the same total over 131,072 samples.
+- **`series_skewness`** makes some series larger than others, for top-k queries:
+  of `n` series, the values of number `i` are multiplied by
+  `(n / i)^series_skewness`, rounded.
+
+A metric has the name it has in the workload; a histogram, its name without
+`_bucket`. Everything said above still holds: two senders with the same two files
+send the same samples.
+
+The workload file is what AsapDB plans from, so it wins. A description is refused
+when it contradicts the workload's `metric_type`, `column_signs` or
+`column_magnitudes`. An unbounded distribution (`normal`, `pareto`, `log_normal`) is
+accepted when at most 1 in 1,000 values lies past each end of the declared range;
+those values are moved to that end.
 
 ## Bursts
 

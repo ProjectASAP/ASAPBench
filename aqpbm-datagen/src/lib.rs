@@ -14,6 +14,7 @@
 
 pub mod burst;
 pub mod column;
+pub mod data_description;
 pub mod dist;
 pub mod error;
 #[cfg(feature = "import")]
@@ -31,8 +32,8 @@ pub mod workload_metrics;
 pub use burst::{inject_interval_bursts, BurstSpec};
 pub use column::{ColumnSpec, KeyOffset, DATA_TYPES};
 pub use dist::{
-    DataDistribution, Domain, NormalParameter, ParetoParameter, Sampler, UniformParameter,
-    ZipfParameter,
+    DataDistribution, Domain, LogNormalParameter, NormalParameter, ParetoParameter, Sampler,
+    UniformParameter, ZipfParameter,
 };
 pub use error::DataGenError;
 #[cfg(feature = "import")]

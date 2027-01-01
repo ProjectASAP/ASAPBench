@@ -2,7 +2,7 @@
 //! fixes it — so two columns are independent unless given the same one. Every
 //! distribution draws an `f64`, so [`crate::column`]'s pipeline is written once.
 
-use rand_distr::{Distribution as _, Normal, Pareto, Uniform, Zipf};
+use rand_distr::{Distribution as _, LogNormal, Normal, Pareto, Uniform, Zipf};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,19 @@ pub struct ParetoParameter {
     pub seed: u64,
 }
 
+/// Log-normal: `median * e^(sigma * z)`, `z` standard normal. The usual shape
+/// of latencies. Above 0 and unbounded, so like Normal it has no domain.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogNormalParameter {
+    /// Half of the values are below it.
+    pub median: f64,
+    /// The spread: 68% of the values are within a factor `e^sigma` of `median`.
+    pub sigma: f64,
+    pub seed: u64,
+}
+
 /// A column's distribution. Serialises internally tagged, so a spec file reads
 /// `distribution: {kind: zipf, skewness: 1.1, population_size: 200, seed: 1}`.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -60,7 +73,11 @@ pub enum DataDistribution {
     Uniform(UniformParameter),
     Normal(NormalParameter),
     Pareto(ParetoParameter),
+    LogNormal(LogNormalParameter),
 }
+
+/// The standard deviations from the mean that 1 in 1000 normal draws exceed.
+const NORMAL_999_PERMILLE: f64 = 3.0902;
 
 /// The half-open span a bounded distribution draws over: the lowest value it can
 /// produce, and how many distinct integer positions the span holds. Both halves
@@ -80,6 +97,7 @@ impl DataDistribution {
             DataDistribution::Uniform(_) => "uniform",
             DataDistribution::Normal(_) => "normal",
             DataDistribution::Pareto(_) => "pareto",
+            DataDistribution::LogNormal(_) => "log_normal",
         }
     }
 
@@ -90,6 +108,7 @@ impl DataDistribution {
             DataDistribution::Uniform(p) => p.seed,
             DataDistribution::Normal(p) => p.seed,
             DataDistribution::Pareto(p) => p.seed,
+            DataDistribution::LogNormal(p) => p.seed,
         }
     }
 
@@ -99,10 +118,11 @@ impl DataDistribution {
             DataDistribution::Uniform(p) => p.seed = seed,
             DataDistribution::Normal(p) => p.seed = seed,
             DataDistribution::Pareto(p) => p.seed = seed,
+            DataDistribution::LogNormal(p) => p.seed = seed,
         }
     }
 
-    /// The bounded span, or `None` for Normal and Pareto — which are unbounded, so a
+    /// The bounded span, or `None` for Normal, Pareto and LogNormal — which are unbounded, so a
     /// `cardinality` over it would be a claim this crate cannot keep.
     pub fn domain(&self) -> Option<Domain> {
         match self {
@@ -115,7 +135,27 @@ impl DataDistribution {
                 lower: p.lower_bound,
                 size: (p.upper_bound - p.lower_bound) as u64,
             }),
-            DataDistribution::Normal(_) | DataDistribution::Pareto(_) => None,
+            DataDistribution::Normal(_)
+            | DataDistribution::Pareto(_)
+            | DataDistribution::LogNormal(_) => None,
+        }
+    }
+
+    /// The lowest and the highest draw. Where a distribution has no lowest or
+    /// no highest draw, the value that 1 in 1000 draws goes past.
+    pub fn usual_range(&self) -> (f64, f64) {
+        match self {
+            DataDistribution::Zipf(p) => (1.0, p.population_size as f64),
+            DataDistribution::Uniform(p) => (p.lower_bound, p.upper_bound),
+            DataDistribution::Normal(p) => {
+                let spread = NORMAL_999_PERMILLE * p.standard_deviation;
+                (p.mean - spread, p.mean + spread)
+            }
+            DataDistribution::Pareto(p) => (p.scale, p.scale * 1000f64.powf(1.0 / p.alpha)),
+            DataDistribution::LogNormal(p) => {
+                let factor = (NORMAL_999_PERMILLE * p.sigma).exp();
+                (p.median / factor, p.median * factor)
+            }
         }
     }
 
@@ -173,6 +213,22 @@ impl DataDistribution {
                     Pareto::new(p.scale, p.alpha).map_err(|e| bad(format!("pareto: {e}")))?,
                 ))
             }
+            DataDistribution::LogNormal(p) => {
+                if !p.median.is_finite()
+                    || p.median <= 0.0
+                    || !p.sigma.is_finite()
+                    || p.sigma <= 0.0
+                {
+                    return Err(bad(format!(
+                        "log_normal: median and sigma must be finite and > 0, got median {} sigma {}",
+                        p.median, p.sigma
+                    )));
+                }
+                Ok(Sampler::LogNormal(
+                    LogNormal::new(p.median.ln(), p.sigma)
+                        .map_err(|e| bad(format!("log_normal: {e}")))?,
+                ))
+            }
         }
     }
 }
@@ -184,6 +240,7 @@ pub enum Sampler {
     Uniform(Uniform<f64>),
     Normal(Normal<f64>),
     Pareto(Pareto<f64>),
+    LogNormal(LogNormal<f64>),
 }
 
 impl Sampler {
@@ -194,6 +251,41 @@ impl Sampler {
             Sampler::Uniform(d) => d.sample(rng),
             Sampler::Normal(d) => d.sample(rng),
             Sampler::Pareto(d) => d.sample(rng),
+            Sampler::LogNormal(d) => d.sample(rng),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::SeedableRng;
+
+    use super::*;
+
+    /// At most about 1 in 1000 draws is below the usual range, and as many
+    /// above it; about half of the log-normal draws are below the median.
+    #[test]
+    fn few_draws_leave_the_usual_range() {
+        let median = 50.0;
+        for distribution in [
+            r#"{"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": 0}"#,
+            r#"{"kind": "uniform", "lower_bound": -2.0, "upper_bound": 3.0, "seed": 0}"#,
+            r#"{"kind": "normal", "mean": 5.0, "standard_deviation": 2.0, "seed": 0}"#,
+            r#"{"kind": "pareto", "alpha": 2.0, "scale": 3.0, "seed": 0}"#,
+            r#"{"kind": "log_normal", "median": 50.0, "sigma": 0.5, "seed": 0}"#,
+        ] {
+            let distribution: DataDistribution = serde_json::from_str(distribution).unwrap();
+            let sampler = distribution.sampler().unwrap();
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+            let draws: Vec<f64> = (0..100_000).map(|_| sampler.sample(&mut rng)).collect();
+            let (lowest, highest) = distribution.usual_range();
+            let count = |test: &dyn Fn(f64) -> bool| draws.iter().filter(|d| test(**d)).count();
+            let tag = distribution.tag();
+            assert!(count(&|draw| draw < lowest) < 150, "{tag}");
+            assert!(count(&|draw| draw > highest) < 150, "{tag}");
+            if tag == "log_normal" {
+                assert!((49_000..51_000).contains(&count(&|draw| draw < median)));
+            }
         }
     }
 }

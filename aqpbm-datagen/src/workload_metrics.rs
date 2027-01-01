@@ -8,11 +8,14 @@
 //! Every value is a function of the metric, the series and the time
 //! ([`TimeSeriesDescription::values_by_time`]), so two processes with the same
 //! file send the same samples, and a counter goes on after a restart.
+//!
+//! A [`DataDescription`] adds what the workload file does not say.
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 
+use crate::data_description::{DataDescription, MetricDescription};
 use crate::dist::{DataDistribution, UniformParameter};
 use crate::error::{bad, DataGenError};
 use crate::table::splitmix64;
@@ -32,6 +35,9 @@ const COUNTER_LIFETIME_MS: f64 = 20.0 * 365.0 * 86_400_000.0;
 const SERIES_WEIGHTS: u64 = 20;
 
 const EVENTS_PER_SECOND: f64 = 5.0;
+
+/// The largest whole number up to which an `f64` holds every whole number.
+const LARGEST_EXACT: f64 = (1u64 << 53) as f64;
 
 /// The mean duration of a histogram's events is between these, by series.
 const SHORTEST_MEAN_DURATION_S: f64 = 0.05;
@@ -126,8 +132,12 @@ struct Magnitudes {
 /// each other: entries of one histogram that disagree, an entry of
 /// `distinct_values_per_label_set` that names a label twice or has more
 /// combinations than its labels' counts allow, a label without values, and a
-/// `min_abs` above `max_abs`.
-pub fn workload_metrics(workload: &Workload) -> Result<Vec<WorkloadMetric>, DataGenError> {
+/// `min_abs` above `max_abs`; and when `description` contradicts the workload
+/// or describes a metric it does not have.
+pub fn workload_metrics(
+    workload: &Workload,
+    description: &DataDescription,
+) -> Result<Vec<WorkloadMetric>, DataGenError> {
     if !matches!(&workload.query_workload.language, Language::Name(name) if name == "promql" || name == "metricsql")
     {
         return Err(bad(
@@ -146,13 +156,21 @@ pub fn workload_metrics(workload: &Workload) -> Result<Vec<WorkloadMetric>, Data
     };
     let mut metrics: Vec<WorkloadMetric> = Vec::new();
     for name in sources.keys() {
-        let of_source = metrics_of_source(sources, name)
+        let of_source = metrics_of_source(sources, name, description)
             .map_err(|error| bad(format!("sources.{name}: {error}")))?;
         for metric in of_source {
             // A histogram's family and its series may both be listed.
             if metrics.iter().all(|known| known.name != metric.name) {
                 metrics.push(metric);
             }
+        }
+    }
+    for name in description.metrics.keys() {
+        if metrics.iter().all(|metric| metric.family != *name) {
+            return Err(bad(format!(
+                "the data description has the metric {name}, which the workload does not list in \
+                 data_workload.sources (a histogram is described under its name without `_bucket`)"
+            )));
         }
     }
     Ok(metrics)
@@ -162,8 +180,13 @@ pub fn workload_metrics(workload: &Workload) -> Result<Vec<WorkloadMetric>, Data
 fn metrics_of_source(
     sources: &BTreeMap<String, Source>,
     name: &str,
+    description: &DataDescription,
 ) -> Result<Vec<WorkloadMetric>, DataGenError> {
     let source = &sources[name];
+    let described = |family: &str| {
+        let metric = description.metrics.get(family);
+        metric.cloned().unwrap_or_default()
+    };
     // The declared histogram `name` is the `suffix` series of.
     let histogram_of = |suffix: &str| {
         let family = name.strip_suffix(suffix)?;
@@ -180,7 +203,7 @@ fn metrics_of_source(
         || (name.ends_with("_bucket") && source.distinct_values_per_label.contains_key("le"))
     {
         let family = name.strip_suffix("_bucket").unwrap_or(name);
-        return histogram(sources, family);
+        return histogram(sources, family, &described(family));
     }
     if histogram_of("_sum").or(histogram_of("_count")).is_some() {
         return Ok(Vec::new()); // Made with the family.
@@ -190,15 +213,19 @@ fn metrics_of_source(
     let kind = match source.metric_type {
         Some(MetricType::Counter) => Kind::Counter { range },
         Some(MetricType::Gauge) | None => {
-            let negative = source.column_signs.get("value").map(String::as_str);
-            let sign = if negative == Some("non_positive") {
+            let declared_sign = source.column_signs.get("value").map(String::as_str);
+            let sign = if declared_sign == Some("non_positive") {
                 -1.0
             } else {
                 1.0
             };
+            let lowest = match declared_sign {
+                None | Some("unknown") => f64::NEG_INFINITY,
+                Some(_) => 0.0,
+            };
             Kind::Gauge {
                 sign,
-                range: range.unwrap_or((1.0, 100.0)),
+                range: range.unwrap_or((lowest, f64::INFINITY)),
             }
         }
         Some(MetricType::NativeHistogram) => {
@@ -210,7 +237,14 @@ fn metrics_of_source(
         Some(MetricType::Histogram) => unreachable!("handled above"),
     };
     let labels = Labels::of(source)?;
-    let metric = WorkloadMetric::new(name, name, &labels, source.sample_interval, kind)?;
+    let metric = WorkloadMetric::new(
+        name,
+        name,
+        &labels,
+        source.sample_interval,
+        &described(name),
+        kind,
+    )?;
     Ok(vec![metric])
 }
 
@@ -219,7 +253,14 @@ fn metrics_of_source(
 fn histogram(
     sources: &BTreeMap<String, Source>,
     family: &str,
+    described: &MetricDescription,
 ) -> Result<Vec<WorkloadMetric>, DataGenError> {
+    if described.values.is_some() {
+        return Err(bad(
+            "`values` in the data description is for gauges and counters, not for histograms"
+                .into(),
+        ));
+    }
     let part = |suffix: &str| sources.get(&format!("{family}{suffix}"));
     let (whole, buckets) = (part(""), part("_bucket"));
     let (sum, count) = (part("_sum"), part("_count"));
@@ -314,7 +355,8 @@ fn histogram(
     .map(|(suffix, kind)| {
         // The three share `family`'s events.
         let name = format!("{family}{suffix}");
-        let mut metric = WorkloadMetric::new(&name, family, &labels, sample_interval, kind)?;
+        let mut metric =
+            WorkloadMetric::new(&name, family, &labels, sample_interval, described, kind)?;
         metric.share_of_events = (most_events / metric.most_events).min(1.0);
         Ok(metric)
     })
@@ -494,7 +536,8 @@ enum Kind {
     Gauge {
         /// 1, or -1 for values declared never positive.
         sign: f64,
-        /// The lowest and highest value, before `sign`.
+        /// The lowest and highest value declared, before `sign`; infinite
+        /// where none is.
         range: (f64, f64),
     },
     /// The events so far; with a declared range, moved into it so that the
@@ -508,9 +551,75 @@ enum Kind {
     DurationSum,
 }
 
+/// What the values of each series are multiplied by, so that series differ.
+#[derive(Debug, Clone, Copy)]
+enum SeriesFactors {
+    /// 1 for every series.
+    One,
+    /// 1 to [`SERIES_WEIGHTS`], over and over.
+    Weights,
+    /// [`MetricDescription::series_skewness`].
+    Skewed { skewness: f64, series: f64 },
+}
+
+impl SeriesFactors {
+    /// The factor of the label set numbered `index`.
+    fn of(self, index: u64) -> f64 {
+        match self {
+            Self::One => 1.0,
+            Self::Weights => (index % SERIES_WEIGHTS + 1) as f64,
+            Self::Skewed { skewness, series } => {
+                (series / (index + 1) as f64).powf(skewness).round()
+            }
+        }
+    }
+
+    fn largest(self) -> f64 {
+        match self {
+            Self::Weights => SERIES_WEIGHTS as f64,
+            Self::One | Self::Skewed { .. } => self.of(0),
+        }
+    }
+}
+
+/// Refuses a described distribution, times a factor up to `largest_factor`,
+/// that goes past what the workload declares for the values, or a counter that
+/// would decrease.
+fn check_range(
+    distribution: &DataDistribution,
+    largest_factor: f64,
+    kind: &Kind,
+) -> Result<(), DataGenError> {
+    let allowed = match kind {
+        Kind::Gauge { range, .. } => *range,
+        _ => (0.0, f64::INFINITY),
+    };
+    let (lowest, highest) = distribution.usual_range();
+    // A factor of 1 or more moves a negative value down and another one up.
+    let lowest = lowest.min(lowest * largest_factor);
+    let highest = highest.max(highest * largest_factor);
+    if lowest < allowed.0 || highest > allowed.1 {
+        let sign_note = match kind {
+            Kind::Gauge { sign, .. } if *sign < 0.0 => {
+                " before the minus sign, which comes from column_signs: describe the values \
+                 without it"
+            }
+            _ => "",
+        };
+        return Err(bad(format!(
+            "the data description gives values from {lowest} to {highest}, but the workload \
+             (metric_type, column_signs, column_magnitudes) allows only {} to {}{sign_note}",
+            allowed.0, allowed.1
+        )));
+    }
+    Ok(())
+}
+
 /// One metric of a workload and its series.
 pub struct WorkloadMetric {
     pub name: String,
+    /// `name`, or the histogram's that this is a part of.
+    family: String,
     pub sample_interval_ms: u64,
     labels: Labels,
     /// Each label set, as value indexes ([`Labels::values`]).
@@ -520,59 +629,111 @@ pub struct WorkloadMetric {
     /// Histograms: the share of the events that is counted, so that the
     /// values stay in the declared range. 1 when none is declared.
     share_of_events: f64,
+    factors: SeriesFactors,
+    /// A counter whose increases are described: what it starts from.
+    counter_start: f64,
     /// Counters: the most events one label set can have after
     /// [`COUNTER_LIFETIME_MS`].
     most_events: f64,
 }
 
 impl WorkloadMetric {
-    /// `seed_name` fixes the values.
+    /// `family` fixes the values, with the seed in `described`.
     fn new(
         name: &str,
-        seed_name: &str,
+        family: &str,
         labels: &Labels,
         sample_interval_ms: Option<u64>,
-        kind: Kind,
+        described: &MetricDescription,
+        mut kind: Kind,
     ) -> Result<Self, DataGenError> {
         let sample_interval_ms = sample_interval_ms.unwrap_or(DEFAULT_SAMPLE_INTERVAL_MS);
         // A counter's events per sample are drawn from 0 to this many, and as
         // many are added besides (`values_by_time`).
         let events_per_sample = (EVENTS_PER_SECOND * sample_interval_ms as f64 / 1000.0).max(1.0);
-        let (counter, (lower_bound, upper_bound)) = match &kind {
-            Kind::Gauge { range, .. } => (false, *range),
-            _ => (true, (0.0, events_per_sample)),
-        };
-        let seed = seed_name
+        let is_gauge = matches!(kind, Kind::Gauge { .. });
+        let mut distribution = described.values.clone().unwrap_or_else(|| {
+            let (lower_bound, upper_bound) = match &kind {
+                Kind::Gauge { range, .. } if range.1.is_finite() => *range,
+                Kind::Gauge { .. } => (1.0, 100.0),
+                _ => (0.0, events_per_sample),
+            };
+            DataDistribution::Uniform(UniformParameter {
+                lower_bound,
+                // A range of one value is a constant, which no Uniform draws.
+                upper_bound: upper_bound.max(lower_bound.next_up()),
+                seed: 0,
+            })
+        });
+        let family_seed = family
             .bytes()
             .fold(0, |seed, byte| splitmix64(seed ^ u64::from(byte)));
+        distribution.set_seed(family_seed ^ distribution.seed());
         let description = TimeSeriesDescription {
             labels: labels.specs.clone(),
             series_num: labels.series_num,
             start_ms: COUNTERS_START_MS,
             sample_interval_ms,
             duration_ms: sample_interval_ms, // Not read: the series are endless.
-            // A range of one value is a constant, which no Uniform draws.
-            value_distribution: DataDistribution::Uniform(UniformParameter {
-                lower_bound,
-                upper_bound: upper_bound.max(lower_bound.next_up()),
-                seed,
-            }),
-            counter,
+            value_distribution: distribution,
+            counter: !is_gauge,
             // The same for every metric: metrics with the same labels have the
             // same label sets, so queries can join them.
             seed: 0,
         };
+        let label_sets = labels.covering(description.label_sets()?);
+        let factors = match described.series_skewness {
+            Some(skewness) if !skewness.is_finite() || skewness < 0.0 => {
+                return Err(bad(format!(
+                    "series_skewness must be 0 or more, not {skewness}"
+                )))
+            }
+            Some(skewness) => SeriesFactors::Skewed {
+                skewness,
+                series: label_sets.len() as f64,
+            },
+            None if is_gauge || described.values.is_some() => SeriesFactors::One,
+            None => SeriesFactors::Weights,
+        };
+        let is_described = described.values.is_some() || described.series_skewness.is_some();
+        if is_described {
+            check_range(&description.value_distribution, factors.largest(), &kind)?;
+        }
+        let mut counter_start = 0.0;
+        let values = match &mut kind {
+            Kind::Counter { range } if described.values.is_some() => {
+                let counters = description.counters_by_time()?;
+                // Described increases are not scaled to fit a declared range,
+                // as the default ones are.
+                let (lowest, highest) = range.take().unwrap_or((0.0, LARGEST_EXACT));
+                counter_start = lowest;
+                let end_ms = COUNTERS_START_MS + COUNTER_LIFETIME_MS as i64;
+                let reached = lowest + counters.value(0, end_ms) * factors.largest();
+                if reached > highest.min(LARGEST_EXACT) {
+                    return Err(bad(format!(
+                        "with the described `values`, this counter reaches {reached:e} in 20 \
+                         years, past the largest value declared (column_magnitudes) or possible, \
+                         {highest:e}"
+                    )));
+                }
+                counters
+            }
+            _ => description.values_by_time()?,
+        };
         Ok(Self {
             name: name.to_owned(),
+            family: family.to_owned(),
             sample_interval_ms,
-            label_sets: labels.covering(description.label_sets()?),
-            values: description.values_by_time()?,
+            label_sets,
+            values,
             labels: labels.clone(),
             kind,
             share_of_events: 1.0,
+            factors,
+            counter_start,
             most_events: COUNTER_LIFETIME_MS / sample_interval_ms as f64
                 * events_per_sample
-                * SERIES_WEIGHTS as f64,
+                * factors.largest(),
         })
     }
 
@@ -596,14 +757,17 @@ impl WorkloadMetric {
         let mut labels = self.labels.values(&self.label_sets[index]);
         labels.push(("__name__".to_owned(), self.name.clone()));
         let value = self.values.value(index as u64, timestamp_ms);
-        let events = value.floor() * (index as u64 % SERIES_WEIGHTS + 1) as f64;
+        let factor = self.factors.of(index as u64);
+        let events = value.floor() * factor;
         let of_histogram = (events * self.share_of_events).floor();
         // By series; the durations are exponentially distributed.
         let mean_duration_s = SHORTEST_MEAN_DURATION_S * (index as u64 * 3 % 10 + 1) as f64;
         let value = match &self.kind {
-            // A range of one value is drawn a little wider.
-            Kind::Gauge { sign, range } => value.min(range.1) * sign,
-            Kind::Counter { range: None } => events,
+            // The few values outside the declared range are moved to its ends:
+            // those of an unbounded distribution (`check_range`), and of a
+            // range of one value, which is drawn a little wider.
+            Kind::Gauge { sign, range } => (value * factor).clamp(range.0, range.1) * sign,
+            Kind::Counter { range: None } => self.counter_start + events,
             Kind::Counter {
                 range: Some((lowest, highest)),
             } => lowest + events / self.most_events * (highest - lowest),
@@ -646,7 +810,21 @@ mod tests {
             "query_workload": {"language": language, "repeating_queries": []},
             "data_workload": {"arrival": "unknown", "sources": sources},
         });
-        workload_metrics(&serde_json::from_value(workload).unwrap())
+        let workload = serde_json::from_value(workload).unwrap();
+        workload_metrics(&workload, &DataDescription::default())
+    }
+
+    /// The metrics of `sources` with the data description `description`.
+    fn with_description(
+        sources: Value,
+        description: Value,
+    ) -> Result<Vec<WorkloadMetric>, DataGenError> {
+        let workload = json!({"query_workload": {"language": "promql"},
+            "data_workload": {"sources": sources}});
+        workload_metrics(
+            &serde_json::from_value(workload).unwrap(),
+            &serde_json::from_value(description).unwrap(),
+        )
     }
 
     fn promql(sources: Value) -> Vec<WorkloadMetric> {
@@ -965,5 +1143,138 @@ mod tests {
         }
         let sql = refusal(json!({"sql": {"clickhouse": null}}), json!({"t": {}}));
         assert!(sql.contains("PromQL and MetricsQL"), "{sql}");
+    }
+
+    /// A described gauge takes its values from the distribution, inside the
+    /// declared magnitudes: the rare values past them become the largest.
+    #[test]
+    fn a_described_gauge_follows_its_distribution() {
+        let values = |sources: Value, values: Value| -> Vec<f64> {
+            let description = json!({"metrics": {"latency": {"values": values}}});
+            let metrics = with_description(json!({"latency": sources}), description).unwrap();
+            let at = |second: i64| series(&metrics[0], NOW_MS + second * 1000).into_values();
+            (0..100).flat_map(at).collect()
+        };
+        let share = |values: &[f64], test: fn(f64) -> bool| {
+            values.iter().filter(|v| test(**v)).count() as f64 / values.len() as f64
+        };
+        let zipf = values(
+            json!({"series_count": 100}),
+            json!({"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": 1}),
+        );
+        // The share of value 1 in Zipf(1.1) over 1000 values.
+        let ones = 1.0 / (1..=1000).map(|i| f64::from(i).powf(-1.1)).sum::<f64>();
+        assert!((share(&zipf, |v| v == 1.0) - ones).abs() < 0.02);
+        assert!(zipf.iter().any(|v| *v > 500.0));
+
+        let latency = json!({"kind": "log_normal", "median": 50.0, "sigma": 0.5, "seed": 1});
+        let declared = json!({"series_count": 100, "column_signs": {"value": "non_positive"},
+            "column_magnitudes": {"value": {"min_abs": 1.0, "max_abs": 235.0}}});
+        let latency = values(declared, latency);
+        assert!((share(&latency, |v| v > -50.0) - 0.5).abs() < 0.02);
+        assert!(latency.iter().all(|v| (-235.0..=-1.0).contains(v)));
+        assert!(latency.contains(&-235.0));
+    }
+
+    /// A described counter grows by draws of the distribution, and two
+    /// generators of the same files agree on it at any time.
+    #[test]
+    fn a_described_counter_grows_by_its_distribution() {
+        let make = |seed: u64| {
+            let sources = json!({"requests": {"metric_type": "counter", "series_count": 100}});
+            let values =
+                json!({"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": seed});
+            let description = json!({"metrics": {"requests": {"values": values}}});
+            with_description(sources, description).unwrap().remove(0)
+        };
+        let (metric, again) = (make(1), make(1));
+        let (earlier, now) = (series(&metric, NOW_MS), series(&metric, NOW_MS + 1000));
+        let increases: Vec<f64> = now.iter().map(|(l, value)| value - earlier[l]).collect();
+        assert!(increases.iter().all(|i| (1.0..=1000.0).contains(i)));
+        assert!(increases.iter().filter(|i| **i < 10.0).count() > 30);
+        assert!(increases.iter().any(|i| *i > 100.0));
+        assert_eq!(series(&again, NOW_MS + 1000), now);
+        assert_ne!(series(&make(2), NOW_MS + 1000), now);
+    }
+
+    /// `series_skewness` makes the first series the largest.
+    #[test]
+    fn skewed_series_differ_in_size() {
+        let sources = json!({"busy": {"series_count": 100},
+            "d_bucket": {"metric_type": "histogram", "series_count": 1200}});
+        let description = json!({"metrics": {"busy": {"series_skewness": 1.0},
+            "d": {"series_skewness": 1.0}}});
+        for metric in with_description(sources, description).unwrap() {
+            let mean = |index| {
+                let value = |second: i64| metric.series(index, NOW_MS + second * 1000)[0].1;
+                (0..500).map(value).sum::<f64>()
+            };
+            if metric.name == "busy" || metric.name == "d_count" {
+                let ratio = mean(0) / mean(9);
+                assert!((ratio / 10.0 - 1.0).abs() < 0.1, "{} {ratio}", metric.name);
+            }
+        }
+    }
+
+    /// A description that the workload contradicts is refused with the reason.
+    #[test]
+    fn a_description_that_contradicts_the_workload_is_refused() {
+        let range = json!({"value": {"min_abs": 1.0, "max_abs": 100.0}});
+        let gauge = json!({"m": {"series_count": 10, "column_magnitudes": range}});
+        let positive = json!({"m": {"column_signs": {"value": "non_negative"}}});
+        let negative = json!({"m": {"column_signs": {"value": "non_positive"}}});
+        let counter = json!({"m": {"metric_type": "counter"}});
+        let small = json!({"m": {"metric_type": "counter", "column_magnitudes": range}});
+        let histogram = json!({"m_bucket": {"metric_type": "histogram"}});
+        let zipf = json!({"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": 1});
+        let normal = json!({"kind": "normal", "mean": 1.0, "standard_deviation": 1.0, "seed": 1});
+        let huge = json!({"kind": "pareto", "alpha": 1.0, "scale": 1e9, "seed": 1});
+        for (sources, described, reason) in [
+            (
+                &gauge,
+                json!({"m": {"values": zipf}}),
+                "allows only 1 to 100",
+            ),
+            (
+                &gauge,
+                json!({"m": {"series_skewness": 1.0}}),
+                "allows only 1 to 100",
+            ),
+            (
+                &positive,
+                json!({"m": {"values": normal}}),
+                "allows only 0 to inf",
+            ),
+            (
+                &negative,
+                json!({"m": {"values": {"kind": "uniform", "lower_bound": -5.0,
+                    "upper_bound": -1.0, "seed": 1}}}),
+                "describe the values without it",
+            ),
+            (
+                &counter,
+                json!({"m": {"values": normal}}),
+                "allows only 0 to inf",
+            ),
+            (&counter, json!({"m": {"values": huge}}), "in 20 years"),
+            (&small, json!({"m": {"values": zipf}}), "in 20 years"),
+            (
+                &histogram,
+                json!({"m": {"values": zipf}}),
+                "not for histograms",
+            ),
+            (&histogram, json!({"m_bucket": {}}), "without `_bucket`"),
+            (&counter, json!({"n": {}}), "does not list"),
+            (
+                &counter,
+                json!({"m": {"series_skewness": -1.0}}),
+                "0 or more",
+            ),
+        ] {
+            let description = json!({"metrics": described});
+            let error = with_description(sources.clone(), description.clone());
+            let error = error.err().expect("refused").to_string();
+            assert!(error.contains(reason), "{description}: {error}");
+        }
     }
 }

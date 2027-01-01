@@ -2,16 +2,18 @@
 //! Remote Write URL, in real time, until SIGTERM or SIGINT.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context, Result};
+use aqpbm_datagen::data_description::DataDescription;
 use aqpbm_datagen::remote_write::{
     encode, post, write_url, Label, Sample, TimeSeries, WriteRequest,
 };
 use aqpbm_datagen::workload_metrics::{workload_metrics, WorkloadMetric};
 use clap::Parser;
+use serde::de::DeserializeOwned;
 
 /// Send sample data for the metrics that an AsapDB workload file describes, in
 /// real time, until stopped. Two of these with the same file send the same
@@ -23,6 +25,10 @@ struct Args {
     /// metrics.
     #[arg(long)]
     workload: PathBuf,
+    /// A file (JSON) that says what the workload file does not: how the values
+    /// of its metrics are spread. Two senders need the same one.
+    #[arg(long)]
+    data_description: Option<PathBuf>,
     /// The Remote Write URL to send to. `/api/v1/write` is added to a URL
     /// without a path.
     #[arg(long, default_value = "http://localhost:8088/api/v1/write")]
@@ -72,11 +78,12 @@ const REPORTED_AFTER: Duration = Duration::from_secs(5);
 fn main() -> Result<()> {
     exit_on_stop_signals();
     let args = Args::parse();
-    let text = std::fs::read_to_string(&args.workload)
-        .with_context(|| format!("reading {}", args.workload.display()))?;
-    let workload = serde_json::from_str(&text)
-        .with_context(|| format!("parsing {}", args.workload.display()))?;
-    let metrics = workload_metrics(&workload)?;
+    let workload = read_json(&args.workload)?;
+    let description = match &args.data_description {
+        Some(path) => read_json(path)?,
+        None => DataDescription::default(),
+    };
+    let metrics = workload_metrics(&workload, &description)?;
     let target: &'static Target = Box::leak(Box::new(Target {
         url: full_url(&args.url)?,
         // A redirected POST would become a GET without the samples.
@@ -99,6 +106,12 @@ fn main() -> Result<()> {
     }
     // A thread ends only when the server refuses the data for good.
     end.recv().expect("this function holds a sender")
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// SIGTERM and SIGINT end the process with code 0. As a container's first
