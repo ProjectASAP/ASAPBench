@@ -53,6 +53,9 @@ Each system's results are written to `results/<system>/` in the run directory:
 
 Reports join the results of every system:
 
+- a scheduled comparison writes `scheduled-summary.md`, and its tables as `scheduled-runs.csv`, `scheduled-storage.csv` and `scheduled-planning.csv`:
+  - storage: each component's bytes read from and written to disk, the size of its data directory after a clean stop, and that size in bits per written sample. A system is measured when its recipe has the verb `storage` (`victoriametrics`, `asapquery-backend` and `asapdb` today); it is stopped for it, so not with `--keep-running`. Disk reads and writes need the `io` controller of control groups v2
+  - planning: time, CPU and peak memory of the arm's `plan.command`, a one-time cost that is not in the run's numbers
 - `asapbench system-bench periodic-report` writes `summary.csv`, `summary.md`, `accuracy.csv`, `scores.csv` and `fidelity.csv` (plus `server-cpu-by-thread-name.csv` and `cpu-and-memory-over-time.csv` when measured)
   - `--truth` says what the answers are scored against: the answers of one system (`<system>/<arm>`), or the ground truth each query declares (`declared`)
 - `asapbench system-bench one-shot-report` writes `one-shot-summary.csv`, `one-shot-summary.md` and `one-shot-tables.csv` (plus `cpu-and-memory-over-time.csv` when measured)

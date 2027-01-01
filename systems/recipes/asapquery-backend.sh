@@ -21,7 +21,7 @@
 #   ASAPBENCH_SETTING_RAW_STORE_URL    settings.raw_store_url: a VictoriaMetrics server that also gets every
 #                                   sample written to the data plane
 #   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, default 60
-#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
+#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart and storage, default 10
 #   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments
 #
 # restart comes back empty, for repeated periodic runs; it does not empty the server queries are
@@ -118,6 +118,10 @@ restart() {
   write_deployment_record
 }
 
+storage() {
+  measure_storage server "$container" "$data_dir/views"
+}
+
 up() {
   http_port=${ASAPBENCH_PORT_HTTP:?placement.ports.http}
   plan=$(realpath "${ASAPBENCH_SETTING_PLAN_FILE:?settings.plan_file: the plan the data plane runs}")
@@ -165,7 +169,7 @@ write_deployment_record() {
   "reach": {"url": $(json_string "http://$address")},
   "cpu_and_memory": {"cgroup": {"directory": $(json_string "$group")}},
   "version": {
-    "repository": $(json_string "$(git -C "$build_dir/source" remote get-url origin)"),
+    "repository": $(json_string "$(git -C "$build_dir/source" config --get remote.origin.url)"),
     "commit": $(json_string "$(sed -n 's/^commit //p' "$build_dir/build.txt")"),
     "base_image": $(json_string "$(running_image_of "$container" "$image")"),
     "data_plane_sha256": $(json_string "$(sha256sum "$build_dir/target/release/$server" | cut -d' ' -f1)"),

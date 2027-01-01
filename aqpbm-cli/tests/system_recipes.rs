@@ -270,3 +270,31 @@ fn a_clickhouse_state_directory_the_benchmark_did_not_make_is_never_wiped() {
     assert!(state.join("keep").exists());
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn disk_bytes_are_the_given_disks_and_null_without_an_io_controller_or_a_disk() {
+    let group = scratch("disk-bytes");
+    let read = |disk: &str| {
+        let script = recipe_script("probe() { disk_bytes \"$GROUP\" \"$DISK\" wbytes; }");
+        let output = Command::new("bash")
+            .args(["-c", &script, "recipe", "probe"])
+            .env("GROUP", &group)
+            .env("DISK", disk)
+            .env("ASAPBENCH_STATE_DIRECTORY", &group)
+            .env("ASAPBENCH_DEPLOYMENT_RECORD", group.join("deployment.json"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    assert_eq!(read("8:0"), "null");
+    std::fs::write(
+        group.join("io.stat"),
+        "8:16 rbytes=1 wbytes=2 rios=1 wios=1 dbytes=0 dios=0\n8:0 rbytes=4096 wbytes=12345678901234 rios=1 wios=3 dbytes=0 dios=0\n",
+    )
+    .unwrap();
+    assert_eq!(read("8:0"), "12345678901234");
+    assert_eq!(read("253:0"), "0");
+    assert_eq!(read(""), "null");
+    std::fs::remove_dir_all(&group).unwrap();
+}

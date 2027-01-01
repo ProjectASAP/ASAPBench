@@ -27,7 +27,9 @@ use crate::benchmark_external_cmd::{
     PeriodicQueriesArgs, PeriodicReportArgs, WriteThroughputArgs, WrittenThroughChoice,
 };
 use crate::describe_schedule_cmd::{self, DescribeScheduleArgs};
+use crate::planning_cost::{run_measured, PlanningCost};
 use crate::prepare_data_cmd::{self, PrepareDataArgs};
+use crate::scheduled_report::{write_scheduled_report, ArmResult, ComponentStorage};
 use crate::system_file::{
     expand_system, is_system_file, option_arguments, parse_measurement, StartedBy, SystemFile,
 };
@@ -1117,6 +1119,7 @@ fn run_in(run: &Path, comparison: &Comparison, args: &RunArgs) -> Result<()> {
     match comparison.measurement {
         Measurement::PeriodicQueries if comparison.schedule.is_some() => {
             compare_scheduled(run, comparison, &workloads)?;
+            scheduled_report(run, comparison, &workloads)?;
             periodic_cpu_and_memory_over_time(run, comparison)
         }
         Measurement::PeriodicQueries => {
@@ -1884,6 +1887,12 @@ fn copy_plan(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn planning_cost_path(run: &Path, arm: &Arm, workload: &str) -> PathBuf {
+    run.join("planning-costs")
+        .join(&arm.arm)
+        .join(format!("{workload}.json"))
+}
+
 fn plan_by_command(
     run: &Path,
     arm: &Arm,
@@ -1903,16 +1912,21 @@ fn plan_by_command(
     let log_path = logs.join(format!("{workload}.log"));
     let log = std::fs::File::create(&log_path)
         .with_context(|| format!("creating {}", log_path.display()))?;
-    let status = std::process::Command::new(&words[0])
-        .args(&words[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .status();
-    let status = match status {
-        Ok(status) => status,
+    let measured = run_measured(
+        std::process::Command::new(&words[0])
+            .args(&words[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log),
+    );
+    let (status, cost) = match measured {
+        Ok(measured) => measured,
         Err(error) => return Ok(Some(format!("running {}: {error}", words[0]))),
     };
+    let cost_path = planning_cost_path(run, arm, workload);
+    std::fs::create_dir_all(cost_path.parent().unwrap_or(run))
+        .with_context(|| format!("creating the directory of {}", cost_path.display()))?;
+    write_new_json(&cost_path, &cost)?;
     let written = if plan_file.is_dir() {
         arm.takes_plan_at_start() && std::fs::read_dir(plan_file)?.next().is_some()
     } else {
@@ -2053,8 +2067,74 @@ fn run_periodic_arms(
                 &step,
             )?)
             .with_context(|| format!("arm {} on workload {}", arm.name(), workload.name))?;
+            if comparison.schedule.is_some() && !args.keep_running {
+                if let Some(system) = running.take() {
+                    measure_storage(run, arm, &workload.name, &system)?;
+                    stop_system(run, &system)?;
+                }
+            }
         }
     }
+    Ok(())
+}
+
+fn storage_path(run: &Path, arm: &Arm, workload: &str) -> PathBuf {
+    run.join("results")
+        .join(arm.adapter())
+        .join(format!("{workload}__{}.storage.json", arm.arm))
+}
+
+/// A failure is printed and the run goes on: the arm's answers and times are
+/// already on disk, and its storage reads "not measured".
+fn measure_storage(run: &Path, arm: &Arm, workload: &str, system: &StartedSystem) -> Result<()> {
+    match system.measure_storage() {
+        Ok(Some(storage)) => write_new_json(&storage_path(run, arm, workload), &storage),
+        Ok(None) => Ok(()),
+        Err(error) => {
+            eprintln!("{workload} {}: storage not measured: {error:#}", arm.name());
+            Ok(())
+        }
+    }
+}
+
+fn read_json_if_written<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text)
+        .with_context(|| format!("parsing {}", path.display()))
+        .map(Some)
+}
+
+fn scheduled_report(run: &Path, comparison: &Comparison, workloads: &[WorkloadSpec]) -> Result<()> {
+    let mut arms = Vec::new();
+    for workload in workloads {
+        for arm in comparison.arms.iter().filter(|arm| !arm.in_process()) {
+            let summary = run
+                .join("results")
+                .join(arm.adapter())
+                .join(format!("{}__{}.scheduled.json", workload.name, arm.arm));
+            arms.push(ArmResult {
+                workload: workload.name.clone(),
+                system: arm.name(),
+                summary: read_json_if_written(&summary)?,
+                storage: read_json_if_written::<Vec<ComponentStorage>>(&storage_path(
+                    run,
+                    arm,
+                    &workload.name,
+                ))?,
+                planning: read_json_if_written::<PlanningCost>(&planning_cost_path(
+                    run,
+                    arm,
+                    &workload.name,
+                ))?,
+            });
+        }
+    }
+    write_scheduled_report(run, &arms)?;
+    eprintln!("wrote {}", run.join("scheduled-summary.md").display());
     Ok(())
 }
 

@@ -207,6 +207,60 @@ stop_keeping_data() {
     || { echo "$container did not stop within $seconds seconds and was killed, so its data may be incomplete; raise settings.stop_timeout_seconds, or stop and start it" >&2; return 1; }
 }
 
+# The whole disk that holds a directory, as major:minor; nothing when no block device does (tmpfs, overlay).
+disk_of() {
+  local device
+  device=$(findmnt -no MAJ:MIN -T "$1") || return 1
+  [ -e "/sys/dev/block/$device" ] || return 0
+  if [ -f "/sys/dev/block/$device/partition" ]; then
+    cat "/sys/dev/block/$device/../dev"
+  else
+    echo "$device"
+  fi
+}
+
+# A control group's byte counter (rbytes, wbytes) of a disk, from its io.stat. A disk the group never used has no
+# line there.
+disk_bytes() {
+  local group=$1 disk=$2 counter=$3
+  [ -n "$disk" ] && [ -f "$group/io.stat" ] || { echo null; return 0; }
+  awk -v disk="$disk" -v counter="$counter" '
+    $1 == disk { for (i = 2; i <= NF; i++) { split($i, pair, "="); if (pair[1] == counter) bytes = pair[2] } }
+    END { printf "%.0f\n", bytes }' "$group/io.stat"
+}
+
+# The verb storage of a recipe: measure_storage <component> <container> <data directory> [...]. Each component's disk
+# bytes since its container started, with the data it still held in memory pages written out first; then, after a clean
+# stop, the size of its data directory on disk.
+measure_storage() {
+  local names=() containers=() directories=() read_bytes=() written_bytes=() at group disk separator=""
+  while [ "$#" -gt 0 ]; do
+    names+=("$1") containers+=("$2") directories+=("$3")
+    shift 3
+  done
+  for at in "${!names[@]}"; do
+    group=$(container_cgroup "${containers[$at]}") || return 1
+    disk=$(disk_of "${directories[$at]}") || return 1
+    sync -f "${directories[$at]}"
+    read_bytes+=("$(disk_bytes "$group" "$disk" rbytes)")
+    written_bytes+=("$(disk_bytes "$group" "$disk" wbytes)")
+  done
+  for at in "${!names[@]}"; do
+    stop_keeping_data "${containers[$at]}" "$stop_timeout" || return 1
+  done
+  {
+    printf '['
+    for at in "${!names[@]}"; do
+      sync -f "${directories[$at]}"
+      printf '%s{"component": %s, "disk_read_bytes": %s, "disk_written_bytes": %s, "stored_bytes": %s}' "$separator" \
+        "$(json_string "${names[$at]}")" "${read_bytes[$at]}" "${written_bytes[$at]}" \
+        "$(du -s --block-size=1 "${directories[$at]}" | cut -f1)"
+      separator=", "
+    done
+    printf ']\n'
+  } > "$ASAPBENCH_STATE_DIRECTORY/storage.json"
+}
+
 flag_name() {
   local name=${1#-}
   name=${name#-}
