@@ -24,8 +24,6 @@
 #                                   sample written to the data plane
 #   ASAPBENCH_SETTING_READY_TIMEOUT_SECONDS   settings.ready_timeout_seconds, default 60
 #   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart and storage, default 10
-#   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments
-#   ASAPBENCH_SETTING_STOP_TIMEOUT_SECONDS    settings.stop_timeout_seconds, of restart, default 10
 #   ASAPBENCH_SERVER_FLAGS          flags: more data_plane arguments, but not those that set what the recipe sets
 #
 # restart comes back empty, for repeated periodic runs; it does not empty the server queries are

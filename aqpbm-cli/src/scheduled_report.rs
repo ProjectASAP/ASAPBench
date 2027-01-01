@@ -129,7 +129,7 @@ fn runs_table(arms: &[ArmResult]) -> Table {
         .collect();
     Table {
         title: "Runs",
-        note: "An answer before its data was written may lack the newest samples; in the truth system, that makes the other systems look wrong. CPU is of the whole run. Memory is the server's at the end, page cache included. The server flags are those of the system file; they say how long a system waits for late samples, or hides the newest ones, when that is not its default.",
+        note: "An answer before its data was written may lack the newest samples, so it is left out of the errors against the truth. CPU is of the whole run. Memory is the server's at the end, page cache included. The server flags are those of the system file; they say how long a system waits for late samples, or hides the newest ones, and whether it keeps the answers of earlier queries.",
         columns: &[
             "workload",
             "system",
@@ -174,7 +174,7 @@ fn storage_table(arms: &[ArmResult]) -> Table {
     }
     Table {
         title: "Storage per component",
-        note: "Disk reads and writes are from the start through the end of the run, with data still in memory pages written out first. What a system writes only while it stops, such as caches, is in the stored size alone. The stored size is the disk space of the data directory after a clean stop. Bits per sample divide it by the samples the benchmark wrote, whether the component keeps samples or summaries of them.",
+        note: "Disk reads and writes are from the start through the end of the run, with data still in memory pages written out first. What a system writes only while it stops, such as caches, is in the stored size alone. The stored size is the disk space of the data directory after a clean stop. Bits per sample divide it by the samples the benchmark wrote, whether the component keeps samples or summaries of them. A database may merge its files at any time, so the stored size differs between equal runs: state it from several.",
         columns: &[
             "workload",
             "system",
