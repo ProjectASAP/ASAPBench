@@ -53,6 +53,8 @@ const DEFAULT_BUCKET_BOUNDS: [f64; 11] = [
 /// With a skewed label, how many label sets there are for each series of the
 /// label set drawn most often. Series differ in their labels, so with few to
 /// choose from the most common values would get fewer series than declared.
+/// With this many the most common value still gets a little fewer: measured, at
+/// most 2 of 100 series less than declared, for exponents 0.5 to 3.
 const LABEL_SETS_PER_SKEWED_SERIES: f64 = 10.0;
 
 /// The label added when the declared labels allow too few series; with a number
@@ -141,8 +143,9 @@ struct Magnitudes {
 /// `distinct_values_per_label_set` or `le` in one, and a histogram with a
 /// `min_abs` above its smallest values. `Err` also for facts that contradict
 /// each other: entries of one histogram that disagree, an entry of
-/// `distinct_values_per_label_set` that names a label twice or has more
-/// combinations than its labels' counts allow, a label without values, and a
+/// `distinct_values_per_label_set` that names a label twice or has more or
+/// fewer combinations than its labels' counts allow, a label without values, a
+/// `zipf_exponent_per_label` that no such label can have, and a
 /// `min_abs` above `max_abs`; and when `description` contradicts the workload
 /// or describes a metric it does not have.
 pub fn workload_metrics(
@@ -177,6 +180,7 @@ pub fn workload_metrics(
             }
         }
     }
+    check_same_ancestors(&metrics)?;
     for name in description.metrics.keys() {
         if metrics.iter().all(|metric| metric.family != *name) {
             return Err(bad(format!(
@@ -208,6 +212,30 @@ fn check_parent_labels(
             return Err(bad(format!(
                 "parent_labels: {label} is its own parent, or its parents are"
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses metrics in which the same value of a label would belong to different
+/// values of its parent, or of the parent's parent. Value `i` belongs to value
+/// `i / n` of an ancestor with `n` values of the label each, so `n` has to be
+/// the same in all metrics with both labels.
+fn check_same_ancestors(metrics: &[WorkloadMetric]) -> Result<(), DataGenError> {
+    let mut known = BTreeMap::new();
+    for metric in metrics {
+        for (label, ancestor, values) in metric.labels.values_per_ancestor() {
+            let first = known.entry((label, ancestor));
+            let (other, others) = *first.or_insert((&metric.name, values));
+            if values != others {
+                return Err(bad(format!(
+                    "parent_labels: each {ancestor} has {others} values of {label} in {other} and \
+                     {values} in {}, so the same {label} would have different values of \
+                     {ancestor}. Change distinct_values_per_label so that both have as many, or \
+                     remove {label} from parent_labels",
+                    metric.name
+                )));
+            }
         }
     }
     Ok(())
@@ -306,7 +334,22 @@ fn histogram(
     let entries = || [whole, buckets, sum, count].into_iter().flatten();
     let mut labels = BTreeMap::new();
     let mut label_sets: Vec<DependentLabels> = Vec::new();
+    let mut zipf_exponents = BTreeMap::new();
     for entry in entries() {
+        for (label, &exponent) in &entry.zipf_exponent_per_label {
+            if label == "le" {
+                return Err(bad(
+                    "zipf_exponent_per_label has `le`, but each label set of a histogram has \
+                     every bound once. Remove it there"
+                        .into(),
+                ));
+            }
+            let known = zipf_exponents.insert(label.clone(), exponent);
+            one_value(
+                &format!("the exponent of {label} in zipf_exponent_per_label"),
+                [known, Some(exponent)],
+            )?;
+        }
         for (label, &values) in &entry.distinct_values_per_label {
             let known = labels.insert(label.clone(), values);
             one_value(
@@ -362,6 +405,7 @@ fn histogram(
         series_count: one_value("the number of series", [sets, sets_of_buckets])?,
         distinct_values_per_label: labels,
         distinct_values_per_label_set: label_sets,
+        zipf_exponent_per_label: zipf_exponents,
         ..Source::default()
     };
     let labels = Labels::of(&of_histogram, parents)?;
@@ -404,10 +448,10 @@ fn histogram(
 }
 
 /// The one value among those declared; `Err` when they differ.
-fn one_value(
+fn one_value<T: PartialEq + Copy + std::fmt::Display>(
     what: &str,
-    declared: impl IntoIterator<Item = Option<u64>>,
-) -> Result<Option<u64>, DataGenError> {
+    declared: impl IntoIterator<Item = Option<T>>,
+) -> Result<Option<T>, DataGenError> {
     let mut known = None;
     for value in declared.into_iter().flatten() {
         if *known.get_or_insert(value) != value {
@@ -511,6 +555,15 @@ impl Labels {
                     set.distinct_values
                 )));
             }
+            // Fewer could not have every value of each label.
+            if let Some((label, count)) = labels.iter().find(|l| l.1 > set.distinct_values) {
+                return Err(bad(format!(
+                    "distinct_values_per_label_set gives {} together {} combinations, but \
+                     {label} alone has {count} values in distinct_values_per_label",
+                    set.labels.join(", "),
+                    set.distinct_values
+                )));
+            }
             groups.push((LabelGroup::Together(labels), set.distinct_values));
         }
         let single = |(label, _): &(&String, &u64)| sets_with(label) == 0;
@@ -596,6 +649,30 @@ impl Labels {
         sets.extend(drawn.into_iter().filter(|set| !known.contains(set)));
         sets.truncate(self.series_num as usize);
         sets
+    }
+
+    /// Each label with a parent, each of its ancestors, and how many values of
+    /// the label each value of that ancestor has.
+    fn values_per_ancestor(&self) -> Vec<(&String, &String, u64)> {
+        let mut found: Vec<(&String, &String, u64)> = Vec::new();
+        for group in &self.groups {
+            if let LabelGroup::Child {
+                label,
+                parent,
+                per_parent,
+                ..
+            } = group
+            {
+                // The parent comes first, so its ancestors are known.
+                let of_parent = found.iter().filter(|(child, ..)| *child == parent);
+                let further: Vec<_> = of_parent
+                    .map(|(_, ancestor, values)| (label, *ancestor, values * per_parent))
+                    .collect();
+                found.push((label, parent, *per_parent));
+                found.extend(further);
+            }
+        }
+        found
     }
 
     /// The labels of the label set `set`, a value index per group.
@@ -705,8 +782,14 @@ fn skewness_of_groups(
     source: &Source,
     groups: &[(LabelGroup, u64)],
 ) -> Result<Vec<f64>, DataGenError> {
-    let mut skewness = vec![0.0; groups.len()];
-    for (label, exponent) in &source.zipf_exponent_per_label {
+    // Per group, the label that gives it its skewness, and that.
+    let mut skewed: Vec<Option<(&String, f64)>> = vec![None; groups.len()];
+    for (label, &exponent) in &source.zipf_exponent_per_label {
+        if !exponent.is_finite() || exponent < 0.0 {
+            return Err(bad(format!(
+                "zipf_exponent_per_label: the exponent of {label} must be 0 or more, not {exponent}"
+            )));
+        }
         // With as many values as the group has combinations, the label's value
         // is the draw (`dependent_values`).
         let drawn = groups.iter().position(|(group, combinations)| match group {
@@ -736,9 +819,17 @@ fn skewness_of_groups(
                 "no skew can be made for the label {label} of zipf_exponent_per_label: {problem}"
             )));
         };
-        skewness[drawn] = *exponent;
+        if let Some((other, others)) = skewed[drawn].filter(|known| known.1 != exponent) {
+            return Err(bad(format!(
+                "zipf_exponent_per_label: {other} and {label} always occur together \
+                 (distinct_values_per_label_set), so they need the same exponent, not {others} \
+                 and {exponent}"
+            )));
+        }
+        skewed[drawn] = Some((label, exponent));
     }
-    Ok(skewness)
+    let exponent = |skewed: Option<(&String, f64)>| skewed.map_or(0.0, |(_, exponent)| exponent);
+    Ok(skewed.into_iter().map(exponent).collect())
 }
 
 /// The value index of each label of `group` in its combination `combination`:
@@ -1699,6 +1790,23 @@ mod tests {
         }
     }
 
+    /// The entries of a histogram share a declared skew, as they do counts.
+    #[test]
+    fn a_declared_skew_holds_for_a_histogram() {
+        let metrics = promql(json!({
+            "d": {"metric_type": "histogram", "zipf_exponent_per_label": {"job": 2.0},
+                "distinct_values_per_label": {"job": 10, "le": 4}},
+            "d_count": {"series_count": 2000, "zipf_exponent_per_label": {"job": 2.0}}}));
+        let declared = 1.0 / (1..=10).map(|i| f64::from(i).powi(-2)).sum::<f64>();
+        for (metric, all) in metrics.iter().zip([8000, 2000, 2000]) {
+            let series = series(metric, NOW_MS);
+            assert_eq!(series.len(), all);
+            let has = |labels: &&Vec<(String, String)>| labels.iter().any(|l| l.1 == "job_0");
+            let share = series.keys().filter(has).count() as f64 / all as f64;
+            assert!((share - declared).abs() < 0.04, "{share} {declared}");
+        }
+    }
+
     /// Two generators with the same files agree with every option in use,
     /// whatever each made before.
     #[test]
@@ -1731,6 +1839,11 @@ mod tests {
                     [{"labels": ["region", "service"], "distinct_values": set}],
                 "zipf_exponent_per_label": zipf}})
         };
+        let histogram = |of_bucket: Value, of_count: Value| {
+            json!({"d": {"metric_type": "histogram", "zipf_exponent_per_label": of_bucket,
+                    "distinct_values_per_label": {"job": 10, "le": 4}},
+                "d_count": {"zipf_exponent_per_label": of_count}})
+        };
         for (sources, parents, reason) in [
             (
                 metric(40, json!({})),
@@ -1760,6 +1873,41 @@ mod tests {
             ),
             (
                 metric(20, json!({"pod": 1.0})),
+                json!({}),
+                "does not have it",
+            ),
+            (
+                metric(20, json!({"zone": -1.0})),
+                json!({}),
+                "the exponent of zone must be 0 or more",
+            ),
+            (metric(19, json!({})), json!({}), "service alone has 20"),
+            (
+                json!({"m": {"distinct_values_per_label": {"host": 9, "rack": 9},
+                    "distinct_values_per_label_set":
+                        [{"labels": ["host", "rack"], "distinct_values": 9}],
+                    "zipf_exponent_per_label": {"host": 1.0, "rack": 2.0}}}),
+                json!({}),
+                "host and rack always occur together",
+            ),
+            (
+                json!({"m": {"distinct_values_per_label": {"region": 4, "job": 200}},
+                    "n": {"distinct_values_per_label": {"region": 4, "service": 20, "job": 100}}}),
+                json!({"service": "region", "job": "service"}),
+                "each region has 50 values of job in m and 25 in n",
+            ),
+            (
+                histogram(json!({"job": 1.0}), json!({"job": 2.0})),
+                json!({}),
+                "the exponent of job in zipf_exponent_per_label: 1 and 2",
+            ),
+            (
+                histogram(json!({"le": 1.0}), json!({})),
+                json!({}),
+                "has `le`",
+            ),
+            (
+                histogram(json!({"pod": 1.0}), json!({})),
                 json!({}),
                 "does not have it",
             ),
