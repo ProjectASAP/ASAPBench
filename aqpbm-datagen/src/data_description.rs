@@ -1,5 +1,5 @@
 //! What an AsapDB workload file does not say about its data, in an optional
-//! second file: how the values of a metric are spread.
+//! second file: how the values of a metric are spread, and when counters reset.
 //!
 //! ```
 //! use aqpbm_datagen::data_description::DataDescription;
@@ -11,7 +11,8 @@
 //!     },
 //!     "requests_total": {
 //!       "values": {"kind": "zipf", "skewness": 1.1, "population_size": 1000, "seed": 1},
-//!       "series_skewness": 0.5
+//!       "series_skewness": 0.5,
+//!       "resets": {"share_of_series": 0.05, "min_interval_s": 1800, "max_interval_s": 7200}
 //!     }
 //!   }
 //! }"#).unwrap();
@@ -50,4 +51,20 @@ pub struct MetricDescription {
     /// whole number. 0 makes all the same.
     #[serde(default)]
     pub series_skewness: Option<f64>,
+    /// Counters and histograms only. Left out, a counter never resets.
+    #[serde(default)]
+    pub resets: Option<CounterResets>,
+}
+
+/// Some series of a counter start again from 0, as they do when the process
+/// that counts restarts. The sample after a reset holds what was counted since.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CounterResets {
+    /// How many of the series reset, from 0 to 1.
+    pub share_of_series: f64,
+    /// Each of them resets at its own interval, between these two, at least
+    /// two samples long.
+    pub min_interval_s: u64,
+    pub max_interval_s: u64,
 }
