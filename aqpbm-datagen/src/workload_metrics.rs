@@ -714,10 +714,26 @@ fn skewness_of_groups(
             LabelGroup::Child { .. } => false,
         });
         let Some(drawn) = drawn else {
+            let is_child = |(group, _): &(LabelGroup, u64)| matches!(group, LabelGroup::Child { label: child, .. } if child == label);
+            let sets = &source.distinct_values_per_label_set;
+            let problem = if groups.iter().any(is_child) {
+                "its values depend on its parent's. Remove it from zipf_exponent_per_label in \
+                 the workload, or from parent_labels in the data description"
+                    .to_owned()
+            } else if let Some(set) = sets.iter().find(|set| set.labels.contains(label)) {
+                format!(
+                    "its values depend on those of the other labels in the entry [{}] of \
+                     distinct_values_per_label_set. Remove it from zipf_exponent_per_label, or \
+                     remove that entry",
+                    set.labels.join(", ")
+                )
+            } else {
+                "distinct_values_per_label does not have it. Add its number of values there, or \
+                 remove it from zipf_exponent_per_label"
+                    .to_owned()
+            };
             return Err(bad(format!(
-                "zipf_exponent_per_label has the label {label}, whose skew is not made here: \
-                 distinct_values_per_label does not have it, or its values depend on another \
-                 label's (distinct_values_per_label_set, or parent_labels in the data description)"
+                "no skew can be made for the label {label} of zipf_exponent_per_label: {problem}"
             )));
         };
         skewness[drawn] = *exponent;
@@ -1720,7 +1736,12 @@ mod tests {
             (
                 metric(20, json!({"service": 1.0})),
                 json!({"service": "region"}),
-                "depend on another label's",
+                "Remove it from zipf_exponent_per_label in the workload, or from parent_labels",
+            ),
+            (
+                metric(20, json!({"region": 1.0})),
+                json!({}),
+                "the entry [region, service] of distinct_values_per_label_set. Remove it",
             ),
             (
                 metric(20, json!({"pod": 1.0})),

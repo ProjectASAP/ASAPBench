@@ -287,7 +287,8 @@ metric there with the declared type, `series_count`, labels and
 - **Skewed labels:** with `zipf_exponent_per_label`, value `i` of the label gets a
   share of the series proportional to `1 / i^exponent`, so its last values may get
   none. More series get an `instance` label then, because series with the same labels
-  would be one.
+  would be one. Refused for a label whose values depend on another label's; the
+  message says what to change in the file.
 - **Histograms** get their `_bucket`, `_sum` and `_count` series. What one of the
   entries `X`, `X_bucket`, `X_sum` and `X_count` declares holds for all three, and
   entries that disagree are refused. The declared number of `le` values counts
