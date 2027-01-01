@@ -163,7 +163,7 @@ fn storage_table(arms: &[ArmResult]) -> Table {
     }
     Table {
         title: "Storage per component",
-        note: "Disk reads and writes are from the start through the end of the run, with data still in memory pages written out first. The stored size is the disk space of the data directory after a clean stop. Bits per sample divide it by the samples the benchmark wrote, whether the component keeps samples or summaries of them.",
+        note: "Disk reads and writes are from the start through the end of the run, with data still in memory pages written out first. What a system writes only while it stops, such as caches, is in the stored size alone. The stored size is the disk space of the data directory after a clean stop. Bits per sample divide it by the samples the benchmark wrote, whether the component keeps samples or summaries of them.",
         columns: &[
             "workload",
             "system",
