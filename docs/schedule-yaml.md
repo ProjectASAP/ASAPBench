@@ -496,6 +496,12 @@ That form lists every request with absolute times, in send-time order. `derive-s
 The block also takes `idle_check_interval_ms`, `samples_per_write`, `harness_late_limit_ms`, `flush_each_write`, `write_batch_samples`, `write_flush_interval_ms`, `network_interface` and `query_data_age_bounds_ms`.
 They are the flags of the same names in `asapbench system-bench periodic-queries --help` and `compare-scheduled --help`.
 
+`users: N` simulates N users of the same dashboard: each sends every request, user `u` its copy `u/N` of the query's period later than user 0, for the same evaluation time. It needs a `speed`, and usually more `senders`.
+The run's summary has, per repeating query, how many answers arrived before that user's next refresh (`on_time_by_query`).
+
+These are times on complete data: after each write, the harness flushes VictoriaMetrics and tells AsapDB and ASAPQuery-backend that the data is complete up to that time. Ordinary senders do not, and a system that waits for late samples (AsapDB: 15 s by default) then answers later.
+A request can still be sent before a slow write has finished. `answered_before_data_written` counts the answers that may lack those samples.
+
 With `send-time`, data is written only as far as the last request needs. Samples after that are not written, and the run's summary counts them in `samples_not_written`.
 
 Example, as in [victoriametrics-generated-replay.yaml](../comparisons/victoriametrics-generated-replay.yaml):

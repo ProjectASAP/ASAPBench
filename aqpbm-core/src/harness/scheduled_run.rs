@@ -21,7 +21,7 @@ use crate::harness::engine::{
 use crate::harness::prepared_data::{check_scheduled_data, PreparedSet, ReadAhead};
 use crate::harness::protocol::{percentile, LoadProbe, ProcessCpuFiles, Protocol};
 use crate::harness::schedule::{
-    read_schedule, ScheduledRequest, ScheduledRunSettings, WrittenThrough,
+    read_schedule, requests_of_users, ScheduledRequest, ScheduledRunSettings, WrittenThrough,
 };
 use crate::harness::server_machines::{
     HostAccess, InterfaceCounters, InterfaceReading, NetworkInterface, NetworkSampler,
@@ -105,6 +105,22 @@ pub struct RequestTotals {
     pub received_bytes_sum: Option<u64>,
 }
 
+/// How many of a repeating query's answers arrived before the user that asked
+/// sent the query again. The time counts from when the request was due, so
+/// waiting for a free sender counts too.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnTimeTotals {
+    pub query: String,
+    /// The query's period as the run replays it: divided by the speed.
+    pub period_wall_ms: f64,
+    pub requests: u64,
+    pub on_time: u64,
+    pub answered_late: u64,
+    /// Failed, or not sent because the run stopped.
+    pub not_answered: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkTotals {
@@ -157,6 +173,12 @@ pub struct ScheduledSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<Stopped>,
     pub window_before_data: u64,
+    /// Requests answered although not all data through the end of their window
+    /// had been written when they were sent: the answers of a system that
+    /// does not refuse such a request may lack the newest samples. Counted with
+    /// more than one sender.
+    #[serde(default)]
+    pub answered_before_data_written: u64,
     pub core_busy: u64,
     pub idle_checks: u64,
     pub idle_checks_busy: u64,
@@ -164,6 +186,9 @@ pub struct ScheduledSummary {
     pub writes_before_first_request: WriteTotals,
     pub writes_after_first_request: WriteTotals,
     pub by_class_and_kind: Vec<RequestTotals>,
+    /// Per repeating query, in a run with a speed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_time_by_query: Vec<OnTimeTotals>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_late_ms_p99: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,6 +292,10 @@ fn answer_of(exchange: RequestExchange) -> (Answer, Option<TransferredBytes>) {
 struct RequestRecord<'a> {
     index: u64,
     send_ms: i64,
+    #[serde(skip_serializing_if = "is_first_user")]
+    user: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_time: Option<bool>,
     query: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     class: Option<&'a str>,
@@ -295,6 +324,10 @@ struct RequestRecord<'a> {
     window_before_data: bool,
     #[serde(flatten)]
     outcome: Outcome<'a>,
+}
+
+fn is_first_user(user: &usize) -> bool {
+    *user == 0
 }
 
 type JsonLinesOut = zstd::stream::write::Encoder<'static, BufWriter<File>>;
@@ -690,11 +723,15 @@ struct RequestLog {
     held: BTreeMap<usize, Finished>,
     next_to_record: usize,
     window_before_data: u64,
+    answered_before_data_written: u64,
+    data_through_ms: i64,
     core_busy: u64,
     harness_late: Vec<f64>,
     queued: Vec<f64>,
     data_behind: Vec<f64>,
     transferred: Option<TransferredBytes>,
+    speed: Option<f64>,
+    on_time: BTreeMap<String, OnTimeTotals>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -715,6 +752,35 @@ struct Finished {
 }
 
 impl RequestLog {
+    /// Counts the request toward its query's [`OnTimeTotals`]. `arrived_ms`:
+    /// how long after the request was due its answer arrived; `None` without
+    /// an answer. Returns `None` for a request without a deadline.
+    fn count_on_time(
+        &mut self,
+        request: &ScheduledRequest,
+        arrived_ms: Option<f64>,
+    ) -> Option<bool> {
+        let period_wall_ms = request.period_ms? as f64 / self.speed?;
+        let on_time = arrived_ms.is_some_and(|ms| ms <= period_wall_ms);
+        let totals = self
+            .on_time
+            .entry(request.query.id.clone())
+            .or_insert_with(|| OnTimeTotals {
+                query: request.query.id.clone(),
+                period_wall_ms,
+                ..OnTimeTotals::default()
+            });
+        // A query of several rules: the shortest period.
+        totals.period_wall_ms = totals.period_wall_ms.min(period_wall_ms);
+        totals.requests += 1;
+        match arrived_ms {
+            Some(_) if on_time => totals.on_time += 1,
+            Some(_) => totals.answered_late += 1,
+            None => totals.not_answered += 1,
+        }
+        Some(on_time)
+    }
+
     fn hold(&mut self, finished: Finished) {
         self.held.insert(finished.position, finished);
     }
@@ -749,12 +815,15 @@ impl RequestLog {
         window_before_data: bool,
     ) -> Result<(), ScheduledRunError> {
         self.not_sent += 1;
+        let on_time = self.count_on_time(request, None);
         self.recorded.insert(request.index);
         write_line(
             &mut self.out,
             &RequestRecord {
                 index: request.index,
                 send_ms: request.send_ms,
+                user: request.user,
+                on_time,
                 query: &request.query.id,
                 class: request.class.as_deref(),
                 kind: request.kind.name(),
@@ -792,6 +861,12 @@ impl RequestLog {
         window_before_data: bool,
     ) -> Result<(), ScheduledRunError> {
         let sent_late_ms = sent_late_ms.or(sent.map(|timing| timing.sent_late_ms));
+        let on_time = self.count_on_time(
+            request,
+            outcome
+                .is_ok()
+                .then(|| sent_late_ms.unwrap_or(0.0) + wall_ns as f64 / 1e6),
+        );
         if let Some(timing) = sent {
             self.harness_late.push(timing.harness_late_ms);
             self.queued.push(timing.queued_ms);
@@ -817,6 +892,10 @@ impl RequestLog {
             Ok(response) => {
                 group.answered += 1;
                 self.answered += 1;
+                let needed_ms = request.request.query_end_ms().min(self.data_through_ms);
+                if sent.is_some_and(|timing| timing.data_written_through_ms < needed_ms) {
+                    self.answered_before_data_written += 1;
+                }
                 (Outcome::Answered {}, Some(response.as_str()))
             }
             Err(error) => {
@@ -842,6 +921,8 @@ impl RequestLog {
             &RequestRecord {
                 index: request.index,
                 send_ms: request.send_ms,
+                user: request.user,
+                on_time,
                 query: &request.query.id,
                 class: request.class.as_deref(),
                 kind,
@@ -922,6 +1003,14 @@ pub fn check_scheduled_settings(settings: &ScheduledRunSettings) -> Result<(), S
     if settings.senders == 0 {
         return Err(setup("senders must be at least 1"));
     }
+    if settings.users == 0 {
+        return Err(setup("users must be at least 1"));
+    }
+    if settings.users > 1 && settings.speed.is_none() {
+        return Err(setup(
+            "several users refresh their queries at the schedule's times, so they need a speed",
+        ));
+    }
     if settings.senders > 1
         && settings.speed.is_none()
         && settings.written_through != WrittenThrough::DataEnd
@@ -965,7 +1054,10 @@ pub fn run_scheduled(
         ));
     }
     check_scheduled_settings(settings)?;
-    let requests = read_schedule(files, data_root).map_err(setup)?;
+    let requests = requests_of_users(
+        read_schedule(files, data_root).map_err(setup)?,
+        settings.users,
+    );
     check_scheduled_data(workload).map_err(|error| setup(format!("{error:#}")))?;
     let after_ms = workload.start_ms.unwrap_or_default();
     let through_ms = after_ms + workload.duration_ms.unwrap_or_default();
@@ -1079,7 +1171,11 @@ pub fn run_scheduled(
         data_behind: Vec::new(),
         transferred: None,
         window_before_data: 0,
+        answered_before_data_written: 0,
+        data_through_ms: through_ms,
         core_busy: 0,
+        speed: settings.speed,
+        on_time: BTreeMap::new(),
     };
     let mut idle = IdleChecks {
         every: Duration::from_millis(settings.idle_check_interval_ms),
@@ -1271,6 +1367,7 @@ pub fn run_scheduled(
         not_sent: log.not_sent,
         stopped,
         window_before_data: log.window_before_data,
+        answered_before_data_written: log.answered_before_data_written,
         core_busy: log.core_busy,
         idle_checks: idle.checks,
         idle_checks_busy: idle.busy_checks,
@@ -1278,6 +1375,7 @@ pub fn run_scheduled(
         writes_before_first_request: writer.before,
         writes_after_first_request: writer.after,
         by_class_and_kind: group_totals(log.groups),
+        on_time_by_query: log.on_time.into_values().collect(),
         sent_late_ms_p99,
         sent_late_ms_max,
         harness_write_late_ms_p99,
@@ -1694,6 +1792,8 @@ mod tests {
     struct Recorder {
         seen: Arc<Mutex<Seen>>,
         flush_takes: Duration,
+        writes_take: Duration,
+        answers_take: Duration,
         empty_writes_advance_visible_time: bool,
         components: Vec<ServerComponent>,
     }
@@ -1731,6 +1831,7 @@ mod tests {
         }
 
         fn ingest(&mut self, chunk: &SampleChunk) -> Result<StepReport, EngineError> {
+            std::thread::sleep(self.writes_take);
             self.seen
                 .lock()
                 .unwrap()
@@ -1756,15 +1857,19 @@ mod tests {
         }
 
         fn request_sender(&self) -> Option<RequestSender> {
-            Some(Arc::new(|request: &Request| RequestExchange {
-                outcome: Ok(RequestAnswer::Parsed(Response::Scalar {
-                    value: request.query_end_ms().to_string(),
-                })),
-                transferred_bytes: Some(TransferredBytes {
-                    sent_bytes: 10,
-                    received_bytes: 20,
-                }),
-                answer_read_at: None,
+            let answers_take = self.answers_take;
+            Some(Arc::new(move |request: &Request| {
+                std::thread::sleep(answers_take);
+                RequestExchange {
+                    outcome: Ok(RequestAnswer::Parsed(Response::Scalar {
+                        value: request.query_end_ms().to_string(),
+                    })),
+                    transferred_bytes: Some(TransferredBytes {
+                        sent_bytes: 10,
+                        received_bytes: 20,
+                    }),
+                    answer_read_at: None,
+                }
             }))
         }
 
@@ -1954,6 +2059,75 @@ mod tests {
         run(&engine, &root, &workload, &settings).unwrap();
         let written = std::mem::take(&mut engine.seen.lock().unwrap().written);
         written[1..].to_vec()
+    }
+
+    #[test]
+    fn an_answer_is_on_time_before_the_users_next_refresh_in_replayed_time() {
+        // A period of 2 s at speed 2: each user refreshes every second.
+        for (answers_take, on_time) in [(0, 4), (1200, 0)] {
+            let root = scratch(&format!("on-time-{answers_take}"));
+            let mut workload = workload(&root, &[1000, 2000, 3000, 4000], &[]);
+            std::fs::write(
+                root.join("s.yaml"),
+                "version: 1\nname: s\nspan: {start_ms: 0, duration_ms: 4000}\nqueries:\n  - {id: q, kind: instant, lookback_ms: 1000, texts: [{language: PromQl, text: m}]}\nrepetitive:\n  - {query: q, period_ms: 2000}\n",
+            )
+            .unwrap();
+            workload.schedule = Some(ScheduleFiles {
+                queries: None,
+                requests: None,
+                query_schedule: Some("s.yaml".into()),
+                filter: ScheduleFilter::default(),
+            });
+            let engine = Recorder {
+                answers_take: Duration::from_millis(answers_take),
+                ..Recorder::default()
+            };
+            let settings = ScheduledRunSettings {
+                speed: Some(2.0),
+                senders: 4,
+                users: 2,
+                ..ScheduledRunSettings::default()
+            };
+            let summary = run(&engine, &root, &workload, &settings).unwrap();
+            assert_eq!(
+                summary.on_time_by_query,
+                [OnTimeTotals {
+                    query: "q".into(),
+                    period_wall_ms: 1000.0,
+                    requests: 4,
+                    on_time,
+                    answered_late: 4 - on_time,
+                    not_answered: 0,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn answers_to_windows_whose_data_is_still_being_written_are_counted() {
+        for (writes_take, answered_early) in [(0, 0), (700, 1)] {
+            let root = scratch(&format!("early-{writes_take}"));
+            let mut workload = workload(&root, &[1000, 3000], &[]);
+            // The second is sent 250 ms after the sample that ends its window was due.
+            std::fs::write(
+                root.join("requests.jsonl"),
+                "{\"send_ms\":1000,\"query\":\"q\",\"time_ms\":1000}\n{\"send_ms\":3500,\"query\":\"q\",\"time_ms\":3000}\n",
+            )
+            .unwrap();
+            workload.duration_ms = Some(3000);
+            let engine = Recorder {
+                writes_take: Duration::from_millis(writes_take),
+                ..Recorder::default()
+            };
+            let settings = ScheduledRunSettings {
+                speed: Some(2.0),
+                senders: 2,
+                ..ScheduledRunSettings::default()
+            };
+            let summary = run(&engine, &root, &workload, &settings).unwrap();
+            assert_eq!(summary.answered, 2);
+            assert_eq!(summary.answered_before_data_written, answered_early);
+        }
     }
 
     #[test]
