@@ -235,12 +235,13 @@ fn on_time_table(arms: &[ArmResult]) -> Table {
 fn flame_graphs_table(arms: &[ArmResult]) -> Table {
     let mut rows = Vec::new();
     for arm in arms {
-        for run in &arm.summary {
-            let errors = run.flame_graph_errors.iter();
-            let errors = errors.map(|error| format!("not drawn: {}", error.replace('\n', " ")));
-            for file in run.flame_graph_files.iter().cloned().chain(errors) {
-                rows.push(vec![arm.workload.clone(), arm.system.clone(), file]);
-            }
+        let Some(run) = &arm.summary else {
+            continue;
+        };
+        let errors = run.flame_graph_errors.iter();
+        let errors = errors.map(|error| format!("not drawn: {}", error.replace('\n', " ")));
+        for file in run.flame_graph_files.iter().cloned().chain(errors) {
+            rows.push(vec![arm.workload.clone(), arm.system.clone(), file]);
         }
     }
     Table {
