@@ -148,6 +148,6 @@ jobs:
 
     - name: Run the Python unit tests
       run: |
-        for directory in scripts scripts/use_cases scripts/studies scripts/dataset_tools; do
+        for directory in scripts scripts/use_cases scripts/studies scripts/dataset_tools tools/live-comparison; do
           python -m unittest discover -s "$directory" -p 'test_*.py'
         done
