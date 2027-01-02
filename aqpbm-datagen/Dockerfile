@@ -19,8 +19,8 @@ RUN cargo build --release -p aqpbm-datagen --features send-workload-data \
       --bin send-workload-data
 # The licenses of the libraries in the executable ask for a copy of their text.
 RUN find LICENSE /usr/local/cargo/registry/src /usr/local/rustup/toolchains/*/share/doc -type f \
-      \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' \) -print0 \
-    | tar --null --files-from=- -czf /licenses.tar.gz
+      \( -iname 'license*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' \) -print0 > /licenses \
+ && tar --null --files-from=/licenses -czf /licenses.tar.gz
 
 FROM debian:bookworm-20261218-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 COPY --from=build /src/target/release/send-workload-data /usr/local/bin/
